@@ -90,7 +90,8 @@ Public events:
   or removed; reload `GET /v1/trading/crypto`. See `CRYPTO_WALLETS.md`
 - `memory.changed` with the fact's `id` and its new `revision`, or `revision`
   null after the fact is removed or when a write timed out or failed; reload
-  `GET /v1/memories`. It never carries the fact's text
+  `GET /v1/memories`. Also after Jarvis saves (or re-saves) or updates a fact
+  from chat. It never carries the fact's text
 
 The trading, roadmap, job and memory events are hints to reload over REST and
 carry only ids, versions, statuses, flags and times, never market data,

@@ -60,18 +60,25 @@ pub(crate) struct Markers {
     pub chat_search: Option<Vec<String>>,
     /// Any chat search marker line was taken, valid or not.
     pub any_chat_search: bool,
+    /// Each valid `[[remember …]]` line, in reply order.
+    pub remember: Vec<crate::memory_markers::Remember>,
+    /// Each valid `[[update …]]` line, in reply order.
+    pub updates: Vec<crate::memory_markers::Update>,
+    /// Any memory marker line was taken, valid or not.
+    pub any_memory: bool,
 }
 
 /// Takes the trailing marker lines off `text`: `[[web_search]]`,
 /// `[[job …]]`, `[[job_self …]]`, `[[roadmap …]]` and, only with
-/// `chat_search` (the search is on), `[[chat_search …]]` in any order, and
-/// any other trailing line starting with `[[job`, `[[roadmap` or (likewise)
-/// `[[chat_search` (dropped; a
+/// `chat_search` (the search is on), `[[chat_search …]]`, only with
+/// `memory` (memory is on) `[[remember …]]` and `[[update …]]`, in any
+/// order, and any other trailing line starting with `[[job`, `[[roadmap` or
+/// (likewise) `[[chat_search`, `[[remember` or `[[update` (dropped; a
 /// roadmap one still counts in `any_roadmap`). Trailing `[[photo:N]]` lines
 /// among them stay, after the text, for the photo markers. Nothing beyond
 /// [`crate::auto_research::MAX_HOLD_BYTES`] from the end is taken (it stays
 /// text) but a `[[roadmap` line, so what is taken was never streamed.
-pub(crate) fn take(text: &mut String, chat_search: bool) -> Markers {
+pub(crate) fn take(text: &mut String, chat_search: bool, memory: bool) -> Markers {
     let total = text.len();
     let mut markers = Markers::default();
     let mut photos = Vec::new();
@@ -109,6 +116,15 @@ pub(crate) fn take(text: &mut String, chat_search: bool) -> Markers {
                 Some(terms) => markers.chat_search = Some(terms),
                 None => tracing::info!("malformed chat_search marker dropped"),
             }
+        } else if memory && crate::memory_markers::is_marker(line) {
+            markers.any_memory = true;
+            if let Some(save) = crate::memory_markers::remember(line) {
+                markers.remember.push(save);
+            } else if let Some(change) = crate::memory_markers::update(line) {
+                markers.updates.push(change);
+            } else {
+                tracing::info!("malformed memory marker dropped");
+            }
         } else {
             break;
         }
@@ -123,6 +139,8 @@ pub(crate) fn take(text: &mut String, chat_search: bool) -> Markers {
     markers.jobs.reverse();
     markers.job_self.reverse();
     markers.roadmaps.reverse();
+    markers.remember.reverse();
+    markers.updates.reverse();
     markers
 }
 
@@ -529,7 +547,7 @@ mod tests {
     fn only_trailing_marker_lines_are_taken_in_reply_order() {
         let taken = |text: &str| {
             let mut text = text.to_owned();
-            let markers = take(&mut text, true);
+            let markers = take(&mut text, true, true);
             (text, markers)
         };
         let (text, markers) = taken(
@@ -549,6 +567,7 @@ mod tests {
                 any_roadmap: true,
                 chat_search: None,
                 any_chat_search: false,
+                ..Markers::default()
             }
         );
         // A cut-off roadmap line alone is taken and counts, with no JSON.
@@ -594,10 +613,74 @@ mod tests {
     }
 
     #[test]
+    fn memory_lines_are_taken_only_while_memory_is_on() {
+        use crate::memory_markers::{Remember, Update};
+        let text = "Noted.\n[[remember 3: Likes tea]]\n[[web_search]]\n\
+                    [[update 1 9: Lives in Delft]]\n[[remember: Has a dog]]\n[[remember broken]]";
+        let mut on = text.to_owned();
+        let markers = take(&mut on, false, true);
+        assert_eq!(on, "Noted.");
+        assert!(markers.any_memory && markers.web_search);
+        assert_eq!(
+            markers.remember,
+            [
+                Remember {
+                    score: Some(3),
+                    text: "Likes tea".into()
+                },
+                Remember {
+                    score: None,
+                    text: "Has a dog".into()
+                }
+            ]
+        );
+        assert_eq!(
+            markers.updates,
+            [Update {
+                handle: 1,
+                score: Some(9),
+                text: "Lives in Delft".into()
+            }]
+        );
+        // Off, a memory line is ordinary text: nothing before it is taken,
+        // no note follows.
+        let mut off = text.to_owned();
+        let markers = take(&mut off, true, false);
+        assert_eq!(off, text);
+        assert_eq!(markers, Markers::default());
+        let mut off = "Noted.\n[[remember 3: Likes tea]]".to_owned();
+        assert!(!take(&mut off, true, false).any_memory);
+        assert_eq!(off, "Noted.\n[[remember 3: Likes tea]]");
+        // A malformed or overlong line is taken off and counts, unread.
+        let long = format!(
+            "[[remember 3: {}]]",
+            "a".repeat(crate::memory_markers::MAX_LINE)
+        );
+        for bad in ["Noted.\n[[remember]]", "Noted.\n[[update x: y]]"] {
+            let mut taken = bad.to_owned();
+            let markers = take(&mut taken, false, true);
+            assert_eq!(taken, "Noted.");
+            assert!(
+                markers.any_memory && markers.remember.is_empty() && markers.updates.is_empty()
+            );
+        }
+        let mut taken = format!("Noted.\n{long}");
+        let markers = take(&mut taken, false, true);
+        assert!(markers.any_memory && markers.remember.is_empty());
+        assert_eq!(taken, "Noted.");
+        // Inline or before text, it is ordinary text.
+        for kept in ["Say [[remember 3: x]] to me.", "[[remember 3: x]]\nNoted."] {
+            let mut taken = kept.to_owned();
+            assert_eq!(take(&mut taken, false, true), Markers::default());
+            assert_eq!(taken, kept);
+        }
+    }
+
+    #[test]
     fn a_chat_search_line_gives_its_lowercased_keywords_or_nothing() {
         let terms = |text: &str| {
             let mut taken = text.to_owned();
-            let markers = take(&mut taken, true);
+            let markers = take(&mut taken, true, false);
             // Every chat search line taken counts, valid or not.
             assert_eq!(markers.any_chat_search, taken != text, "{text}");
             (taken, markers.chat_search)

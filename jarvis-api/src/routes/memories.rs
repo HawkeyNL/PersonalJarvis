@@ -78,36 +78,42 @@ async fn bounded<T>(
 }
 
 /// Run a write with its event and audit row in a task of its own, so a
-/// client that goes away cannot cut them off from a committed write. A
-/// write whose outcome is unknown (a timeout, a database error after the
-/// commit) is audited as such and the owner's apps are told to reload.
-async fn written<T, F>(
+/// client that goes away cannot cut them off from a committed write. The
+/// event and audit row name the fact and revision `committed` reads from
+/// the result, else `id`. A write whose outcome is unknown (a timeout, a
+/// database error after the commit) is audited as such, the owner's apps
+/// are told to reload, and it is [`MemoryError::Database`]. Also the chat
+/// path's writes (`device` and `user` of the chat).
+pub(crate) async fn written<T, F>(
     state: &AppState,
-    authed: &Authed,
+    device: Uuid,
+    user: Uuid,
     event: &'static str,
     id: String,
     write: F,
-    revision: fn(&T) -> Option<u64>,
-) -> Result<T, Failure>
+    committed: fn(&T) -> Option<(String, u64)>,
+) -> Result<T, MemoryError>
 where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, MemoryError>> + Send + 'static,
 {
-    let (state, device, user) = (state.clone(), authed.device.id, authed.user.id);
-    let internal = || error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    let state = state.clone();
     let task = tokio::spawn(async move {
-        let (result, outcome, revision) = match tokio::time::timeout(DB_TIMEOUT, write).await {
+        let (result, outcome, id, revision) = match tokio::time::timeout(DB_TIMEOUT, write).await {
             Ok(Ok(value)) => {
-                let revision = revision(&value);
-                (Ok(value), "ok", revision)
+                let (id, revision) = match committed(&value) {
+                    Some((id, revision)) => (id, Some(revision)),
+                    None => (id, None),
+                };
+                (Ok(value), "ok", id, revision)
             }
-            Ok(Err(unknown @ (MemoryError::Database | MemoryError::InvalidData))) => {
-                (Err(failure(unknown)), "error", None)
+            Ok(Err(MemoryError::Database | MemoryError::InvalidData)) => {
+                (Err(MemoryError::Database), "error", id, None)
             }
-            Ok(Err(refused)) => return Err(failure(refused)),
+            Ok(Err(refused)) => return Err(refused),
             Err(_) => {
                 tracing::warn!(event, "memory write timed out");
-                (Err(internal()), "timeout", None)
+                (Err(MemoryError::Database), "timeout", id, None)
             }
         };
         state.realtime.publish(
@@ -120,7 +126,12 @@ where
         crate::audit::record_security_event(&state, Some(device), event, outcome, Some(&id)).await;
         result
     });
-    task.await.unwrap_or_else(|_| Err(internal()))
+    task.await.unwrap_or(Err(MemoryError::Database))
+}
+
+/// The fact and revision a write committed, for its event and audit row.
+pub(crate) fn committed(fact: &Fact) -> Option<(String, u64)> {
+    Some((fact.id.clone(), fact.revision))
 }
 
 fn user(authed: &Authed) -> String {
@@ -240,13 +251,15 @@ pub(crate) async fn update(
     };
     let updated = written(
         &state,
-        &authed,
+        authed.device.id,
+        authed.user.id,
         "memory.updated",
         id,
         update,
-        |fact: &Fact| Some(fact.revision),
+        committed,
     )
-    .await?;
+    .await
+    .map_err(failure)?;
     Ok(Json(fact_body(&updated)))
 }
 
@@ -260,7 +273,17 @@ pub(crate) async fn delete(
     let id = fact_id(id)?;
     let (db, user, write_id) = (state.db.clone(), user(&authed), id.clone());
     let delete = async move { memory::delete(&db, &user, &write_id).await };
-    written(&state, &authed, "memory.deleted", id, delete, |_| None).await?;
+    written(
+        &state,
+        authed.device.id,
+        authed.user.id,
+        "memory.deleted",
+        id,
+        delete,
+        |_| None,
+    )
+    .await
+    .map_err(failure)?;
     Ok(Json(json!({ "deleted": true })))
 }
 
