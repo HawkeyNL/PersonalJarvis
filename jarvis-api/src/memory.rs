@@ -146,45 +146,115 @@ fn key(text: &str) -> Result<String> {
     Ok(key.to_owned())
 }
 
-const CREDENTIAL_WORDS: [&str; 18] = [
+/// Words that name a credential on their own.
+const CREDENTIAL_WORDS: [&str; 27] = [
     "password",
     "passwords",
     "passcode",
     "passphrase",
+    "credential",
+    "credentials",
+    "pw",
+    "pwd",
+    "cvv",
+    "cvc",
+    "otp",
+    "totp",
+    "puk",
+    "2fa",
+    "apikey",
+    "mnemonic",
+    "pincode",
     "wachtwoord",
     "wachtwoorden",
     "inlogcode",
+    "inloggegevens",
     "toegangscode",
+    "herstelcode",
+    "herstelcodes",
     "herstelzin",
     "seedzin",
     "privésleutel",
-    "seed",
-    "pincode",
-    "token",
-    "tokens",
-    "apikey",
-    "mnemonic",
-    "2fa",
 ];
-const CREDENTIAL_PAIRS: [(&str, &str); 8] = [
+/// Two words in a row that name one. "pin", "seed" and "token" alone are
+/// ordinary words (paying by card in Dutch, gardening, crypto holdings).
+const CREDENTIAL_PAIRS: [(&str, &str); 35] = [
     ("api", "key"),
     ("private", "key"),
     ("secret", "key"),
+    ("wifi", "key"),
     ("geheime", "sleutel"),
     ("recovery", "phrase"),
-    // "pin" alone is also Dutch for paying by card.
     ("pin", "is"),
     ("pin", "code"),
     ("pin", "number"),
+    ("code", "is"),
+    ("backup", "code"),
+    ("backup", "codes"),
+    ("recovery", "code"),
+    ("recovery", "codes"),
+    ("wifi", "code"),
+    ("access", "code"),
+    ("alarm", "code"),
+    ("security", "code"),
+    ("unlock", "code"),
+    ("seed", "phrase"),
+    ("seed", "words"),
+    ("seed", "zin"),
+    ("seed", "is"),
+    ("wallet", "seed"),
+    ("recovery", "seed"),
+    ("api", "token"),
+    ("access", "token"),
+    ("auth", "token"),
+    ("bearer", "token"),
+    ("refresh", "token"),
+    ("bot", "token"),
+    ("token", "is"),
+    ("api", "tokens"),
+    ("access", "tokens"),
+    ("bot", "tokens"),
 ];
 
-fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '=' | '.' | '~')
+/// The BIP39 English wordlist (bitcoin/bips bip-0039/english.txt), sorted.
+static BIP39: std::sync::LazyLock<Vec<&str>> =
+    std::sync::LazyLock::new(|| include_str!("bip39_english.txt").lines().collect());
+/// Seed phrases have 12 to 24 words; 12 in a row are refused anywhere.
+const MIN_SEED_WORDS: usize = 12;
+
+/// The longest run of digits, where digit groups joined by one space or
+/// `-` count as one run (card numbers, IBAN digits).
+fn longest_digit_run(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut run, mut longest) = (0, 0);
+    for (at, c) in chars.iter().enumerate() {
+        if c.is_ascii_digit() {
+            run += 1;
+            longest = longest.max(run);
+        } else if !(matches!(c, ' ' | '-')
+            && run > 0
+            && chars.get(at + 1).is_some_and(char::is_ascii_digit))
+        {
+            run = 0;
+        }
+    }
+    longest
+}
+
+/// At least 8 characters that mix letters and digits, plus a capital or a
+/// symbol: "Sunflower88", "Tr0ub4dor&3".
+fn password_shaped(run: &str) -> bool {
+    run.chars().count() >= 8
+        && run.chars().any(char::is_alphabetic)
+        && run.chars().any(|c| c.is_ascii_digit())
+        && run
+            .chars()
+            .any(|c| c.is_uppercase() || !(c.is_alphanumeric() || c.is_whitespace()))
 }
 
 /// Refuses on sight rather than proving a secret: a word about one, a long
-/// token-like run, a long digit run (card, account, phone numbers) or a
-/// bare seed phrase.
+/// token-like or password-shaped run, a long digit run (card, account,
+/// phone numbers) or a seed phrase anywhere in the text.
 // ponytail: heuristics, not a secret scanner; extend the lists when a real
 // credential gets through.
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -192,32 +262,39 @@ fn looks_like_credential(text: &str, lower: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
+    let digits = |word: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit())
+    };
     if words.iter().any(|word| CREDENTIAL_WORDS.contains(word))
-        || words
-            .windows(2)
-            .any(|pair| CREDENTIAL_PAIRS.contains(&(pair[0], pair[1])))
+        || words.windows(2).any(|pair| {
+            CREDENTIAL_PAIRS.contains(&(pair[0], pair[1]))
+                || (pair[0] == "pin" && digits(pair[1], 4..=8))
+                || (pair[0] == "combination" && digits(pair[1], 1..=usize::MAX))
+        })
     {
         return true;
     }
-    // A long run of token characters with a digit, or a longer one with an
-    // inner capital: keys, tokens, hashes. A long lower-case Dutch compound
-    // word or a double-barrelled name stays allowed.
-    let token = text.split(|c: char| !token_char(c)).any(|run| {
+    // Keys, tokens and hashes: a long run with a digit, or a longer one with
+    // an inner capital. A long lower-case Dutch compound word or a
+    // double-barrelled name stays allowed.
+    let token = text.split_whitespace().any(|run| {
         (run.len() >= 20 && run.bytes().any(|b| b.is_ascii_digit()))
             || (run.len() >= 32 && run.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
+            || password_shaped(run.trim_matches(|c| ".,;:!?()\"'".contains(c)))
     });
-    let digits = text
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|run| run.len() >= 9);
-    // A seed phrase on its own: 12 to 24 short lower-case words, in steps
-    // of three.
-    let phrase: Vec<&str> = text.split_whitespace().collect();
-    let seed = (12..=24).contains(&phrase.len())
-        && phrase.len() % 3 == 0
-        && phrase.iter().all(|word| {
-            (3..=8).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+    let mut seed_run = 0;
+    let seed = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            seed_run = if BIP39.binary_search(&word).is_ok() {
+                seed_run + 1
+            } else {
+                0
+            };
+            seed_run >= MIN_SEED_WORDS
         });
-    token || digits || seed
+    token || longest_digit_run(text) >= 9 || seed
 }
 
 /// Serialises creates, so the de-duplication and cap checks and the write
@@ -340,6 +417,7 @@ pub async fn create(
 /// already says the same. The score is stored as given (missing or invalid
 /// is 10), so the caller decides who may lower one: per the owner's rule
 /// Jarvis may only raise a score unless the owner asks in that turn.
+/// Routes must always send the score: a missing one stores 10.
 pub async fn update(
     db: &Database,
     user: &str,
@@ -471,8 +549,24 @@ mod tests {
             "GitHub ghp_ABCDEFGHIJKLMNOPQRSTUVWXabcd",
             &format!("Wallet key {hex}"),
             "IBAN account 123456789",
-            "abandon ability able about above absent absorb abstract absurd abuse access accident",
             "Recovery phrase is in the safe",
+            "Uses a password manager",
+            // Labelled short secrets.
+            "My bank PIN 4821",
+            "Alarm code is 4821",
+            "Unlock code for the phone is 2580",
+            "Wifi key is Sunflower88",
+            "pw for the NAS is hunter2",
+            "Netflix login: x@y.nl / Tr0ub4dor&3",
+            "Login credentials for the NAS are admin / hunter2",
+            "totp secret JBSWY3DPEHPK3PXP",
+            "CVV 123",
+            "Safe combination 12-34-56",
+            "Seed phrase is in the drawer",
+            "Bot token is in the vault",
+            // Card numbers with separators.
+            "Card 4111 1111 1111 1111",
+            "4111-1111-1111-1111",
         ] {
             let error = check(secret).unwrap_err();
             assert_eq!(error, MemoryError::Credential, "{secret}");
@@ -485,9 +579,51 @@ mod tests {
             "Likes pine trees",
             "Betaalt liever met pin",
             "Married name Theunissen-van-der-Berg",
+            "Holds BONK tokens",
+            "Grows tomatoes from seed",
+            "Lives in Utrecht since 2019.",
+            "The owner likes to walk the dog in the park every morning before work and after dinner",
         ] {
             assert!(check(ok).is_ok(), "{ok}");
         }
+    }
+
+    const PHRASE: &str =
+        "abandon ability able about above absent absorb abstract absurd abuse access accident";
+
+    #[test]
+    fn the_seed_wordlist_is_the_full_sorted_bip39_list() {
+        assert_eq!(BIP39.len(), 2048);
+        assert!(BIP39.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!((BIP39[0], BIP39[2047]), ("abandon", "zoo"));
+    }
+
+    #[test]
+    fn seed_phrases_are_refused_in_any_form() {
+        let words: Vec<&str> = PHRASE.split(' ').collect();
+        let capitalised = words
+            .iter()
+            .map(|word| format!("{}{}", word[..1].to_uppercase(), &word[1..]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let numbered = words
+            .iter()
+            .enumerate()
+            .map(|(at, word)| format!("{}. {word}", at + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            PHRASE.to_owned(),
+            format!("Wallet words: {PHRASE}"),
+            format!("{PHRASE} (old wallet)"),
+            capitalised,
+            words.join(", "),
+            numbered,
+        ] {
+            assert_eq!(check(&phrase), Err(MemoryError::Credential), "{phrase}");
+        }
+        // Eleven in a row is not a phrase.
+        assert!(check(&words[..11].join(" ")).is_ok());
     }
 
     #[test]
@@ -637,6 +773,11 @@ mod tests {
         );
         assert_eq!(ids(list(&db, "gus", 10, 50).await?), [city.id]);
         assert_eq!(ids(list(&db, "eve", 10, 50).await?), [theirs.id]);
+        // A re-save with a higher score raises it.
+        let jazz = create(&db, "ann", "Likes jazz", Some(3), CreatedBy::Jarvis, None).await?;
+        let raised = create(&db, "ann", "likes jazz", Some(7), CreatedBy::Jarvis, None).await?;
+        assert_eq!((jazz.sensitivity, raised.sensitivity), (3, 7));
+        assert_eq!((raised.id, raised.revision), (jazz.id, 2));
         Ok(())
     }
 
