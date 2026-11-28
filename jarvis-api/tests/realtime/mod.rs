@@ -2157,7 +2157,7 @@ async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
         let rows: Vec<Row> = db
             .query(
                 "SELECT record::id(id) AS id, text, sensitivity, created_by, \
-                 source_conversation_id, revision FROM memories ORDER BY created_at",
+                 source_conversation_id, revision, created_at FROM memories ORDER BY created_at",
             )
             .await
             .unwrap()
@@ -2247,8 +2247,8 @@ async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
     // Every committed write is audited by id only.
     let audit: Vec<(String, String, String)> = db
         .query(
-            "SELECT VALUE [event, outcome, detail] FROM security_audit \
-             WHERE string::starts_with(event, 'memory.') ORDER BY ts",
+            "SELECT VALUE [event, outcome, detail] FROM (SELECT event, outcome, detail, ts \
+             FROM security_audit WHERE string::starts_with(event, 'memory.') ORDER BY ts)",
         )
         .await?
         .take(0)?;

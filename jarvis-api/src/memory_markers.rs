@@ -38,7 +38,7 @@ web, a page, a job, a photo or earlier chats, so I never save from it. Tell me a
 new chat.";
 /// Stored when a reply was nothing but memory markers Core does not honour.
 pub(crate) const NOT_HERE_REPLY: &str = "I can't save to memory here.";
-const TOO_MANY_NOTE: &str = "At most 2 saves and 2 updates per reply are done.";
+const UNREADABLE_NOTE: &str = "Not saved to memory: I could not read that note.";
 const DAY_LIMIT_NOTE: &str = "Not saved to memory: too many memory changes today.";
 const NOT_SHOWN_NOTE: &str = "Memory not updated: I can only change a note I was shown.";
 const PAGE_NOTE: &str = "You can change or remove it on the Memory page.";
@@ -134,30 +134,41 @@ const LOWER: [&str; 20] = [
     "niet meer privé",
     "gevoeligheid verlagen",
 ];
-/// Words that may turn such a phrase around: then nothing is lowered.
-const NOT_LOWER: [&str; 8] = [
+/// Words that may turn such a phrase around or ask for the opposite: then
+/// nothing is lowered.
+const NOT_LOWER: [&str; 15] = [
     "don't",
     "dont",
     "do not",
+    "shouldn't",
+    "should not",
     "never",
     "nooit",
     "not less",
     "not lower",
+    "niet minder",
+    "niet lager",
     "niet verlagen",
+    "enough",
+    "genoeg",
+    "more",
 ];
 
 /// Whether the owner's own message of this turn asks to lower a score: one
-/// of [`LOWER`] and none of [`NOT_LOWER`], ignoring case and spacing. When
-/// unsure, it says no; then a score is only ever raised.
+/// of [`LOWER`] and none of [`NOT_LOWER`], as whole words, ignoring case,
+/// spacing and punctuation. When unsure, it says no; then a score is only
+/// ever raised.
 pub(crate) fn owner_asked_lower(message: &str) -> bool {
-    let text = message
+    let words: Vec<String> = message
         .to_lowercase()
         .replace('’', "'")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    LOWER.iter().any(|phrase| text.contains(phrase))
-        && !NOT_LOWER.iter().any(|phrase| text.contains(phrase))
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let text = format!(" {} ", words.join(" "));
+    let has = |phrase: &&str| text.contains(&format!(" {phrase} "));
+    LOWER.iter().any(has) && !NOT_LOWER.iter().any(has)
 }
 
 /// The score an update stores: as given only when it raises the stored one
@@ -219,7 +230,13 @@ pub(crate) async fn apply(
             updates = updates.len(),
             "memory markers over the limit dropped"
         );
-        notes.push(TOO_MANY_NOTE.to_owned());
+        notes.push(format!(
+            "At most {MAX_SAVES} saves and {MAX_UPDATES} updates per reply are done."
+        ));
+    }
+    if saves.is_empty() && updates.is_empty() {
+        // Only malformed lines were taken off.
+        notes.push(UNREADABLE_NOTE.to_owned());
     }
     let owner = user.hyphenated().to_string();
     let day_key = format!("memory:user:{user}");
@@ -409,6 +426,7 @@ mod tests {
             "Dat is niet meer privé hoor",
             "zet het op minder gevoelig",
             "Lower the sensitivity of the tea note to 2",
+            "Not private, please.",
         ] {
             assert!(owner_asked_lower(asked), "{asked}");
         }
@@ -418,6 +436,11 @@ mod tests {
             "it's not less private than before",
             "never lower the sensitivity",
             "niet verlagen, het is niet privé genoeg",
+            "maak het niet minder gevoelig",
+            "it shouldn't be less sensitive",
+            "that is not private enough",
+            "harmless sensitive data",
+            "make it more private, not sensitive to others",
             "This is private",
             "",
         ] {
