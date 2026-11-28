@@ -104,6 +104,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         auto_research: Default::default(),
         page_reader: None,
         chat_search: None,
+        memory_enabled: true,
         github: Default::default(),
         jobs: Default::default(),
         photos: Default::default(),
@@ -3390,5 +3391,430 @@ async fn portfolio_total_and_privacy_gate_cover_crypto_wallets(
     )
     .await?;
     assert_eq!(fine.status(), StatusCode::OK);
+    Ok(())
+}
+
+const MEMORY_ROUTES: [(&str, &str); 3] = [
+    ("GET", "/v1/memories"),
+    (
+        "PATCH",
+        "/v1/memories/0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b?expected_revision=1",
+    ),
+    (
+        "DELETE",
+        "/v1/memories/0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    ),
+];
+
+#[tokio::test]
+async fn memory_routes_refuse_missing_or_invalid_sessions() {
+    let app = build_router(state(jarvis_store::Database::init(), None).await);
+    for (method, path) in MEMORY_ROUTES {
+        for authorization in [None, Some("Bearer not-a-session")] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(value) = authorization {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(r#"{"text":"Likes tea","sensitivity":1}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn memory_routes_page_edit_and_delete_the_owners_facts(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = env::var("JARVIS_SURREAL_TEST_ENDPOINT")?;
+    let user = env::var("JARVIS_SURREAL_TEST_USER")?;
+    let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
+    let db = Surreal::new::<Ws>(&endpoint).await?;
+    db.signin(Root {
+        username: &user,
+        password: &pass,
+    })
+    .await?;
+    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
+        .use_db("core")
+        .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let state = state(db.clone(), None).await;
+    let hub = state.realtime.clone();
+    let mut off = state.clone();
+    off.memory_enabled = false;
+    let app = build_router(state);
+    let off = build_router(off);
+    let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
+    let call = |app: &axum::Router, method: &str, path: &str, body: Option<String>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        app.clone().oneshot(
+            request
+                .body(body.map_or_else(Body::empty, Body::from))
+                .unwrap(),
+        )
+    };
+    let text = |response: axum::response::Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+
+    // Off by default: every route answers 503 behind the session check.
+    for (method, path) in MEMORY_ROUTES {
+        let body = Some(json!({"text": "Likes tea", "sensitivity": 1}).to_string());
+        let response = call(&off, method, path, body).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path}"
+        );
+        assert!(text(response).await.contains("memory is not enabled"));
+    }
+
+    let me = json_body(call(&app, "GET", "/v1/auth/me", None).await?).await;
+    let owner: uuid::Uuid = me["user_id"].as_str().ok_or("user_id")?.parse()?;
+    let mut listener = hub
+        .subscribe(owner, uuid::Uuid::now_v7())
+        .ok_or("no subscription")?;
+    listener.receiver.try_recv()?;
+
+    let empty = json_body(call(&app, "GET", "/v1/memories", None).await?).await;
+    assert_eq!(empty, json!({"memories": []}));
+
+    // Three facts of the owner, two changed at the same instant, and one of
+    // another owner.
+    let (old, mid, new, theirs) = (
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+    );
+    let owner = owner.hyphenated().to_string();
+    let seed = [
+        (
+            &old,
+            owner.as_str(),
+            "Likes tea",
+            3,
+            "2026-11-01T10:00:00.5Z",
+        ),
+        (
+            &mid,
+            owner.as_str(),
+            "Lives in Utrecht",
+            5,
+            "2026-11-02T10:00:00.123456789Z",
+        ),
+        (
+            &new,
+            owner.as_str(),
+            "Has a heart condition",
+            10,
+            "2026-11-02T10:00:00.123456789Z",
+        ),
+        (
+            &theirs,
+            "someone-else",
+            "Likes coffee",
+            1,
+            "2026-11-03T10:00:00Z",
+        ),
+    ];
+    for (id, user, fact, sensitivity, at) in seed {
+        db.query(
+            "CREATE memories SET id = $id, user_id = $user, text = $text, \
+             key = string::lowercase($text), sensitivity = $sensitivity, \
+             created_by = 'jarvis', revision = 1, created_at = <datetime>$at, \
+             updated_at = <datetime>$at RETURN NONE",
+        )
+        .bind(json!({"id": id, "user": user, "text": fact, "sensitivity": sensitivity, "at": at}))
+        .await?
+        .check()?;
+    }
+
+    // Newest first, page by page; the strict fact is shown in full.
+    let mut seen = Vec::new();
+    let mut path = "/v1/memories?limit=1".to_owned();
+    loop {
+        let page = json_body(call(&app, "GET", &path, None).await?).await;
+        let facts = page["memories"].as_array().ok_or("memories")?;
+        assert_eq!(facts.len(), 1);
+        seen.push(facts[0].clone());
+        let Some(cursor) = page["next_before"].as_str() else {
+            break;
+        };
+        assert!(cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~:-".contains(&b)));
+        path = format!("/v1/memories?limit=1&before={cursor}");
+    }
+    let ids: Vec<_> = seen.iter().map(|fact| fact["id"].clone()).collect();
+    assert_eq!(ids, [json!(new), json!(mid), json!(old)]);
+    assert_eq!(
+        seen[0],
+        json!({
+            "id": new,
+            "text": "Has a heart condition",
+            "sensitivity": 10,
+            "created_by": "jarvis",
+            "source_conversation_id": null,
+            "revision": 1,
+            "created_at": "2026-11-02T10:00:00.123456789Z",
+            "updated_at": "2026-11-02T10:00:00.123456789Z",
+        })
+    );
+    let all = json_body(call(&app, "GET", "/v1/memories?limit=100", None).await?).await;
+    assert_eq!(all["memories"].as_array().map(Vec::len), Some(3));
+    assert!(all.get("next_before").is_none());
+    let hex_id = |id: &str| id.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for bad in [
+        "limit=0".to_owned(),
+        "limit=101".to_owned(),
+        "limit=x".to_owned(),
+        "before=".to_owned(),
+        "before=abc".to_owned(),
+        format!("before=1.{}", hex_id("not-a-uuid")),
+        format!("before=1.{}", "61".repeat(64)),
+    ] {
+        let response = call(&app, "GET", &format!("/v1/memories?{bad}"), None).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Edit: the owner may lower a score, naming the revision it builds on.
+    let edit = |id: &str, revision: &str, body: Value| {
+        call(
+            &app,
+            "PATCH",
+            &format!("/v1/memories/{id}{revision}"),
+            Some(body.to_string()),
+        )
+    };
+    let lowered = edit(
+        &new,
+        "?expected_revision=1",
+        json!({"text": "Has a mild heart condition", "sensitivity": 2}),
+    )
+    .await?;
+    assert_eq!(lowered.status(), StatusCode::OK);
+    let lowered = json_body(lowered).await;
+    assert_eq!(
+        (
+            &lowered["text"],
+            &lowered["sensitivity"],
+            &lowered["revision"]
+        ),
+        (&json!("Has a mild heart condition"), &json!(2), &json!(2))
+    );
+    let stale = edit(
+        &new,
+        "?expected_revision=1",
+        json!({"text": "Likes jazz", "sensitivity": 2}),
+    )
+    .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let duplicate = edit(
+        &new,
+        "?expected_revision=2",
+        json!({"text": "likes tea.", "sensitivity": 2}),
+    )
+    .await?;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    for (revision, body) in [
+        ("", json!({"text": "Likes jazz", "sensitivity": 2})),
+        (
+            "?expected_revision=x",
+            json!({"text": "Likes jazz", "sensitivity": 2}),
+        ),
+        (
+            "?expected_revision=0",
+            json!({"text": "Likes jazz", "sensitivity": 2}),
+        ),
+        (
+            "?expected_revision=9223372036854775808",
+            json!({"text": "Likes jazz", "sensitivity": 2}),
+        ),
+        ("?expected_revision=2", json!({"text": "Likes jazz"})),
+        (
+            "?expected_revision=2",
+            json!({"text": "Likes jazz", "sensitivity": 0}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "Likes jazz", "sensitivity": 11}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "Likes jazz", "sensitivity": "5"}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "Likes jazz", "sensitivity": 2.5}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "Likes jazz", "sensitivity": 2, "created_by": "owner"}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "", "sensitivity": 2}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "Reads https://example.com", "sensitivity": 2}),
+        ),
+        (
+            "?expected_revision=2",
+            json!({"text": "x".repeat(301), "sensitivity": 2}),
+        ),
+    ] {
+        let response = edit(&new, revision, body.clone()).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{revision} {body}"
+        );
+    }
+    let credential = edit(
+        &new,
+        "?expected_revision=2",
+        json!({"text": "Alarm code is 4821", "sensitivity": 10}),
+    )
+    .await?;
+    assert_eq!(credential.status(), StatusCode::BAD_REQUEST);
+    assert!(!text(credential).await.contains("4821"));
+    let too_large = edit(
+        &new,
+        "?expected_revision=2",
+        json!({"text": "x".repeat(8 * 1024), "sensitivity": 2}),
+    )
+    .await?;
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = json!({"text": "Likes jazz", "sensitivity": 2});
+    assert_eq!(
+        edit(&theirs, "?expected_revision=1", body.clone())
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        edit("not-a-fact", "?expected_revision=1", body)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // A write the database refuses for an unknown reason is audited as an
+    // error and still tells the apps to reload.
+    db.query(
+        "DEFINE FIELD OVERWRITE text ON memories TYPE string \
+         ASSERT string::len($value) >= 1 AND string::len($value) <= 300 \
+         AND $value != 'Plays the oboe'",
+    )
+    .await?
+    .check()?;
+    let failed = edit(
+        &mid,
+        "?expected_revision=1",
+        json!({"text": "Plays the oboe", "sensitivity": 5}),
+    )
+    .await?;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!text(failed).await.contains("oboe"));
+
+    // Delete: once, and only the owner's own facts.
+    let path = format!("/v1/memories/{new}");
+    assert_eq!(
+        call(&app, "DELETE", &path, None).await?.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "DELETE", &path, None).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, "DELETE", &format!("/v1/memories/{theirs}"), None)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, "DELETE", "/v1/memories/not-a-fact", None)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let listed = json_body(call(&app, "GET", "/v1/memories", None).await?).await;
+    let ids: Vec<_> = listed["memories"]
+        .as_array()
+        .ok_or("memories")?
+        .iter()
+        .map(|fact| fact["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(mid), json!(old)]);
+    let mut stored = db
+        .query(
+            "SELECT VALUE record::id(id) FROM memories WHERE user_id = 'someone-else'; \
+             SELECT VALUE string::concat(event, ' ', outcome, ' ', detail) FROM \
+             (SELECT event, outcome, detail, ts FROM security_audit \
+             WHERE string::starts_with(event, 'memory.') ORDER BY ts);",
+        )
+        .await?
+        .check()?;
+    let kept: Vec<String> = stored.take(0)?;
+    assert_eq!(kept, [theirs]);
+    let audited: Vec<String> = stored.take(1)?;
+    assert_eq!(
+        audited,
+        [
+            format!("memory.updated ok {new}"),
+            format!("memory.updated error {mid}"),
+            format!("memory.deleted ok {new}"),
+        ]
+    );
+
+    // The owner's apps heard each committed change once, by id and revision.
+    let heard: Vec<_> = std::iter::from_fn(|| listener.receiver.try_recv().ok())
+        .map(|envelope| envelope.event.clone())
+        .collect();
+    use jarvis_client_core::realtime::Event;
+    assert_eq!(
+        heard,
+        [
+            Event::MemoryChanged {
+                id: new.clone(),
+                revision: Some(2),
+            },
+            Event::MemoryChanged {
+                id: mid,
+                revision: None,
+            },
+            Event::MemoryChanged {
+                id: new,
+                revision: None,
+            },
+        ]
+    );
     Ok(())
 }

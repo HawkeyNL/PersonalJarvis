@@ -7,8 +7,9 @@
 //! fixed messages, never the fact text or a database detail.
 //!
 //! Facts with a sensitivity of [`STRICT_SENSITIVITY`] or more must never
-//! leave the Home Node: callers that build a prompt for a cloud model or any
-//! outbound call read with [`CLOUD_MAX_SENSITIVITY`].
+//! reach a cloud model or any outbound call: callers that build such a
+//! prompt or request read with [`CLOUD_MAX_SENSITIVITY`]. Only the owner's
+//! own apps show them, on the Memory page.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -395,20 +396,36 @@ async fn by_key(db: &Database, user: &str, key: &str) -> Result<Option<Fact>> {
 }
 
 /// The owner's facts with a score of at most `max_sensitivity`, most
-/// recently changed first, at most `limit` (1 to [`MAX_FACTS`]).
+/// recently changed first, at most `limit` (1 to [`MAX_FACTS`]). `before`
+/// (`updated_at` and id of the last fact of a previous page) continues with
+/// the facts after it.
 pub async fn list(
     db: &Database,
     user: &str,
     max_sensitivity: u8,
     limit: usize,
+    before: Option<(OffsetDateTime, &str)>,
 ) -> Result<Vec<Fact>> {
     let limit = limit.clamp(1, MAX_FACTS);
+    let mut bindings = json!({ "user": user, "max": max_sensitivity });
+    let after = match before {
+        None => "",
+        Some((at, id)) => {
+            let at = at
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| MemoryError::Invalid("invalid cursor"))?;
+            bindings["at"] = at.into();
+            bindings["id"] = id.into();
+            "AND updated_at <= <datetime>$at \
+             AND (updated_at < <datetime>$at OR record::id(id) < $id) "
+        }
+    };
     Ok(db
         .query(format!(
             "SELECT {FIELDS} FROM memories WHERE user_id = $user AND sensitivity <= $max \
-             ORDER BY updated_at DESC, id DESC LIMIT {limit}"
+             {after}ORDER BY updated_at DESC, id DESC LIMIT {limit}"
         ))
-        .bind(json!({ "user": user, "max": max_sensitivity }))
+        .bind(bindings)
         .await?
         .check()?
         .take(0)?)
@@ -497,15 +514,16 @@ pub async fn update(
     // The same lock as create, so its de-duplication sees this key.
     let _creating = CREATE.lock().await;
     let response = db
-        .query(
+        .query(format!(
             "BEGIN TRANSACTION; \
              LET $done = (UPDATE memories SET text = $text, key = $key, \
                sensitivity = $sensitivity, revision += 1, updated_at = time::now() \
                WHERE user_id = $user AND record::id(id) = $id AND revision = $expected \
                RETURN AFTER); \
-             IF array::len($done) != 1 { THROW 'fact unavailable'; }; \
+             IF array::len($done) != 1 {{ THROW 'fact unavailable'; }}; \
+             RETURN (SELECT {FIELDS} FROM $done); \
              COMMIT TRANSACTION;",
-        )
+        ))
         .bind(json!({
             "user": user,
             "id": id,
@@ -515,7 +533,7 @@ pub async fn update(
             "sensitivity": sensitivity(score),
         }))
         .await?;
-    if response.check().is_err() {
+    let Ok(mut response) = response.check() else {
         return Err(match get(db, user, id).await? {
             None => MemoryError::NotFound,
             Some(fact) if fact.revision != expected => MemoryError::Conflict,
@@ -528,8 +546,15 @@ pub async fn update(
             }
             Some(_) => MemoryError::Database,
         });
-    }
-    get(db, user, id).await?.ok_or(MemoryError::InvalidData)
+    };
+    // The row as committed, so the caller's event and audit never depend on
+    // a second read.
+    let last = response
+        .num_statements()
+        .checked_sub(1)
+        .ok_or(MemoryError::InvalidData)?;
+    let done: Vec<Fact> = response.take(last)?;
+    done.into_iter().next().ok_or(MemoryError::InvalidData)
 }
 
 /// Remove the owner's fact `id`; [`MemoryError::NotFound`] for any id that
@@ -799,16 +824,19 @@ mod tests {
         // The strict facts drop out of a cloud read.
         let ids = |facts: Vec<Fact>| facts.into_iter().map(|f| f.id).collect::<Vec<_>>();
         assert_eq!(
-            ids(list(&db, "gus", 10, 50).await?),
+            ids(list(&db, "gus", 10, 50, None).await?),
             [city.id.as_str(), tea.id.as_str()]
         );
         assert_eq!(
-            ids(list(&db, "gus", CLOUD_MAX_SENSITIVITY, 50).await?),
+            ids(list(&db, "gus", CLOUD_MAX_SENSITIVITY, 50, None).await?),
             [city.id.as_str()]
         );
-        assert_eq!(ids(list(&db, "gus", 10, 1).await?), [city.id.as_str()]);
+        assert_eq!(
+            ids(list(&db, "gus", 10, 1, None).await?),
+            [city.id.as_str()]
+        );
         // Another owner sees, changes and removes none of them.
-        assert!(list(&db, "eve", 10, 50).await?.is_empty());
+        assert!(list(&db, "eve", 10, 50, None).await?.is_empty());
         assert_eq!(
             update(&db, "eve", &tea.id, 2, "Likes coffee", Some(1))
                 .await
@@ -868,8 +896,8 @@ mod tests {
                 .unwrap_err(),
             MemoryError::NotFound
         );
-        assert_eq!(ids(list(&db, "gus", 10, 50).await?), [city.id]);
-        assert_eq!(ids(list(&db, "eve", 10, 50).await?), [theirs.id]);
+        assert_eq!(ids(list(&db, "gus", 10, 50, None).await?), [city.id]);
+        assert_eq!(ids(list(&db, "eve", 10, 50, None).await?), [theirs.id]);
         // A re-save with a higher score raises it.
         let jazz = create(&db, "ann", "Likes jazz", Some(3), CreatedBy::Jarvis, None).await?;
         let raised = create(&db, "ann", "likes jazz", Some(7), CreatedBy::Jarvis, None).await?;
@@ -901,7 +929,10 @@ mod tests {
         );
         assert_eq!(a.is_ok() as usize + b.is_ok() as usize, 1);
         assert_eq!(a.err().or(b.err()), Some(MemoryError::Full));
-        assert_eq!(list(&db, "gus", 10, usize::MAX).await?.len(), MAX_FACTS);
+        assert_eq!(
+            list(&db, "gus", 10, usize::MAX, None).await?.len(),
+            MAX_FACTS
+        );
         assert_eq!(
             create(&db, "gus", "Likes water", Some(1), CreatedBy::Owner, None)
                 .await
@@ -917,7 +948,7 @@ mod tests {
         );
         create(&db, "eve", "Likes water", Some(1), CreatedBy::Jarvis, None).await?;
         // A delete makes room again.
-        let oldest = list(&db, "gus", 10, MAX_FACTS)
+        let oldest = list(&db, "gus", 10, MAX_FACTS, None)
             .await?
             .pop()
             .ok_or("no fact")?;

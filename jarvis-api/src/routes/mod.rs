@@ -14,6 +14,7 @@ pub(crate) mod coding;
 pub(crate) mod crypto;
 pub(crate) mod jobs;
 pub(crate) mod meme;
+pub(crate) mod memories;
 pub(crate) mod portfolio;
 pub(crate) mod roadmaps;
 pub(crate) mod runs;

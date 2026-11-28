@@ -187,6 +187,11 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         as_of: OffsetDateTime,
     },
+    /// A memory fact was changed at `revision`, or removed or its write's
+    /// outcome is unknown (`revision` is null); reload `GET /v1/memories`.
+    /// Never carries the fact's text.
+    #[serde(rename = "memory.changed")]
+    MemoryChanged { id: String, revision: Option<u64> },
 }
 
 /// Fixed safe failure codes, not raw provider errors.
@@ -381,6 +386,24 @@ mod tests {
             serde_json::json!({"id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", "revision": 7})
         );
         assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), changed);
+    }
+
+    #[test]
+    fn memory_changed_carries_only_id_and_revision() {
+        let id = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        for (revision, payload) in [
+            (Some(3), serde_json::json!({"id": id, "revision": 3})),
+            (None, serde_json::json!({"id": id, "revision": null})),
+        ] {
+            let changed = Event::MemoryChanged {
+                id: id.into(),
+                revision,
+            };
+            let wire = serde_json::to_value(&changed).unwrap();
+            assert_eq!(wire["type"], "memory.changed");
+            assert_eq!(wire["payload"], payload);
+            assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), changed);
+        }
     }
 
     #[test]

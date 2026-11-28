@@ -692,6 +692,7 @@ async fn main() -> anyhow::Result<()> {
         chat_search: config
             .chat_search_enabled
             .then(|| Arc::new(jarvis_api::auto_research::RunCaps::with_caps(20, 100))),
+        memory_enabled: config.memory_enabled,
         github,
         jobs: Arc::new(jarvis_api::jobs::JobsHandle::new()),
         photos,
