@@ -514,15 +514,16 @@ pub async fn update(
     // The same lock as create, so its de-duplication sees this key.
     let _creating = CREATE.lock().await;
     let response = db
-        .query(
+        .query(format!(
             "BEGIN TRANSACTION; \
              LET $done = (UPDATE memories SET text = $text, key = $key, \
                sensitivity = $sensitivity, revision += 1, updated_at = time::now() \
                WHERE user_id = $user AND record::id(id) = $id AND revision = $expected \
                RETURN AFTER); \
-             IF array::len($done) != 1 { THROW 'fact unavailable'; }; \
+             IF array::len($done) != 1 {{ THROW 'fact unavailable'; }}; \
+             RETURN (SELECT {FIELDS} FROM $done); \
              COMMIT TRANSACTION;",
-        )
+        ))
         .bind(json!({
             "user": user,
             "id": id,
@@ -532,7 +533,7 @@ pub async fn update(
             "sensitivity": sensitivity(score),
         }))
         .await?;
-    if response.check().is_err() {
+    let Ok(mut response) = response.check() else {
         return Err(match get(db, user, id).await? {
             None => MemoryError::NotFound,
             Some(fact) if fact.revision != expected => MemoryError::Conflict,
@@ -545,8 +546,15 @@ pub async fn update(
             }
             Some(_) => MemoryError::Database,
         });
-    }
-    get(db, user, id).await?.ok_or(MemoryError::InvalidData)
+    };
+    // The row as committed, so the caller's event and audit never depend on
+    // a second read.
+    let last = response
+        .num_statements()
+        .checked_sub(1)
+        .ok_or(MemoryError::InvalidData)?;
+    let done: Vec<Fact> = response.take(last)?;
+    done.into_iter().next().ok_or(MemoryError::InvalidData)
 }
 
 /// Remove the owner's fact `id`; [`MemoryError::NotFound`] for any id that

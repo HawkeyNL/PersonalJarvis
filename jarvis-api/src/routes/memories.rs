@@ -77,31 +77,50 @@ async fn bounded<T>(
     }
 }
 
-/// [`bounded`] for a write. One that timed out may still commit, so it is
-/// audited as such and the owner's apps are told to reload.
-async fn written<T>(
+/// Run a write with its event and audit row in a task of its own, so a
+/// client that goes away cannot cut them off from a committed write. A
+/// write whose outcome is unknown (a timeout, a database error after the
+/// commit) is audited as such and the owner's apps are told to reload.
+async fn written<T, F>(
     state: &AppState,
     authed: &Authed,
-    event: &str,
-    id: &str,
-    future: impl std::future::Future<Output = Result<T, MemoryError>>,
-) -> Result<T, Failure> {
-    match tokio::time::timeout(DB_TIMEOUT, future).await {
-        Ok(result) => result.map_err(failure),
-        Err(_) => {
-            tracing::warn!(event, "memory write timed out");
-            crate::audit::record_security_event(
-                state,
-                Some(authed.device.id),
-                event,
-                "timeout",
-                Some(id),
-            )
-            .await;
-            changed(state, authed, id.to_owned(), None);
-            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
-        }
-    }
+    event: &'static str,
+    id: String,
+    write: F,
+    revision: fn(&T) -> Option<u64>,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, MemoryError>> + Send + 'static,
+{
+    let (state, device, user) = (state.clone(), authed.device.id, authed.user.id);
+    let internal = || error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    let task = tokio::spawn(async move {
+        let (result, outcome, revision) = match tokio::time::timeout(DB_TIMEOUT, write).await {
+            Ok(Ok(value)) => {
+                let revision = revision(&value);
+                (Ok(value), "ok", revision)
+            }
+            Ok(Err(unknown @ (MemoryError::Database | MemoryError::InvalidData))) => {
+                (Err(failure(unknown)), "error", None)
+            }
+            Ok(Err(refused)) => return Err(failure(refused)),
+            Err(_) => {
+                tracing::warn!(event, "memory write timed out");
+                (Err(internal()), "timeout", None)
+            }
+        };
+        state.realtime.publish(
+            user,
+            Event::MemoryChanged {
+                id: id.clone(),
+                revision,
+            },
+        );
+        crate::audit::record_security_event(&state, Some(device), event, outcome, Some(&id)).await;
+        result
+    });
+    task.await.unwrap_or_else(|_| Err(internal()))
 }
 
 fn user(authed: &Authed) -> String {
@@ -120,17 +139,6 @@ fn fact_body(fact: &Fact) -> Value {
         "created_at": ts(fact.created_at),
         "updated_at": ts(fact.updated_at),
     })
-}
-
-/// One audit row per change, naming the fact by id only.
-async fn audit(state: &AppState, authed: &Authed, event: &str, id: &str) {
-    crate::audit::record_security_event(state, Some(authed.device.id), event, "ok", Some(id)).await;
-}
-
-fn changed(state: &AppState, authed: &Authed, id: String, revision: Option<u64>) {
-    state
-        .realtime
-        .publish(authed.user.id, Event::MemoryChanged { id, revision });
 }
 
 fn fact_id(id: Result<Path<Uuid>, PathRejection>) -> Result<String, Failure> {
@@ -225,18 +233,20 @@ pub(crate) async fn update(
             "sensitivity must be 1 to 10",
         ));
     }
-    let user = user(&authed);
-    let update = memory::update(
-        &state.db,
-        &user,
-        &id,
-        expected,
-        &edit.text,
-        Some(edit.sensitivity),
-    );
-    let updated = written(&state, &authed, "memory.updated", &id, update).await?;
-    audit(&state, &authed, "memory.updated", &updated.id).await;
-    changed(&state, &authed, updated.id.clone(), Some(updated.revision));
+    let (db, user, write_id) = (state.db.clone(), user(&authed), id.clone());
+    let update = async move {
+        let score = Some(edit.sensitivity);
+        memory::update(&db, &user, &write_id, expected, &edit.text, score).await
+    };
+    let updated = written(
+        &state,
+        &authed,
+        "memory.updated",
+        id,
+        update,
+        |fact: &Fact| Some(fact.revision),
+    )
+    .await?;
     Ok(Json(fact_body(&updated)))
 }
 
@@ -248,11 +258,9 @@ pub(crate) async fn delete(
 ) -> ApiResult {
     require_enabled(&state)?;
     let id = fact_id(id)?;
-    let user = user(&authed);
-    let delete = memory::delete(&state.db, &user, &id);
-    written(&state, &authed, "memory.deleted", &id, delete).await?;
-    audit(&state, &authed, "memory.deleted", &id).await;
-    changed(&state, &authed, id, None);
+    let (db, user, write_id) = (state.db.clone(), user(&authed), id.clone());
+    let delete = async move { memory::delete(&db, &user, &write_id).await };
+    written(&state, &authed, "memory.deleted", id, delete, |_| None).await?;
     Ok(Json(json!({ "deleted": true })))
 }
 

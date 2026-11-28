@@ -3725,6 +3725,24 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
         StatusCode::BAD_REQUEST
     );
 
+    // A write the database refuses for an unknown reason is audited as an
+    // error and still tells the apps to reload.
+    db.query(
+        "DEFINE FIELD OVERWRITE text ON memories TYPE string \
+         ASSERT string::len($value) >= 1 AND string::len($value) <= 300 \
+         AND $value != 'Plays the oboe'",
+    )
+    .await?
+    .check()?;
+    let failed = edit(
+        &mid,
+        "?expected_revision=1",
+        json!({"text": "Plays the oboe", "sensitivity": 5}),
+    )
+    .await?;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!text(failed).await.contains("oboe"));
+
     // Delete: once, and only the owner's own facts.
     let path = format!("/v1/memories/{new}");
     assert_eq!(
@@ -3758,8 +3776,9 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
     let mut stored = db
         .query(
             "SELECT VALUE record::id(id) FROM memories WHERE user_id = 'someone-else'; \
-             SELECT VALUE string::concat(event, ' ', detail) FROM (SELECT event, detail, ts \
-             FROM security_audit WHERE string::starts_with(event, 'memory.') ORDER BY ts);",
+             SELECT VALUE string::concat(event, ' ', outcome, ' ', detail) FROM \
+             (SELECT event, outcome, detail, ts FROM security_audit \
+             WHERE string::starts_with(event, 'memory.') ORDER BY ts);",
         )
         .await?
         .check()?;
@@ -3769,8 +3788,9 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
     assert_eq!(
         audited,
         [
-            format!("memory.updated {new}"),
-            format!("memory.deleted {new}")
+            format!("memory.updated ok {new}"),
+            format!("memory.updated error {mid}"),
+            format!("memory.deleted ok {new}"),
         ]
     );
 
@@ -3785,6 +3805,10 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
             Event::MemoryChanged {
                 id: new.clone(),
                 revision: Some(2),
+            },
+            Event::MemoryChanged {
+                id: mid,
+                revision: None,
             },
             Event::MemoryChanged {
                 id: new,
