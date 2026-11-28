@@ -147,13 +147,16 @@ fn key(text: &str) -> Result<String> {
 }
 
 /// Words that name a credential on their own.
-const CREDENTIAL_WORDS: [&str; 27] = [
+const CREDENTIAL_WORDS: [&str; 30] = [
     "password",
     "passwords",
     "passcode",
     "passphrase",
     "credential",
     "credentials",
+    "login",
+    "logins",
+    "inlog",
     "pw",
     "pwd",
     "cvv",
@@ -178,11 +181,13 @@ const CREDENTIAL_WORDS: [&str; 27] = [
 ];
 /// Two words in a row that name one. "pin", "seed" and "token" alone are
 /// ordinary words (paying by card in Dutch, gardening, crypto holdings).
-const CREDENTIAL_PAIRS: [(&str, &str); 35] = [
+/// "Wi-Fi" splits into "wi" and "fi".
+const CREDENTIAL_PAIRS: [(&str, &str); 37] = [
     ("api", "key"),
     ("private", "key"),
     ("secret", "key"),
     ("wifi", "key"),
+    ("fi", "key"),
     ("geheime", "sleutel"),
     ("recovery", "phrase"),
     ("pin", "is"),
@@ -194,6 +199,7 @@ const CREDENTIAL_PAIRS: [(&str, &str); 35] = [
     ("recovery", "code"),
     ("recovery", "codes"),
     ("wifi", "code"),
+    ("fi", "code"),
     ("access", "code"),
     ("alarm", "code"),
     ("security", "code"),
@@ -215,46 +221,104 @@ const CREDENTIAL_PAIRS: [(&str, &str); 35] = [
     ("access", "tokens"),
     ("bot", "tokens"),
 ];
+/// How many words after a code word ("gate code", "deurcode", "PIN") a
+/// number of 3 to 8 digits counts as its value. Five, so that "de code van
+/// de kluis is 1234" is caught.
+const CODE_REACH: usize = 5;
 
-/// The BIP39 English wordlist (bitcoin/bips bip-0039/english.txt), sorted.
+/// A word that names a code: pin, combination, or any "...code" except
+/// those of an address or a phone number.
+fn code_word(words: &[&str], at: usize) -> bool {
+    let word = words[at];
+    let before = at.checked_sub(1).map(|at| words[at]);
+    matches!(word, "pin" | "combination")
+        || (word.ends_with("code")
+            && word != "postcode"
+            && !(word == "code" && matches!(before, Some("zip" | "area" | "post"))))
+}
+
+/// The BIP39 English wordlist, sorted.
+/// From bitcoin/bips bip-0039/english.txt (BIP-0039 by Marek Palatinus,
+/// Pavol Rusnak, Aaron Voisine, Sean Bowe), MIT License; see
+/// `bip39_english.LICENSE`.
 static BIP39: std::sync::LazyLock<Vec<&str>> =
     std::sync::LazyLock::new(|| include_str!("bip39_english.txt").lines().collect());
+/// The first four letters of each BIP39 word of four or more, which name
+/// the word on their own (wallets accept phrases shortened to them).
+static BIP39_PREFIXES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+    let mut prefixes: Vec<&str> = BIP39
+        .iter()
+        .filter(|word| word.len() >= 4)
+        .map(|word| &word[..4])
+        .collect();
+    prefixes.dedup();
+    prefixes
+});
 /// Seed phrases have 12 to 24 words; 12 in a row are refused anywhere.
 const MIN_SEED_WORDS: usize = 12;
 
-/// The longest run of digits, where digit groups joined by one space or
-/// `-` count as one run (card numbers, IBAN digits).
+/// A BIP39 word, or a word of four or more letters that starts with one's
+/// four-letter prefix.
+fn seed_word(word: &str) -> bool {
+    let prefix = word
+        .char_indices()
+        .nth(4)
+        .map_or(word, |(end, _)| &word[..end]);
+    BIP39.binary_search(&word).is_ok()
+        || (prefix.chars().count() == 4 && BIP39_PREFIXES.binary_search(&prefix).is_ok())
+}
+
+/// The longest run of digits, where digit groups joined by up to three
+/// spaces or `-` count as one run (card numbers, IBAN digits). A `.`
+/// always ends a run, so an IP address or a version is not one.
 fn longest_digit_run(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
-    let (mut run, mut longest) = (0, 0);
-    for (at, c) in chars.iter().enumerate() {
-        if c.is_ascii_digit() {
+    let (mut run, mut longest, mut at) = (0, 0, 0);
+    while at < chars.len() {
+        if chars[at].is_ascii_digit() {
             run += 1;
             longest = longest.max(run);
-        } else if !(matches!(c, ' ' | '-')
-            && run > 0
-            && chars.get(at + 1).is_some_and(char::is_ascii_digit))
-        {
+            at += 1;
+            continue;
+        }
+        let gap = chars[at..]
+            .iter()
+            .take_while(|c| matches!(c, ' ' | '-'))
+            .count();
+        let joins = run > 0
+            && (1..=3).contains(&gap)
+            && chars.get(at + gap).is_some_and(char::is_ascii_digit);
+        if !joins {
             run = 0;
         }
+        at += gap.max(1);
     }
     longest
 }
 
-/// At least 8 characters that mix letters and digits, plus a capital or a
-/// symbol: "Sunflower88", "Tr0ub4dor&3".
+/// At least 8 characters with both letters and digits: "hunter22",
+/// "Tr0ub4dor&3". Not when each `-`-separated part is all letters or all
+/// digits ("COVID-19", "12-May-1990"), nor a version ("v0.0.100").
 fn password_shaped(run: &str) -> bool {
+    let plain = |part: &str| {
+        part.chars().all(char::is_alphabetic) || part.chars().all(|c| c.is_ascii_digit())
+    };
+    let version = run
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(run)
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
     run.chars().count() >= 8
         && run.chars().any(char::is_alphabetic)
         && run.chars().any(|c| c.is_ascii_digit())
-        && run
-            .chars()
-            .any(|c| c.is_uppercase() || !(c.is_alphanumeric() || c.is_whitespace()))
+        && !run.split('-').all(plain)
+        && !version
 }
 
-/// Refuses on sight rather than proving a secret: a word about one, a long
-/// token-like or password-shaped run, a long digit run (card, account,
-/// phone numbers) or a seed phrase anywhere in the text.
+/// Refuses on sight rather than proving a secret: a word about one, a code
+/// word near a number, a long token-like or password-shaped run, a long
+/// digit run (card, account, phone numbers) or a seed phrase anywhere in
+/// the text. Best effort: it fails closed on some ordinary facts.
 // ponytail: heuristics, not a secret scanner; extend the lists when a real
 // credential gets through.
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -268,8 +332,14 @@ fn looks_like_credential(text: &str, lower: &str) -> bool {
     if words.iter().any(|word| CREDENTIAL_WORDS.contains(word))
         || words.windows(2).any(|pair| {
             CREDENTIAL_PAIRS.contains(&(pair[0], pair[1]))
-                || (pair[0] == "pin" && digits(pair[1], 4..=8))
                 || (pair[0] == "combination" && digits(pair[1], 1..=usize::MAX))
+        })
+        || (0..words.len()).any(|at| {
+            code_word(&words, at)
+                && words[at + 1..]
+                    .iter()
+                    .take(CODE_REACH)
+                    .any(|word| digits(word, 3..=8))
         })
     {
         return true;
@@ -287,11 +357,7 @@ fn looks_like_credential(text: &str, lower: &str) -> bool {
         .split(|c: char| !c.is_alphabetic())
         .filter(|word| !word.is_empty())
         .any(|word| {
-            seed_run = if BIP39.binary_search(&word).is_ok() {
-                seed_run + 1
-            } else {
-                0
-            };
+            seed_run = if seed_word(word) { seed_run + 1 } else { 0 };
             seed_run >= MIN_SEED_WORDS
         });
     token || longest_digit_run(text) >= 9 || seed
@@ -564,9 +630,28 @@ mod tests {
             "Safe combination 12-34-56",
             "Seed phrase is in the drawer",
             "Bot token is in the vault",
-            // Card numbers with separators.
+            // A code word near a number.
+            "Gate code 4821",
+            "Door code 1234",
+            "Garage code: 4821",
+            "deurcode 1234",
+            "kluiscode 1234",
+            "PIN was 4821",
+            "my PIN's 4821",
+            "de code van de kluis is 1234",
+            "NAS login is admin / hunter22",
+            "Wi-Fi key is sunflower88",
+            // Password-shaped runs.
+            "hunter22",
+            "sunflower88",
+            "Home Assistant token abc123xyz789",
+            "Runs Windows11",
+            // Card and phone numbers with separators.
             "Card 4111 1111 1111 1111",
             "4111-1111-1111-1111",
+            "4111 - 1111 - 1111 - 1111",
+            "4111  1111  1111  1111",
+            "Call 06 1234 5678",
         ] {
             let error = check(secret).unwrap_err();
             assert_eq!(error, MemoryError::Credential, "{secret}");
@@ -582,6 +667,13 @@ mod tests {
             "Holds BONK tokens",
             "Grows tomatoes from seed",
             "Lives in Utrecht since 2019.",
+            "postcode 1234 AB",
+            "Zip code 90210",
+            "Had COVID-19 in 2021",
+            "SARS-CoV-2",
+            "Born 12-May-1990",
+            "Runs Core v0.0.100",
+            "NAS is at 192.168.1.10",
             "The owner likes to walk the dog in the park every morning before work and after dinner",
         ] {
             assert!(check(ok).is_ok(), "{ok}");
@@ -596,6 +688,9 @@ mod tests {
         assert_eq!(BIP39.len(), 2048);
         assert!(BIP39.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!((BIP39[0], BIP39[2047]), ("abandon", "zoo"));
+        // Four letters name each word of four or more.
+        let long = BIP39.iter().filter(|word| word.len() >= 4).count();
+        assert_eq!(BIP39_PREFIXES.len(), long);
     }
 
     #[test]
@@ -619,6 +714,8 @@ mod tests {
             capitalised,
             words.join(", "),
             numbered,
+            // Shortened to the first four letters.
+            "aban abil able abou abov abse abso abst absu abus acce acci".to_owned(),
         ] {
             assert_eq!(check(&phrase), Err(MemoryError::Credential), "{phrase}");
         }
