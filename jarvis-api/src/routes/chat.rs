@@ -457,6 +457,21 @@ pub(super) async fn execute_chat(
         && !page_turn
         && !image_turn
         && !tainted;
+    // The owner's memory notes go to the same turns only, numbered for the
+    // answer's update and forget lines; strict ones only to the local brain.
+    let (notes, shown) = match chat.messages.last() {
+        Some(turn) if memory_open => {
+            let local = local_brain(
+                chat.provider.as_deref(),
+                chat.model.as_deref(),
+                state.llm.keeps_pin(),
+            );
+            memory_notes(&state, authed.user.id, &new_msg, local, &turn.content).await
+        }
+        _ => None,
+    }
+    .unzip();
+    let shown = shown.unwrap_or_default();
 
     // Built only on the paths that send it, after the early refusals.
     if requested_mode != llm::RoutingMode::Research {
@@ -465,6 +480,7 @@ pub(super) async fn execute_chat(
             &state,
             user_already_published,
             memory_open,
+            !shown.is_empty(),
             headroom,
         )
         .await;
@@ -473,6 +489,15 @@ pub(super) async fn execute_chat(
         }
         chat.system = Some(system);
     }
+    // Only this answer sees the notes: what follows it (a chat search pass)
+    // reuses `chat` without them.
+    let unnoted = match (notes, chat.messages.last_mut()) {
+        (Some(notes), Some(turn)) => {
+            let with = format!("{notes}\n\n{}", turn.content);
+            Some(std::mem::replace(&mut turn.content, with))
+        }
+        _ => None,
+    };
 
     let llm_started = Instant::now();
     let request_id = realtime_run
@@ -522,6 +547,10 @@ pub(super) async fn execute_chat(
     } else {
         state.llm.chat(&chat).await
     };
+    let sent_bytes = input_bytes(&chat);
+    if let (Some(content), Some(turn)) = (unnoted, chat.messages.last_mut()) {
+        turn.content = content;
+    }
     let metadata = jarvis_usage::UsageMetadata {
         request_id,
         routing_mode: format!("{mode:?}").to_ascii_lowercase(),
@@ -573,16 +602,18 @@ pub(super) async fn execute_chat(
             }
             // A job of Jarvis's own searches the web with model-written text,
             // so none comes of a turn whose context holds an answer written
-            // from the owner's earlier chats.
-            if honoured && (image_turn || recalled) && !markers.job_self.is_empty() {
+            // from the owner's earlier chats, or memory notes.
+            let noted = !shown.is_empty();
+            if honoured && (image_turn || recalled || noted) && !markers.job_self.is_empty() {
                 tracing::info!(
                     dropped = markers.job_self.len(),
                     photo = image_turn,
                     recalled,
+                    noted,
                     "job_self markers not honoured"
                 );
             }
-            let own_lines: &[String] = if honoured && !image_turn && !recalled {
+            let own_lines: &[String] = if honoured && !image_turn && !recalled && !noted {
                 &markers.job_self
             } else {
                 &[]
@@ -682,7 +713,7 @@ pub(super) async fn execute_chat(
             // Memory lines are carried out only where they were offered; a
             // page turn, a Research answer and the legacy endpoint only lose
             // them.
-            let memory_notes = if !markers.any_memory {
+            let memory_replies = if !markers.any_memory {
                 Vec::new()
             } else if memory_open {
                 crate::memory_markers::apply(
@@ -691,9 +722,8 @@ pub(super) async fn execute_chat(
                     authed.device.id,
                     conv_id,
                     &new_msg,
-                    &[],
-                    &markers.remember,
-                    &markers.updates,
+                    &shown,
+                    &markers.memory,
                 )
                 .await
             } else if honoured {
@@ -704,8 +734,8 @@ pub(super) async fn execute_chat(
                 tracing::info!("memory markers not honoured: not an ordinary runs-API turn");
                 Vec::new()
             };
-            if !memory_notes.is_empty() {
-                let notes = memory_notes.join("\n");
+            if !memory_replies.is_empty() {
+                let notes = memory_replies.join("\n");
                 reply.text = if reply.text.trim().is_empty() {
                     notes
                 } else {
@@ -735,7 +765,7 @@ pub(super) async fn execute_chat(
             if let Some(source) = page_source {
                 reply.text = page_answer(&reply.text, source);
             }
-            let status = estimate_missing_usage(&mut reply, input_bytes(&chat), chat.max_tokens);
+            let status = estimate_missing_usage(&mut reply, sent_bytes, chat.max_tokens);
             record_usage_with_metadata(
                 &state,
                 &reply,
@@ -913,6 +943,43 @@ pub(super) async fn execute_chat(
             ))
         }
     }
+}
+
+/// Whether a turn's answer comes from the owner's local model on the Home
+/// Node: its `provider` pin is Ollama on loopback with a pinned `model`
+/// that is not one of Ollama's cloud models (their tags name "cloud"; the
+/// local daemon forwards them), on a brain that `keeps_pin` (never swaps a
+/// pinned backend for another). Anything else, no pin or an unknown one
+/// included, is a cloud brain.
+fn local_brain(provider: Option<&str>, model: Option<&str>, keeps_pin: bool) -> bool {
+    provider == Some("ollama")
+        && model.is_some_and(|model| !model.to_ascii_lowercase().contains("cloud"))
+        && !llm::is_metered_backend("ollama")
+        && keeps_pin
+}
+
+/// The memory block for a turn whose content is `turn` and the facts it
+/// shows, numbered from 1, most relevant to the owner's `message` first;
+/// strict facts only for the `local` brain, else only their number. The
+/// whole turn stays within what the workers keep whole. Unreadable is none.
+async fn memory_notes(
+    state: &AppState,
+    user: Uuid,
+    message: &str,
+    local: bool,
+    turn: &str,
+) -> Option<(String, Vec<crate::memory::Fact>)> {
+    let owner = user.hyphenated().to_string();
+    let read = crate::memory::for_prompt(&state.db, &owner, local);
+    let Ok(Ok((facts, hidden))) = tokio::time::timeout(super::memories::DB_TIMEOUT, read).await
+    else {
+        tracing::warn!("memory notes unreadable; none shown");
+        return None;
+    };
+    let room =
+        llm::MAX_WHOLE_TURN_BYTES.saturating_sub(llm::wire_len(turn) + llm::wire_len("\n\n"));
+    let facts = crate::memory::rank(facts, message);
+    crate::memory::block(&facts, hidden, OffsetDateTime::now_utc(), room)
 }
 
 /// Stored when photos were in the input but neither subscription worker
@@ -1451,8 +1518,10 @@ async fn chat_search_run(
         finish_follow_up(&state, user, run, CHAT_SEARCH_NO_ROOM, note).await;
         return;
     }
-    chat.system =
-        Some(super::runtime_facts::system_prompt(&state, false, false, chat_headroom(false)).await);
+    chat.system = Some(
+        super::runtime_facts::system_prompt(&state, false, false, false, chat_headroom(false))
+            .await,
+    );
     let started = Instant::now();
     let metadata = jarvis_usage::UsageMetadata {
         request_id: run.run_id.to_string(),
@@ -2157,6 +2226,7 @@ pub(crate) async fn assistant_orchestrate(
         &state,
         false,
         false,
+        false,
         super::runtime_facts::ROLE_HEADROOM,
     )
     .await;
@@ -2202,6 +2272,37 @@ pub(crate) async fn assistant_orchestrate(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_a_kept_pin_to_loopback_ollama_is_the_local_brain() {
+        let local = |provider| local_brain(provider, Some("llama3.2:3b"), true);
+        assert!(local(Some("ollama")));
+        // A brain that may swap the pin, no model, an Ollama cloud model, no
+        // pin, any other backend and an unknown one are cloud brains.
+        assert!(!local_brain(Some("ollama"), Some("llama3.2:3b"), false));
+        for model in [
+            None,
+            Some("gpt-oss:120b-cloud"),
+            Some("deepseek-v3.1:671b-CLOUD"),
+            Some("kimi-k2:cloud"),
+        ] {
+            assert!(!local_brain(Some("ollama"), model, true), "{model:?}");
+        }
+        for provider in [
+            None,
+            Some("claude-cli"),
+            Some("codex-cli"),
+            Some("anthropic-api"),
+            Some("ollama-cloud"),
+            Some("huggingface"),
+            Some("Ollama"),
+            Some("ollama "),
+            Some(""),
+            Some("something-new"),
+        ] {
+            assert!(!local(provider), "{provider:?}");
+        }
+    }
 
     #[test]
     fn photo_markers_show_only_this_runs_photos_and_never_stay_in_the_text() {

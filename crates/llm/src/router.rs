@@ -476,6 +476,11 @@ impl LlmProvider for RouterProvider {
             })
     }
 
+    /// [`Self::plan`]: a pinned provider is the whole plan.
+    fn keeps_pin(&self) -> bool {
+        true
+    }
+
     /// Mirrors the checks in [`Self::research`] without starting a run.
     fn can_research(&self) -> bool {
         self.routing.snapshot().research_allowed()

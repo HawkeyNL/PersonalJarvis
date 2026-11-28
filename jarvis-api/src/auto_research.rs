@@ -49,7 +49,8 @@ pub(crate) const MAX_HOLD_BYTES: usize = 5 * crate::routes::jobs::BODY_LIMIT
     + crate::roadmap_markers::MAX_ROADMAP_LINE
     + crate::job_markers::MAX_CHAT_SEARCH_LINE
     + (crate::memory_markers::MAX_SAVES + crate::memory_markers::MAX_UPDATES)
-        * crate::memory_markers::MAX_LINE;
+        * crate::memory_markers::MAX_LINE
+    + crate::memory_markers::MAX_FORGETS * crate::memory_markers::MAX_FORGET_LINE;
 
 /// Whether a trailing marker line, `from_end` bytes from the end of the
 /// reply, is too far back to hold or take.

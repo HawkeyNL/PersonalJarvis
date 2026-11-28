@@ -68,6 +68,12 @@ pub trait LlmProvider: Send + Sync {
     fn can_research(&self) -> bool {
         false
     }
+    /// Whether a request's `provider` is the whole plan: a pinned backend is
+    /// never swapped for another one. Only the router keeps a pin, so
+    /// default no (fail closed for callers that rely on it).
+    fn keeps_pin(&self) -> bool {
+        false
+    }
     /// Generate a reply for the conversation at the requested tier.
     async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError>;
     /// Only user-visible assistant text may reach this callback. Providers
