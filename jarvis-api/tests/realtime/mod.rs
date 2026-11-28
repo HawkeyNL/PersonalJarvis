@@ -2437,6 +2437,20 @@ async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
     .await;
     assert_eq!(status, StatusCode::OK, "{legacy}");
     assert_eq!(legacy["reply"], "Noted.");
+    // It announces its answer too, with no memory event.
+    loop {
+        let envelope = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await?
+            .unwrap();
+        match &envelope.event {
+            Event::MemoryChanged { .. } => panic!("{envelope:?}"),
+            Event::AssistantCompleted { message, .. } => {
+                assert_eq!(message.content, "Noted.");
+                break;
+            }
+            _ => {}
+        }
+    }
     assert_eq!(facts().await, before);
 
     // A clean chat still saves.
