@@ -159,15 +159,15 @@ pub(crate) struct CandidatesQuery {
 }
 
 /// The longest paging cursor accepted.
-const MAX_CURSOR: usize = 128;
+pub(crate) const MAX_CURSOR: usize = 128;
 
 /// An opaque, URL-safe position: `<observed_at unix nanos>.<hex record id>`.
 /// Core's ids are 36-character UUIDs, so a cursor is about 92 bytes.
-fn encode_cursor(observed_at: OffsetDateTime, id: &str) -> String {
+pub(crate) fn encode_cursor(observed_at: OffsetDateTime, id: &str) -> String {
     format!("{}.{}", observed_at.unix_timestamp_nanos(), hex::encode(id))
 }
 
-fn decode_cursor(cursor: &str) -> Option<(OffsetDateTime, String)> {
+pub(crate) fn decode_cursor(cursor: &str) -> Option<(OffsetDateTime, String)> {
     if cursor.len() > MAX_CURSOR {
         return None;
     }

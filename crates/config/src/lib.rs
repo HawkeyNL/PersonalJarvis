@@ -424,6 +424,10 @@ pub struct AppConfig {
     /// Default **false**.
     #[serde(default)]
     pub chat_search_enabled: bool,
+    /// Jarvis's memory of lasting owner facts and the app's Memory page
+    /// routes. Default **false**.
+    #[serde(default)]
+    pub memory_enabled: bool,
     /// Read-only crypto wallets (docs/CRYPTO_WALLETS.md): public balances
     /// and EUR prices, never a key or transaction. Default **false**.
     #[serde(default)]
@@ -980,6 +984,7 @@ impl fmt::Debug for AppConfig {
             .field("ibkr_broker_socket", &self.ibkr_broker_socket)
             .field("web_fetch_enabled", &self.web_fetch_enabled)
             .field("chat_search_enabled", &self.chat_search_enabled)
+            .field("memory_enabled", &self.memory_enabled)
             .field("crypto_wallets_enabled", &self.crypto_wallets_enabled)
             .field(
                 "crypto_evm_rpc_ethereum_url",
@@ -1132,6 +1137,7 @@ mod tests {
             ibkr_broker_socket: default_ibkr_broker_socket(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
+            memory_enabled: false,
             crypto_wallets_enabled: false,
             crypto_evm_rpc_ethereum_url: "https://ethereum-rpc.publicnode.com/?key=rpc-supersecret"
                 .to_string(),
@@ -1187,6 +1193,7 @@ mod tests {
             assert!(!cfg.ibkr_portfolio_sync_enabled);
             assert!(!cfg.web_fetch_enabled);
             assert!(!cfg.chat_search_enabled);
+            assert!(!cfg.memory_enabled);
             assert!(!cfg.crypto_wallets_enabled);
             assert_eq!(
                 cfg.crypto_evm_rpc_polygon_url,
@@ -1304,6 +1311,7 @@ mod tests {
             ibkr_broker_socket: default_ibkr_broker_socket(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
+            memory_enabled: false,
             crypto_wallets_enabled: false,
             crypto_evm_rpc_ethereum_url: "https://ethereum-rpc.publicnode.com/?key=rpc-supersecret"
                 .to_string(),

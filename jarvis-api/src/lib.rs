@@ -43,8 +43,7 @@ pub mod jobs;
 pub mod local_devices;
 mod mcp;
 pub mod memecoin;
-// Wired into chat and the app API by the memory routes and markers (next
-// changes).
+// Wired into chat by the memory markers (next changes).
 #[allow(dead_code)]
 mod memory;
 mod metering;
@@ -301,6 +300,13 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/jobs/{id}/run",
             post(routes::jobs::run_now).layer(DefaultBodyLimit::max(routes::jobs::BODY_LIMIT)),
+        )
+        .route("/v1/memories", get(routes::memories::list))
+        .route(
+            "/v1/memories/{id}",
+            patch(routes::memories::update)
+                .delete(routes::memories::delete)
+                .layer(DefaultBodyLimit::max(routes::memories::BODY_LIMIT)),
         )
         .route("/v1/jobs/{id}/runs", get(routes::jobs::runs))
         .route("/v1/jobs/runs/{run_id}", get(routes::jobs::run))

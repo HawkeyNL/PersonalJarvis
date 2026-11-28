@@ -244,6 +244,9 @@ pub struct AppState {
     /// The single slot and caps of cross-chat searches; `None` unless
     /// `JARVIS_CHAT_SEARCH_ENABLED=true`.
     pub chat_search: Option<Arc<crate::auto_research::RunCaps>>,
+    /// The memory routes; they answer 503 unless
+    /// `JARVIS_MEMORY_ENABLED=true`.
+    pub memory_enabled: bool,
     /// GitHub poller for roadmap links and its repo allowlist; off by default.
     pub github: Arc<crate::roadmaps::github::GithubHandle>,
     /// The scheduled jobs runner; off when its time zone cannot be loaded.
