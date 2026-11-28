@@ -43,9 +43,8 @@ pub mod jobs;
 pub mod local_devices;
 mod mcp;
 pub mod memecoin;
-// Wired into chat by the memory markers (next changes).
-#[allow(dead_code)]
 mod memory;
+mod memory_markers;
 mod metering;
 pub mod model_control;
 pub mod notify;

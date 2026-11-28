@@ -167,29 +167,56 @@ pub(crate) fn wrap_untrusted(label: &str, content: &str, cap: usize) -> String {
 /// The stored conversation as model input, with the photos of the newest
 /// turns attached (only `with_photos`; a web search never gets them) and
 /// every photo labelled in the text, plus the links of the newest Research
-/// answer in the window (what "source N" may pick) and whether the
+/// answer in the window (what "source N" may pick), whether the
 /// conversation holds an answer written from earlier chats, in the window
-/// or before it (later answers may repeat it).
+/// or before it (later answers may repeat it), and whether it is tainted:
+/// it ever held a stored answer of an untrusted model or a job, a photo, or
+/// a summary made from untrusted text. Nothing is saved to memory from a
+/// tainted conversation.
 pub(super) async fn load(
     db: &jarvis_store::Database,
     photos: &crate::photos::PhotoStore,
     user: Uuid,
     newest: &CanonicalMessage,
     with_photos: bool,
-) -> Result<(Vec<ChatMessage>, PhotoLabels, Vec<String>, bool), ()> {
-    let mut response = db.query(
+) -> Result<(Vec<ChatMessage>, PhotoLabels, Vec<String>, bool, bool), ()> {
+    // Only constants are formatted in: the untrusted prefixes.
+    let untrusted: Vec<String> = UNTRUSTED_MODEL_PREFIXES
+        .iter()
+        .map(|prefix| format!("string::starts_with(model, '{prefix}')"))
+        .collect();
+    let mut response = db.query(format!(
         "SELECT record::id(id) AS id, role, content, model, attachments, created_at FROM chat_messages \
          WHERE conversation_id = $conversation AND user_id = $user \
          ORDER BY created_at DESC, id DESC LIMIT $limit; \
          SELECT VALUE record::id(id) FROM chat_messages \
          WHERE conversation_id = $conversation AND user_id = $user \
-         AND model != NONE AND string::starts_with(model, $recall) LIMIT 1;"
-    ).bind(json!({"conversation": newest.conversation_id.to_string(), "user": user.to_string(),
-        "limit": MAX_CONTEXT_ROWS, "recall": RECALL_MODEL_PREFIX}))
+         AND model != NONE AND string::starts_with(model, $recall) LIMIT 1; \
+         SELECT VALUE record::id(id) FROM chat_messages \
+         WHERE conversation_id = $conversation AND user_id = $user \
+         AND (attachments != NONE OR (model != NONE AND ({} OR model = $job))) LIMIT 1; \
+         SELECT VALUE record::id(id) FROM conversations \
+         WHERE record::id(id) = $conversation AND user_id = $user \
+         AND history_summary != NONE AND summary_untrusted != false LIMIT 1;",
+        untrusted.join(" OR ")
+    )).bind(json!({"conversation": newest.conversation_id.to_string(), "user": user.to_string(),
+        "limit": MAX_CONTEXT_ROWS, "recall": RECALL_MODEL_PREFIX,
+        "job": crate::jobs::chat::NOTICE_MODEL}))
         .await.map_err(|_| ())?;
     let rows: Vec<Row> = response.take(0).map_err(|_| ())?;
     let recall_rows: Vec<String> = response.take(1).map_err(|_| ())?;
     let recalled = !recall_rows.is_empty();
+    // An unreadable answer counts as tainted: the turn goes on, nothing is
+    // saved from it.
+    let untrusted_rows: Result<Vec<String>, _> = response.take(2);
+    let untrusted_summary: Result<Vec<String>, _> = response.take(3);
+    let tainted = match (untrusted_rows, untrusted_summary) {
+        (Ok(rows), Ok(summary)) => recalled || !rows.is_empty() || !summary.is_empty(),
+        _ => {
+            tracing::warn!("chat taint check unreadable; memory stays closed");
+            true
+        }
+    };
     let last_sources = newest_web_sources(&rows);
     let (mut messages, attachments) = bounded(rows, newest, OffsetDateTime::now_utc())?;
     let live = live_photos(db, user, newest.conversation_id, &attachments).await?;
@@ -200,7 +227,7 @@ pub(super) async fn load(
     };
     let images = crate::photos::read_for_model(photos, shown.clone()).await;
     let labels = label_photos(&mut messages, &attachments, &live, &shown, &images);
-    Ok((messages, labels, last_sources, recalled))
+    Ok((messages, labels, last_sources, recalled, tainted))
 }
 
 /// The links of the newest `web:` answer among the rows (newest first, the

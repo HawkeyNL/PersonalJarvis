@@ -293,23 +293,25 @@ pub(super) async fn execute_chat(
         .map_err(|_| internal_error())?,
     };
     // Only the runs API carries photos: their labels for this run.
-    let (canonical_history, photo_labels, last_sources, recalled) = if user_already_published {
-        // A web search never sees photos, so none are read for one.
-        let research =
-            req.mode.as_deref().map(llm::RoutingMode::parse) == Some(llm::RoutingMode::Research);
-        let (messages, labels, sources, recalled) = super::chat_context::load(
-            &state.db,
-            &state.photos,
-            authed.user.id,
-            &user_message,
-            !research,
-        )
-        .await
-        .map_err(|_| internal_error())?;
-        (Some(messages), labels, sources, recalled)
-    } else {
-        (None, Vec::new(), Vec::new(), false)
-    };
+    // Not loaded (the legacy endpoint) counts as tainted: fail closed.
+    let (canonical_history, photo_labels, last_sources, recalled, tainted) =
+        if user_already_published {
+            // A web search never sees photos, so none are read for one.
+            let research = req.mode.as_deref().map(llm::RoutingMode::parse)
+                == Some(llm::RoutingMode::Research);
+            let (messages, labels, sources, recalled, tainted) = super::chat_context::load(
+                &state.db,
+                &state.photos,
+                authed.user.id,
+                &user_message,
+                !research,
+            )
+            .await
+            .map_err(|_| internal_error())?;
+            (Some(messages), labels, sources, recalled, tainted)
+        } else {
+            (None, Vec::new(), Vec::new(), false, true)
+        };
     if let Some(run) = &realtime_run {
         if !user_already_published {
             state.realtime.publish(
@@ -441,19 +443,36 @@ pub(super) async fn execute_chat(
     };
     let page_turn = page_source.is_some();
 
+    // Photos in the model input, new or from recent turns: no web search
+    // follows and none is offered.
+    let image_turn = photo_turn || chat.has_images();
+    // Only an ordinary runs-API answer saves to memory, and only in a
+    // conversation that never held text other than the owner's and Jarvis's
+    // own: web, page, job or earlier-chat answers, photos, an untrusted
+    // summary. Such text could steer what is saved and so every later turn.
+    let memory_open = state.memory_enabled
+        && realtime_run.is_some()
+        && user_already_published
+        && requested_mode != llm::RoutingMode::Research
+        && !page_turn
+        && !image_turn
+        && !tainted;
+
     // Built only on the paths that send it, after the early refusals.
     if requested_mode != llm::RoutingMode::Research {
         let headroom = chat_headroom(!photo_labels.is_empty());
-        let mut system =
-            super::runtime_facts::system_prompt(&state, user_already_published, headroom).await;
+        let mut system = super::runtime_facts::system_prompt(
+            &state,
+            user_already_published,
+            memory_open,
+            headroom,
+        )
+        .await;
         if !photo_labels.is_empty() {
             add_photo_sentence(&mut system);
         }
         chat.system = Some(system);
     }
-    // Photos in the model input, new or from recent turns: no web search
-    // follows and none is offered.
-    let image_turn = photo_turn || chat.has_images();
 
     let llm_started = Instant::now();
     let request_id = realtime_run
@@ -521,6 +540,7 @@ pub(super) async fn execute_chat(
                 requested_mode,
                 intent_kind,
                 state.chat_search.is_some(),
+                state.memory_enabled,
             );
             // A page turn's answer was written with web text in its input:
             // it loses every marker and never leads to a web search.
@@ -658,6 +678,46 @@ pub(super) async fn execute_chat(
                 } else if honoured && recall.is_none() {
                     reply.text = format!("{}\n\n{CHAT_SEARCH_OFF_REPLY}", reply.text.trim_end());
                 }
+            }
+            // Memory lines are carried out only where they were offered; a
+            // page turn, a Research answer and the legacy endpoint only lose
+            // them.
+            let memory_notes = if !markers.any_memory {
+                Vec::new()
+            } else if memory_open {
+                crate::memory_markers::apply(
+                    &state,
+                    authed.user.id,
+                    authed.device.id,
+                    conv_id,
+                    &new_msg,
+                    &[],
+                    &markers.remember,
+                    &markers.updates,
+                )
+                .await
+            } else if honoured {
+                tracing::info!(photo = image_turn, tainted, "memory markers not honoured");
+                super::memories::audit_refusal(&state, authed.device.id, "tainted").await;
+                vec![crate::memory_markers::TAINTED_NOTE.to_owned()]
+            } else {
+                tracing::info!("memory markers not honoured: not an ordinary runs-API turn");
+                Vec::new()
+            };
+            if !memory_notes.is_empty() {
+                let notes = memory_notes.join("\n");
+                reply.text = if reply.text.trim().is_empty() {
+                    notes
+                } else {
+                    format!("{}\n\n{notes}", reply.text.trim_end())
+                };
+            } else if markers.any_memory && !page_turn && reply.text.trim().is_empty() {
+                reply.text = if requested_mode == llm::RoutingMode::Research {
+                    RESEARCH_EMPTY
+                } else {
+                    crate::memory_markers::NOT_HERE_REPLY
+                }
+                .into();
             }
             // A web or page answer never shows a photo; a chat answer only
             // one of this run's photos.
@@ -982,7 +1042,8 @@ const CHAT_SEARCH_EMPTY: &str = "I could not write an answer from your earlier c
 /// research, or an ordinary answer ended with the web search marker; and the
 /// reply's trailing job markers. Every trailing marker is taken off `reply`
 /// in every case, whatever the routing, so none is ever stored, published
-/// or shown; a chat search one only while `chat_search` is on. A reply that
+/// or shown; a chat search one only while `chat_search` is on, a memory one
+/// only while `memory` is on (else they are ordinary text). A reply that
 /// was only a web search marker gets a fixed text, unless a chat search
 /// marker came with it (its caller says what follows).
 fn research_advised(
@@ -990,8 +1051,9 @@ fn research_advised(
     requested_mode: llm::RoutingMode,
     intent_kind: Option<crate::intent::WorkKind>,
     chat_search: bool,
+    memory: bool,
 ) -> (bool, crate::job_markers::Markers) {
-    let markers = crate::job_markers::take(reply, chat_search);
+    let markers = crate::job_markers::take(reply, chat_search, memory);
     if markers.web_search && !markers.any_chat_search && reply.is_empty() {
         *reply = MARKER_ONLY_REPLY.into();
     }
@@ -1390,7 +1452,7 @@ async fn chat_search_run(
         return;
     }
     chat.system =
-        Some(super::runtime_facts::system_prompt(&state, false, chat_headroom(false)).await);
+        Some(super::runtime_facts::system_prompt(&state, false, false, chat_headroom(false)).await);
     let started = Instant::now();
     let metadata = jarvis_usage::UsageMetadata {
         request_id: run.run_id.to_string(),
@@ -1411,7 +1473,7 @@ async fn chat_search_run(
     };
     // Excerpts may carry earlier web text: markers in the answer are
     // dropped unread.
-    crate::job_markers::take(&mut reply.text, true);
+    crate::job_markers::take(&mut reply.text, true, true);
     take_photo_markers(&mut reply.text, &[]);
     reply.text = untrusted_answer(&reply.text);
     if reply.text.trim().is_empty() {
@@ -1443,7 +1505,13 @@ async fn auto_research_answer(
     let mut reply = research_reply(routing, brain, question).await;
     // A web page may inject trailing markers; strip them like any answer's.
     // A job's answer comes here too and is never read for markers.
-    research_advised(&mut reply.text, llm::RoutingMode::Research, None, true);
+    research_advised(
+        &mut reply.text,
+        llm::RoutingMode::Research,
+        None,
+        true,
+        true,
+    );
     take_photo_markers(&mut reply.text, &[]);
     if reply.text.trim().is_empty() {
         reply.text = RESEARCH_EMPTY.into();
@@ -2085,9 +2153,13 @@ pub(crate) async fn assistant_orchestrate(
     if task.len() > validation::MAX_TASK_LEN {
         return Err(bad_request("task too long"));
     }
-    let system =
-        super::runtime_facts::system_prompt(&state, false, super::runtime_facts::ROLE_HEADROOM)
-            .await;
+    let system = super::runtime_facts::system_prompt(
+        &state,
+        false,
+        false,
+        super::runtime_facts::ROLE_HEADROOM,
+    )
+    .await;
     let result = orchestrator::plan_and_execute(&state.llm, task, &system).await;
     if let Err(error) = &result {
         record_failure(&state, None, error, Default::default()).await;
@@ -2441,18 +2513,18 @@ mod tests {
             "Answer.\n[[job {}]]\n\n[[web_search]]\n[[job_self {}]]\n",
         ] {
             let mut text = text.to_owned();
-            let (advised, markers) = research_advised(&mut text, Auto, None, false);
+            let (advised, markers) = research_advised(&mut text, Auto, None, false, false);
             assert!(advised && markers.web_search, "{text}");
             assert_eq!(text, "Answer.");
             assert_eq!(markers.jobs, ["{}"]);
         }
         // Only job markers: the caller stores a fixed text instead.
         let mut text = "[[job {}]]".to_owned();
-        let (advised, markers) = research_advised(&mut text, Auto, None, false);
+        let (advised, markers) = research_advised(&mut text, Auto, None, false, false);
         assert!(!advised && markers.any_job && text.is_empty());
         // A research answer loses them too and never asks for a search.
         let mut text = "Web.\n[[job_self {}]]\n[[web_search]]".to_owned();
-        let (advised, markers) = research_advised(&mut text, Research, None, false);
+        let (advised, markers) = research_advised(&mut text, Research, None, false, false);
         assert!(!advised);
         assert_eq!((text.as_str(), markers.job_self.len()), ("Web.", 1));
     }
@@ -2466,14 +2538,14 @@ mod tests {
             "Answer.\n[[job {}]]\n[[chat_search zeeland]]",
         ] {
             let mut kept = text.to_owned();
-            let (advised, markers) = research_advised(&mut kept, Auto, None, false);
+            let (advised, markers) = research_advised(&mut kept, Auto, None, false, false);
             assert_eq!(kept, text);
             assert!(!advised && !markers.any_chat_search && !markers.any_job);
         }
         // On: taken, and a reply of only it and the web search marker is
         // left empty for the caller's chat search text.
         let mut text = "[[chat_search zeeland]]\n[[web_search]]".to_owned();
-        let (advised, markers) = research_advised(&mut text, Auto, None, true);
+        let (advised, markers) = research_advised(&mut text, Auto, None, true, false);
         assert!(advised && markers.any_chat_search && text.is_empty());
         assert_eq!(markers.chat_search, Some(vec!["zeeland".into()]));
     }
@@ -2484,7 +2556,10 @@ mod tests {
         use llm::RoutingMode::{Auto, Deep, Research};
         let advised = |text: &str, mode, kind| {
             let mut text = text.to_owned();
-            (research_advised(&mut text, mode, kind, false).0, text)
+            (
+                research_advised(&mut text, mode, kind, false, false).0,
+                text,
+            )
         };
         let marked = "Short answer.\n[[web_search]]";
         assert_eq!(advised(marked, Auto, None), (true, "Short answer.".into()));

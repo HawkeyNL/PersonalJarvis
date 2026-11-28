@@ -3778,7 +3778,12 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
             "SELECT VALUE record::id(id) FROM memories WHERE user_id = 'someone-else'; \
              SELECT VALUE string::concat(event, ' ', outcome, ' ', detail) FROM \
              (SELECT event, outcome, detail, ts FROM security_audit \
-             WHERE string::starts_with(event, 'memory.') ORDER BY ts);",
+             WHERE string::starts_with(event, 'memory.') AND event != 'memory.refused' \
+             ORDER BY ts); \
+             SELECT VALUE outcome FROM (SELECT outcome, ts FROM security_audit \
+             WHERE event = 'memory.refused' AND detail = NONE ORDER BY ts); \
+             SELECT VALUE record::id(id) FROM security_audit \
+             WHERE event = 'memory.refused' AND detail != NONE;",
         )
         .await?
         .check()?;
@@ -3793,6 +3798,24 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
             format!("memory.deleted ok {new}"),
         ]
     );
+    // Each refused write is audited by its kind only, with no id or text.
+    let refused: Vec<String> = stored.take(2)?;
+    assert_eq!(
+        refused,
+        [
+            "conflict",
+            "duplicate",
+            "invalid",
+            "invalid",
+            "invalid",
+            "credential",
+            "not_found",
+            "not_found",
+            "not_found",
+        ]
+    );
+    let with_detail: Vec<String> = stored.take(3)?;
+    assert!(with_detail.is_empty());
 
     // The owner's apps heard each committed change once, by id and revision.
     let heard: Vec<_> = std::iter::from_fn(|| listener.receiver.try_recv().ok())

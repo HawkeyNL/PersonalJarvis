@@ -27,6 +27,10 @@ const MAX_KEY_CHARS: usize = 400;
 /// Facts at or above this score stay on the Home Node.
 pub const STRICT_SENSITIVITY: u8 = 9;
 /// The highest score a cloud model or outbound call may ever see.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the memory read path in the next PR uses it")
+)]
 pub const CLOUD_MAX_SENSITIVITY: u8 = STRICT_SENSITIVITY - 1;
 /// The score of a fact saved without a valid one (fail closed).
 pub const DEFAULT_SENSITIVITY: u8 = 10;
@@ -395,6 +399,15 @@ async fn by_key(db: &Database, user: &str, key: &str) -> Result<Option<Fact>> {
     Ok(found.into_iter().next())
 }
 
+/// The id of `user`'s stored fact that says the same as `text`, if any: what
+/// a save of `text` would bump. `None` also for text [`check`] refuses.
+pub async fn same_fact(db: &Database, user: &str, text: &str) -> Result<Option<String>> {
+    let Ok(key) = check(text).and_then(|text| key(&text)) else {
+        return Ok(None);
+    };
+    Ok(by_key(db, user, &key).await?.map(|fact| fact.id))
+}
+
 /// The owner's facts with a score of at most `max_sensitivity`, most
 /// recently changed first, at most `limit` (1 to [`MAX_FACTS`]). `before`
 /// (`updated_at` and id of the last fact of a previous page) continues with
@@ -431,22 +444,24 @@ pub async fn list(
         .take(0)?)
 }
 
-/// Save a fact for `user`. The same fact again (by its normalised text)
-/// changes no text: it bumps the stored one and keeps the higher score.
-/// [`MemoryError::Full`] at [`MAX_FACTS`].
+/// Save a fact for `user` as `id`, and whether it only bumped one: the same
+/// fact again (by its normalised text) changes no text, it bumps the stored
+/// one, which keeps its id and the higher score. The row is the one the
+/// transaction committed. [`MemoryError::Full`] at [`MAX_FACTS`].
 pub async fn create(
     db: &Database,
     user: &str,
+    id: uuid::Uuid,
     text: &str,
     score: Option<i64>,
     created_by: CreatedBy,
     source_conversation_id: Option<uuid::Uuid>,
-) -> Result<Fact> {
+) -> Result<(Fact, bool)> {
     let text = check(text)?;
     let key = key(&text)?;
     let _creating = CREATE.lock().await;
     let bindings = json!({
-        "id": uuid::Uuid::now_v7().to_string(),
+        "id": id.hyphenated().to_string(),
         "user": user,
         "text": text,
         "key": key,
@@ -456,27 +471,29 @@ pub async fn create(
         "max": MAX_FACTS,
     });
     let response = db
-        .query(
+        .query(format!(
             "BEGIN TRANSACTION; \
              UPSERT memory_guards:create SET touched_at = time::now() RETURN NONE; \
              LET $same = (SELECT VALUE id FROM memories WHERE user_id = $user AND key = $key); \
              IF array::len($same) = 0 AND array::len((SELECT VALUE id FROM memories \
-               WHERE user_id = $user)) >= $max { THROW 'no room'; }; \
-             IF array::len($same) > 0 { \
+               WHERE user_id = $user)) >= $max {{ THROW 'no room'; }}; \
+             IF array::len($same) > 0 {{ \
                UPDATE memories SET sensitivity = math::max([sensitivity, $sensitivity]), \
                  revision += 1, updated_at = time::now() \
                  WHERE user_id = $user AND key = $key RETURN NONE; \
-             } ELSE { \
+             }} ELSE {{ \
                CREATE memories SET id = $id, user_id = $user, text = $text, key = $key, \
                  sensitivity = $sensitivity, created_by = $by, \
                  source_conversation_id = $source, revision = 1, \
                  created_at = time::now(), updated_at = time::now() RETURN NONE; \
-             }; \
+             }}; \
+             array::len($same) > 0; \
+             SELECT {FIELDS} FROM memories WHERE user_id = $user AND key = $key; \
              COMMIT TRANSACTION;",
-        )
+        ))
         .bind(bindings)
         .await?;
-    if response.check().is_err() {
+    let Ok(mut response) = response.check() else {
         // Explain the refusal from the state after it.
         let count: Vec<String> = db
             .query("SELECT VALUE record::id(id) FROM memories WHERE user_id = $user")
@@ -489,10 +506,19 @@ pub async fn create(
         } else {
             MemoryError::Database
         });
+    };
+    // The last two statements: whether it bumped, and the row.
+    let last = response
+        .num_statements()
+        .checked_sub(1)
+        .ok_or(MemoryError::InvalidData)?;
+    let before = last.checked_sub(1).ok_or(MemoryError::InvalidData)?;
+    let bumped: Option<bool> = response.take(before)?;
+    let saved: Vec<Fact> = response.take(last)?;
+    match (saved.into_iter().next(), bumped) {
+        (Some(fact), Some(bumped)) => Ok((fact, bumped)),
+        _ => Err(MemoryError::InvalidData),
     }
-    by_key(db, user, &key)
-        .await?
-        .ok_or(MemoryError::InvalidData)
 }
 
 /// Replace the text and score of the owner's fact `id` at revision
@@ -775,20 +801,32 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = database().await?;
         let chat = uuid::Uuid::now_v7();
-        let tea = create(
+        let (tea, bumped) = create(
             &db,
             "gus",
+            uuid::Uuid::now_v7(),
             "Likes tea.",
             None,
             CreatedBy::Jarvis,
             Some(chat),
         )
         .await?;
+        assert!(!bumped);
         assert_eq!(tea.sensitivity, DEFAULT_SENSITIVITY);
         assert_eq!((tea.revision, tea.created_by), (1, CreatedBy::Jarvis));
         assert_eq!(tea.source_conversation_id, Some(chat.to_string()));
         // The same fact again bumps the stored one and never lowers its score.
-        let again = create(&db, "gus", "likes  TEA", Some(2), CreatedBy::Jarvis, None).await?;
+        let (again, bumped) = create(
+            &db,
+            "gus",
+            uuid::Uuid::now_v7(),
+            "likes  TEA",
+            Some(2),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
+        assert!(bumped);
         assert_eq!(
             (again.id.as_str(), again.text.as_str()),
             (tea.id.as_str(), "Likes tea.")
@@ -797,9 +835,10 @@ mod tests {
             (again.revision, again.sensitivity),
             (2, DEFAULT_SENSITIVITY)
         );
-        let city = create(
+        let (city, _) = create(
             &db,
             "gus",
+            uuid::Uuid::now_v7(),
             "Lives in Utrecht",
             Some(3),
             CreatedBy::Owner,
@@ -812,6 +851,7 @@ mod tests {
             create(
                 &db,
                 "gus",
+                uuid::Uuid::now_v7(),
                 "Password is hunter2",
                 Some(10),
                 CreatedBy::Jarvis,
@@ -847,7 +887,16 @@ mod tests {
             delete(&db, "eve", &tea.id).await.unwrap_err(),
             MemoryError::NotFound
         );
-        let theirs = create(&db, "eve", "Likes tea", Some(1), CreatedBy::Jarvis, None).await?;
+        let (theirs, _) = create(
+            &db,
+            "eve",
+            uuid::Uuid::now_v7(),
+            "Likes tea",
+            Some(1),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
         assert_ne!(theirs.id, tea.id);
         // An update names the revision it builds on.
         let coffee = update(&db, "gus", &tea.id, 2, "Likes coffee", Some(4)).await?;
@@ -899,8 +948,26 @@ mod tests {
         assert_eq!(ids(list(&db, "gus", 10, 50, None).await?), [city.id]);
         assert_eq!(ids(list(&db, "eve", 10, 50, None).await?), [theirs.id]);
         // A re-save with a higher score raises it.
-        let jazz = create(&db, "ann", "Likes jazz", Some(3), CreatedBy::Jarvis, None).await?;
-        let raised = create(&db, "ann", "likes jazz", Some(7), CreatedBy::Jarvis, None).await?;
+        let (jazz, _) = create(
+            &db,
+            "ann",
+            uuid::Uuid::now_v7(),
+            "Likes jazz",
+            Some(3),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
+        let (raised, _) = create(
+            &db,
+            "ann",
+            uuid::Uuid::now_v7(),
+            "likes jazz",
+            Some(7),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
         assert_eq!((jazz.sensitivity, raised.sensitivity), (3, 7));
         assert_eq!((raised.id, raised.revision), (jazz.id, 2));
         Ok(())
@@ -924,8 +991,24 @@ mod tests {
         .check()?;
         // Two at once for the last place: exactly one fits.
         let (a, b) = tokio::join!(
-            create(&db, "gus", "Likes tea", Some(1), CreatedBy::Jarvis, None),
-            create(&db, "gus", "Likes coffee", Some(1), CreatedBy::Jarvis, None),
+            create(
+                &db,
+                "gus",
+                uuid::Uuid::now_v7(),
+                "Likes tea",
+                Some(1),
+                CreatedBy::Jarvis,
+                None
+            ),
+            create(
+                &db,
+                "gus",
+                uuid::Uuid::now_v7(),
+                "Likes coffee",
+                Some(1),
+                CreatedBy::Jarvis,
+                None
+            ),
         );
         assert_eq!(a.is_ok() as usize + b.is_ok() as usize, 1);
         assert_eq!(a.err().or(b.err()), Some(MemoryError::Full));
@@ -934,26 +1017,61 @@ mod tests {
             MAX_FACTS
         );
         assert_eq!(
-            create(&db, "gus", "Likes water", Some(1), CreatedBy::Owner, None)
-                .await
-                .unwrap_err(),
+            create(
+                &db,
+                "gus",
+                uuid::Uuid::now_v7(),
+                "Likes water",
+                Some(1),
+                CreatedBy::Owner,
+                None
+            )
+            .await
+            .unwrap_err(),
             MemoryError::Full
         );
         // A fact saved already still bumps, and other owners have room.
         assert_eq!(
-            create(&db, "gus", "fact 1", Some(1), CreatedBy::Jarvis, None)
-                .await?
-                .revision,
+            create(
+                &db,
+                "gus",
+                uuid::Uuid::now_v7(),
+                "fact 1",
+                Some(1),
+                CreatedBy::Jarvis,
+                None
+            )
+            .await?
+            .0
+            .revision,
             2
         );
-        create(&db, "eve", "Likes water", Some(1), CreatedBy::Jarvis, None).await?;
+        create(
+            &db,
+            "eve",
+            uuid::Uuid::now_v7(),
+            "Likes water",
+            Some(1),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
         // A delete makes room again.
         let oldest = list(&db, "gus", 10, MAX_FACTS, None)
             .await?
             .pop()
             .ok_or("no fact")?;
         delete(&db, "gus", &oldest.id).await?;
-        create(&db, "gus", "Likes water", Some(1), CreatedBy::Jarvis, None).await?;
+        create(
+            &db,
+            "gus",
+            uuid::Uuid::now_v7(),
+            "Likes water",
+            Some(1),
+            CreatedBy::Jarvis,
+            None,
+        )
+        .await?;
         Ok(())
     }
 }

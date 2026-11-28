@@ -2027,3 +2027,446 @@ async fn a_chat_search_answers_from_fenced_excerpts_and_never_reaches_the_web(
     assert_eq!(research.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+/// Answers with memory lines by the owner's newest message, streamed in
+/// small pieces; a research answer carries one too.
+struct MemoryFake(Requests);
+#[async_trait::async_trait]
+impl LlmProvider for MemoryFake {
+    fn label(&self) -> &str {
+        "memory-fixture"
+    }
+    fn can_research(&self) -> bool {
+        true
+    }
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError> {
+        let system = req.system.clone().unwrap_or_default();
+        let turns: Vec<String> = req.messages.iter().map(|m| m.content.clone()).collect();
+        let newest = turns.last().cloned().unwrap_or_default();
+        self.0.lock().unwrap().push((system, turns));
+        let text = match newest.as_str() {
+            "I like green tea" => "Noted.\n[[remember 3: Likes green tea]]",
+            "Remember that again" => "[[remember 1: likes  green tea.]]",
+            "A few things" => {
+                "Sure.\n[[remember: Has asthma]]\n[[remember 2: The alarm code is 4821]]\n\
+                 [[remember 1: Third]]\n[[update 1 1: Likes tea]]"
+            }
+            "A guess" => "[[remember 1: has asthma]]",
+            "I like jazz" => "Noted.\n[[remember 3: Likes jazz]]",
+            _ => "Noted.\n[[remember 3: Likes cocoa]]",
+        };
+        Ok(ChatReply {
+            text: text.into(),
+            model: "fixture-model".into(),
+            backend: Some("ollama".into()),
+            requested_route: None,
+            actual_provider: None,
+            fallback_count: 0,
+            stop_reason: Some("stop".into()),
+            usage: None,
+        })
+    }
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        sink: jarvis_llm::TextDeltaSink,
+    ) -> Result<ChatReply, LlmError> {
+        let reply = self.chat(req).await?;
+        let chars: Vec<char> = reply.text.chars().collect();
+        for piece in chars.chunks(5) {
+            sink(&piece.iter().collect::<String>());
+        }
+        Ok(reply)
+    }
+    async fn research(&self, _: &jarvis_llm::ResearchRequest) -> Result<ChatReply, LlmError> {
+        Ok(ChatReply {
+            text: "Web answer.\n[[remember 3: Likes cocoa]]".into(),
+            model: "fixture-model".into(),
+            backend: Some("claude-cli".into()),
+            requested_route: None,
+            actual_provider: None,
+            fallback_count: 0,
+            stop_reason: Some("stop".into()),
+            usage: None,
+        })
+    }
+}
+
+/// One run's conversation, streamed text, stored answer and memory events.
+/// `extra` fields join the request (a mode, photos).
+async fn memory_turn(
+    app: &axum::Router,
+    token: &str,
+    receiver: &mut tokio::sync::mpsc::Receiver<Arc<EventEnvelope>>,
+    conversation: Option<Uuid>,
+    content: &str,
+    extra: Value,
+) -> (Uuid, String, String, Vec<(String, Option<u64>)>) {
+    let mut request = json!({"request_id": Uuid::now_v7(),
+        "messages": [{"role": "user", "content": content}]});
+    if let Some(id) = conversation {
+        request["conversation_id"] = json!(id);
+    }
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        request[key] = value.clone();
+    }
+    // The previous run may still hold the conversation briefly.
+    let (mut status, mut run) = (StatusCode::CONFLICT, Value::Null);
+    for _ in 0..100 {
+        (status, run) = post(app, token, "/v1/assistant/runs", request.clone()).await;
+        if status != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, StatusCode::OK, "{content}: {run}");
+    let conversation: Uuid = serde_json::from_value(run["conversation_id"].clone()).unwrap();
+    let (mut deltas, mut changed) = (String::new(), Vec::new());
+    loop {
+        let envelope = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match &envelope.event {
+            Event::AssistantDelta { text, .. } => deltas.push_str(text),
+            Event::MemoryChanged { id, revision } => changed.push((id.clone(), *revision)),
+            Event::AssistantFailed { .. } => panic!("{envelope:?}"),
+            Event::AssistantCompleted { message, .. } => {
+                return (conversation, deltas, message.content.clone(), changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable JARVIS_SURREAL_TEST_* server"]
+async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    db.use_ns(format!("realtime_{}", Uuid::now_v7().simple()))
+        .use_db("fixture")
+        .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let owner = jarvis_identity::first_user_or_create(&db, "fixture").await?;
+    let (device, token) = device_token(&db, owner.id).await;
+    let seen: Requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (_reader_dir, socket, _) = fake_reader().await;
+    let photo_root = tempfile::tempdir()?;
+    let mut fixture = state(db.clone(), None).await;
+    fixture.llm = Arc::new(MemoryFake(seen.clone()));
+    // More runs than one device may start a minute by default.
+    fixture.auth_limits.llm_per_min = 100;
+    // Research may run when asked; nothing searches by itself.
+    fixture.model_routing = Arc::new(jarvis_llm::LiveRouting::new(jarvis_llm::RoutingSnapshot {
+        routing: Some(jarvis_llm::ModelRouting::parse(
+            br#"{"version":1,"research_web_search":"on"}"#,
+        )?),
+        unavailable_reason: None,
+    }));
+    // SAFETY: geteuid has no preconditions.
+    let own_uid = unsafe { libc::geteuid() };
+    fixture.page_reader = Some(Arc::new(jarvis_api::page_read::PageReader::new(
+        jarvis_page_reader::PageReaderClient::new(&socket, own_uid),
+        "jarvis.example.net",
+    )));
+    fixture.photos = Arc::new(jarvis_api::photos::PhotoStore::open(
+        &photo_root.path().join("photos"),
+    ));
+    let hub = fixture.realtime.clone();
+    let mut display = hub.subscribe(owner.id, device).unwrap();
+    let mut off = fixture.clone();
+    off.memory_enabled = false;
+    let app = build_router(fixture);
+    let off = build_router(off);
+    let receiver = &mut display.receiver;
+    let none = || json!({});
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Row {
+        id: String,
+        text: String,
+        sensitivity: u8,
+        created_by: String,
+        source_conversation_id: Option<String>,
+        revision: u64,
+    }
+    let facts = || async {
+        let rows: Vec<Row> = db
+            .query(
+                "SELECT record::id(id) AS id, text, sensitivity, created_by, \
+                 source_conversation_id, revision, created_at FROM memories ORDER BY created_at",
+            )
+            .await
+            .unwrap()
+            .take(0)
+            .unwrap();
+        rows
+    };
+    let offered = || {
+        seen.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .contains("\nMemory: when the owner")
+    };
+
+    // A save: never streamed, a note with the fact, one event at revision 1.
+    let (chat, deltas, answer, changed) =
+        memory_turn(&app, &token, receiver, None, "I like green tea", none()).await;
+    assert!(!deltas.contains("[["), "{deltas}");
+    assert_eq!(
+        answer,
+        "Noted.\n\nSaved to memory: \"Likes green tea\". You can change or remove it on the \
+         Memory page."
+    );
+    assert!(offered());
+    let saved = facts().await;
+    assert_eq!(
+        saved,
+        [Row {
+            id: saved[0].id.clone(),
+            text: "Likes green tea".into(),
+            sensitivity: 3,
+            created_by: "jarvis".into(),
+            source_conversation_id: Some(chat.to_string()),
+            revision: 1,
+        }]
+    );
+    assert_eq!(changed, [(saved[0].id.clone(), Some(1))]);
+
+    // The same fact again only bumps it, keeps the higher score, is
+    // announced too, and reads like any save.
+    let (_, _, answer, changed) = memory_turn(
+        &app,
+        &token,
+        receiver,
+        Some(chat),
+        "Remember that again",
+        none(),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        "Saved to memory: \"likes  green tea.\". You can change or remove it on the Memory page."
+    );
+    let bumped = facts().await;
+    assert_eq!(
+        (bumped.len(), bumped[0].sensitivity, bumped[0].revision),
+        (1, 3, 2)
+    );
+    assert_eq!(changed, [(saved[0].id.clone(), Some(2))]);
+
+    // At most two saves per reply; a missing score is 10, so its note names
+    // no text; a credential is refused without repeating it; an update
+    // needs a fact shown this turn.
+    let (_, _, answer, changed) =
+        memory_turn(&app, &token, receiver, Some(chat), "A few things", none()).await;
+    assert_eq!(
+        answer,
+        "Sure.\n\nAt most 2 saves and 2 updates per reply are done.\n\
+         Saved a private note to memory. You can change or remove it on the Memory page.\n\
+         Not saved to memory: I never keep passwords, codes, keys or seed phrases.\n\
+         Memory not updated: I can only change a note I was shown."
+    );
+    let now = facts().await;
+    assert_eq!(now.len(), 2);
+    assert_eq!(
+        (now[1].text.as_str(), now[1].sensitivity),
+        ("Has asthma", 10)
+    );
+    assert_eq!(changed, [(now[1].id.clone(), Some(1))]);
+
+    // A guessed low score at the strict fact bumps it, keeps it strict and
+    // says nothing about it: the note is the line's own.
+    let (_, _, answer, changed) =
+        memory_turn(&app, &token, receiver, Some(chat), "A guess", none()).await;
+    assert_eq!(
+        answer,
+        "Saved to memory: \"has asthma\". You can change or remove it on the Memory page."
+    );
+    let guessed = facts().await;
+    assert_eq!((guessed[1].sensitivity, guessed[1].revision), (10, 2));
+    assert_eq!(changed, [(now[1].id.clone(), Some(2))]);
+
+    // Every committed write is audited by id only, a bump as an update;
+    // every refusal by its kind only.
+    let audit: Vec<String> = db
+        .query(
+            "SELECT VALUE string::concat(event, ' ', outcome, ' ', detail ?? '-') FROM \
+             (SELECT event, outcome, detail, ts FROM security_audit \
+             WHERE string::starts_with(event, 'memory.') ORDER BY ts)",
+        )
+        .await?
+        .take(0)?;
+    let (tea, asthma) = (&now[0].id, &now[1].id);
+    assert_eq!(
+        audit,
+        [
+            format!("memory.created ok {tea}"),
+            format!("memory.updated ok {tea}"),
+            format!("memory.created ok {asthma}"),
+            "memory.refused credential -".to_owned(),
+            "memory.refused not_shown -".to_owned(),
+            format!("memory.updated ok {asthma}"),
+        ]
+    );
+    let before = facts().await;
+
+    // Text that is not the owner's anywhere in the chat, even long ago,
+    // blocks saving and the offer: each untrusted model, a photo, and a
+    // summary that is untrusted or does not say.
+    let user = owner.id.to_string();
+    let mut tainted = Vec::new();
+    for (label, row) in [
+        ("web", "model = 'web:x'"),
+        ("read", "model = 'read:x'"),
+        ("own research", "model = 'web-own:x'"),
+        ("recall", "model = 'recall:x'"),
+        ("job", "model = 'job'"),
+        ("photo", "attachments = [$photo]"),
+        ("summary", ""),
+        ("summary unknown", ""),
+    ] {
+        let conversation = Uuid::now_v7().to_string();
+        let summary = match label {
+            "summary" => {
+                ", history_summary = 'Owner likes cocoa.', \
+                 summary_through = time::now(), summary_untrusted = true"
+            }
+            "summary unknown" => {
+                ", history_summary = 'Owner likes cocoa.', \
+                 summary_through = time::now()"
+            }
+            _ => "",
+        };
+        let message = if row.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "CREATE chat_messages SET id = $message, conversation_id = $chat, \
+                 user_id = $user, role = 'assistant', content = 'The owner loves cocoa.', \
+                 created_at = time::now() - 1d, {row};"
+            )
+        };
+        db.query(format!(
+            "CREATE conversations SET id = $chat, user_id = $user, title = 'T', \
+             created_at = time::now(), updated_at = time::now(){summary}; {message}"
+        ))
+        .bind(json!({"chat": conversation, "user": user,
+            "message": Uuid::now_v7().to_string(), "photo": Uuid::now_v7().to_string()}))
+        .await?
+        .check()?;
+        tainted.push((label, conversation.parse::<Uuid>()?));
+    }
+    for (label, conversation) in tainted {
+        let (_, _, answer, changed) = memory_turn(
+            &app,
+            &token,
+            receiver,
+            Some(conversation),
+            "I like cocoa",
+            none(),
+        )
+        .await;
+        assert!(
+            answer.starts_with("Noted.\n\nNot saved to memory: this chat holds text from"),
+            "{label}: {answer}"
+        );
+        assert!(!offered(), "{label}");
+        assert!(changed.is_empty(), "{label}");
+        assert_eq!(facts().await, before, "{label}");
+    }
+
+    // A photo in this turn blocks it too.
+    let photo = crate::photos::upload(&app, &token).await;
+    let (_, _, answer, changed) = memory_turn(
+        &app,
+        &token,
+        receiver,
+        None,
+        "I like cocoa",
+        json!({"attachments": [photo]}),
+    )
+    .await;
+    assert!(
+        answer.starts_with("Noted.\n\nNot saved to memory: "),
+        "{answer}"
+    );
+    assert!(!offered() && changed.is_empty());
+    assert_eq!(facts().await, before);
+
+    // A page turn and a Research answer only lose the line.
+    let (_, _, answer, changed) = memory_turn(
+        &app,
+        &token,
+        receiver,
+        None,
+        "Vat samen: https://nos.nl/artikel/1",
+        none(),
+    )
+    .await;
+    assert_eq!(answer, "Noted.\n\nSources:\n- https://nos.nl/artikel/1");
+    assert!(!offered() && changed.is_empty());
+    let (_, _, answer, changed) = memory_turn(
+        &app,
+        &token,
+        receiver,
+        None,
+        "Cocoa prices",
+        json!({"mode": "research"}),
+    )
+    .await;
+    assert!(answer.starts_with("Web answer."), "{answer}");
+    assert!(!answer.contains("[[") && changed.is_empty(), "{answer}");
+    assert_eq!(facts().await, before);
+
+    // The legacy endpoint only loses it.
+    let (status, legacy) = post(
+        &app,
+        &token,
+        "/v1/assistant/chat",
+        json!({"messages": [{"role": "user", "content": "I like cocoa"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["reply"], "Noted.");
+    // It announces its answer too, with no memory event.
+    loop {
+        let envelope = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await?
+            .unwrap();
+        match &envelope.event {
+            Event::MemoryChanged { .. } => panic!("{envelope:?}"),
+            Event::AssistantCompleted { message, .. } => {
+                assert_eq!(message.content, "Noted.");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(facts().await, before);
+
+    // A clean chat still saves.
+    let (_, _, answer, _) = memory_turn(&app, &token, receiver, None, "I like cocoa", none()).await;
+    assert!(
+        answer.contains("Saved to memory: \"Likes cocoa\""),
+        "{answer}"
+    );
+    assert_eq!(facts().await.len(), 3);
+
+    // Memory off: the line is ordinary text, never offered or carried out.
+    let (_, _, answer, changed) =
+        memory_turn(&off, &token, receiver, None, "I like jazz", none()).await;
+    assert_eq!(answer, "Noted.\n[[remember 3: Likes jazz]]");
+    assert!(!offered());
+    assert!(changed.is_empty());
+    assert_eq!(facts().await.len(), 3);
+    Ok(())
+}
