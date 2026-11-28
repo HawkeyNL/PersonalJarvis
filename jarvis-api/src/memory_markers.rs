@@ -14,7 +14,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::memory::{self, CreatedBy, Fact, MemoryError, STRICT_SENSITIVITY};
-use crate::routes::memories::{committed, written};
+use crate::routes::memories::{audit_refusal, updated, written, DB_TIMEOUT};
 use crate::AppState;
 
 /// Saves honoured per answer.
@@ -206,12 +206,35 @@ fn refused_note(head: &str, refused: &MemoryError) -> String {
     format!("{head}: {reason}")
 }
 
+/// The note on a save: built only from the score and text the line asked
+/// for, never from what is stored, so a guessed line learns nothing about
+/// a strict fact. A bump reads like a new save.
+fn saved_note(save: &Remember) -> String {
+    if memory::sensitivity(save.score) >= STRICT_SENSITIVITY {
+        format!("Saved a private note to memory. {PAGE_NOTE}")
+    } else {
+        format!("Saved to memory: \"{}\". {PAGE_NOTE}", save.text)
+    }
+}
+
+/// The audit event, fact and revision of a save: a bump is an update.
+fn saved(result: &(Fact, bool)) -> Option<(&'static str, String, u64)> {
+    let (fact, bumped) = result;
+    let event = if *bumped {
+        "memory.updated"
+    } else {
+        "memory.created"
+    };
+    Some((event, fact.id.clone(), fact.revision))
+}
+
 /// Carries out the memory lines of an answer for `user` in `conversation`
 /// and returns one note per line for the reply. `shown` are the facts Core
 /// showed this turn, numbered from 1; `owner_message` is the owner's own
 /// message of this turn. Every committed write (also a save that only
-/// bumped a fact) publishes `memory.changed` and writes an audit row with
-/// the fact id only.
+/// bumped a fact, audited as an update) publishes `memory.changed` and
+/// writes an audit row with the fact id only; a refused one writes a
+/// `memory.refused` row with its kind only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply(
     state: &AppState,
@@ -236,6 +259,7 @@ pub(crate) async fn apply(
     }
     if saves.is_empty() && updates.is_empty() {
         // Only malformed lines were taken off.
+        audit_refusal(state, device, "unreadable").await;
         notes.push(UNREADABLE_NOTE.to_owned());
     }
     let owner = user.hyphenated().to_string();
@@ -247,10 +271,18 @@ pub(crate) async fn apply(
     };
     for save in saves.iter().take(MAX_SAVES) {
         if !within_day() {
+            audit_refusal(state, device, "rate_limited").await;
             notes.push(DAY_LIMIT_NOTE.to_owned());
             return notes;
         }
+        // A bump whose outcome is unknown names the fact it would bump.
         let id = Uuid::now_v7();
+        let same =
+            tokio::time::timeout(DB_TIMEOUT, memory::same_fact(&state.db, &owner, &save.text));
+        let (event, named) = match same.await {
+            Ok(Ok(Some(existing))) => ("memory.updated", existing),
+            _ => ("memory.created", id.hyphenated().to_string()),
+        };
         let (db, owner, text, score) = (
             state.db.clone(),
             owner.clone(),
@@ -269,27 +301,9 @@ pub(crate) async fn apply(
             )
             .await
         };
-        let saved = written(
-            state,
-            device,
-            user,
-            "memory.created",
-            id.hyphenated().to_string(),
-            create,
-            committed,
-        )
-        .await;
-        notes.push(match saved {
-            // A new fact is at revision 1; the same fact again bumps one.
-            Ok(fact) if fact.revision > 1 => changed_note(
-                &fact,
-                "Already in memory",
-                "A private note says this already.",
-            ),
-            Ok(fact) => format!(
-                "{} {PAGE_NOTE}",
-                changed_note(&fact, "Saved to memory", "Saved a private note to memory.")
-            ),
+        let result = written(state, device, user, event, named, create, saved).await;
+        notes.push(match result {
+            Ok(_) => saved_note(save),
             Err(refused) => refused_note("Not saved to memory", &refused),
         });
     }
@@ -297,10 +311,12 @@ pub(crate) async fn apply(
     for change in updates.iter().take(MAX_UPDATES) {
         let Some(fact) = shown.get(change.handle - 1) else {
             tracing::info!("memory update of a fact not shown dropped");
+            audit_refusal(state, device, "not_shown").await;
             notes.push(NOT_SHOWN_NOTE.to_owned());
             continue;
         };
         if !within_day() {
+            audit_refusal(state, device, "rate_limited").await;
             notes.push(DAY_LIMIT_NOTE.to_owned());
             return notes;
         }
@@ -322,7 +338,7 @@ pub(crate) async fn apply(
             "memory.updated",
             fact.id.clone(),
             write,
-            committed,
+            updated,
         )
         .await;
         notes.push(match updated {
@@ -459,20 +475,47 @@ mod tests {
     fn notes_never_repeat_refused_or_strict_text() {
         let fact = |sensitivity| Fact {
             id: Uuid::now_v7().to_string(),
-            text: "Likes tea".into(),
+            text: "Has diabetes".into(),
             sensitivity,
             created_by: CreatedBy::Jarvis,
             source_conversation_id: None,
-            revision: 1,
+            revision: 3,
             created_at: time::OffsetDateTime::now_utc(),
             updated_at: time::OffsetDateTime::now_utc(),
         };
+        // A save's note comes from the line alone: a guess at a strict
+        // stored fact reads exactly like a new save, never "already", and a
+        // strict score never shows the text.
+        let stored = fact(10);
+        let guess = Remember {
+            score: Some(1),
+            text: "has diabetes".into(),
+        };
+        let note = saved_note(&guess);
         assert_eq!(
-            changed_note(&fact(8), "Saved to memory", "Private."),
-            "Saved to memory: \"Likes tea\"."
+            note,
+            format!("Saved to memory: \"has diabetes\". {PAGE_NOTE}")
+        );
+        assert!(!note.contains(&stored.text) && !note.contains("private"));
+        assert!(!note.to_lowercase().contains("already"));
+        for score in [None, Some(9), Some(10), Some(0)] {
+            let strict = Remember {
+                score,
+                text: "Has diabetes".into(),
+            };
+            assert_eq!(
+                saved_note(&strict),
+                format!("Saved a private note to memory. {PAGE_NOTE}")
+            );
+        }
+        assert_eq!(saved(&(stored.clone(), true)).unwrap().0, "memory.updated");
+        assert_eq!(saved(&(stored, false)).unwrap().0, "memory.created");
+        assert_eq!(
+            changed_note(&fact(8), "Updated in memory", "Private."),
+            "Updated in memory: \"Has diabetes\"."
         );
         assert_eq!(
-            changed_note(&fact(STRICT_SENSITIVITY), "Saved to memory", "Private."),
+            changed_note(&fact(STRICT_SENSITIVITY), "Updated in memory", "Private."),
             "Private."
         );
         let refused = refused_note("Not saved to memory", &MemoryError::Credential);

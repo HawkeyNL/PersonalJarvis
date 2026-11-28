@@ -399,6 +399,15 @@ async fn by_key(db: &Database, user: &str, key: &str) -> Result<Option<Fact>> {
     Ok(found.into_iter().next())
 }
 
+/// The id of `user`'s stored fact that says the same as `text`, if any: what
+/// a save of `text` would bump. `None` also for text [`check`] refuses.
+pub async fn same_fact(db: &Database, user: &str, text: &str) -> Result<Option<String>> {
+    let Ok(key) = check(text).and_then(|text| key(&text)) else {
+        return Ok(None);
+    };
+    Ok(by_key(db, user, &key).await?.map(|fact| fact.id))
+}
+
 /// The owner's facts with a score of at most `max_sensitivity`, most
 /// recently changed first, at most `limit` (1 to [`MAX_FACTS`]). `before`
 /// (`updated_at` and id of the last fact of a previous page) continues with
@@ -435,9 +444,10 @@ pub async fn list(
         .take(0)?)
 }
 
-/// Save a fact for `user` as `id`. The same fact again (by its normalised
-/// text) changes no text: it bumps the stored one, which keeps its id and
-/// the higher score. [`MemoryError::Full`] at [`MAX_FACTS`].
+/// Save a fact for `user` as `id`, and whether it only bumped one: the same
+/// fact again (by its normalised text) changes no text, it bumps the stored
+/// one, which keeps its id and the higher score. The row is the one the
+/// transaction committed. [`MemoryError::Full`] at [`MAX_FACTS`].
 pub async fn create(
     db: &Database,
     user: &str,
@@ -446,7 +456,7 @@ pub async fn create(
     score: Option<i64>,
     created_by: CreatedBy,
     source_conversation_id: Option<uuid::Uuid>,
-) -> Result<Fact> {
+) -> Result<(Fact, bool)> {
     let text = check(text)?;
     let key = key(&text)?;
     let _creating = CREATE.lock().await;
@@ -461,27 +471,29 @@ pub async fn create(
         "max": MAX_FACTS,
     });
     let response = db
-        .query(
+        .query(format!(
             "BEGIN TRANSACTION; \
              UPSERT memory_guards:create SET touched_at = time::now() RETURN NONE; \
              LET $same = (SELECT VALUE id FROM memories WHERE user_id = $user AND key = $key); \
              IF array::len($same) = 0 AND array::len((SELECT VALUE id FROM memories \
-               WHERE user_id = $user)) >= $max { THROW 'no room'; }; \
-             IF array::len($same) > 0 { \
+               WHERE user_id = $user)) >= $max {{ THROW 'no room'; }}; \
+             IF array::len($same) > 0 {{ \
                UPDATE memories SET sensitivity = math::max([sensitivity, $sensitivity]), \
                  revision += 1, updated_at = time::now() \
                  WHERE user_id = $user AND key = $key RETURN NONE; \
-             } ELSE { \
+             }} ELSE {{ \
                CREATE memories SET id = $id, user_id = $user, text = $text, key = $key, \
                  sensitivity = $sensitivity, created_by = $by, \
                  source_conversation_id = $source, revision = 1, \
                  created_at = time::now(), updated_at = time::now() RETURN NONE; \
-             }; \
+             }}; \
+             array::len($same) > 0; \
+             SELECT {FIELDS} FROM memories WHERE user_id = $user AND key = $key; \
              COMMIT TRANSACTION;",
-        )
+        ))
         .bind(bindings)
         .await?;
-    if response.check().is_err() {
+    let Ok(mut response) = response.check() else {
         // Explain the refusal from the state after it.
         let count: Vec<String> = db
             .query("SELECT VALUE record::id(id) FROM memories WHERE user_id = $user")
@@ -494,10 +506,19 @@ pub async fn create(
         } else {
             MemoryError::Database
         });
+    };
+    // The last two statements: whether it bumped, and the row.
+    let last = response
+        .num_statements()
+        .checked_sub(1)
+        .ok_or(MemoryError::InvalidData)?;
+    let before = last.checked_sub(1).ok_or(MemoryError::InvalidData)?;
+    let bumped: Option<bool> = response.take(before)?;
+    let saved: Vec<Fact> = response.take(last)?;
+    match (saved.into_iter().next(), bumped) {
+        (Some(fact), Some(bumped)) => Ok((fact, bumped)),
+        _ => Err(MemoryError::InvalidData),
     }
-    by_key(db, user, &key)
-        .await?
-        .ok_or(MemoryError::InvalidData)
 }
 
 /// Replace the text and score of the owner's fact `id` at revision
@@ -780,7 +801,7 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = database().await?;
         let chat = uuid::Uuid::now_v7();
-        let tea = create(
+        let (tea, bumped) = create(
             &db,
             "gus",
             uuid::Uuid::now_v7(),
@@ -790,11 +811,12 @@ mod tests {
             Some(chat),
         )
         .await?;
+        assert!(!bumped);
         assert_eq!(tea.sensitivity, DEFAULT_SENSITIVITY);
         assert_eq!((tea.revision, tea.created_by), (1, CreatedBy::Jarvis));
         assert_eq!(tea.source_conversation_id, Some(chat.to_string()));
         // The same fact again bumps the stored one and never lowers its score.
-        let again = create(
+        let (again, bumped) = create(
             &db,
             "gus",
             uuid::Uuid::now_v7(),
@@ -804,6 +826,7 @@ mod tests {
             None,
         )
         .await?;
+        assert!(bumped);
         assert_eq!(
             (again.id.as_str(), again.text.as_str()),
             (tea.id.as_str(), "Likes tea.")
@@ -812,7 +835,7 @@ mod tests {
             (again.revision, again.sensitivity),
             (2, DEFAULT_SENSITIVITY)
         );
-        let city = create(
+        let (city, _) = create(
             &db,
             "gus",
             uuid::Uuid::now_v7(),
@@ -864,7 +887,7 @@ mod tests {
             delete(&db, "eve", &tea.id).await.unwrap_err(),
             MemoryError::NotFound
         );
-        let theirs = create(
+        let (theirs, _) = create(
             &db,
             "eve",
             uuid::Uuid::now_v7(),
@@ -925,7 +948,7 @@ mod tests {
         assert_eq!(ids(list(&db, "gus", 10, 50, None).await?), [city.id]);
         assert_eq!(ids(list(&db, "eve", 10, 50, None).await?), [theirs.id]);
         // A re-save with a higher score raises it.
-        let jazz = create(
+        let (jazz, _) = create(
             &db,
             "ann",
             uuid::Uuid::now_v7(),
@@ -935,7 +958,7 @@ mod tests {
             None,
         )
         .await?;
-        let raised = create(
+        let (raised, _) = create(
             &db,
             "ann",
             uuid::Uuid::now_v7(),
@@ -1019,6 +1042,7 @@ mod tests {
                 None
             )
             .await?
+            .0
             .revision,
             2
         );

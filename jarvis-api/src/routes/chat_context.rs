@@ -206,9 +206,17 @@ pub(super) async fn load(
     let rows: Vec<Row> = response.take(0).map_err(|_| ())?;
     let recall_rows: Vec<String> = response.take(1).map_err(|_| ())?;
     let recalled = !recall_rows.is_empty();
-    let untrusted_rows: Vec<String> = response.take(2).map_err(|_| ())?;
-    let untrusted_summary: Vec<String> = response.take(3).map_err(|_| ())?;
-    let tainted = recalled || !untrusted_rows.is_empty() || !untrusted_summary.is_empty();
+    // An unreadable answer counts as tainted: the turn goes on, nothing is
+    // saved from it.
+    let untrusted_rows: Result<Vec<String>, _> = response.take(2);
+    let untrusted_summary: Result<Vec<String>, _> = response.take(3);
+    let tainted = match (untrusted_rows, untrusted_summary) {
+        (Ok(rows), Ok(summary)) => recalled || !rows.is_empty() || !summary.is_empty(),
+        _ => {
+            tracing::warn!("chat taint check unreadable; memory stays closed");
+            true
+        }
+    };
     let last_sources = newest_web_sources(&rows);
     let (mut messages, attachments) = bounded(rows, newest, OffsetDateTime::now_utc())?;
     let live = live_photos(db, user, newest.conversation_id, &attachments).await?;

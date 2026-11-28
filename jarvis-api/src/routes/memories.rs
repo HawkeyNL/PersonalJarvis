@@ -26,7 +26,7 @@ use crate::{AppState, Authed};
 
 /// Request bodies of the memory routes.
 pub(crate) const BODY_LIMIT: usize = 4 * 1024;
-const DB_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
 
@@ -79,11 +79,13 @@ async fn bounded<T>(
 
 /// Run a write with its event and audit row in a task of its own, so a
 /// client that goes away cannot cut them off from a committed write. The
-/// event and audit row name the fact and revision `committed` reads from
-/// the result, else `id`. A write whose outcome is unknown (a timeout, a
-/// database error after the commit) is audited as such, the owner's apps
-/// are told to reload, and it is [`MemoryError::Database`]. Also the chat
-/// path's writes (`device` and `user` of the chat).
+/// event and audit row name the audit event, fact and revision `committed`
+/// reads from the result, else `event` and `id`. A write whose outcome is
+/// unknown (a timeout, a database error after the commit) is audited as
+/// such, the owner's apps are told to reload, and it is
+/// [`MemoryError::Database`]. A refused write is audited as
+/// `memory.refused` with its kind only, and announces nothing. Also the
+/// chat path's writes (`device` and `user` of the chat).
 pub(crate) async fn written<T, F>(
     state: &AppState,
     device: Uuid,
@@ -91,7 +93,7 @@ pub(crate) async fn written<T, F>(
     event: &'static str,
     id: String,
     write: F,
-    committed: fn(&T) -> Option<(String, u64)>,
+    committed: fn(&T) -> Option<(&'static str, String, u64)>,
 ) -> Result<T, MemoryError>
 where
     T: Send + 'static,
@@ -99,23 +101,27 @@ where
 {
     let state = state.clone();
     let task = tokio::spawn(async move {
-        let (result, outcome, id, revision) = match tokio::time::timeout(DB_TIMEOUT, write).await {
-            Ok(Ok(value)) => {
-                let (id, revision) = match committed(&value) {
-                    Some((id, revision)) => (id, Some(revision)),
-                    None => (id, None),
-                };
-                (Ok(value), "ok", id, revision)
-            }
-            Ok(Err(MemoryError::Database | MemoryError::InvalidData)) => {
-                (Err(MemoryError::Database), "error", id, None)
-            }
-            Ok(Err(refused)) => return Err(refused),
-            Err(_) => {
-                tracing::warn!(event, "memory write timed out");
-                (Err(MemoryError::Database), "timeout", id, None)
-            }
-        };
+        let (result, event, outcome, id, revision) =
+            match tokio::time::timeout(DB_TIMEOUT, write).await {
+                Ok(Ok(value)) => {
+                    let (event, id, revision) = match committed(&value) {
+                        Some((event, id, revision)) => (event, id, Some(revision)),
+                        None => (event, id, None),
+                    };
+                    (Ok(value), event, "ok", id, revision)
+                }
+                Ok(Err(MemoryError::Database | MemoryError::InvalidData)) => {
+                    (Err(MemoryError::Database), event, "error", id, None)
+                }
+                Ok(Err(refused)) => {
+                    audit_refusal(&state, device, refusal_kind(&refused)).await;
+                    return Err(refused);
+                }
+                Err(_) => {
+                    tracing::warn!(event, "memory write timed out");
+                    (Err(MemoryError::Database), event, "timeout", id, None)
+                }
+            };
         state.realtime.publish(
             user,
             Event::MemoryChanged {
@@ -129,9 +135,27 @@ where
     task.await.unwrap_or(Err(MemoryError::Database))
 }
 
-/// The fact and revision a write committed, for its event and audit row.
-pub(crate) fn committed(fact: &Fact) -> Option<(String, u64)> {
-    Some((fact.id.clone(), fact.revision))
+/// The audit event, fact and revision of an update the store committed.
+pub(crate) fn updated(fact: &Fact) -> Option<(&'static str, String, u64)> {
+    Some(("memory.updated", fact.id.clone(), fact.revision))
+}
+
+/// A `memory.refused` audit row with the refusal's kind as its outcome:
+/// no text, no id.
+pub(crate) async fn audit_refusal(state: &AppState, device: Uuid, kind: &'static str) {
+    crate::audit::record_security_event(state, Some(device), "memory.refused", kind, None).await;
+}
+
+fn refusal_kind(refused: &MemoryError) -> &'static str {
+    match refused {
+        MemoryError::Invalid(_) => "invalid",
+        MemoryError::Credential => "credential",
+        MemoryError::Duplicate => "duplicate",
+        MemoryError::Full => "full",
+        MemoryError::NotFound => "not_found",
+        MemoryError::Conflict => "conflict",
+        MemoryError::Database | MemoryError::InvalidData => "error",
+    }
 }
 
 fn user(authed: &Authed) -> String {
@@ -256,7 +280,7 @@ pub(crate) async fn update(
         "memory.updated",
         id,
         update,
-        committed,
+        updated,
     )
     .await
     .map_err(failure)?;

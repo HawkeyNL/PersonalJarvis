@@ -698,6 +698,7 @@ pub(super) async fn execute_chat(
                 .await
             } else if honoured {
                 tracing::info!(photo = image_turn, tainted, "memory markers not honoured");
+                super::memories::audit_refusal(&state, authed.device.id, "tainted").await;
                 vec![crate::memory_markers::TAINTED_NOTE.to_owned()]
             } else {
                 tracing::info!("memory markers not honoured: not an ordinary runs-API turn");
