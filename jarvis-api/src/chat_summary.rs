@@ -217,7 +217,8 @@ pub(crate) async fn pending(
     let (conversation, user) = (conversation.to_string(), user.to_string());
     let newest: Vec<RowSize> = tokio::time::timeout(DB_TIMEOUT, async {
         db.query(
-            "SELECT created_at, string::len(content) AS chars FROM chat_messages \
+            "SELECT record::id(id) AS id, created_at, string::len(content) AS chars \
+             FROM chat_messages \
              WHERE conversation_id = $conversation AND user_id = $user \
              ORDER BY created_at DESC, id DESC LIMIT $limit",
         )
@@ -242,7 +243,8 @@ pub(crate) async fn pending(
     let (after, boundary) = (rfc(after)?, rfc(boundary)?);
     let rows: Vec<Row> = tokio::time::timeout(DB_TIMEOUT, async {
         db.query(
-            "SELECT role, content, model, attachments, created_at FROM chat_messages \
+            "SELECT record::id(id) AS id, role, content, model, attachments, created_at \
+             FROM chat_messages \
              WHERE conversation_id = $conversation AND user_id = $user \
              AND created_at > <datetime>$after AND created_at <= <datetime>$boundary \
              ORDER BY created_at ASC, id ASC LIMIT $limit",
