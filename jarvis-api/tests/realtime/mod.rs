@@ -2481,10 +2481,13 @@ const CARD_MARKERS: &str = "[[job {\"kind\":\"disk_check\",\"cadence\":\"daily\"
 \"time\":\"06:00\"}]]\n[[roadmap {\"title\":\"Trip\",\"phases\":[\"Now\"],\
 \"items\":[{\"title\":\"Book\",\"phase\":\"Now\"}]}]]";
 
-/// Answers by the owner's own text; keeps a pin like the router.
+/// Answers by the owner's own text; keeps a pin like the router. The
+/// daemon runs `llama-fixture` on this host, and `llama-flaky` only for
+/// one check after `flaky` is set.
 struct NotesFake {
     seen: Sent,
     research: Arc<std::sync::Mutex<Vec<String>>>,
+    flaky: Arc<std::sync::atomic::AtomicBool>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for NotesFake {
@@ -2499,6 +2502,7 @@ impl LlmProvider for NotesFake {
     }
     async fn runs_on_host(&self, model: &str) -> bool {
         model == "llama-fixture"
+            || (model == "llama-flaky" && self.flaky.swap(false, Ordering::SeqCst))
     }
     async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError> {
         let system = req.system.clone().unwrap_or_default();
@@ -2633,6 +2637,7 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
     fixture.llm = Arc::new(NotesFake {
         seen: seen.clone(),
         research: research.clone(),
+        flaky: Arc::default(),
     });
     fixture.auth_limits.llm_per_min = 100;
     let mut policy = jarvis_llm::ModelAccessPolicy::deny_by_default();
@@ -2954,7 +2959,7 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
     // Two notes about the ferry, one strict; an earlier chat to search; a
     // chat pinned to the local brain and one pinned to an Ollama model the
     // daemon no longer runs on this host.
-    let (local, stale) = (Uuid::now_v7(), Uuid::now_v7());
+    let (local, stale, kept) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     db.query(
         "CREATE memories SET id = $plain, user_id = $user, text = 'Takes the ferry on Fridays', \
          key = 'takes the ferry on fridays', sensitivity = 3, created_by = 'jarvis', \
@@ -2971,19 +2976,28 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
          created_at = time::now(), updated_at = time::now(); \
          CREATE conversations SET id = $stale, user_id = $user, title = 'Stale', \
          brain_provider = 'ollama', brain_model = 'llama-stale', \
-         created_at = time::now(), updated_at = time::now();",
+         created_at = time::now(), updated_at = time::now(); \
+         CREATE conversations SET id = $kept, user_id = $user, title = 'Kept', \
+         brain_provider = 'ollama', brain_model = 'llama-flaky', \
+         created_at = time::now(), updated_at = time::now(); \
+         CREATE chat_messages SET id = $answer, conversation_id = $kept, user_id = $user, \
+         role = 'assistant', content = 'Earlier.', model = 'local:llama-flaky', \
+         created_at = time::now() - 1h;",
     )
     .bind(json!({"user": user, "plain": Uuid::now_v7().to_string(),
         "strict": Uuid::now_v7().to_string(), "text": STRICT,
         "trip": Uuid::now_v7().to_string(), "message": Uuid::now_v7().to_string(),
-        "local": local.to_string(), "stale": stale.to_string()}))
+        "local": local.to_string(), "stale": stale.to_string(), "kept": kept.to_string(),
+        "answer": Uuid::now_v7().to_string()}))
     .await?
     .check()?;
     let seen: Sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flaky: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let mut fixture = state(db.clone(), None).await;
     fixture.llm = Arc::new(NotesFake {
         seen: seen.clone(),
         research: Arc::default(),
+        flaky: flaky.clone(),
     });
     fixture.auth_limits.llm_per_min = 100;
     let mut policy = jarvis_llm::ModelAccessPolicy::deny_by_default();
@@ -2991,6 +3005,7 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
         ("claude-cli", "claude-fixture"),
         ("ollama", "llama-fixture"),
         ("ollama", "llama-stale"),
+        ("ollama", "llama-flaky"),
     ] {
         policy.models.push(jarvis_llm::ModelAccessEntry {
             provider: provider.into(),
@@ -3001,9 +3016,13 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
         });
     }
     fixture.model_policy = Arc::new(jarvis_llm::LiveModelPolicy::new(policy));
-    // The registry lists both Ollama models on this host; the daemon says
-    // so only of `llama-fixture`.
-    for id in ["llama-fixture:latest", "llama-stale:latest"] {
+    // The registry lists every Ollama model on this host; the daemon says
+    // so of `llama-fixture`, and of `llama-flaky` once when asked to.
+    for id in [
+        "llama-fixture:latest",
+        "llama-stale:latest",
+        "llama-flaky:latest",
+    ] {
         fixture
             .registry
             .write()
@@ -3025,6 +3044,10 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
     let mut display = hub.subscribe(owner.id, device).unwrap();
     let memory_off = build_router(AppState {
         memory_enabled: false,
+        ..fixture.clone()
+    });
+    let search_off = build_router(AppState {
+        chat_search: None,
         ..fixture.clone()
     });
     let app = build_router(fixture);
@@ -3140,6 +3163,28 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
         ]
     );
     assert_eq!(seen.lock().unwrap().len(), requests);
+
+    // A kept chat whose model the daemon confirms for the answer but no
+    // longer for the search: no search and no model call, a fixed note.
+    flaky.store(true, Ordering::SeqCst);
+    let requests = seen.lock().unwrap().len();
+    run(&app, Some(kept), "Search my chats").await;
+    assert_eq!(
+        completions(receiver, 2).await.0,
+        [
+            "Let me look through your earlier chats.",
+            "This chat holds private notes that stay on the Home Node, so only your local \
+          model answers here. Pin this chat to a local model, or start a new chat."
+        ]
+    );
+    assert_eq!(seen.lock().unwrap().len(), requests + 1);
+
+    // Chat search off: the marker stays text and no pass searches notes.
+    run(&search_off, None, "Search my chats").await;
+    assert_eq!(completions(receiver, 1).await.0, ["[[chat_search ferry]]"]);
+    assert_eq!(seen.lock().unwrap().len(), requests + 2);
+    let (_, turn) = searched();
+    assert!(!turn.contains("Saved note"), "{turn}");
 
     // Memory off: the search finds the earlier chat and no note.
     run(&memory_off, None, "Search my chats").await;

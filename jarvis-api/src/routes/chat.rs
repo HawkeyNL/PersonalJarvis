@@ -1627,7 +1627,9 @@ fn input_bytes(chat: &llm::ChatRequest) -> usize {
 /// could be shown memory notes (`memory`: whether its brain is the local
 /// one) also searches them, the strict ones only once the daemon says, now,
 /// that the pinned model runs on this host; an answer shown a strict one is
-/// stored as `local:recall:<model>` and keeps its chat local.
+/// stored as `local:recall:<model>` and keeps its chat local. In a chat
+/// kept local (`local_only`) whose pinned model the daemon no longer runs
+/// on this host, nothing is searched or asked: a fixed note is stored.
 #[allow(clippy::too_many_arguments)]
 async fn chat_search_run(
     state: AppState,
@@ -1655,15 +1657,26 @@ async fn chat_search_run(
         run: run.clone(),
         reason,
     };
-    // Chats kept on the local brain are only searched from one: there the
-    // answer stays on the local brain too.
+    let note = crate::jobs::chat::NOTICE_MODEL;
+    let on_host = if local_only || memory == Some(true) {
+        runs_on_host_now(&state, chat.model.as_deref()).await
+    } else {
+        false
+    };
+    // A chat kept on the local brain is only searched while the daemon
+    // still says its pinned model runs on this host.
+    if local_only && !on_host {
+        tracing::info!("chat search refused: the chat stays on the local brain");
+        finish_follow_up(&state, user, run, LOCAL_ONLY_REPLY, note).await;
+        return;
+    }
     let notes = match memory {
-        Some(true) if runs_on_host_now(&state, chat.model.as_deref()).await => {
-            Some(crate::memory::DEFAULT_SENSITIVITY)
-        }
+        Some(true) if on_host => Some(crate::memory::DEFAULT_SENSITIVITY),
         Some(_) => Some(crate::memory::CLOUD_MAX_SENSITIVITY),
         None => None,
     };
+    // Chats kept on the local brain are only searched from one: there the
+    // answer stays on the local brain too.
     let search = crate::chat_search::search(
         &state.db,
         user,
@@ -1678,7 +1691,6 @@ async fn chat_search_run(
             .publish(user, failed(RunFailure::PersistenceUnavailable));
         return;
     };
-    let note = crate::jobs::chat::NOTICE_MODEL;
     if hits.is_empty() && notes.is_empty() {
         finish_follow_up(&state, user, run, CHAT_SEARCH_NONE, note).await;
         return;
