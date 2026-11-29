@@ -158,10 +158,10 @@ fn span(prior: Option<&HistorySummary>, pending: &[Row], budget: usize) -> Optio
     }
     let mut input = format!(
         "Earlier summary:\n<summary>\n{}\n</summary>\n\nNext messages, oldest first:\n",
-        prior.map_or(String::new(), |prior| escaped(
-            &prior.text,
-            4 * MAX_SUMMARY_CHARS
-        ))
+        // At most half the budget, so the first turn always has room.
+        prior.map_or(String::new(), |prior| {
+            llm::wire_prefix(&escaped(&prior.text, 4 * MAX_SUMMARY_CHARS), budget / 2).to_owned()
+        })
     );
     let mut through = None;
     let mut untrusted = prior.is_some_and(|prior| prior.untrusted);
@@ -174,15 +174,22 @@ fn span(prior: Option<&HistorySummary>, pending: &[Row], budget: usize) -> Optio
             (false, false) => "jarvis",
             (false, true) => "jarvis, from web, page, job, photo or earlier-chat text",
         };
-        let turn = format!(
-            "<message from=\"{from}\">\n{}\n</message>\n",
-            escaped(&row.content, MAX_ROW_BYTES)
-        );
-        used += llm::wire_len(&turn);
-        if used > budget {
+        let open = format!("<message from=\"{from}\">\n");
+        const CLOSE: &str = "\n</message>\n";
+        let frame = llm::wire_len(&open) + llm::wire_len(CLOSE);
+        let content = escaped(&row.content, MAX_ROW_BYTES);
+        // The first turn is cut to the room left, so a run always moves on.
+        let content = match through {
+            None => llm::wire_prefix(&content, budget.saturating_sub(used + frame)),
+            Some(_) => &content,
+        };
+        used += frame + llm::wire_len(content);
+        if used > budget || content.is_empty() {
             break;
         }
-        input.push_str(&turn);
+        input.push_str(&open);
+        input.push_str(content);
+        input.push_str(CLOSE);
         through = Some(row.created_at);
         untrusted |= outside;
         strict |= row
@@ -330,6 +337,18 @@ mod tests {
             .collect();
         let quoted = super::span(None, &quoted, MAX_INPUT_BYTES).unwrap();
         assert!(llm::wire_len(&quoted.input) <= MAX_INPUT_BYTES);
+        // A long earlier summary and a turn of control characters still
+        // leave the local brain's run a first turn, cut.
+        let prior = HistorySummary {
+            text: "\u{1F600}".repeat(MAX_SUMMARY_CHARS),
+            through: at(-1),
+            untrusted: false,
+        };
+        let mut heavy = plain(MIN_PENDING);
+        heavy[0].content = "\u{1}".repeat(MAX_ROW_BYTES);
+        let cut = super::span(Some(&prior), &heavy, MAX_LOCAL_INPUT_BYTES).unwrap();
+        assert_eq!(cut.through, at(0));
+        assert!(llm::wire_len(&cut.input) <= MAX_LOCAL_INPUT_BYTES);
     }
 
     #[test]
