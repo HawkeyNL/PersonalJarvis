@@ -201,6 +201,8 @@ pub(super) struct Facts<'a> {
     pub chat_search: bool,
     /// Whether this answer may save to memory (see `memory_markers`).
     pub memory: bool,
+    /// Whether this turn shows numbered memory notes the answer may change.
+    pub memory_notes: bool,
     /// `None` when no agent bundle is loaded.
     pub agents: Option<Vec<String>>,
     pub ibkr: Ibkr,
@@ -213,12 +215,14 @@ pub(super) struct Facts<'a> {
 /// The persona followed by the runtime facts of this moment. `runs_api` is
 /// true only for a runs-API chat answer, the one path that can start an
 /// automatic web search. `memory` is true when the answer's memory lines
-/// are carried out. `headroom` is the room the caller keeps below the
-/// worker's system cap for text it adds after this.
+/// are carried out, `memory_notes` when the turn also shows numbered notes.
+/// `headroom` is the room the caller keeps below the worker's system cap for
+/// text it adds after this.
 pub(super) async fn system_prompt(
     state: &AppState,
     runs_api: bool,
     memory: bool,
+    memory_notes: bool,
     headroom: usize,
 ) -> String {
     let claude_worker = socket_exists(claude_worker_protocol::SOCKET).await;
@@ -249,6 +253,7 @@ pub(super) async fn system_prompt(
         web_pages: runs_api && state.page_reader.is_some(),
         chat_search: runs_api && state.chat_search.is_some(),
         memory: runs_api && memory,
+        memory_notes: runs_api && memory && memory_notes,
         agents: state.agent_registry.as_deref().map(|loader| {
             let snapshot = loader.snapshot();
             snapshot
@@ -658,13 +663,19 @@ fn lines(facts: &Facts) -> Vec<(&'static str, String)> {
         ));
     }
     if facts.memory {
+        let notes = if facts.memory_notes {
+            " To change or drop note N when the owner asks: [[update N S: new text]] or \
+             [[forget: N]]."
+        } else {
+            ""
+        };
         lines.push((
             "memory",
             format!(
                 "Memory: when the owner tells you a lasting fact about themselves worth \
              keeping, end your reply with a line [[remember S: the fact]], S how private it is \
              from 1 (not) to 10 (very), at most {} lines. Never passwords, codes, keys or web \
-             text. Core saves it and tells the owner, so never say it is saved.",
+             text. Core saves it and tells the owner, so never say it is saved.{notes}",
                 crate::memory_markers::MAX_SAVES
             ),
         ));
@@ -1048,6 +1059,7 @@ mod tests {
             web_pages: false,
             chat_search: false,
             memory: false,
+            memory_notes: false,
             agents: Some(vec!["Research".into(), "Trading".into()]),
             ibkr,
             crypto: Crypto::NotEnabled,
@@ -1634,6 +1646,7 @@ mod tests {
             web_pages: false,
             chat_search: true,
             memory: true,
+            memory_notes: true,
             trader: Trader::Running(Some((3, Decimal::new(123_449, 2)))),
             jobs_status: Some(statuses()),
             ..facts(routing, synced())
@@ -1879,20 +1892,40 @@ mod tests {
         assert!(line_of(&facts(&routing, Ibkr::NotLinked), "Memory:").is_none());
         let line = line_of(&every_feature(&routing), "Memory:").unwrap();
         assert!(
-            line.contains("[[remember S: the fact]]") && line.len() < 384,
+            line.contains("[[remember S: the fact]]")
+                && line.ends_with(
+                    "drop note N when the owner asks: [[update N S: new text]] or [[forget: N]]."
+                )
+                && line.len() < 400,
             "{line}"
         );
+        // Updates and removals are only explained on a turn that shows notes.
+        let unshown = Facts {
+            memory_notes: false,
+            ..every_feature(&routing)
+        };
+        let short = line_of(&unshown, "Memory:").unwrap();
+        assert!(!short.contains("[[update") && !short.contains("[[forget"));
+        assert!(line.starts_with(&short) && short.len() < 384, "{short}");
         // Its example is a marker Core takes, with a missing score.
         let mut example = "Answer.\n[[remember S: the fact]]".to_owned();
         let markers = crate::job_markers::take(&mut example, false, true);
         assert_eq!(example, "Answer.");
         assert_eq!(
-            markers.remember,
+            markers.memory.saves,
             [crate::memory_markers::Remember {
                 score: None,
                 text: "the fact".into()
             }]
         );
+        // So are those of updates and removals.
+        let mut example = "Answer.\n[[update N S: new text]]\n[[forget: N]]".to_owned();
+        let markers = crate::job_markers::take(&mut example, false, true);
+        assert!(markers.any_memory && example == "Answer.");
+        let mut example = "Answer.\n[[update 2 4: new text]]\n[[forget: 3]]".to_owned();
+        let markers = crate::job_markers::take(&mut example, false, true);
+        assert_eq!(markers.memory.forgets, [3]);
+        assert_eq!(markers.memory.updates[0].handle, 2);
     }
 
     #[test]

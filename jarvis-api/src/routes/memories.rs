@@ -296,7 +296,7 @@ pub(crate) async fn delete(
     require_enabled(&state)?;
     let id = fact_id(id)?;
     let (db, user, write_id) = (state.db.clone(), user(&authed), id.clone());
-    let delete = async move { memory::delete(&db, &user, &write_id).await };
+    let delete = async move { memory::delete(&db, &user, &write_id, None).await };
     written(
         &state,
         authed.device.id,

@@ -476,6 +476,19 @@ impl LlmProvider for RouterProvider {
             })
     }
 
+    /// [`Self::plan`]: a pinned provider is the whole plan.
+    fn keeps_pin(&self) -> bool {
+        true
+    }
+
+    /// The `ollama` candidate's answer; no other backend runs on this host.
+    async fn runs_on_host(&self, model: &str) -> bool {
+        match self.candidates.iter().find(|c| c.id == "ollama") {
+            Some(ollama) => ollama.provider.runs_on_host(model).await,
+            None => false,
+        }
+    }
+
     /// Mirrors the checks in [`Self::research`] without starting a run.
     fn can_research(&self) -> bool {
         self.routing.snapshot().research_allowed()
@@ -1623,6 +1636,46 @@ mod tests {
 
         // Built-in order never reaches codex-cli: it is off until routed.
         assert!(!ids_of_policy().contains(&"codex-cli"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_ollama_pin_never_reaches_another_brain() {
+        let backends = ["ollama", "claude-cli", "anthropic-api", "openai-api"];
+        let enabled = [
+            ("ollama", "llama3.2"),
+            ("claude-cli", "claude-haiku-4-5"),
+            ("anthropic-api", "claude-sonnet-5"),
+            ("openai-api", "gpt-6-luna"),
+        ];
+        let fleet = || {
+            fleet_of(
+                &backends,
+                RoutingSnapshot::default(),
+                &enabled,
+                always_available(),
+                &["ollama"],
+            )
+        };
+        let pin = ChatRequest {
+            provider: Some("ollama".into()),
+            model: Some("llama3.2".into()),
+            ..ask(Tier::Default, None)
+        };
+        let others = |f: &Fleet| {
+            ["claude-cli", "anthropic-api", "openai-api"]
+                .iter()
+                .map(|id| f.calls(id))
+                .sum::<usize>()
+        };
+        // The real router keeps a pin: the memory read path relies on it.
+        let f = fleet();
+        assert!(f.router.keeps_pin());
+        assert!(f.router.chat(&pin).await.is_err());
+        assert_eq!((f.calls("ollama"), others(&f)), (1, 0));
+        let f = fleet();
+        let sink: crate::TextDeltaSink = Arc::new(|_| {});
+        assert!(f.router.chat_stream(&pin, sink).await.is_err());
+        assert_eq!((f.calls("ollama"), others(&f)), (1, 0));
     }
 
     #[tokio::test]
