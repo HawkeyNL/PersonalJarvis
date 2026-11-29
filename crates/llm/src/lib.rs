@@ -74,6 +74,12 @@ pub trait LlmProvider: Send + Sync {
     fn keeps_pin(&self) -> bool {
         false
     }
+    /// Asks the backend now whether `model` runs on this host: only the
+    /// local Ollama can say yes (its `/api/show` names no remote host or
+    /// model). Default no: anything else, an error or a slow answer, is not.
+    async fn runs_on_host(&self, _model: &str) -> bool {
+        false
+    }
     /// Generate a reply for the conversation at the requested tier.
     async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError>;
     /// Only user-visible assistant text may reach this callback. Providers

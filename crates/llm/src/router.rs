@@ -481,6 +481,14 @@ impl LlmProvider for RouterProvider {
         true
     }
 
+    /// The `ollama` candidate's answer; no other backend runs on this host.
+    async fn runs_on_host(&self, model: &str) -> bool {
+        match self.candidates.iter().find(|c| c.id == "ollama") {
+            Some(ollama) => ollama.provider.runs_on_host(model).await,
+            None => false,
+        }
+    }
+
     /// Mirrors the checks in [`Self::research`] without starting a run.
     fn can_research(&self) -> bool {
         self.routing.snapshot().research_allowed()

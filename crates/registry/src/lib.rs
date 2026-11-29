@@ -577,21 +577,28 @@ async fn probe_ollama_models() -> Vec<(String, bool)> {
 /// names, each with whether it is on this host. Per Ollama's `ListHandler`
 /// (cmd/cmd.go, v0.40) SIZE is `-` for a model with a `remote_model` (a
 /// cloud model) and `format.HumanBytes` (`2.0 GB`, `0 B`) otherwise: only a
-/// positive size in KB, MB, GB or TB counts as on this host.
+/// positive size in MB, GB or TB counts as on this host. Any other header
+/// than exactly `NAME ID SIZE MODIFIED` is a format this does not know: then
+/// no model is on this host.
 fn parse_ollama_list(stdout: &str) -> Vec<(String, bool)> {
-    stdout
-        .lines()
-        .skip(1) // header
+    let mut lines = stdout.lines();
+    let known = lines.next().is_some_and(|header| {
+        header
+            .split_whitespace()
+            .eq(["NAME", "ID", "SIZE", "MODIFIED"])
+    });
+    lines
         .filter_map(|line| {
             let words: Vec<&str> = line.split_whitespace().collect();
             let name = words.first()?;
-            let on_host = match words.get(2..4) {
-                Some([size, unit]) => {
-                    size.parse::<f64>().is_ok_and(|size| size > 0.0)
-                        && matches!(*unit, "KB" | "MB" | "GB" | "TB")
-                }
-                _ => false,
-            };
+            let on_host = known
+                && match words.get(2..4) {
+                    Some([size, unit]) => {
+                        size.parse::<f64>().is_ok_and(|size| size > 0.0)
+                            && matches!(*unit, "MB" | "GB" | "TB")
+                    }
+                    _ => false,
+                };
             Some((name.to_string(), on_host))
         })
         .collect()
@@ -666,14 +673,27 @@ mod tests {
                    short:latest\n";
         let listed = parse_ollama_list(out);
         let on_host = |name: &str| listed.iter().find(|(n, _)| n == name).unwrap().1;
-        assert!(on_host("llama3.2:latest") && on_host("tiny:latest"));
+        assert!(on_host("llama3.2:latest"));
         for cloud in [
             "gpt-oss:120b-cloud",
+            "tiny:latest",
             "empty:latest",
             "odd:latest",
             "short:latest",
         ] {
             assert!(!on_host(cloud), "{cloud}");
+        }
+        // A header this does not know: nothing is on this host.
+        for header in [
+            "NAME    ID    SIZE    MODIFIED    REMOTE",
+            "NAME    SIZE    MODIFIED",
+            "name    id    size    modified",
+            "",
+        ] {
+            let other =
+                format!("{header}\nllama3.2:latest    a80c4f17acd5    2.0 GB    2 weeks ago\n");
+            let listed = parse_ollama_list(&other);
+            assert!(listed.iter().all(|(_, on_host)| !on_host), "{header}");
         }
         let models = derive_models(&input(), true, &listed);
         let entry = |id: &str| models.iter().find(|m| m.id == id).unwrap();

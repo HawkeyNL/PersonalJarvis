@@ -2497,6 +2497,9 @@ impl LlmProvider for NotesFake {
     fn keeps_pin(&self) -> bool {
         true
     }
+    async fn runs_on_host(&self, model: &str) -> bool {
+        model == "llama-fixture"
+    }
     async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError> {
         let system = req.system.clone().unwrap_or_default();
         let turns: Vec<String> = req.messages.iter().map(|m| m.content.clone()).collect();
@@ -2517,7 +2520,9 @@ impl LlmProvider for NotesFake {
                 "I like cocoa" => "Noted.\n[[remember 1: Likes cocoa]]".into(),
                 "Plan it" => format!("Sure.\n{CARD_MARKERS}"),
                 "Forget the diabetes note" => {
-                    "Done.\n[[update 2 1: Likes black tea]]\n[[forget: 1]]".into()
+                    "Done.\n[[update 2 1: Likes black tea]]\n[[update 1 10: Gone]]\n\
+                     [[forget: 1]]"
+                        .into()
                 }
                 _ => "Plain.".into(),
             }
@@ -2827,14 +2832,16 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
     assert!(!excerpts.contains("diabetes"), "{excerpts}");
 
     // The local brain's lines name the shown notes: the strict one is never
-    // removed from chat, and the turn that saw it writes a strict score.
+    // changed or removed from chat, and the turn that saw it writes a strict
+    // score.
     run(Some(local_again), "Forget the diabetes note", json!({})).await;
     let (answers, changed) = completions(receiver, 1).await;
     assert_eq!(
         answers,
         [
             "Done.\n\nUpdated a private note in memory. You can change or remove it on the \
-          Memory page.\nA private note is only removed on the Memory page."
+          Memory page.\nA private note is only changed on the Memory page.\nA private note \
+          is only removed on the Memory page."
         ]
     );
     assert_eq!(changed, 1);
@@ -2895,6 +2902,23 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
         *research.lock().unwrap(),
         ["What do I drink?", "Tea prices"]
     );
+
+    // The MCP list of recent chats leaves out those kept on the local brain.
+    let (status, listed) = post(
+        &app,
+        &token,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "recent_conversations", "arguments": {"limit": 50}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = listed.to_string();
+    assert!(
+        listed.contains("- Cloud (") && listed.contains("- Trip ("),
+        "{listed}"
+    );
+    assert!(!listed.contains("- Local ("), "{listed}");
 
     // No request but a local brain's ever carried the strict note.
     for (provider, system, turns) in seen.lock().unwrap().iter() {

@@ -24,6 +24,13 @@ const RECALL_MODEL_PREFIX: &str = "recall:";
 /// the local brain): its conversation stays on the local brain.
 pub(crate) const LOCAL_MODEL_PREFIX: &str = "local:";
 const LOCAL_ONLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Sets `$locked` to the ids of `$user`'s conversations kept on the local
+/// brain (see [`local_only`]); `$local` binds [`LOCAL_MODEL_PREFIX`]. A
+/// query using it must check every statement, so a failed `LET` never lets
+/// the rest run without it.
+pub(crate) const LOCKED_CHATS: &str = "LET $locked = array::distinct((SELECT VALUE \
+conversation_id FROM chat_messages WHERE user_id = $user AND model != NONE \
+AND string::starts_with(model, $local) TIMEOUT 2s));";
 /// The stored models whose answers later context carries as untrusted data,
 /// and that the cross-chat search never returns.
 pub(crate) const UNTRUSTED_MODEL_PREFIXES: [&str; 4] = [

@@ -50,8 +50,11 @@ const NOT_SHOWN_FORGET_NOTE: &str = "Memory not changed: I can only remove a not
 /// note that says the same may be one this turn was not shown, so no
 /// refusal may tell the model anything about the stored notes.
 const UPDATE_REFUSED_NOTE: &str = "Memory not updated: that note could not be changed.";
-/// A private note is never removed from chat.
+/// A private note is never removed or changed from chat. Only a turn of the
+/// local brain is ever shown one, with its text and score, so neither note
+/// tells the model anything new.
 const STRICT_FORGET_NOTE: &str = "A private note is only removed on the Memory page.";
+const STRICT_UPDATE_NOTE: &str = "A private note is only changed on the Memory page.";
 const PAGE_NOTE: &str = "You can change or remove it on the Memory page.";
 /// Added when memory is full: one note for every save of the answer, so a
 /// save that would only bump a stored fact reads the same as a new one.
@@ -319,8 +322,8 @@ async fn full(state: &AppState, owner: &str) -> Result<bool, ()> {
 /// message of this turn. A turn that was shown a strict fact, or in a chat
 /// kept on the local brain (`local_only`), saves and updates at a score of
 /// at least [`STRICT_SENSITIVITY`]: its answer may draw on such a fact. A
-/// strict fact is never removed from chat. Every refused update gets one
-/// note. Once memory is full every save is refused with one
+/// strict fact is never changed or removed from chat. Every other refused
+/// update gets one note. Once memory is full every save is refused with one
 /// note, also one that would only bump a stored fact. Every committed write
 /// (also a save that only bumped a fact, audited as an update) publishes
 /// `memory.changed` and writes an audit row with the fact id only; a
@@ -434,6 +437,12 @@ pub(crate) async fn apply(
             notes.push(UPDATE_REFUSED_NOTE.to_owned());
             continue;
         };
+        if fact.sensitivity >= STRICT_SENSITIVITY {
+            tracing::info!("memory update of a strict fact refused");
+            audit_refusal(state, device, "strict").await;
+            notes.push(STRICT_UPDATE_NOTE.to_owned());
+            continue;
+        }
         if !within_day() {
             audit_refusal(state, device, "rate_limited").await;
             notes.push(DAY_LIMIT_NOTE.to_owned());

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::jobs::chat::NOTICE_MODEL;
 use crate::routes::chat_context::{
-    age, wrap_untrusted, LOCAL_MODEL_PREFIX, UNTRUSTED_MODEL_PREFIXES,
+    age, wrap_untrusted, LOCAL_MODEL_PREFIX, LOCKED_CHATS, UNTRUSTED_MODEL_PREFIXES,
 };
 
 /// Most keywords one search takes.
@@ -91,9 +91,7 @@ fn query(terms: usize, with_local_only: bool) -> String {
     let locked = if with_local_only {
         "LET $locked = [];"
     } else {
-        "LET $locked = array::distinct((SELECT VALUE conversation_id FROM chat_messages \
-         WHERE user_id = $user AND model != NONE AND string::starts_with(model, $local) \
-         TIMEOUT 2s));"
+        LOCKED_CHATS
     };
     format!(
         "{locked} SELECT conversation_id, role, content, created_at FROM chat_messages \

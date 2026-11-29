@@ -221,17 +221,23 @@ async fn mcp_recent_conversations(
         #[serde(with = "time::serde::rfc3339")]
         updated_at: OffsetDateTime,
     }
+    // A chat kept on the local brain is left out, title and all; any
+    // failed statement fails the tool.
     let mut response = state
         .db
-        .query(
-            "SELECT title, updated_at FROM conversations WHERE user_id = $user_id \
-         ORDER BY updated_at DESC LIMIT $limit",
-        )
-        .bind(json!({"user_id": authed.user.id.to_string(), "limit": limit}))
+        .query(format!(
+            "{} SELECT title, updated_at FROM conversations WHERE user_id = $user \
+             AND record::id(id) NOTINSIDE $locked ORDER BY updated_at DESC LIMIT $limit",
+            crate::routes::chat_context::LOCKED_CHATS
+        ))
+        .bind(json!({"user": authed.user.id.to_string(), "limit": limit,
+            "local": crate::routes::chat_context::LOCAL_MODEL_PREFIX}))
         .await
+        .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?
+        .check()
         .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?;
     let rows: Vec<ConversationRow> = response
-        .take(0)
+        .take(1)
         .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?;
     if rows.is_empty() {
         return Ok("No conversations yet.".to_string());

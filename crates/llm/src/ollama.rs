@@ -36,10 +36,47 @@ impl OllamaProvider {
     }
 }
 
+/// How long Ollama may take to say where a model runs.
+const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether an `/api/show` answer names a model on this host: an object with
+/// the `details` and `model_info` every answer has (Ollama v0.40
+/// `ShowResponse`) and no `remote_host` or `remote_model`, which a cloud
+/// model the daemon forwards to ollama.com carries. Any other shape is no.
+fn shown_on_host(show: &Value) -> bool {
+    show.as_object().is_some_and(|show| {
+        show.get("details").is_some_and(Value::is_object)
+            && show.contains_key("model_info")
+            && !show.contains_key("remote_host")
+            && !show.contains_key("remote_model")
+    })
+}
+
 #[async_trait]
 impl LlmProvider for OllamaProvider {
     fn label(&self) -> &str {
         &self.label
+    }
+
+    async fn runs_on_host(&self, model: &str) -> bool {
+        let shown = async {
+            let response = self
+                .http
+                .post(format!("{}/api/show", self.base_url))
+                .timeout(SHOW_TIMEOUT)
+                .json(&json!({ "model": model }))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            response.json::<Value>().await.ok()
+        };
+        match tokio::time::timeout(2 * SHOW_TIMEOUT, shown).await {
+            Ok(Some(show)) => shown_on_host(&show),
+            _ => false,
+        }
     }
 
     async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError> {
@@ -112,5 +149,76 @@ impl LlmProvider for OllamaProvider {
                 .map(String::from),
             usage: Some(usage),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn only_a_show_answer_without_a_remote_is_on_this_host() {
+        let local = json!({"details": {"format": "gguf"}, "model_info": {"general.architecture": "llama"},
+            "modelfile": "FROM x"});
+        assert!(shown_on_host(&local));
+        assert!(shown_on_host(&json!({"details": {}, "model_info": null})));
+        for cloud in [
+            json!({"details": {}, "model_info": {}, "remote_host": "https://ollama.com:443"}),
+            json!({"details": {}, "model_info": {}, "remote_model": "gpt-oss:120b"}),
+            json!({"details": {}, "model_info": {}, "remote_host": ""}),
+            json!({"model_info": {}}),
+            json!({"details": "x", "model_info": {}}),
+            json!({"details": {}}),
+            json!([]),
+            json!("ok"),
+            json!(null),
+        ] {
+            assert!(!shown_on_host(&cloud), "{cloud}");
+        }
+    }
+
+    /// Answers one request with `response` and returns the base URL.
+    async fn answer_once(response: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn the_live_check_fails_closed() {
+        let ok = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let local = ok(r#"{"details":{},"model_info":{}}"#).leak();
+        let cloud =
+            ok(r#"{"details":{},"model_info":{},"remote_host":"https://ollama.com"}"#).leak();
+        let provider = |url: String| OllamaProvider::new(url, "m").unwrap();
+        assert!(provider(answer_once(local).await).runs_on_host("m").await);
+        assert!(!provider(answer_once(cloud).await).runs_on_host("m").await);
+        // A redirect is never followed, an error status and a bad body are no.
+        for response in [
+            "HTTP/1.1 302 Found\r\nlocation: http://192.0.2.1/api/show\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nnot",
+        ] {
+            assert!(!provider(answer_once(response).await).runs_on_host("m").await);
+        }
+        // Nothing listening is no.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(!provider(url).runs_on_host("m").await);
     }
 }

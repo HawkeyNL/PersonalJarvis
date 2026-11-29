@@ -427,10 +427,10 @@ pub(super) async fn execute_chat(
             .as_deref()
             .is_some_and(|model| ollama_on_host(&state, model)),
     );
-    // A chat that held strict memory notes stays on the local brain: any
-    // other turn in it is refused before a model sees it, the legacy
-    // endpoint's (with client history) included.
-    if locked && !local {
+    // A chat that held strict memory notes stays on the local brain, also
+    // by the daemon's word now: any other turn in it is refused before a
+    // model sees it, the legacy endpoint's (with client history) included.
+    if locked && !(local && runs_on_host_now(&state, chat.model.as_deref()).await) {
         tracing::info!("turn refused: the chat stays on the local brain");
         return fixed_answer(
             &state,
@@ -489,7 +489,8 @@ pub(super) async fn execute_chat(
     // answer's update and forget lines; strict ones only to the local brain.
     let (notes, noted_facts) = match chat.messages.last() {
         Some(turn) if memory_open => {
-            memory_notes(&state, authed.user.id, &new_msg, local, &turn.content).await
+            let brain = (local, chat.model.as_deref());
+            memory_notes(&state, authed.user.id, &new_msg, brain, &turn.content).await
         }
         _ => None,
     }
@@ -1091,24 +1092,48 @@ async fn fixed_answer(
 /// shows, numbered from 1, most relevant to the owner's `message` first;
 /// strict facts only for the `local` brain, else only their number. The
 /// whole turn stays within what the workers keep whole. Unreadable is none.
+/// A strict note is only shown once the daemon says, now, that the pinned
+/// `model` runs on this host; else the turn gets what a cloud brain gets.
 async fn memory_notes(
     state: &AppState,
     user: Uuid,
     message: &str,
-    local: bool,
+    (local, model): (bool, Option<&str>),
     turn: &str,
 ) -> Option<(String, Vec<crate::memory::Fact>)> {
-    let owner = user.hyphenated().to_string();
-    let read = crate::memory::for_prompt(&state.db, &owner, local);
-    let Ok(Ok((facts, hidden))) = tokio::time::timeout(super::memories::DB_TIMEOUT, read).await
-    else {
-        tracing::warn!("memory notes unreadable; none shown");
-        return None;
+    let owner = &user.hyphenated().to_string();
+    let read = |local| async move {
+        let read = crate::memory::for_prompt(&state.db, owner, local);
+        match tokio::time::timeout(super::memories::DB_TIMEOUT, read).await {
+            Ok(Ok((facts, hidden))) => Some((crate::memory::rank(facts, message), hidden)),
+            _ => {
+                tracing::warn!("memory notes unreadable; none shown");
+                None
+            }
+        }
     };
+    let (mut facts, mut hidden) = read(local).await?;
+    let strict = |facts: &[crate::memory::Fact]| {
+        facts
+            .iter()
+            .any(|fact| fact.sensitivity >= crate::memory::STRICT_SENSITIVITY)
+    };
+    if local && strict(&facts) && !runs_on_host_now(state, model).await {
+        tracing::warn!("pinned model not on this host now; private notes not shown");
+        (facts, hidden) = read(false).await?;
+    }
     let room =
         llm::MAX_WHOLE_TURN_BYTES.saturating_sub(llm::wire_len(turn) + llm::wire_len("\n\n"));
-    let facts = crate::memory::rank(facts, message);
     crate::memory::block(&facts, hidden, OffsetDateTime::now_utc(), room)
+}
+
+/// Whether the brain says, now, that the pinned `model` runs on this host.
+/// No model, an error or a slow answer is no.
+async fn runs_on_host_now(state: &AppState, model: Option<&str>) -> bool {
+    match model {
+        Some(model) => state.llm.runs_on_host(model).await,
+        None => false,
+    }
 }
 
 /// Stored when photos were in the input but neither subscription worker
