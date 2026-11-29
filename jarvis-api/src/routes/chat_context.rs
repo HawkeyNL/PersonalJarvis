@@ -21,7 +21,9 @@ const OWN_WEB_MODEL_PREFIX: &str = "web-own:";
 /// An answer written from excerpts of the owner's earlier chats.
 const RECALL_MODEL_PREFIX: &str = "recall:";
 /// An answer written with strict memory notes in its input (only ever by
-/// the local brain): its conversation stays on the local brain.
+/// the local brain): its conversation stays on the local brain. These rows
+/// are the only record of the lock, so anything that ever trims messages
+/// must keep them or clear the conversation's `history_summary` with them.
 pub(crate) const LOCAL_MODEL_PREFIX: &str = "local:";
 /// An answer written from earlier chats with strict memory notes among
 /// them: untrusted like `recall:`, and it keeps its conversation on the

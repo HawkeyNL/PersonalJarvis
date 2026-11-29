@@ -42,7 +42,7 @@ const MAX_LOCAL_INPUT_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_SUMMARY_CHARS: usize = 2000;
 pub(crate) const MAX_TOKENS: u32 = 700;
 /// Most time one summary run may take.
-pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DB_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) const SUMMARY_SYSTEM: &str = "You keep a short summary of the earlier part of a \
