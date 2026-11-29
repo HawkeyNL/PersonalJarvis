@@ -924,6 +924,7 @@ pub(super) async fn execute_chat(
                         chat.clone(),
                         terms,
                         local_only,
+                        memory_open.then_some(local),
                     ));
                 }
             }
@@ -1622,7 +1623,14 @@ fn input_bytes(chat: &llm::ChatRequest) -> usize {
 /// the excerpts: every marker in the answer is taken off and none is
 /// honoured, so no web search, page read, job or other search comes of it.
 /// The answer is stored as `recall:<model>`, untrusted in later context;
-/// nothing found is a fixed note without a model call.
+/// nothing found is a fixed note without a model call. Only a turn that
+/// could be shown memory notes (`memory`: whether its brain is the local
+/// one) also searches them, the strict ones only once the daemon says, now,
+/// that the pinned model runs on this host; an answer shown a strict one is
+/// stored as `local:recall:<model>` and keeps its chat local. In a chat
+/// kept local (`local_only`) whose pinned model the daemon no longer runs
+/// on this host, nothing is searched or asked: a fixed note is stored.
+#[allow(clippy::too_many_arguments)]
 async fn chat_search_run(
     state: AppState,
     slot: crate::auto_research::AutoSlot,
@@ -1631,6 +1639,7 @@ async fn chat_search_run(
     mut chat: llm::ChatRequest,
     terms: Vec<String>,
     local_only: bool,
+    memory: Option<bool>,
 ) {
     let _slot = slot;
     let run = RunIdentity {
@@ -1648,22 +1657,48 @@ async fn chat_search_run(
         run: run.clone(),
         reason,
     };
+    let note = crate::jobs::chat::NOTICE_MODEL;
+    let on_host = if local_only || memory == Some(true) {
+        runs_on_host_now(&state, chat.model.as_deref()).await
+    } else {
+        false
+    };
+    // A chat kept on the local brain is only searched while the daemon
+    // still says its pinned model runs on this host.
+    if local_only && !on_host {
+        tracing::info!("chat search refused: the chat stays on the local brain");
+        finish_follow_up(&state, user, run, LOCAL_ONLY_REPLY, note).await;
+        return;
+    }
+    let notes = match memory {
+        Some(true) if on_host => Some(crate::memory::DEFAULT_SENSITIVITY),
+        Some(_) => Some(crate::memory::CLOUD_MAX_SENSITIVITY),
+        None => None,
+    };
     // Chats kept on the local brain are only searched from one: there the
     // answer stays on the local brain too.
-    let search =
-        crate::chat_search::search(&state.db, user, run.conversation_id, &terms, local_only);
-    let Ok(hits) = search.await else {
+    let search = crate::chat_search::search(
+        &state.db,
+        user,
+        run.conversation_id,
+        &terms,
+        local_only,
+        notes,
+    );
+    let Ok((hits, notes)) = search.await else {
         state
             .realtime
             .publish(user, failed(RunFailure::PersistenceUnavailable));
         return;
     };
-    let note = crate::jobs::chat::NOTICE_MODEL;
-    if hits.is_empty() {
+    if hits.is_empty() && notes.is_empty() {
         finish_follow_up(&state, user, run, CHAT_SEARCH_NONE, note).await;
         return;
     }
-    let block = crate::chat_search::fence(&terms, &hits, OffsetDateTime::now_utc());
+    let strict_shown = notes
+        .iter()
+        .any(|fact| fact.sensitivity >= crate::memory::STRICT_SENSITIVITY);
+    let block = crate::chat_search::fence(&terms, &notes, &hits, OffsetDateTime::now_utc());
     let fits = chat.messages.last_mut().is_some_and(|turn| {
         let with = format!("{block}\n\n{}", turn.content);
         let fits = llm::wire_len(&with) <= llm::MAX_WHOLE_TURN_BYTES;
@@ -1717,7 +1752,11 @@ async fn chat_search_run(
         },
     )
     .await;
-    let model = super::chat_context::recall_model(&reply.model);
+    let model = if strict_shown {
+        super::chat_context::local_recall_model(&reply.model)
+    } else {
+        super::chat_context::recall_model(&reply.model)
+    };
     finish_follow_up(&state, user, run, &reply.text, &model).await;
 }
 

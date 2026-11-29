@@ -23,6 +23,10 @@ const RECALL_MODEL_PREFIX: &str = "recall:";
 /// An answer written with strict memory notes in its input (only ever by
 /// the local brain): its conversation stays on the local brain.
 pub(crate) const LOCAL_MODEL_PREFIX: &str = "local:";
+/// An answer written from earlier chats with strict memory notes among
+/// them: untrusted like `recall:`, and it keeps its conversation on the
+/// local brain like `local:`.
+const LOCAL_RECALL_MODEL_PREFIX: &str = "local:recall:";
 const LOCAL_ONLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Sets `$locked` to the ids of `$user`'s conversations kept on the local
 /// brain (see [`local_only`]); `$local` binds [`LOCAL_MODEL_PREFIX`]. A
@@ -33,11 +37,12 @@ conversation_id FROM chat_messages WHERE user_id = $user AND model != NONE \
 AND string::starts_with(model, $local) TIMEOUT 2s));";
 /// The stored models whose answers later context carries as untrusted data,
 /// and that the cross-chat search never returns.
-pub(crate) const UNTRUSTED_MODEL_PREFIXES: [&str; 4] = [
+pub(crate) const UNTRUSTED_MODEL_PREFIXES: [&str; 5] = [
     WEB_MODEL_PREFIX,
     OWN_WEB_MODEL_PREFIX,
     READ_MODEL_PREFIX,
     RECALL_MODEL_PREFIX,
+    LOCAL_RECALL_MODEL_PREFIX,
 ];
 /// Most source links [`sources`] keeps, and the longest one.
 pub(crate) const MAX_SOURCES: usize = 20;
@@ -82,6 +87,12 @@ pub(super) fn read_model(model: &str) -> String {
 /// `recall:<model>`.
 pub(super) fn recall_model(model: &str) -> String {
     format!("{RECALL_MODEL_PREFIX}{model}")
+}
+
+/// The stored model of an answer written from earlier chats and strict
+/// memory notes: `local:recall:<model>`.
+pub(super) fn local_recall_model(model: &str) -> String {
+    format!("{LOCAL_RECALL_MODEL_PREFIX}{model}")
 }
 
 /// The stored model of an answer written with strict memory notes in its
@@ -153,7 +164,9 @@ pub(super) fn is_untrusted_model(model: Option<&str>) -> bool {
 
 /// An answer written from excerpts of earlier chats: never a "source N".
 fn is_recall_model(model: Option<&str>) -> bool {
-    model.is_some_and(|model| model.starts_with(RECALL_MODEL_PREFIX))
+    model.is_some_and(|model| {
+        model.starts_with(RECALL_MODEL_PREFIX) || model.starts_with(LOCAL_RECALL_MODEL_PREFIX)
+    })
 }
 
 /// The https links in a text, each once, in order: a research run's
@@ -241,7 +254,8 @@ pub(super) async fn load(
          ORDER BY created_at DESC, id DESC LIMIT $limit; \
          SELECT VALUE record::id(id) FROM chat_messages \
          WHERE conversation_id = $conversation AND user_id = $user \
-         AND model != NONE AND string::starts_with(model, $recall) LIMIT 1; \
+         AND model != NONE AND (string::starts_with(model, $recall) \
+         OR string::starts_with(model, $local_recall)) LIMIT 1; \
          SELECT VALUE record::id(id) FROM chat_messages \
          WHERE conversation_id = $conversation AND user_id = $user \
          AND (attachments != NONE OR (model != NONE AND ({} OR model = $job))) LIMIT 1; \
@@ -251,7 +265,7 @@ pub(super) async fn load(
         untrusted.join(" OR ")
     )).bind(json!({"conversation": newest.conversation_id.to_string(), "user": user.to_string(),
         "limit": MAX_CONTEXT_ROWS, "recall": RECALL_MODEL_PREFIX,
-        "job": crate::jobs::chat::NOTICE_MODEL}))
+        "local_recall": LOCAL_RECALL_MODEL_PREFIX, "job": crate::jobs::chat::NOTICE_MODEL}))
         .await.map_err(|_| ())?;
     let rows: Vec<Row> = response.take(0).map_err(|_| ())?;
     let recall_rows: Vec<String> = response.take(1).map_err(|_| ())?;
@@ -840,6 +854,15 @@ mod tests {
         assert_eq!(read_model("fixture"), "read:fixture");
         assert!(is_untrusted_model(Some("recall:claude-opus-5")));
         assert!(!is_web_model(Some("recall:claude-opus-5")));
+        // A recall answer with strict notes is untrusted and keeps its chat
+        // local: `local_only` and `LOCKED_CHATS` match `local:` prefixes.
+        let local_recall = local_recall_model("llama");
+        assert_eq!(local_recall, "local:recall:llama");
+        assert!(local_recall.starts_with(LOCAL_MODEL_PREFIX));
+        assert!(is_untrusted_model(Some(&local_recall)));
+        assert!(is_recall_model(Some(&local_recall)));
+        assert!(!is_web_model(Some(&local_recall)));
+        assert!(!is_untrusted_model(Some(&local_model("llama"))));
     }
 
     #[test]
