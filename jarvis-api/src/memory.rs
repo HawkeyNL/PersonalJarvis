@@ -493,7 +493,9 @@ pub async fn for_prompt(db: &Database, user: &str, local: bool) -> Result<(Vec<F
 
 /// At most `limit` of the owner's facts with a score of at most
 /// `max_sensitivity` whose normalised text contains every one of `terms`
-/// (lowercase words, bound as values), most recently changed first.
+/// (lowercase words, bound as values), most recently changed first. Below
+/// [`STRICT_SENSITIVITY`] (a cloud turn's search), never a fact from a chat
+/// kept on the local brain.
 pub async fn matching(
     db: &Database,
     user: &str,
@@ -501,22 +503,31 @@ pub async fn matching(
     max_sensitivity: u8,
     limit: usize,
 ) -> Result<Vec<Fact>> {
-    let mut bindings = json!({ "user": user, "max": max_sensitivity });
+    let mut bindings = json!({ "user": user, "max": max_sensitivity,
+        "local": crate::routes::chat_context::LOCAL_MODEL_PREFIX });
     for (n, term) in terms.iter().enumerate() {
         bindings[format!("t{n}")] = json!(term);
     }
     let matches: String = (0..terms.len())
         .map(|n| format!(" AND string::contains(key, $t{n})"))
         .collect();
+    // The kept chats are read once; a failed `LET` fails the whole query.
+    let locked = if max_sensitivity < STRICT_SENSITIVITY {
+        crate::routes::chat_context::LOCKED_CHATS
+    } else {
+        "LET $locked = [];"
+    };
     let mut facts: Vec<Fact> = db
         .query(format!(
-            "SELECT {FIELDS} FROM memories WHERE user_id = $user AND sensitivity <= $max\
-             {matches} ORDER BY updated_at DESC, id DESC LIMIT {limit} TIMEOUT 2s"
+            "{locked} SELECT {FIELDS} FROM memories WHERE user_id = $user \
+             AND sensitivity <= $max{matches} \
+             AND (source_conversation_id = NONE OR source_conversation_id NOTINSIDE $locked) \
+             ORDER BY updated_at DESC, id DESC LIMIT {limit} TIMEOUT 2s"
         ))
         .bind(bindings)
         .await?
         .check()?
-        .take(0)?;
+        .take(1)?;
     // The query already bounds the score; never trust it alone.
     facts.retain(|fact| fact.sensitivity <= max_sensitivity);
     facts.truncate(limit);

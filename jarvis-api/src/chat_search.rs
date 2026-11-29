@@ -128,15 +128,16 @@ pub(crate) async fn search(
         return Ok((Vec::new(), Vec::new()));
     }
     let owner = user.hyphenated().to_string();
-    tokio::time::timeout(SEARCH_TIMEOUT, async {
-        let hits = find(db, user, current, &terms, with_local_only).await?;
-        let notes = match notes {
+    let notes = async {
+        match notes {
             Some(max) => crate::memory::matching(db, &owner, &terms, max, MAX_NOTES)
                 .await
-                .map_err(|_| ())?,
-            None => Vec::new(),
-        };
-        Ok((hits, notes))
+                .map_err(|_| ()),
+            None => Ok(Vec::new()),
+        }
+    };
+    tokio::time::timeout(SEARCH_TIMEOUT, async {
+        tokio::try_join!(find(db, user, current, &terms, with_local_only), notes)
     })
     .await
     .map_err(|_| ())?
@@ -509,6 +510,15 @@ mod tests {
         for model in ["'web:m'", "'web-own:m'", "'read:m'", "'recall:m'", "'job'"] {
             setup += &message(id(), &trip, o, model, "zeeland untrusted", 1);
         }
+        // An answer with strict notes: never found, from a kept chat too.
+        setup += &message(
+            id(),
+            &private,
+            o,
+            "'local:recall:m'",
+            "lighthouse recall",
+            3,
+        );
         // Found: plain rows, case-insensitive, newest first.
         setup += &message(id(), &trip, o, "NONE", "ZEELAND trip one", 2);
         setup += &message(
@@ -630,6 +640,15 @@ mod tests {
                 id()
             );
         }
+        // A plain note from a chat kept on the local brain: only for a search
+        // that may show strict notes.
+        notes += &format!(
+            "CREATE memories SET id = '{}', user_id = '{o}', text = 'lighthouse keeper kept', \
+             key = 'lighthouse keeper kept', sensitivity = 3, created_by = 'jarvis', \
+             source_conversation_id = '{private}', revision = 1, \
+             created_at = time::now() - 9d, updated_at = time::now() - 9d;",
+            id()
+        );
         db.query(notes).await?.check()?;
         let keeper = &terms(&["lighthouse", "keeper"]);
         let texts = |notes: Vec<Fact>| notes.into_iter().map(|n| n.text).collect::<Vec<_>>();
@@ -651,6 +670,15 @@ mod tests {
             .unwrap();
         let local = texts(local);
         assert_eq!(local.len(), MAX_NOTES);
+        let kept = &terms(&["keeper", "kept"]);
+        let (_, cloud) = search(&db, owner, current_id, kept, false, Some(8))
+            .await
+            .unwrap();
+        assert!(cloud.is_empty());
+        let (_, local_kept) = search(&db, owner, current_id, kept, true, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(texts(local_kept), ["lighthouse keeper kept"]);
         assert!(
             local.contains(&"lighthouse keeper strict".into()),
             "{local:?}"

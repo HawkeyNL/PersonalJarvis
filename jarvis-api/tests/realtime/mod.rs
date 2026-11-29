@@ -2747,7 +2747,7 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
 
     // A turn pinned to the local brain sees the strict note when the
     // message is about it, and no count. Its chat search pass, on the same
-    // pin, sees no note at all.
+    // pin, sees no note: none holds "ferry".
     run(
         Some(local),
         "Search my chats about diabetes and the ferry",
