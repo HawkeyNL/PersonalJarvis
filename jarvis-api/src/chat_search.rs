@@ -145,6 +145,10 @@ async fn find(
         .bind(bind)
         .await
         .map_err(|_| ())?
+        // Every statement or none: a failed `LET $locked` must never leave
+        // the search to run without it.
+        .check()
+        .map_err(|_| ())?
         .take(1)
         .map_err(|_| ())?;
     if rows.is_empty() {
