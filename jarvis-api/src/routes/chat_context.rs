@@ -20,6 +20,9 @@ const READ_MODEL_PREFIX: &str = "read:";
 const OWN_WEB_MODEL_PREFIX: &str = "web-own:";
 /// An answer written from excerpts of the owner's earlier chats.
 const RECALL_MODEL_PREFIX: &str = "recall:";
+/// An answer written with strict memory notes in its input (only ever by
+/// the local brain): its conversation stays on the local brain.
+pub(crate) const LOCAL_MODEL_PREFIX: &str = "local:";
 /// The stored models whose answers later context carries as untrusted data,
 /// and that the cross-chat search never returns.
 pub(crate) const UNTRUSTED_MODEL_PREFIXES: [&str; 4] = [
@@ -71,6 +74,45 @@ pub(super) fn read_model(model: &str) -> String {
 /// `recall:<model>`.
 pub(super) fn recall_model(model: &str) -> String {
     format!("{RECALL_MODEL_PREFIX}{model}")
+}
+
+/// The stored model of an answer written with strict memory notes in its
+/// input: `local:<model>`. It keeps its conversation on the local brain.
+pub(super) fn local_model(model: &str) -> String {
+    format!("{LOCAL_MODEL_PREFIX}{model}")
+}
+
+/// Whether the owner's conversation holds an answer written with strict
+/// memory notes in its input (`local:`), at any age: then only the local
+/// brain may answer in it, no cloud model may read it (chat search, a
+/// summary, jobs) and every memory write from it is strict. Unreadable
+/// counts as such (fail closed).
+pub(crate) async fn local_only(
+    db: &jarvis_store::Database,
+    user: Uuid,
+    conversation: Uuid,
+) -> bool {
+    let found: Result<Vec<String>, _> = async {
+        db.query(
+            "SELECT VALUE record::id(id) FROM chat_messages \
+             WHERE conversation_id = $conversation AND user_id = $user \
+             AND model != NONE AND string::starts_with(model, $local) LIMIT 1",
+        )
+        .bind(
+            json!({"conversation": conversation.to_string(), "user": user.to_string(),
+            "local": LOCAL_MODEL_PREFIX}),
+        )
+        .await?
+        .take(0)
+    }
+    .await;
+    match found {
+        Ok(found) => !found.is_empty(),
+        Err(_) => {
+            tracing::warn!("local-only check unreadable; chat kept on the local brain");
+            true
+        }
+    }
 }
 
 /// `web:<model>` of a research job Jarvis made for itself, stored as

@@ -2274,7 +2274,7 @@ async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
         "Sure.\n\nAt most 2 saves, 2 updates and 3 removals per reply are done.\n\
          Saved a private note to memory. You can change or remove it on the Memory page.\n\
          Not saved to memory: I never keep passwords, codes, keys or seed phrases.\n\
-         Memory not updated: I can only change a note I was shown."
+         Memory not updated: that note could not be changed."
     );
     let now = facts().await;
     assert_eq!(now.len(), 2);
@@ -2476,6 +2476,11 @@ async fn memory_lines_save_with_a_note_and_never_from_untrusted_chats(
 /// the turns.
 type Sent = Arc<std::sync::Mutex<Vec<(Option<String>, String, Vec<String>)>>>;
 
+/// A job and a roadmap card.
+const CARD_MARKERS: &str = "[[job {\"kind\":\"disk_check\",\"cadence\":\"daily\",\
+\"time\":\"06:00\"}]]\n[[roadmap {\"title\":\"Trip\",\"phases\":[\"Now\"],\
+\"items\":[{\"title\":\"Book\",\"phase\":\"Now\"}]}]]";
+
 /// Answers by the owner's own text; keeps a pin like the router.
 struct NotesFake {
     seen: Sent,
@@ -2506,7 +2511,11 @@ impl LlmProvider for NotesFake {
             match newest.rsplit("\n\n").next().unwrap_or_default() {
                 "What do I drink?" => "Tea.\n[[web_search]]".into(),
                 "Plan a job" => format!("Sure.\n{OWN_JOB}"),
-                "Search my chats" => "[[chat_search ferry]]".into(),
+                "Search my chats" | "Search my chats about diabetes and the ferry" => {
+                    "[[chat_search ferry]]".into()
+                }
+                "I like cocoa" => "Noted.\n[[remember 1: Likes cocoa]]".into(),
+                "Plan it" => format!("Sure.\n{CARD_MARKERS}"),
                 "Forget the diabetes note" => {
                     "Done.\n[[update 2 1: Likes black tea]]\n[[forget: 1]]".into()
                 }
@@ -2635,6 +2644,20 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
         });
     }
     fixture.model_policy = Arc::new(jarvis_llm::LiveModelPolicy::new(policy));
+    // The pinned Ollama model is on this host.
+    fixture
+        .registry
+        .write()
+        .unwrap()
+        .models
+        .push(jarvis_registry::ModelEntry {
+            id: "llama-fixture:latest".into(),
+            backend: "ollama".into(),
+            class: jarvis_registry::ModelClass::Light,
+            cost: jarvis_registry::ModelCost::Local,
+            available: true,
+            on_host: true,
+        });
     // Automatic web search and the chat search are on.
     fixture.model_routing = Arc::new(jarvis_llm::LiveRouting::new(jarvis_llm::RoutingSnapshot {
         routing: Some(jarvis_llm::ModelRouting::parse(
@@ -2717,9 +2740,15 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
         .unwrap()
         .contains("1 private note about the owner exists"));
 
-    // A turn pinned to the local brain sees the strict note, and no count.
-    // Its chat search pass, on the same pin, sees no note at all.
-    run(Some(local), "Search my chats", json!({})).await;
+    // A turn pinned to the local brain sees the strict note when the
+    // message is about it, and no count. Its chat search pass, on the same
+    // pin, sees no note at all.
+    run(
+        Some(local),
+        "Search my chats about diabetes and the ferry",
+        json!({}),
+    )
+    .await;
     let (answers, _) = completions(receiver, 2).await;
     assert_eq!(answers[1], "From your chats.");
     {
@@ -2732,65 +2761,146 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
         assert_eq!(first_provider.as_deref(), Some("ollama"));
         let turn = first.last().unwrap();
         assert!(
-            turn.contains(&format!(". {STRICT} (sensitivity 10, just now)\n")),
+            turn.contains(&format!("1. {STRICT} (sensitivity 10, just now)\n")),
             "{turn}"
         );
-        assert!(turn.contains(". Likes green tea (sensitivity 2,"), "{turn}");
+        assert!(
+            turn.contains("2. Likes green tea (sensitivity 2,"),
+            "{turn}"
+        );
         assert!(!turn.contains("private note"), "{turn}");
         assert_eq!(second_provider.as_deref(), Some("ollama"));
         let second = second.join("\n");
-        assert!(second.contains("Excerpts Core found"), "{second}");
+        assert!(second.contains("We take the ferry at 9"), "{second}");
         for text in [STRICT, "green tea", "Memory notes", "<memory_notes>"] {
             assert!(!second.contains(text), "{text} in {second}");
             assert!(!second_system.contains(text), "{text} in {second_system}");
         }
         assert!(!second_system.contains("[[forget"));
     }
+    // That answer keeps its chat on the local brain.
+    let models: Vec<Option<String>> = db
+        .query(
+            "SELECT VALUE model FROM chat_messages WHERE conversation_id = $chat \
+             AND role = 'assistant' ORDER BY created_at",
+        )
+        .bind(json!({"chat": local.to_string()}))
+        .await?
+        .take(0)?;
+    assert_eq!(
+        models[0].as_deref(),
+        Some("local:fixture-model"),
+        "{models:?}"
+    );
 
-    // The local brain's lines name the shown notes: the strict one goes,
-    // and the turn that saw it writes a strict score.
+    // Pinned to a cloud brain now, the chat refuses every turn without a
+    // model call; Research too.
+    db.query(
+        "UPDATE conversations SET brain_provider = 'claude-cli', \
+         brain_model = 'claude-fixture' WHERE record::id(id) = $chat",
+    )
+    .bind(json!({"chat": local.to_string()}))
+    .await?
+    .check()?;
+    let requests = seen.lock().unwrap().len();
+    for extra in [json!({}), json!({"mode": "research"})] {
+        run(Some(local), "Hello again", extra).await;
+        assert_eq!(
+            completions(receiver, 1).await.0,
+            [
+                "This chat holds private notes that stay on the Home Node, so only your local \
+              model answers here. Pin this chat to a local model, or start a new chat."
+            ]
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), requests);
+    assert_eq!(*research.lock().unwrap(), ["What do I drink?"]);
+
+    // A cloud turn's chat search never reads that chat, the owner's own
+    // message in it included.
+    run(None, "Search my chats", json!({})).await;
+    completions(receiver, 2).await;
+    let (provider, _, turns) = last();
+    assert_eq!(provider, None);
+    let excerpts = turns.join("\n");
+    assert!(excerpts.contains("We take the ferry at 9"), "{excerpts}");
+    assert!(!excerpts.contains("diabetes"), "{excerpts}");
+
+    // The local brain's lines name the shown notes: the strict one is never
+    // removed from chat, and the turn that saw it writes a strict score.
     run(Some(local_again), "Forget the diabetes note", json!({})).await;
     let (answers, changed) = completions(receiver, 1).await;
     assert_eq!(
         answers,
         [
             "Done.\n\nUpdated a private note in memory. You can change or remove it on the \
-          Memory page.\nRemoved a private note from memory."
+          Memory page.\nA private note is only removed on the Memory page."
         ]
     );
-    assert_eq!(changed, 2);
+    assert_eq!(changed, 1);
     #[derive(serde::Deserialize, Debug, PartialEq)]
     struct Left {
         text: String,
         sensitivity: u8,
     }
-    let left: Vec<Left> = db
-        .query("SELECT text, sensitivity FROM memories")
-        .await?
-        .take(0)?;
-    assert_eq!(
-        left,
-        [Left {
-            text: "Likes black tea".into(),
-            sensitivity: 9
-        }]
-    );
+    let left = || async {
+        let rows: Vec<Left> = db
+            .query("SELECT text, sensitivity FROM memories ORDER BY text")
+            .await
+            .unwrap()
+            .take(0)
+            .unwrap();
+        rows
+    };
+    let row = |text: &str, sensitivity| Left {
+        text: text.into(),
+        sensitivity,
+    };
+    assert_eq!(left().await, [row(STRICT, 10), row("Likes black tea", 9)]);
 
-    // Research on a pinned chat gets the question alone.
-    run(Some(local_again), "Tea prices", json!({"mode": "research"})).await;
+    // That chat now stays local: a save there is strict without a strict
+    // note shown, and no job or roadmap card comes of it.
+    run(Some(local_again), "I like cocoa", json!({})).await;
+    let (answers, changed) = completions(receiver, 1).await;
+    assert_eq!(
+        answers,
+        [
+            "Noted.\n\nSaved a private note to memory. You can change or remove it on the Memory \
+          page."
+        ]
+    );
+    assert_eq!(changed, 1);
+    assert_eq!(
+        left().await,
+        [
+            row(STRICT, 10),
+            row("Likes black tea", 9),
+            row("Likes cocoa", 9)
+        ]
+    );
+    run(Some(local_again), "Plan it", json!({})).await;
+    assert_eq!(
+        completions(receiver, 1).await.0,
+        [
+            "Sure.\n\nNo job or roadmap card from this chat: it holds private notes that stay on \
+          the Home Node."
+        ]
+    );
+    assert!(jarvis_api::jobs::store::list(&db).await?.is_empty());
+
+    // Research in a chat that is not kept local gets the question alone.
+    run(Some(claude), "Tea prices", json!({"mode": "research"})).await;
     completions(receiver, 1).await;
     assert_eq!(
         *research.lock().unwrap(),
         ["What do I drink?", "Tea prices"]
     );
 
-    // No request but a local brain's first pass ever carried the strict
-    // note.
+    // No request but a local brain's ever carried the strict note.
     for (provider, system, turns) in seen.lock().unwrap().iter() {
         let text = format!("{system}\n{}", turns.join("\n"));
         if text.contains(STRICT) || text.contains("diabetes type") {
             assert_eq!(provider.as_deref(), Some("ollama"));
-            assert!(text.contains("<memory_notes>"));
         }
     }
     for question in research.lock().unwrap().iter() {

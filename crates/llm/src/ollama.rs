@@ -21,8 +21,10 @@ pub struct OllamaProvider {
 impl OllamaProvider {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Result<Self, LlmError> {
         // Local models can be slow on first token; allow a generous timeout.
+        // Never follow a redirect: a loopback URL must not lead off the host.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let model = model.into();
         Ok(Self {

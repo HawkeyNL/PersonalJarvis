@@ -65,6 +65,11 @@ pub struct ModelEntry {
     pub class: ModelClass,
     pub cost: ModelCost,
     pub available: bool,
+    /// Whether the model runs on this host: only an Ollama model that
+    /// `ollama list` shows with a real size. An Ollama cloud model (size
+    /// `-`: the daemon forwards it to ollama.com), any other backend and
+    /// anything unknown is `false`.
+    pub on_host: bool,
 }
 
 /// The machine Jarvis runs on.
@@ -161,11 +166,12 @@ pub async fn collect(input: &CollectInput) -> Registry {
 
     let claude_ver = probe_version(&input.claude_cli_bin, "--version").await;
     let ollama_ver = probe_version("ollama", "--version").await;
-    let ollama_models = if ollama_ver.is_some() {
+    let ollama_listed = if ollama_ver.is_some() {
         probe_ollama_models().await
     } else {
         Vec::new()
     };
+    let ollama_models: Vec<String> = ollama_listed.iter().map(|(name, _)| name.clone()).collect();
     let cmake_ver = probe_version("cmake", "--version").await;
     let whisper_present = input
         .whisper_model
@@ -209,7 +215,7 @@ pub async fn collect(input: &CollectInput) -> Registry {
         codex_chat_present,
         &ollama_models,
     );
-    let models = derive_models(input, claude_ver.is_some(), &ollama_models);
+    let models = derive_models(input, claude_ver.is_some(), &ollama_listed);
 
     Registry {
         host,
@@ -227,7 +233,7 @@ pub async fn collect(input: &CollectInput) -> Registry {
 fn derive_models(
     input: &CollectInput,
     claude_present: bool,
-    ollama_models: &[String],
+    ollama_models: &[(String, bool)],
 ) -> Vec<ModelEntry> {
     let mut out = Vec::new();
 
@@ -273,6 +279,7 @@ fn derive_models(
                     _ => cost,
                 },
                 available,
+                on_host: false,
             });
         }
     };
@@ -367,17 +374,24 @@ fn derive_models(
             class: class_of(id, ModelClass::Mid),
             cost: ModelCost::Mid,
             available,
+            on_host: false,
         });
     }
 
-    // Local Ollama models actually installed — all free; treat as light by default.
-    for id in ollama_models {
+    // Ollama models actually installed — treat as light by default. Only
+    // those on this host are local; a cloud one is billed by ollama.com.
+    for (id, on_host) in ollama_models {
         out.push(ModelEntry {
             id: id.clone(),
             backend: "ollama".into(),
             class: ModelClass::Light,
-            cost: ModelCost::Local,
+            cost: if *on_host {
+                ModelCost::Local
+            } else {
+                ModelCost::Mid
+            },
             available: true,
+            on_host: *on_host,
         });
     }
 
@@ -552,21 +566,34 @@ async fn probe_version(bin: &str, arg: &str) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
-async fn probe_ollama_models() -> Vec<String> {
+async fn probe_ollama_models() -> Vec<(String, bool)> {
     match Command::new("ollama").arg("list").output().await {
         Ok(out) if out.status.success() => parse_ollama_list(&String::from_utf8_lossy(&out.stdout)),
         _ => Vec::new(),
     }
 }
 
-/// Parse `ollama list` (header row then `NAME  ID  SIZE  MODIFIED`) → model names.
-fn parse_ollama_list(stdout: &str) -> Vec<String> {
+/// Parse `ollama list` (header row then `NAME  ID  SIZE  MODIFIED`) → model
+/// names, each with whether it is on this host. Per Ollama's `ListHandler`
+/// (cmd/cmd.go, v0.40) SIZE is `-` for a model with a `remote_model` (a
+/// cloud model) and `format.HumanBytes` (`2.0 GB`, `0 B`) otherwise: only a
+/// positive size in KB, MB, GB or TB counts as on this host.
+fn parse_ollama_list(stdout: &str) -> Vec<(String, bool)> {
     stdout
         .lines()
         .skip(1) // header
-        .filter_map(|l| l.split_whitespace().next())
-        .filter(|n| !n.is_empty())
-        .map(|n| n.to_string())
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let name = words.first()?;
+            let on_host = match words.get(2..4) {
+                Some([size, unit]) => {
+                    size.parse::<f64>().is_ok_and(|size| size > 0.0)
+                        && matches!(*unit, "KB" | "MB" | "GB" | "TB")
+                }
+                _ => false,
+            };
+            Some((name.to_string(), on_host))
+        })
         .collect()
 }
 
@@ -621,10 +648,44 @@ mod tests {
     #[test]
     fn parses_ollama_list() {
         let out = "NAME            ID          SIZE    MODIFIED\nllama3.2:latest a1b2  2.0 GB  2 days ago\nqwen2.5:7b   c3d4  4.7 GB  1 week ago\n";
+        let on_host = |name: &str| (name.to_string(), true);
         assert_eq!(
             parse_ollama_list(out),
-            vec!["llama3.2:latest", "qwen2.5:7b"]
+            vec![on_host("llama3.2:latest"), on_host("qwen2.5:7b")]
         );
+    }
+
+    #[test]
+    fn only_ollama_models_with_a_size_are_on_this_host() {
+        let out = "NAME    ID    SIZE    MODIFIED\n\
+                   gpt-oss:120b-cloud    569662207105    -    3 days ago\n\
+                   llama3.2:latest    a80c4f17acd5    2.0 GB    2 weeks ago\n\
+                   tiny:latest    b1    512 KB    1 day ago\n\
+                   empty:latest    c2    0 B    1 day ago\n\
+                   odd:latest    d3    12 XB    1 day ago\n\
+                   short:latest\n";
+        let listed = parse_ollama_list(out);
+        let on_host = |name: &str| listed.iter().find(|(n, _)| n == name).unwrap().1;
+        assert!(on_host("llama3.2:latest") && on_host("tiny:latest"));
+        for cloud in [
+            "gpt-oss:120b-cloud",
+            "empty:latest",
+            "odd:latest",
+            "short:latest",
+        ] {
+            assert!(!on_host(cloud), "{cloud}");
+        }
+        let models = derive_models(&input(), true, &listed);
+        let entry = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert!(entry("llama3.2:latest").on_host);
+        assert_eq!(entry("llama3.2:latest").cost, ModelCost::Local);
+        assert!(!entry("gpt-oss:120b-cloud").on_host);
+        assert_ne!(entry("gpt-oss:120b-cloud").cost, ModelCost::Local);
+        // No other backend is ever on this host, the plan route included.
+        assert!(models
+            .iter()
+            .filter(|m| m.backend != "ollama")
+            .all(|m| !m.on_host));
     }
 
     #[test]
@@ -661,7 +722,7 @@ mod tests {
 
     #[test]
     fn model_catalog_classes_and_dedups() {
-        let models = derive_models(&input(), true, &["llama3.2:latest".to_string()]);
+        let models = derive_models(&input(), true, &[("llama3.2:latest".to_string(), true)]);
         let get = |id: &str| models.iter().find(|m| m.id == id).expect("model present");
         // Class by tier role, sharpened for reasoners.
         assert_eq!(get("claude-haiku-4-5").class, ModelClass::Light);

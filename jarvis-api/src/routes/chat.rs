@@ -414,6 +414,31 @@ pub(super) async fn execute_chat(
             }
         }
     }
+    // Only a kept pin to a model on this host is the local brain.
+    let local = local_brain(
+        chat.provider.as_deref(),
+        chat.model.as_deref(),
+        state.llm.keeps_pin(),
+        chat.model
+            .as_deref()
+            .is_some_and(|model| ollama_on_host(&state, model)),
+    );
+    // A chat that held strict memory notes stays on the local brain: any
+    // other turn in it is refused before a model sees it, the legacy
+    // endpoint's (with client history) included.
+    let locked = super::chat_context::local_only(&state.db, authed.user.id, conv_id).await;
+    if locked && !local {
+        tracing::info!("turn refused: the chat stays on the local brain");
+        return fixed_answer(
+            &state,
+            &authed,
+            realtime_run.as_ref(),
+            (conv_id, &conv_title, new_topic),
+            LOCAL_ONLY_REPLY,
+            "local_only",
+        )
+        .await;
+    }
 
     // One page per turn, only on a runs-API turn outside Research and only
     // from the owner's own link or a "source N": never a URL of the model's.
@@ -459,19 +484,20 @@ pub(super) async fn execute_chat(
         && !tainted;
     // The owner's memory notes go to the same turns only, numbered for the
     // answer's update and forget lines; strict ones only to the local brain.
-    let (notes, shown) = match chat.messages.last() {
+    let (notes, noted_facts) = match chat.messages.last() {
         Some(turn) if memory_open => {
-            let local = local_brain(
-                chat.provider.as_deref(),
-                chat.model.as_deref(),
-                state.llm.keeps_pin(),
-            );
             memory_notes(&state, authed.user.id, &new_msg, local, &turn.content).await
         }
         _ => None,
     }
     .unzip();
-    let shown = shown.unwrap_or_default();
+    let noted_facts = noted_facts.unwrap_or_default();
+    // A turn shown a strict note locks its chat to the local brain: its
+    // answer is stored as `local:`.
+    let strict_shown = noted_facts
+        .iter()
+        .any(|fact| fact.sensitivity >= crate::memory::STRICT_SENSITIVITY);
+    let local_only = locked || strict_shown;
 
     // Built only on the paths that send it, after the early refusals.
     if requested_mode != llm::RoutingMode::Research {
@@ -480,7 +506,7 @@ pub(super) async fn execute_chat(
             &state,
             user_already_published,
             memory_open,
-            !shown.is_empty(),
+            !noted_facts.is_empty(),
             headroom,
         )
         .await;
@@ -603,7 +629,10 @@ pub(super) async fn execute_chat(
             // A job of Jarvis's own searches the web with model-written text,
             // so none comes of a turn whose context holds an answer written
             // from the owner's earlier chats, or memory notes.
-            let noted = !shown.is_empty();
+            let noted = !noted_facts.is_empty();
+            // No card comes of a chat kept on the local brain: its text
+            // would run on other brains or the web.
+            let cards = honoured && !local_only;
             if honoured && (image_turn || recalled || noted) && !markers.job_self.is_empty() {
                 tracing::info!(
                     dropped = markers.job_self.len(),
@@ -613,18 +642,18 @@ pub(super) async fn execute_chat(
                     "job_self markers not honoured"
                 );
             }
-            let own_lines: &[String] = if honoured && !image_turn && !recalled && !noted {
+            let own_lines: &[String] = if cards && !image_turn && !recalled && !noted {
                 &markers.job_self
             } else {
                 &[]
             };
             // One holdings read for the turn's privacy gates.
-            let held = if honoured && (!markers.jobs.is_empty() || !own_lines.is_empty()) {
+            let held = if cards && (!markers.jobs.is_empty() || !own_lines.is_empty()) {
                 crate::auto_research::held_symbols(&state).await
             } else {
                 None
             };
-            let job_proposals = if honoured {
+            let job_proposals = if cards {
                 crate::job_markers::proposals(&state, &markers.jobs, held.as_deref()).await
             } else {
                 Vec::new()
@@ -637,7 +666,7 @@ pub(super) async fn execute_chat(
                 held.as_deref(),
             )
             .await;
-            let roadmap = if honoured && markers.any_roadmap {
+            let roadmap = if cards && markers.any_roadmap {
                 Some(crate::roadmap_markers::proposal(&state, &markers.roadmaps).await)
             } else {
                 None
@@ -664,6 +693,14 @@ pub(super) async fn execute_chat(
                 };
             }
             let roadmap_proposals: Vec<_> = roadmap.and_then(Result::ok).into_iter().collect();
+            if honoured && local_only && (markers.any_job || markers.any_roadmap) {
+                tracing::info!("job and roadmap markers not honoured: chat stays local");
+                reply.text = if reply.text.trim().is_empty() {
+                    LOCAL_ONLY_CARDS_NOTE.into()
+                } else {
+                    format!("{}\n\n{LOCAL_ONLY_CARDS_NOTE}", reply.text.trim_end())
+                };
+            }
             // A page turn says nothing about markers it never honours.
             if !page_turn
                 && (markers.any_job || markers.any_roadmap)
@@ -681,7 +718,7 @@ pub(super) async fn execute_chat(
                     ROADMAP_REFUSED_REPLY
                 }
                 .into();
-            } else if honoured && !markers.jobs.is_empty() && job_proposals.is_empty() {
+            } else if cards && !markers.jobs.is_empty() && job_proposals.is_empty() {
                 // The owner asked for a job and no card follows: say so.
                 reply.text = format!("{}\n\n{JOB_REFUSED_REPLY}", reply.text.trim_end());
             }
@@ -722,7 +759,8 @@ pub(super) async fn execute_chat(
                     authed.device.id,
                     conv_id,
                     &new_msg,
-                    &shown,
+                    &noted_facts,
+                    local_only,
                     &markers.memory,
                 )
                 .await
@@ -765,6 +803,12 @@ pub(super) async fn execute_chat(
             if let Some(source) = page_source {
                 reply.text = page_answer(&reply.text, source);
             }
+            // An answer written with strict notes keeps its chat local.
+            let stored = if strict_shown {
+                super::chat_context::local_model(&reply.model)
+            } else {
+                stored_model(requested_mode, page_turn, &reply)
+            };
             let status = estimate_missing_usage(&mut reply, sent_bytes, chat.max_tokens);
             record_usage_with_metadata(
                 &state,
@@ -781,7 +825,7 @@ pub(super) async fn execute_chat(
                 authed.user.id,
                 "assistant",
                 &reply.text,
-                Some(stored_model(requested_mode, page_turn, &reply).as_str()),
+                Some(stored.as_str()),
                 &shown,
             )
             .await;
@@ -821,13 +865,18 @@ pub(super) async fn execute_chat(
                 // turn with photos never leads to a web search.
                 // At most one follow-up: the chat search the answer asked
                 // for wins; a web search can still be offered.
-                let auto =
-                    if user_already_published && !image_turn && !page_turn && recall.is_none() {
-                        crate::auto_research::start(&state, research_advised, &new_msg).await
-                    } else {
-                        None
-                    };
-                let research_offer = if auto.is_some() || image_turn || page_turn {
+                // A chat kept on the local brain never leads to a web search.
+                let auto = if user_already_published
+                    && !image_turn
+                    && !page_turn
+                    && !local_only
+                    && recall.is_none()
+                {
+                    crate::auto_research::start(&state, research_advised, &new_msg).await
+                } else {
+                    None
+                };
+                let research_offer = if auto.is_some() || image_turn || page_turn || local_only {
                     None
                 } else {
                     crate::intent::research_offer(
@@ -870,6 +919,7 @@ pub(super) async fn execute_chat(
                         run.clone(),
                         chat.clone(),
                         terms,
+                        local_only,
                     ));
                 }
             }
@@ -945,17 +995,93 @@ pub(super) async fn execute_chat(
     }
 }
 
+/// Stored, without a model call, for a turn in a chat that held strict
+/// memory notes when its brain is not the local one.
+const LOCAL_ONLY_REPLY: &str = "This chat holds private notes that stay on the Home Node, \
+so only your local model answers here. Pin this chat to a local model, or start a new chat.";
+/// Added when an answer in such a chat asked for a job or roadmap card.
+const LOCAL_ONLY_CARDS_NOTE: &str = "No job or roadmap card from this chat: it holds private \
+notes that stay on the Home Node.";
+
 /// Whether a turn's answer comes from the owner's local model on the Home
 /// Node: its `provider` pin is Ollama on loopback with a pinned `model`
-/// that is not one of Ollama's cloud models (their tags name "cloud"; the
-/// local daemon forwards them), on a brain that `keeps_pin` (never swaps a
-/// pinned backend for another). Anything else, no pin or an unknown one
-/// included, is a cloud brain.
-fn local_brain(provider: Option<&str>, model: Option<&str>, keeps_pin: bool) -> bool {
+/// the registry lists `on_host` (not one of Ollama's cloud models, which
+/// the local daemon forwards to ollama.com; their tags also never name
+/// "cloud"), on a brain that `keeps_pin` (never swaps a pinned backend for
+/// another). Anything else, no pin or an unknown model included, is a
+/// cloud brain.
+fn local_brain(
+    provider: Option<&str>,
+    model: Option<&str>,
+    keeps_pin: bool,
+    on_host: bool,
+) -> bool {
     provider == Some("ollama")
         && model.is_some_and(|model| !model.to_ascii_lowercase().contains("cloud"))
+        && on_host
         && !llm::is_metered_backend("ollama")
         && keeps_pin
+}
+
+/// Whether the registry lists `model` as an Ollama model on this host
+/// (`name` or `name:latest`). Unknown or unreadable is no.
+fn ollama_on_host(state: &AppState, model: &str) -> bool {
+    state
+        .registry
+        .read()
+        .is_ok_and(|registry| listed_on_host(&registry.models, model))
+}
+
+fn listed_on_host(models: &[jarvis_registry::ModelEntry], model: &str) -> bool {
+    models.iter().any(|entry| {
+        entry.backend == "ollama"
+            && entry.on_host
+            && entry.available
+            && (entry.id == model || entry.id.strip_suffix(":latest") == Some(model))
+    })
+}
+
+/// Store `text` as the answer without a model call and announce it, for a
+/// turn refused before any brain saw it.
+async fn fixed_answer(
+    state: &AppState,
+    authed: &Authed,
+    realtime_run: Option<&RunIdentity>,
+    (conv_id, conv_title, new_topic): (Uuid, &str, bool),
+    text: &str,
+    stop_reason: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let message = append_message(
+        &state.db,
+        conv_id,
+        authed.user.id,
+        "assistant",
+        text,
+        None,
+        &[],
+    )
+    .await
+    .map_err(|_| internal_error())?;
+    if let Some(run) = realtime_run {
+        state.realtime.publish(
+            authed.user.id,
+            Event::AssistantCompleted {
+                run: run.clone(),
+                message,
+                research_offer: None,
+                job_proposals: Vec::new(),
+                roadmap_proposals: Vec::new(),
+            },
+        );
+    }
+    Ok(Json(json!({
+        "reply": text,
+        "model": Value::Null,
+        "stop_reason": stop_reason,
+        "conversation_id": conv_id,
+        "conversation_title": conv_title,
+        "new_topic": new_topic,
+    })))
 }
 
 /// The memory block for a turn whose content is `turn` and the facts it
@@ -1476,6 +1602,7 @@ async fn chat_search_run(
     answered: RunIdentity,
     mut chat: llm::ChatRequest,
     terms: Vec<String>,
+    local_only: bool,
 ) {
     let _slot = slot;
     let run = RunIdentity {
@@ -1493,8 +1620,11 @@ async fn chat_search_run(
         run: run.clone(),
         reason,
     };
-    let Ok(hits) = crate::chat_search::search(&state.db, user, run.conversation_id, &terms).await
-    else {
+    // Chats kept on the local brain are only searched from one: there the
+    // answer stays on the local brain too.
+    let search =
+        crate::chat_search::search(&state.db, user, run.conversation_id, &terms, local_only);
+    let Ok(hits) = search.await else {
         state
             .realtime
             .publish(user, failed(RunFailure::PersistenceUnavailable));
@@ -1838,7 +1968,9 @@ pub(crate) struct HistorySummary {
     pub(crate) untrusted: bool,
 }
 
-/// The summary of this user's conversation, if it has one.
+/// The summary of this user's conversation, if it has one. A conversation
+/// [`super::chat_context::local_only`] reports may only be summarised, and
+/// its summary only read, by the local brain.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the summary worker in the next PR calls it")
@@ -1874,7 +2006,9 @@ pub(crate) async fn history_summary(
     }))
 }
 
-/// Store a newer summary of this user's conversation. Writes only move
+/// Store a newer summary of this user's conversation; for a
+/// [`super::chat_context::local_only`] one only a summary the local brain
+/// wrote. Writes only move
 /// forward: a summary through the same or an earlier message, or for a
 /// deleted conversation, changes nothing and returns `false`. Once untrusted,
 /// a conversation's summary stays untrusted. A concurrent write may fail with
@@ -2275,18 +2409,30 @@ mod tests {
 
     #[test]
     fn only_a_kept_pin_to_loopback_ollama_is_the_local_brain() {
-        let local = |provider| local_brain(provider, Some("llama3.2:3b"), true);
+        let local = |provider| local_brain(provider, Some("llama3.2:3b"), true, true);
         assert!(local(Some("ollama")));
-        // A brain that may swap the pin, no model, an Ollama cloud model, no
-        // pin, any other backend and an unknown one are cloud brains.
-        assert!(!local_brain(Some("ollama"), Some("llama3.2:3b"), false));
+        // A brain that may swap the pin, a model not on this host, no model,
+        // an Ollama cloud model, no pin, any other backend and an unknown
+        // one are cloud brains.
+        assert!(!local_brain(
+            Some("ollama"),
+            Some("llama3.2:3b"),
+            false,
+            true
+        ));
+        assert!(!local_brain(
+            Some("ollama"),
+            Some("llama3.2:3b"),
+            true,
+            false
+        ));
         for model in [
             None,
             Some("gpt-oss:120b-cloud"),
             Some("deepseek-v3.1:671b-CLOUD"),
             Some("kimi-k2:cloud"),
         ] {
-            assert!(!local_brain(Some("ollama"), model, true), "{model:?}");
+            assert!(!local_brain(Some("ollama"), model, true, true), "{model:?}");
         }
         for provider in [
             None,
@@ -2301,6 +2447,39 @@ mod tests {
             Some("something-new"),
         ] {
             assert!(!local(provider), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_available_ollama_model_listed_on_host_is_on_host() {
+        use jarvis_registry::{ModelClass, ModelCost, ModelEntry};
+        let entry = |id: &str, backend: &str, available, on_host| ModelEntry {
+            id: id.into(),
+            backend: backend.into(),
+            class: ModelClass::Light,
+            cost: ModelCost::Local,
+            available,
+            on_host,
+        };
+        let models = [
+            entry("llama3.2:latest", "ollama", true, true),
+            entry("qwen3:8b", "ollama", true, true),
+            entry("gpt-oss:120b-cloud", "ollama", true, false),
+            entry("gone:latest", "ollama", false, true),
+            entry("claude-x", "claude-cli", true, true),
+        ];
+        for model in ["llama3.2:latest", "llama3.2", "qwen3:8b"] {
+            assert!(listed_on_host(&models, model), "{model}");
+        }
+        for model in [
+            "qwen3",
+            "gpt-oss:120b-cloud",
+            "gone",
+            "claude-x",
+            "unknown",
+            "",
+        ] {
+            assert!(!listed_on_host(&models, model), "{model}");
         }
     }
 

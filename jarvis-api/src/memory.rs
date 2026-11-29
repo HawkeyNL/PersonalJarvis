@@ -475,34 +475,60 @@ pub async fn count(db: &Database, user: &str, min_sensitivity: u8) -> Result<usi
 /// model on the Home Node) every fact may be shown, else only those up to
 /// [`CLOUD_MAX_SENSITIVITY`]; of the strict ones only their number is read.
 pub async fn for_prompt(db: &Database, user: &str, local: bool) -> Result<(Vec<Fact>, usize)> {
-    if local {
-        return Ok((
-            list(db, user, DEFAULT_SENSITIVITY, PROMPT_READ, None).await?,
-            0,
-        ));
-    }
-    let facts = list(db, user, CLOUD_MAX_SENSITIVITY, PROMPT_READ, None).await?;
-    Ok((facts, count(db, user, STRICT_SENSITIVITY).await?))
+    let max = if local {
+        DEFAULT_SENSITIVITY
+    } else {
+        CLOUD_MAX_SENSITIVITY
+    };
+    let mut facts = list(db, user, max, PROMPT_READ, None).await?;
+    // The query already bounds the score; never trust it alone.
+    facts.retain(|fact| local || fact.sensitivity <= CLOUD_MAX_SENSITIVITY);
+    let hidden = if local {
+        0
+    } else {
+        count(db, user, STRICT_SENSITIVITY).await?
+    };
+    Ok((facts, hidden))
 }
 
-/// The words of 4 or more letters or digits, lower case.
+/// Words too common to tell facts apart, English and Dutch. Words below
+/// four letters never count anyway.
+const STOPWORDS: &[&str] = &[
+    "that", "what", "have", "with", "this", "from", "they", "them", "their", "there", "then",
+    "than", "when", "where", "which", "while", "will", "would", "could", "should", "about", "your",
+    "yours", "been", "were", "does", "doing", "done", "just", "into", "also", "some", "more",
+    "most", "very", "much", "only", "over", "here", "know", "want", "tell", "please", "thanks",
+    "these", "those", "because", "remember", "forget", "note", "notes", "memory", "dat", "wat",
+    "heb", "met", "hebt", "heeft", "hebben", "deze", "voor", "maar", "niet", "naar", "zijn",
+    "waar", "wanneer", "welke", "welk", "mijn", "jouw", "onze", "door", "over", "omdat", "want",
+    "toch", "even", "alles", "iets", "kunnen", "kun", "moet", "moeten", "wordt", "worden", "werd",
+    "zou", "zouden", "eens", "alleen", "weer", "heel", "veel", "graag", "onthoud", "vergeet",
+    "notitie",
+];
+
+/// The words of 4 or more letters or digits, lower case, but
+/// [`STOPWORDS`].
 fn words(text: &str) -> std::collections::HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 4)
+        .filter(|word| word.chars().count() >= 4 && !STOPWORDS.contains(word))
         .map(str::to_owned)
         .collect()
 }
 
-/// `facts` (most recently changed first) by how many words of 4 or more
-/// characters they share with the owner's `message`, the most first; ties
-/// keep their order.
-pub fn rank(mut facts: Vec<Fact>, message: &str) -> Vec<Fact> {
+/// `facts` (most recently changed first) by how many words they share with
+/// the owner's `message` (see [`words`]), the most first; ties keep their
+/// order. A strict fact that shares none is left out: one only shows when
+/// the owner's message is about it.
+pub fn rank(facts: Vec<Fact>, message: &str) -> Vec<Fact> {
     let asked = words(message);
-    facts.sort_by_cached_key(|fact| {
-        std::cmp::Reverse(words(&fact.text).intersection(&asked).count())
-    });
-    facts
+    let mut scored: Vec<(usize, Fact)> = facts
+        .into_iter()
+        .map(|fact| (words(&fact.text).intersection(&asked).count(), fact))
+        .filter(|(shared, fact)| *shared > 0 || fact.sensitivity < STRICT_SENSITIVITY)
+        .collect();
+    scored.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    scored.into_iter().map(|(_, fact)| fact).collect()
 }
 
 /// The facts block of a chat prompt in at most `room` (and
@@ -700,22 +726,31 @@ pub async fn update(
     done.into_iter().next().ok_or(MemoryError::InvalidData)
 }
 
-/// Remove the owner's fact `id`; [`MemoryError::NotFound`] for any id that
-/// is not the owner's, so no other owner's fact can be probed.
-pub async fn delete(db: &Database, user: &str, id: &str) -> Result<()> {
+/// Remove the owner's fact `id`, only at revision `expected` when given
+/// (else [`MemoryError::Conflict`]); [`MemoryError::NotFound`] for any id
+/// that is not the owner's, so no other owner's fact can be probed.
+pub async fn delete(db: &Database, user: &str, id: &str, expected: Option<u64>) -> Result<()> {
+    let at_revision = if expected.is_some() {
+        "AND revision = $expected "
+    } else {
+        ""
+    };
     let response = db
-        .query(
+        .query(format!(
             "BEGIN TRANSACTION; \
              LET $gone = (DELETE memories WHERE user_id = $user AND record::id(id) = $id \
-               RETURN BEFORE); \
-             IF array::len($gone) != 1 { THROW 'fact unavailable'; }; \
-             COMMIT TRANSACTION;",
-        )
-        .bind(json!({ "user": user, "id": id }))
+               {at_revision}RETURN BEFORE); \
+             IF array::len($gone) != 1 {{ THROW 'fact unavailable'; }}; \
+             COMMIT TRANSACTION;"
+        ))
+        .bind(json!({ "user": user, "id": id, "expected": expected }))
         .await?;
     if response.check().is_err() {
         return Err(match get(db, user, id).await? {
             None => MemoryError::NotFound,
+            Some(fact) if expected.is_some_and(|expected| fact.revision != expected) => {
+                MemoryError::Conflict
+            }
             Some(_) => MemoryError::Database,
         });
     }
@@ -773,6 +808,36 @@ mod tests {
         assert_eq!(
             texts(rank(facts, "Who is called Rex")[..1].to_vec()),
             ["Has a dog called Rex"]
+        );
+        // Stopwords never count, English or Dutch.
+        let common = vec![
+            fact("Has that what with this", 2, 1),
+            fact("Heeft niet deze voor", 2, 2),
+            fact("Lives in Delft", 2, 3),
+        ];
+        assert_eq!(
+            texts(rank(
+                common.clone(),
+                "What have you done with Delft? Heeft dat niet?"
+            ))[0],
+            "Lives in Delft"
+        );
+        // A strict fact only shows when the message shares a word with it.
+        let strict = vec![
+            fact("Has diabetes type 1", 10, 0),
+            fact("Likes green tea", 2, 1),
+        ];
+        assert_eq!(
+            texts(rank(strict.clone(), "What do I drink?")),
+            ["Likes green tea"]
+        );
+        assert_eq!(
+            texts(rank(strict.clone(), "With what have I that?")),
+            ["Likes green tea"]
+        );
+        assert_eq!(
+            texts(rank(strict, "My diabetes medicine")),
+            ["Has diabetes type 1", "Likes green tea"]
         );
     }
 
@@ -1114,7 +1179,7 @@ mod tests {
             MemoryError::NotFound
         );
         assert_eq!(
-            delete(&db, "eve", &tea.id).await.unwrap_err(),
+            delete(&db, "eve", &tea.id, None).await.unwrap_err(),
             MemoryError::NotFound
         );
         let (theirs, _) = create(
@@ -1163,10 +1228,16 @@ mod tests {
         );
         let water = update(&db, "gus", &tea.id, 3, "Likes water", Some(0)).await?;
         assert_eq!(water.sensitivity, DEFAULT_SENSITIVITY);
-        // Delete is owner-only and once.
-        delete(&db, "gus", &tea.id).await?;
+        // Delete is owner-only and once; at a revision, only at that one.
         assert_eq!(
-            delete(&db, "gus", &tea.id).await.unwrap_err(),
+            delete(&db, "gus", &tea.id, Some(water.revision + 1))
+                .await
+                .unwrap_err(),
+            MemoryError::Conflict
+        );
+        delete(&db, "gus", &tea.id, Some(water.revision)).await?;
+        assert_eq!(
+            delete(&db, "gus", &tea.id, None).await.unwrap_err(),
             MemoryError::NotFound
         );
         assert_eq!(
@@ -1291,7 +1362,7 @@ mod tests {
             .await?
             .pop()
             .ok_or("no fact")?;
-        delete(&db, "gus", &oldest.id).await?;
+        delete(&db, "gus", &oldest.id, None).await?;
         create(
             &db,
             "gus",

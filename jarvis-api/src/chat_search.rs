@@ -11,7 +11,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::jobs::chat::NOTICE_MODEL;
-use crate::routes::chat_context::{age, wrap_untrusted, UNTRUSTED_MODEL_PREFIXES};
+use crate::routes::chat_context::{
+    age, wrap_untrusted, LOCAL_MODEL_PREFIX, UNTRUSTED_MODEL_PREFIXES,
+};
 
 /// Most keywords one search takes.
 pub(crate) const MAX_TERMS: usize = 3;
@@ -74,9 +76,10 @@ fn valid_terms(terms: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// The SELECT for `terms` keywords. Only constants are formatted in: the
-/// untrusted prefixes and the `$tN` names; every value is a parameter.
-fn query(terms: usize) -> String {
+/// The SELECT for `terms` keywords, without the conversations kept on the
+/// local brain unless `with_local_only`. Only constants are formatted in:
+/// the untrusted prefixes and the `$tN` names; every value is a parameter.
+fn query(terms: usize, with_local_only: bool) -> String {
     let untrusted: Vec<String> = UNTRUSTED_MODEL_PREFIXES
         .iter()
         .map(|prefix| format!("string::starts_with(model, '{prefix}')"))
@@ -84,10 +87,16 @@ fn query(terms: usize) -> String {
     let matches: String = (0..terms)
         .map(|n| format!(" AND string::contains(string::lowercase(content), $t{n})"))
         .collect();
+    let local_only = if with_local_only {
+        ""
+    } else {
+        " AND conversation_id NOT IN (SELECT VALUE conversation_id FROM chat_messages \
+         WHERE user_id = $user AND model != NONE AND string::starts_with(model, $local))"
+    };
     format!(
         "SELECT conversation_id, role, content, created_at FROM chat_messages \
          WHERE user_id = $user AND conversation_id != $current \
-         AND (model = NONE OR !({} OR model = '{NOTICE_MODEL}')){matches} \
+         AND (model = NONE OR !({} OR model = '{NOTICE_MODEL}')){local_only}{matches} \
          ORDER BY created_at DESC LIMIT {MAX_ROWS} TIMEOUT 2s",
         untrusted.join(" OR ")
     )
@@ -102,14 +111,18 @@ pub(crate) async fn search(
     user: Uuid,
     current: Uuid,
     terms: &[String],
+    with_local_only: bool,
 ) -> Result<Vec<Hit>, ()> {
     let terms = valid_terms(terms);
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    tokio::time::timeout(SEARCH_TIMEOUT, find(db, user, current, &terms))
-        .await
-        .map_err(|_| ())?
+    tokio::time::timeout(
+        SEARCH_TIMEOUT,
+        find(db, user, current, &terms, with_local_only),
+    )
+    .await
+    .map_err(|_| ())?
 }
 
 async fn find(
@@ -117,13 +130,15 @@ async fn find(
     user: Uuid,
     current: Uuid,
     terms: &[&str],
+    with_local_only: bool,
 ) -> Result<Vec<Hit>, ()> {
-    let mut bind = json!({"user": user.to_string(), "current": current.to_string()});
+    let mut bind = json!({"user": user.to_string(), "current": current.to_string(),
+        "local": LOCAL_MODEL_PREFIX});
     for (n, term) in terms.iter().enumerate() {
         bind[format!("t{n}")] = json!(term);
     }
     let rows: Vec<Row> = db
-        .query(query(terms.len()))
+        .query(query(terms.len(), with_local_only))
         .bind(bind)
         .await
         .map_err(|_| ())?
@@ -280,7 +295,9 @@ mod tests {
 
     #[test]
     fn the_query_excludes_every_untrusted_model_and_binds_the_terms() {
-        let query = query(3);
+        assert!(query(1, false).contains("string::starts_with(model, $local))"));
+        assert!(!query(1, true).contains("$local"));
+        let query = query(3, true);
         for prefix in UNTRUSTED_MODEL_PREFIXES {
             assert!(!prefix.contains(['\'', '\\']));
             assert!(query.contains(&format!("string::starts_with(model, '{prefix}')")));
@@ -399,8 +416,8 @@ mod tests {
         jarvis_store::apply_baseline_schema(&db).await?;
         let owner = Uuid::now_v7();
         let stranger = Uuid::now_v7();
-        let [current, trip, ferry, notes, gone, theirs] =
-            std::array::from_fn::<_, 6, _>(|_| Uuid::now_v7().to_string());
+        let [current, trip, ferry, notes, gone, theirs, private] =
+            std::array::from_fn::<_, 7, _>(|_| Uuid::now_v7().to_string());
         let mut setup = String::new();
         for (id, user, title) in [
             (&current, owner, "Now"),
@@ -408,6 +425,7 @@ mod tests {
             (&ferry, owner, "Ferry"),
             (&notes, owner, "Notes"),
             (&theirs, stranger, "Theirs"),
+            (&private, owner, "Private"),
         ] {
             setup += &format!(
                 "CREATE conversations SET id = '{id}', user_id = '{user}', title = '{title}', \
@@ -446,13 +464,16 @@ mod tests {
         let long = format!("{}zeeland notes{}", "a".repeat(400), "b".repeat(400));
         setup += &message(id(), &notes, o, "NONE", &long, 7);
         setup += &message(id(), &notes, o, "NONE", "zeeland notes two", 8);
+        // A chat kept on the local brain: found only when asked to.
+        setup += &message(id(), &private, o, "NONE", "lighthouse owner", 1);
+        setup += &message(id(), &private, o, "'local:m'", "lighthouse private", 2);
         // A row whose conversation is gone gives no hit.
         setup += &message(id(), &gone, o, "NONE", "zeeland gone", 1);
         db.query(setup).await?.check()?;
 
         let terms = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let current_id: Uuid = current.parse()?;
-        let hits = search(&db, owner, current_id, &terms(&["zeeland"]))
+        let hits = search(&db, owner, current_id, &terms(&["zeeland"]), false)
             .await
             .unwrap();
         let found: Vec<(&str, &str)> = hits
@@ -478,21 +499,35 @@ mod tests {
         assert_eq!(block.matches("</web_result>").count(), 1);
 
         // Every term must match.
-        let both = search(&db, owner, current_id, &terms(&["zeeland", "ferry"]))
+        let both = search(&db, owner, current_id, &terms(&["zeeland", "ferry"]), false)
             .await
             .unwrap();
         assert_eq!(both.len(), 2);
         assert!(both.iter().all(|hit| hit.title == "Ferry"));
         // Another user finds only their own chats; bad terms find nothing.
-        let other = search(&db, stranger, current_id, &terms(&["zeeland"]))
+        let other = search(&db, stranger, current_id, &terms(&["zeeland"]), false)
             .await
             .unwrap();
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].title, "Theirs");
-        assert!(search(&db, owner, current_id, &terms(&["Zeeland", "x'"]))
+        assert!(
+            search(&db, owner, current_id, &terms(&["Zeeland", "x'"]), true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A chat kept on the local brain, its owner's own rows too, only
+        // for a search that may read it.
+        let lighthouse = &terms(&["lighthouse"]);
+        assert!(search(&db, owner, current_id, lighthouse, false)
             .await
             .unwrap()
             .is_empty());
+        let local = search(&db, owner, current_id, lighthouse, true)
+            .await
+            .unwrap();
+        assert_eq!(local.len(), 2);
+        assert!(local.iter().all(|hit| hit.title == "Private"));
         Ok(())
     }
 }

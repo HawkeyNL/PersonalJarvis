@@ -45,11 +45,13 @@ new chat.";
 pub(crate) const NOT_HERE_REPLY: &str = "I can't save to memory here.";
 const UNREADABLE_NOTE: &str = "Not saved to memory: I could not read that note.";
 const DAY_LIMIT_NOTE: &str = "Not saved to memory: too many memory changes today.";
-const NOT_SHOWN_NOTE: &str = "Memory not updated: I can only change a note I was shown.";
 const NOT_SHOWN_FORGET_NOTE: &str = "Memory not changed: I can only remove a note I was shown.";
-/// An update refused because another note says the same: that note may be
-/// one this turn was not shown, so the note never says so.
+/// Every refused update gets this one note, whatever the reason: another
+/// note that says the same may be one this turn was not shown, so no
+/// refusal may tell the model anything about the stored notes.
 const UPDATE_REFUSED_NOTE: &str = "Memory not updated: that note could not be changed.";
+/// A private note is never removed from chat.
+const STRICT_FORGET_NOTE: &str = "A private note is only removed on the Memory page.";
 const PAGE_NOTE: &str = "You can change or remove it on the Memory page.";
 /// Added when memory is full: one note for every save of the answer, so a
 /// save that would only bump a stored fact reads the same as a new one.
@@ -261,8 +263,9 @@ fn saved(result: &(Fact, bool)) -> Option<(&'static str, String, u64)> {
 
 /// The scores one turn's writes store.
 struct Scores {
-    /// [`STRICT_SENSITIVITY`] on a turn that was shown a strict fact: its
-    /// answer may draw on that fact. Else 1.
+    /// [`STRICT_SENSITIVITY`] on a turn that was shown a strict fact (its
+    /// answer may draw on that fact) and in a chat kept on the local brain
+    /// (its history may). Else 1.
     floor: u8,
     /// The owner asked to lower a score; spent by the first update that
     /// lowers one.
@@ -270,10 +273,11 @@ struct Scores {
 }
 
 impl Scores {
-    fn new(shown: &[Fact], owner_message: &str) -> Self {
-        let strict = shown
-            .iter()
-            .any(|fact| fact.sensitivity >= STRICT_SENSITIVITY);
+    fn new(shown: &[Fact], local_only: bool, owner_message: &str) -> Self {
+        let strict = local_only
+            || shown
+                .iter()
+                .any(|fact| fact.sensitivity >= STRICT_SENSITIVITY);
         Self {
             floor: if strict { STRICT_SENSITIVITY } else { 1 },
             may_lower: owner_asked_lower(owner_message),
@@ -312,13 +316,16 @@ async fn full(state: &AppState, owner: &str) -> Result<bool, ()> {
 /// Carries out the memory lines of an answer for `user` in `conversation`
 /// and returns one note per line for the reply. `shown` are the facts Core
 /// showed this turn, numbered from 1; `owner_message` is the owner's own
-/// message of this turn. A turn that was shown a strict fact saves and
-/// updates at a score of at least [`STRICT_SENSITIVITY`]: its answer may
-/// draw on that fact. Once memory is full every save is refused with one
+/// message of this turn. A turn that was shown a strict fact, or in a chat
+/// kept on the local brain (`local_only`), saves and updates at a score of
+/// at least [`STRICT_SENSITIVITY`]: its answer may draw on such a fact. A
+/// strict fact is never removed from chat. Every refused update gets one
+/// note. Once memory is full every save is refused with one
 /// note, also one that would only bump a stored fact. Every committed write
 /// (also a save that only bumped a fact, audited as an update) publishes
 /// `memory.changed` and writes an audit row with the fact id only; a
 /// refused one writes a `memory.refused` row with its kind only.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply(
     state: &AppState,
     user: Uuid,
@@ -326,6 +333,7 @@ pub(crate) async fn apply(
     conversation: Uuid,
     owner_message: &str,
     shown: &[Fact],
+    local_only: bool,
     lines: &Lines,
 ) -> Vec<String> {
     let Lines {
@@ -358,7 +366,7 @@ pub(crate) async fn apply(
             .rate_limiter
             .check_reserved(&day_key, MAX_WRITES_PER_DAY, DAY)
     };
-    let mut scores = Scores::new(shown, owner_message);
+    let mut scores = Scores::new(shown, local_only, owner_message);
     let saves: &[Remember] = if saves.is_empty() {
         saves
     } else {
@@ -423,7 +431,7 @@ pub(crate) async fn apply(
         let Some(fact) = shown.get(change.handle - 1) else {
             tracing::info!("memory update of a fact not shown dropped");
             audit_refusal(state, device, "not_shown").await;
-            notes.push(NOT_SHOWN_NOTE.to_owned());
+            notes.push(UPDATE_REFUSED_NOTE.to_owned());
             continue;
         };
         if !within_day() {
@@ -468,11 +476,10 @@ pub(crate) async fn apply(
                     "Updated a private note in memory."
                 )
             ),
-            Err(MemoryError::Duplicate) => {
-                tracing::info!("memory update matched another note");
+            Err(refused) => {
+                tracing::info!(?refused, "memory update refused");
                 UPDATE_REFUSED_NOTE.to_owned()
             }
-            Err(refused) => refused_note("Memory not updated", &refused),
         });
     }
     let mut forgotten = Vec::new();
@@ -487,13 +494,22 @@ pub(crate) async fn apply(
             continue;
         }
         forgotten.push(handle);
+        if fact.sensitivity >= STRICT_SENSITIVITY {
+            tracing::info!("memory removal of a strict fact refused");
+            audit_refusal(state, device, "strict").await;
+            notes.push(STRICT_FORGET_NOTE.to_owned());
+            continue;
+        }
         if !within_day() {
             audit_refusal(state, device, "rate_limited").await;
             notes.push(DAY_LIMIT_NOTE.to_owned());
             return notes;
         }
         let (db, owner, id) = (state.db.clone(), owner.clone(), fact.id.clone());
-        let delete = async move { memory::delete(&db, &owner, &id).await };
+        // At the shown revision: a fact the owner changed meanwhile (its
+        // score raised, say) stays.
+        let expected = Some(fact.revision);
+        let delete = async move { memory::delete(&db, &owner, &id, expected).await };
         let deleted = written(
             state,
             device,
@@ -662,18 +678,18 @@ mod tests {
     #[test]
     fn a_turn_lowers_one_score_at_most() {
         let shown = [shown_fact(6), shown_fact(7)];
-        let mut scores = Scores::new(&shown, "Make them less sensitive");
+        let mut scores = Scores::new(&shown, false, "Make them less sensitive");
         assert_eq!(scores.update(6, Some(2)), 2);
         assert_eq!(scores.update(7, Some(2)), 7);
         // Raising still holds after.
         assert_eq!(scores.update(7, Some(8)), 8);
         // An update that raises does not spend it.
-        let mut scores = Scores::new(&shown, "Make it less sensitive");
+        let mut scores = Scores::new(&shown, false, "Make it less sensitive");
         assert_eq!(scores.update(6, Some(7)), 7);
         assert_eq!(scores.update(7, Some(3)), 3);
         assert_eq!(scores.update(7, Some(3)), 7);
         // Not asked: never lowered.
-        let mut scores = Scores::new(&shown, "Update the dog note");
+        let mut scores = Scores::new(&shown, false, "Update the dog note");
         assert_eq!(scores.update(6, Some(2)), 6);
         assert_eq!(scores.save(Some(2)), 2);
     }
@@ -681,7 +697,7 @@ mod tests {
     #[test]
     fn a_turn_shown_a_strict_fact_writes_strict_scores() {
         let shown = [shown_fact(3), shown_fact(STRICT_SENSITIVITY)];
-        let mut scores = Scores::new(&shown, "It is not private anymore");
+        let mut scores = Scores::new(&shown, false, "It is not private anymore");
         for raw in [None, Some(1), Some(8), Some(9), Some(10), Some(0)] {
             assert!(scores.save(raw) >= STRICT_SENSITIVITY, "{raw:?}");
         }
@@ -693,9 +709,15 @@ mod tests {
             STRICT_SENSITIVITY
         );
         // A cloud turn never shows one: no floor.
-        let mut scores = Scores::new(&[shown_fact(8)], "");
+        let mut scores = Scores::new(&[shown_fact(8)], false, "");
         assert_eq!(scores.save(Some(1)), 1);
         assert_eq!(scores.update(3, Some(4)), 4);
+        // A chat kept on the local brain floors every write, notes or not.
+        for shown in [&[][..], &[shown_fact(2)][..]] {
+            let mut scores = Scores::new(shown, true, "Not private, please.");
+            assert_eq!(scores.save(Some(1)), STRICT_SENSITIVITY);
+            assert_eq!(scores.update(2, Some(1)), STRICT_SENSITIVITY);
+        }
     }
 
     #[test]
