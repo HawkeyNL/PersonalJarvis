@@ -104,6 +104,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         auto_research: Default::default(),
         page_reader: None,
         chat_search: None,
+        chat_summary: None,
         memory_enabled: true,
         github: Default::default(),
         jobs: Default::default(),

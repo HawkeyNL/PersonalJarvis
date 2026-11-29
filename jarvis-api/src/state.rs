@@ -244,6 +244,9 @@ pub struct AppState {
     /// The single slot and caps of cross-chat searches; `None` unless
     /// `JARVIS_CHAT_SEARCH_ENABLED=true`.
     pub chat_search: Option<Arc<crate::auto_research::RunCaps>>,
+    /// The single slot and caps of long-chat summary runs; `None` unless
+    /// `JARVIS_CHAT_SUMMARY_ENABLED=true`.
+    pub chat_summary: Option<Arc<crate::auto_research::RunCaps>>,
     /// The memory routes; they answer 503 unless
     /// `JARVIS_MEMORY_ENABLED=true`.
     pub memory_enabled: bool,
