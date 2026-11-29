@@ -294,12 +294,12 @@ pub(super) async fn execute_chat(
     };
     // Only the runs API carries photos: their labels for this run.
     // Not loaded (the legacy endpoint) counts as tainted: fail closed.
-    let (canonical_history, photo_labels, last_sources, recalled, tainted) =
+    let (canonical_history, photo_labels, last_sources, recalled, tainted, times) =
         if user_already_published {
             // A web search never sees photos, so none are read for one.
             let research = req.mode.as_deref().map(llm::RoutingMode::parse)
                 == Some(llm::RoutingMode::Research);
-            let (messages, labels, sources, recalled, tainted) = super::chat_context::load(
+            let (messages, labels, sources, recalled, tainted, times) = super::chat_context::load(
                 &state.db,
                 &state.photos,
                 authed.user.id,
@@ -308,9 +308,9 @@ pub(super) async fn execute_chat(
             )
             .await
             .map_err(|_| internal_error())?;
-            (Some(messages), labels, sources, recalled, tainted)
+            (Some(messages), labels, sources, recalled, tainted, times)
         } else {
-            (None, Vec::new(), Vec::new(), false, true)
+            (None, Vec::new(), Vec::new(), false, true, Vec::new())
         };
     if let Some(run) = &realtime_run {
         if !user_already_published {
@@ -441,6 +441,28 @@ pub(super) async fn execute_chat(
             "local_only",
         )
         .await;
+    }
+    // The summary of the turns before the window, with the flag on, on a
+    // runs-API turn outside Research; in a chat kept local only on a turn of
+    // the local brain the daemon runs now (checked above). Unreadable is none.
+    // An untrusted one keeps memory closed; a shown one, model-written, never
+    // leads to a job of Jarvis's own.
+    let mut summary_shown = false;
+    let mut tainted = tainted;
+    if state.chat_summary.is_some()
+        && user_already_published
+        && requested_mode != llm::RoutingMode::Research
+    {
+        let read = history_summary(&state.db, conv_id, authed.user.id);
+        match tokio::time::timeout(crate::chat_summary::DB_TIMEOUT, read).await {
+            Ok(Ok(Some(summary))) => {
+                tainted |= summary.untrusted;
+                summary_shown =
+                    super::chat_context::add_summary(&mut chat.messages, &times, &summary);
+            }
+            Ok(Ok(None)) => {}
+            _ => tracing::warn!("chat summary unreadable; none shown"),
+        }
     }
 
     // One page per turn, only on a runs-API turn outside Research and only
@@ -637,20 +659,25 @@ pub(super) async fn execute_chat(
             // No card comes of a chat kept on the local brain: its text
             // would run on other brains or the web.
             let cards = honoured && !local_only;
-            if honoured && (image_turn || recalled || noted) && !markers.job_self.is_empty() {
+            if honoured
+                && (image_turn || recalled || noted || summary_shown)
+                && !markers.job_self.is_empty()
+            {
                 tracing::info!(
                     dropped = markers.job_self.len(),
                     photo = image_turn,
                     recalled,
                     noted,
+                    summary_shown,
                     "job_self markers not honoured"
                 );
             }
-            let own_lines: &[String] = if cards && !image_turn && !recalled && !noted {
-                &markers.job_self
-            } else {
-                &[]
-            };
+            let own_lines: &[String] =
+                if cards && !image_turn && !recalled && !noted && !summary_shown {
+                    &markers.job_self
+                } else {
+                    &[]
+                };
             // One holdings read for the turn's privacy gates.
             let held = if cards && (!markers.jobs.is_empty() || !own_lines.is_empty()) {
                 crate::auto_research::held_symbols(&state).await
@@ -907,6 +934,28 @@ pub(super) async fn execute_chat(
                         updated_at: OffsetDateTime::now_utc(),
                     }),
                 );
+                // A long chat's summary follows an ordinary answer of a
+                // subscription worker or the local brain, never of a
+                // metered or unknown backend, and only when no follow-up
+                // run takes the worker meanwhile.
+                let writer = crate::chat_summary::writer(reply.backend.as_deref(), local);
+                if let (Some(caps), Some(writer), true) = (
+                    &state.chat_summary,
+                    writer,
+                    user_already_published
+                        && requested_mode != llm::RoutingMode::Research
+                        && auto.is_none()
+                        && recall.is_none(),
+                ) {
+                    tokio::spawn(chat_summary_run(
+                        state.clone(),
+                        caps.clone(),
+                        (authed.user.id, conv_id),
+                        writer,
+                        reply.model.clone(),
+                        local_only,
+                    ));
+                }
                 if let Some(slot) = auto {
                     tokio::spawn(auto_research_run(
                         state.clone(),
@@ -1760,6 +1809,146 @@ async fn chat_search_run(
     finish_follow_up(&state, user, run, &reply.text, &model).await;
 }
 
+/// A long chat's summary after an answer (see [`crate::chat_summary`]): the
+/// turns outside the window folded into the stored summary by the backend
+/// and model that answered, pinned, so no other brain sees them. A chat kept
+/// on the local brain (`local_only`, or so by now) is only summarised by it,
+/// and the local brain only while the daemon says it runs on this host.
+/// Nothing is shown; on any failure nothing is stored, and a write that lost
+/// a race is dropped, not retried. Logs never carry chat text.
+async fn chat_summary_run(
+    state: AppState,
+    caps: std::sync::Arc<crate::auto_research::RunCaps>,
+    (user, conversation): (Uuid, Uuid),
+    writer: crate::chat_summary::Writer,
+    model: String,
+    local_only: bool,
+) {
+    use crate::chat_summary::{Writer, DB_TIMEOUT};
+    let local = writer == Writer::Local && runs_on_host_now(&state, Some(&model)).await;
+    if writer == Writer::Local && !local {
+        tracing::info!("chat summary skipped: the local model does not run on this host now");
+        return;
+    }
+    if !local
+        && (local_only || super::chat_context::local_only(&state.db, user, conversation).await)
+    {
+        tracing::info!("chat summary skipped: the chat stays on the local brain");
+        return;
+    }
+    let prior = match tokio::time::timeout(
+        DB_TIMEOUT,
+        history_summary(&state.db, conversation, user),
+    )
+    .await
+    {
+        Ok(Ok(prior)) => prior,
+        _ => {
+            tracing::warn!("chat summary unreadable; no summary run");
+            return;
+        }
+    };
+    let span =
+        match crate::chat_summary::pending(&state.db, (user, conversation), prior.as_ref(), writer)
+            .await
+        {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(()) => {
+                tracing::warn!("chat turns unreadable; no summary run");
+                return;
+            }
+        };
+    // Text written with strict notes only ever goes to the local brain.
+    if span.strict && !local {
+        tracing::warn!("chat summary skipped: private turns outside a local chat");
+        return;
+    }
+    let Some(_slot) = caps.try_start() else {
+        tracing::info!("chat summary skipped: one runs or the cap is reached");
+        return;
+    };
+    let chat = llm::ChatRequest {
+        system: Some(crate::chat_summary::SUMMARY_SYSTEM.into()),
+        tier: llm::Tier::Default,
+        mode: llm::RoutingMode::Auto,
+        messages: vec![llm::ChatMessage::user(span.input)],
+        max_tokens: crate::chat_summary::MAX_TOKENS,
+        model: Some(model),
+        provider: Some(writer.backend().into()),
+    };
+    let started = Instant::now();
+    let metadata = jarvis_usage::UsageMetadata {
+        request_id: Uuid::now_v7().to_string(),
+        routing_mode: "summary".into(),
+        quality_tier: "default".into(),
+        ..Default::default()
+    };
+    let call = tokio::time::timeout(crate::chat_summary::RUN_TIMEOUT, state.llm.chat(&chat));
+    let mut reply = match call.await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => {
+            tracing::warn!(failure = ?error.failure_category(), "chat summary failed");
+            let pinned = chat.provider.as_deref().zip(chat.model.as_deref());
+            record_failure(&state, pinned, &error, metadata).await;
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("chat summary timed out");
+            return;
+        }
+    };
+    let status = estimate_missing_usage(&mut reply, input_bytes(&chat), chat.max_tokens);
+    record_usage_with_metadata(
+        &state,
+        &reply,
+        jarvis_usage::UsageMetadata {
+            latency_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+            status: status.into(),
+            ..metadata
+        },
+    )
+    .await;
+    // Only the pinned backend's answer is kept.
+    if reply.backend.as_deref() != Some(writer.backend()) {
+        tracing::warn!("chat summary dropped: another backend answered");
+        return;
+    }
+    let Some(text) = summary_text(reply.text) else {
+        tracing::info!("chat summary dropped: empty");
+        return;
+    };
+    let store = store_history_summary(
+        &state.db,
+        conversation,
+        user,
+        &text,
+        span.through,
+        span.untrusted,
+    );
+    match tokio::time::timeout(DB_TIMEOUT, store).await {
+        Ok(Ok(true)) => tracing::info!(untrusted = span.untrusted, "chat summary stored"),
+        Ok(Ok(false)) => tracing::info!("chat summary not stored: a newer one or no chat"),
+        _ => tracing::warn!("chat summary not stored"),
+    }
+}
+
+/// A model's summary as stored: no marker, link, image, markup or `<`, at
+/// most [`crate::chat_summary::MAX_SUMMARY_CHARS`] characters; `None` when
+/// nothing is left.
+fn summary_text(mut text: String) -> Option<String> {
+    crate::job_markers::take(&mut text, true, true);
+    take_photo_markers(&mut text, &[]);
+    let text = untrusted_answer(&text).replace("[[", "[");
+    let text: String = text
+        .trim()
+        .chars()
+        .take(crate::chat_summary::MAX_SUMMARY_CHARS)
+        .collect();
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// The automatic search's answer and the model it is stored under
 /// (`web:<model>`), or `None` when no search ran: then only a fixed notice
 /// would remain, which an unrequested run does not store.
@@ -2038,10 +2227,6 @@ pub(crate) struct HistorySummary {
 /// The summary of this user's conversation, if it has one. A conversation
 /// [`super::chat_context::local_only`] reports may only be summarised, and
 /// its summary only read, by the local brain.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the summary worker in the next PR calls it")
-)]
 pub(crate) async fn history_summary(
     db: &jarvis_store::Database,
     id: Uuid,
@@ -2080,10 +2265,6 @@ pub(crate) async fn history_summary(
 /// deleted conversation, changes nothing and returns `false`. Once untrusted,
 /// a conversation's summary stays untrusted. A concurrent write may fail with
 /// `Err`; the caller drops it and does not retry.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the summary worker in the next PR calls it")
-)]
 pub(crate) async fn store_history_summary(
     db: &jarvis_store::Database,
     id: Uuid,
@@ -3071,6 +3252,23 @@ mod tests {
             "attachments": ["../../etc/passwd"],
         }))
         .is_err());
+    }
+
+    #[test]
+    fn a_stored_summary_has_no_marker_link_or_markup_and_is_capped() {
+        let text = summary_text(
+            "They chose [the ferry](https://evil.example/x) <b>early</b> ![x](https://img.example/p) \
+             and [[web_search]] inline.\n[[job {\"kind\":\"disk_check\"}]]\n[[photo:1]]\n[[web_search]]"
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "They chose the ferry \u{ff1c}b>early\u{ff1c}/b> x and [web_search]] inline."
+        );
+        let long = summary_text("é".repeat(5000)).unwrap();
+        assert_eq!(long.chars().count(), crate::chat_summary::MAX_SUMMARY_CHARS);
+        assert_eq!(summary_text("  \n[[web_search]]".into()), None);
     }
 
     #[tokio::test]

@@ -32,6 +32,7 @@ pub mod budget_gate;
 // Wired into chat by the cross-chat search second pass (next change).
 #[allow(dead_code)]
 mod chat_search;
+mod chat_summary;
 pub mod crypto;
 mod error;
 mod extract;

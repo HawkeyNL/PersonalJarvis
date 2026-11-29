@@ -424,6 +424,10 @@ pub struct AppConfig {
     /// Default **false**.
     #[serde(default)]
     pub chat_search_enabled: bool,
+    /// Summarise a long chat's turns older than the chat context in the
+    /// background, and put that summary before them. Default **false**.
+    #[serde(default)]
+    pub chat_summary_enabled: bool,
     /// Jarvis's memory of lasting owner facts and the app's Memory page
     /// routes. Default **false**.
     #[serde(default)]
@@ -984,6 +988,7 @@ impl fmt::Debug for AppConfig {
             .field("ibkr_broker_socket", &self.ibkr_broker_socket)
             .field("web_fetch_enabled", &self.web_fetch_enabled)
             .field("chat_search_enabled", &self.chat_search_enabled)
+            .field("chat_summary_enabled", &self.chat_summary_enabled)
             .field("memory_enabled", &self.memory_enabled)
             .field("crypto_wallets_enabled", &self.crypto_wallets_enabled)
             .field(
@@ -1137,6 +1142,7 @@ mod tests {
             ibkr_broker_socket: default_ibkr_broker_socket(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
+            chat_summary_enabled: false,
             memory_enabled: false,
             crypto_wallets_enabled: false,
             crypto_evm_rpc_ethereum_url: "https://ethereum-rpc.publicnode.com/?key=rpc-supersecret"
@@ -1193,6 +1199,7 @@ mod tests {
             assert!(!cfg.ibkr_portfolio_sync_enabled);
             assert!(!cfg.web_fetch_enabled);
             assert!(!cfg.chat_search_enabled);
+            assert!(!cfg.chat_summary_enabled);
             assert!(!cfg.memory_enabled);
             assert!(!cfg.crypto_wallets_enabled);
             assert_eq!(
@@ -1311,6 +1318,7 @@ mod tests {
             ibkr_broker_socket: default_ibkr_broker_socket(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
+            chat_summary_enabled: false,
             memory_enabled: false,
             crypto_wallets_enabled: false,
             crypto_evm_rpc_ethereum_url: "https://ethereum-rpc.publicnode.com/?key=rpc-supersecret"

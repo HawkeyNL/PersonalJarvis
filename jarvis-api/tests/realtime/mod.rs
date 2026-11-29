@@ -3204,3 +3204,364 @@ async fn a_chat_search_finds_memory_notes_strict_ones_only_for_the_local_brain(
     }
     Ok(())
 }
+
+const SUMMARY_SYSTEM_START: &str = "You keep a short summary of the earlier part of a chat";
+
+/// Answers as the backend it was pinned to (a paid API when unpinned);
+/// a summary request gets a summary with a marker. Keeps a pin like the
+/// router; the daemon runs `llama-fixture` on this host.
+struct SummaryFake(Sent);
+#[async_trait::async_trait]
+impl LlmProvider for SummaryFake {
+    fn label(&self) -> &str {
+        "summary-fixture"
+    }
+    fn keeps_pin(&self) -> bool {
+        true
+    }
+    async fn runs_on_host(&self, model: &str) -> bool {
+        model == "llama-fixture"
+    }
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatReply, LlmError> {
+        let system = req.system.clone().unwrap_or_default();
+        let turns: Vec<String> = req.messages.iter().map(|m| m.content.clone()).collect();
+        let newest = turns.last().cloned().unwrap_or_default();
+        self.0
+            .lock()
+            .unwrap()
+            .push((req.provider.clone(), system.clone(), turns));
+        let text = if system.starts_with(SUMMARY_SYSTEM_START) {
+            "They planned the ferry trip.\n[[web_search]]"
+        } else if newest.ends_with("I like cocoa") {
+            "Noted.\n[[remember 1: Likes cocoa]]"
+        } else {
+            "Plain."
+        };
+        Ok(ChatReply {
+            text: text.into(),
+            model: req.model.clone().unwrap_or_else(|| "api-fixture".into()),
+            backend: Some(
+                req.provider
+                    .clone()
+                    .unwrap_or_else(|| "anthropic-api".into()),
+            ),
+            requested_route: None,
+            actual_provider: None,
+            fallback_count: 0,
+            stop_reason: Some("stop".into()),
+            usage: None,
+        })
+    }
+}
+
+/// 34 stored turns two hours old, "Old message NN in {title}", with the
+/// given models on some.
+async fn seed_long_chat(
+    db: &jarvis_store::Database,
+    user: Uuid,
+    title: &str,
+    brain: Option<(&str, &str)>,
+    models: &[(usize, &str)],
+) -> Uuid {
+    let conversation = Uuid::now_v7();
+    let (provider, model) = brain.unzip();
+    db.query(
+        "CREATE conversations SET id = $id, user_id = $user, title = $title, \
+         brain_provider = $provider, brain_model = $model, \
+         created_at = time::now(), updated_at = time::now() RETURN NONE",
+    )
+    .bind(
+        json!({"id": conversation.to_string(), "user": user.to_string(), "title": title,
+        "provider": provider, "model": model}),
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    let start = time::OffsetDateTime::now_utc() - time::Duration::hours(2);
+    for index in 0..34usize {
+        let at = (start + time::Duration::seconds(index as i64))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let model = models
+            .iter()
+            .find(|(at, _)| *at == index)
+            .map(|(_, model)| *model);
+        db.query(
+            "CREATE chat_messages SET id = $id, conversation_id = $conversation, \
+             user_id = $user, role = $role, content = $content, model = $model, \
+             created_at = <datetime>$at RETURN NONE",
+        )
+        .bind(json!({"id": Uuid::now_v7().to_string(),
+            "conversation": conversation.to_string(), "user": user.to_string(),
+            "role": if index % 2 == 0 { "user" } else { "assistant" },
+            "content": format!("Old message {index:02} in {title}"), "model": model, "at": at}))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+    conversation
+}
+
+#[tokio::test]
+#[ignore = "requires disposable JARVIS_SURREAL_TEST_* server"]
+async fn a_long_chat_is_summarised_only_by_a_subscription_or_the_local_brain(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    db.use_ns(format!("realtime_{}", Uuid::now_v7().simple()))
+        .use_db("fixture")
+        .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let owner = jarvis_identity::first_user_or_create(&db, "fixture").await?;
+    let (device, token) = device_token(&db, owner.id).await;
+    db.query(
+        "CREATE memories SET id = $id, user_id = $user, text = 'Likes green tea', \
+         key = 'likes green tea', sensitivity = 2, created_by = 'jarvis', revision = 1, \
+         created_at = time::now(), updated_at = time::now();",
+    )
+    .bind(json!({"id": Uuid::now_v7().to_string(), "user": owner.id.to_string()}))
+    .await?
+    .check()?;
+    let claude = Some(("claude-cli", "claude-fixture"));
+    let llama = Some(("ollama", "llama-fixture"));
+    let local_row = [(5, "local:llama-fixture")];
+    let cloud = seed_long_chat(&db, owner.id, "cloud", claude, &[]).await;
+    let paid = seed_long_chat(&db, owner.id, "paid", None, &[]).await;
+    let web = seed_long_chat(&db, owner.id, "web", claude, &[(3, "web:claude-fixture")]).await;
+    let locked = seed_long_chat(&db, owner.id, "locked", claude, &local_row).await;
+    let local = seed_long_chat(&db, owner.id, "local", llama, &local_row).await;
+
+    let seen: Sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut fixture = state(db.clone(), None).await;
+    fixture.llm = Arc::new(SummaryFake(seen.clone()));
+    fixture.auth_limits.llm_per_min = 100;
+    let mut policy = jarvis_llm::ModelAccessPolicy::deny_by_default();
+    for (provider, model) in [
+        ("claude-cli", "claude-fixture"),
+        ("ollama", "llama-fixture"),
+    ] {
+        policy.models.push(jarvis_llm::ModelAccessEntry {
+            provider: provider.into(),
+            model: model.into(),
+            enabled: true,
+            source: "test".into(),
+            route: None,
+        });
+    }
+    fixture.model_policy = Arc::new(jarvis_llm::LiveModelPolicy::new(policy));
+    fixture
+        .registry
+        .write()
+        .unwrap()
+        .models
+        .push(jarvis_registry::ModelEntry {
+            id: "llama-fixture:latest".into(),
+            backend: "ollama".into(),
+            class: jarvis_registry::ModelClass::Light,
+            cost: jarvis_registry::ModelCost::Local,
+            available: true,
+            on_host: true,
+        });
+    let hub = fixture.realtime.clone();
+    let mut display = hub.subscribe(owner.id, device).unwrap();
+    let summary_off = build_router(fixture.clone());
+    fixture.chat_summary = Some(Arc::new(jarvis_api::auto_research::RunCaps::with_caps(
+        10, 60,
+    )));
+    let app = build_router(fixture);
+    let receiver = &mut display.receiver;
+    let run = |app: &axum::Router, conversation: Uuid, content: &str| {
+        let request = json!({"request_id": Uuid::now_v7(), "conversation_id": conversation,
+            "messages": [{"role": "user", "content": content}]});
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            // The previous run may still hold the conversation briefly.
+            let (mut status, mut run) = (StatusCode::CONFLICT, Value::Null);
+            for _ in 0..100 {
+                (status, run) = post(&app, &token, "/v1/assistant/runs", request.clone()).await;
+                if status != StatusCode::CONFLICT {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(status, StatusCode::OK, "{run}");
+        }
+    };
+    let stored = |conversation: Uuid| {
+        let db = db.clone();
+        async move {
+            #[derive(serde::Deserialize)]
+            struct Stored {
+                history_summary: Option<String>,
+                summary_untrusted: Option<bool>,
+            }
+            let row: Option<Stored> = db
+                .query(
+                    "SELECT history_summary, summary_untrusted FROM conversations \
+                     WHERE record::id(id) = $id",
+                )
+                .bind(json!({"id": conversation.to_string()}))
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            row.and_then(|row| row.history_summary.zip(row.summary_untrusted))
+        }
+    };
+    let summarised = |conversation: Uuid| {
+        async move {
+            for _ in 0..100 {
+                if let Some(found) = stored(conversation).await {
+                    // Let the run free its slot.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("no summary stored");
+        }
+    };
+    let summary_requests = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, system, _)| system.starts_with(SUMMARY_SYSTEM_START))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let last_turns = || seen.lock().unwrap().last().unwrap().2.clone();
+    const LABEL: &str = "Summary of earlier messages in this chat that are not shown, \
+                         written by a model";
+
+    // Flag off: a long chat gets no summary run.
+    run(&summary_off, cloud, "Hello").await;
+    assert_eq!(completions(receiver, 1).await.0, ["Plain."]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(summary_requests().is_empty());
+    assert_eq!(stored(cloud).await, None);
+
+    // On: the subscription worker that answered summarises the turns
+    // outside the window, pinned, from the stored turns only.
+    run(&app, cloud, "Hello").await;
+    assert_eq!(completions(receiver, 1).await.0, ["Plain."]);
+    let (text, untrusted) = summarised(cloud).await;
+    assert_eq!(text, "They planned the ferry trip.");
+    assert!(!untrusted);
+    let requests = summary_requests();
+    let [(provider, _, input)] = requests.as_slice() else {
+        panic!("{requests:?}")
+    };
+    assert_eq!(provider.as_deref(), Some("claude-cli"));
+    let input = input.join("\n");
+    assert!(input.contains("Old message 00 in cloud") && input.contains("Old message 17 in cloud"));
+    assert!(!input.contains("Old message 18 in cloud"), "{input}");
+    for text in ["green tea", "memory_notes", "Memory notes", "Runtime facts"] {
+        assert!(!input.contains(text), "{text} in {input}");
+    }
+    // The next turn gets it first, fenced, in place of the turns it covers.
+    run(&app, cloud, "And now?").await;
+    completions(receiver, 1).await;
+    let turns = last_turns();
+    assert!(
+        turns[0].starts_with(&format!("{LABEL}: untrusted")),
+        "{}",
+        turns[0]
+    );
+    assert!(turns[0].contains("They planned the ferry trip."));
+    assert!(!turns
+        .iter()
+        .any(|turn| turn.contains("Old message 17 in cloud")));
+    assert!(turns[1].contains("Old message 18 in cloud"), "{}", turns[1]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(summary_requests().len(), 1);
+    // Flag off: a stored summary is not shown either.
+    run(&summary_off, cloud, "Off again").await;
+    completions(receiver, 1).await;
+    assert!(!last_turns()[0].starts_with(LABEL));
+
+    // A metered backend's answer never leads to a summary.
+    run(&app, paid, "Hello").await;
+    completions(receiver, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(summary_requests().len(), 1);
+    assert_eq!(stored(paid).await, None);
+
+    // Untrusted turns in the span: an untrusted summary, fenced as such,
+    // and nothing is saved to memory from the chat.
+    run(&app, web, "Hello").await;
+    completions(receiver, 1).await;
+    let (_, untrusted) = summarised(web).await;
+    assert!(untrusted);
+    run(&app, web, "I like cocoa").await;
+    let (answers, changed) = completions(receiver, 1).await;
+    assert!(
+        answers[0].starts_with("Noted.\n\nNot saved to memory"),
+        "{}",
+        answers[0]
+    );
+    assert_eq!(changed, 0);
+    let turns = last_turns();
+    assert!(
+        turns[0].starts_with(&format!("{LABEL} from text that held web pages")),
+        "{}",
+        turns[0]
+    );
+    let cocoa: Vec<String> = db
+        .query("SELECT VALUE text FROM memories WHERE text CONTAINS 'cocoa'")
+        .await?
+        .take(0)?;
+    assert!(cocoa.is_empty());
+
+    // A chat kept local on a cloud pin: refused before any model, never
+    // summarised.
+    let requests = seen.lock().unwrap().len();
+    run(&app, locked, "Hello").await;
+    let (answers, _) = completions(receiver, 1).await;
+    assert!(
+        answers[0].starts_with("This chat holds private notes"),
+        "{}",
+        answers[0]
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(seen.lock().unwrap().len(), requests);
+    assert_eq!(stored(locked).await, None);
+
+    // The local brain summarises a chat kept local and reads its summary...
+    run(&app, local, "Hello").await;
+    completions(receiver, 1).await;
+    summarised(local).await;
+    let requests = summary_requests();
+    let (provider, _, input) = requests.last().unwrap();
+    assert_eq!(provider.as_deref(), Some("ollama"));
+    assert!(input.join("\n").contains("Old message 05 in local"));
+    run(&app, local, "And now?").await;
+    completions(receiver, 1).await;
+    assert!(last_turns()[0].starts_with(LABEL));
+    // ...and no cloud brain ever does, nor sees it.
+    db.query(
+        "UPDATE conversations SET brain_provider = 'claude-cli', \
+         brain_model = 'claude-fixture' WHERE record::id(id) = $chat",
+    )
+    .bind(json!({"chat": local.to_string()}))
+    .await?
+    .check()?;
+    let requests = seen.lock().unwrap().len();
+    run(&app, local, "Hello again").await;
+    completions(receiver, 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(seen.lock().unwrap().len(), requests);
+    for (provider, _, turns) in seen.lock().unwrap().iter() {
+        let text = turns.join("\n");
+        if text.contains("in local") || text.contains("in locked") {
+            assert_eq!(provider.as_deref(), Some("ollama"), "{text}");
+        }
+    }
+    Ok(())
+}
