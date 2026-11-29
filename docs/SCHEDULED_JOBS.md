@@ -130,7 +130,7 @@ not (an invalid one is dropped and logged without its text, never shown).
 Only trailing lines count, after the last line of ordinary text, in any
 order with `[[web_search]]` (trailing `[[photo:N]]` lines among them stay,
 after the text); a marker anywhere else is ordinary text, and so is a
-marker more than 20 KiB from the end (what streaming holds back), so a
+marker more than 36 KiB from the end (what streaming holds back), so a
 marker Core takes off was never streamed. Any other trailing line starting
 with `[[job` (such as `[[jobs]]`) is dropped too.
 Markers are honoured only on such answers: never on the legacy
@@ -303,8 +303,9 @@ web search only, never a paid API, metered with `routing_mode` `job`. The
 question is the instruction after `(Scheduled run, Monday 7 December
 2026.) `. The search is bounded by 5 minutes; its usage is recorded after
 it. The answer goes to the
-conversation as `web:<model>`, so later chats treat it as untrusted web
-data; the run's `summary` is its first 2000 characters (`summary_source:
+conversation as `web:<model>` (`web-own:<model>` for a job Jarvis made
+for itself, so a page read's "source N" never picks its links), so later
+chats treat it as untrusted web data; the run's `summary` is its first 2000 characters (`summary_source:
 "web"`) and its `facts` are `{conversation_id, message_id, sources}` (up to
 20 https links from the answer). With `params.notify` (the default) the
 owner gets a push without content. A failed run leaves a short fixed notice

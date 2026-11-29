@@ -15,6 +15,50 @@ running.
 
 ## Enabling it (owner)
 
+After an update that ships these helpers:
+
+```bash
+sudo jarvis memecoin init-profile          # the default paper profile
+sudo jarvis-credentials set market-data    # RPC A, RPC B, optional Jupiter key
+sudo jarvis-credentials status market-data # set/empty per key
+# set JARVIS_MEMECOIN_PAPER_ENABLED=true in /etc/jarvis/core.env, then:
+sudo systemctl restart jarvis-core.service
+sudo jarvis logs core --lines 200          # "memecoin PAPER trader running"
+```
+
+- `jarvis memecoin init-profile [--force]` writes the default profile to
+  `/etc/jarvis/memecoin-paper.json` as root with the group of `/etc/jarvis`
+  and mode `0640`. It stages the file beside the target and checks the staged
+  file with the same code Core loads it with (`jarvis_onchain::profile`)
+  before it moves the file into place. It never replaces an existing profile
+  without `--force`, and it always refuses a symlink. The default: a $100
+  paper stake, at most 5 positions of $20, pump.fun discovery on, BONK, WIF
+  and POPCAT on the watchlist, strict filters (at least $50 000 liquidity, a
+  pool at least 1 hour old, top holders at most 30%, sell impact at most 2%,
+  only the metadata Token-2022 extensions), at most 10% risk per trade and
+  30% over all open positions, and `agent` with the code-cap call budget
+  and new strategies enabled. Edit the
+  file afterwards as root if you want other values. Core reads it at its
+  next start.
+- `jarvis-credentials set market-data` reads the two RPC URLs and the
+  optional Jupiter key from the TTY with input hidden. It checks the URLs
+  against the market-data allowlist (below: https, no user, port or
+  fragment) and checks that A and B are on different hosts. It then probes
+  each one with a read-only JSON-RPC `getSlot` (10 s) and prints only
+  `RPC A: ok` or `failed`. Only when both answer does it write
+  `/etc/jarvis/secrets/market-data.env` (`root:jarvis 0640`, staged and
+  moved into place). A new `set` replaces the whole file. When that file
+  is safe (a regular file, `root:jarvis 0640`), a prompt with a saved value
+  says `Enter keeps the saved value`: Enter on an empty prompt keeps that
+  value, so you can change only RPC B. A kept URL is checked and probed
+  like a typed one. For a saved Jupiter key, Enter keeps it and `-`
+  removes it; with no saved key, Enter or `-` means none. A linked file or one
+  with other owner or mode counts as nothing saved. The command does not
+  restart Core.
+  `status market-data` prints `set` or `empty` per key and never a value.
+
+### By hand
+
 1. Write the paper profile (below) to `/etc/jarvis/memecoin-paper.json`,
    owned by root, with the group of `/etc/jarvis` and mode `0640`. Production
    refuses any other owner, mode or a symlink. No API writes this file.
@@ -33,15 +77,12 @@ running.
    restart Core. The log shows `memecoin PAPER trader running` or the reason
    it stayed off; the overview then reports `running` or a `last_error`.
 
-`jarvis-credentials` does not manage `market-data.env` yet; a provider that
-reads these values from the TTY and probes them read-only is a follow-up.
-Until then the owner writes the file by hand.
-
 ## Paper profile
 
 A JSON object; unknown fields are refused. Amounts are decimal strings, ratios
-in basis points, durations in seconds (at most 30 days). The repository ships
-no values on purpose.
+in basis points, durations in seconds (at most 30 days). Apart from the
+owner's default that `jarvis memecoin init-profile` writes, the repository
+ships no values.
 
 - `watchlist`: 1–20 distinct base58 mints to observe.
 - `discovery` (optional, default `true`): also observe mints from pump.fun
@@ -50,6 +91,13 @@ no values on purpose.
 - `stake_usd`, `max_position_usd`, `max_open_positions` (1–10): simulation
   inputs only, never limits for live trading. The stake must cover
   `max_position_usd × max_open_positions`.
+- `max_risk_per_trade_bps` (optional, 1–1000, default 1000): the most one
+  trade may lose at its stop, as a share of the paper equity (below). The
+  code caps it at 10%; a higher value is refused.
+- `max_total_risk_bps` (optional, 1–3000, default 3000): the most all open
+  positions together may lose at their stops, as a share of the paper
+  equity (below). The code caps it at 30%; a higher value, or one below
+  `max_risk_per_trade_bps`, is refused.
 - `filter`: `min_liquidity_usd`, `min_pool_age_secs`, `max_top_holders_share`
   (fraction), `max_sell_impact_bps`, `allowed_extensions` (snake_case
   Token-2022 extension names), `max_snapshot_age_secs`,
@@ -98,7 +146,7 @@ order:
   daily ones before, at most 2000 points, ending with the snapshot an entry
   would fill at.
 - The entry size is the version's share of `max_position_usd`, capped by its
-  share of pool liquidity.
+  share of pool liquidity, then cut to the risk limits (below).
 - Limits: the profile's `max_open_positions` and one position per mint
   across all strategies; per strategy an equal share of `max_open_positions`
   among the enabled strategies (at least one), its `max_entries_per_day` per
@@ -126,6 +174,61 @@ parent and family as their row. Trades, net result
 (after failed-attempt fees and AI cost), expectancy, win rate and maximum
 drawdown per strategy, over all its versions, are shown per strategy (API
 below).
+
+## Risk limits
+
+Every paper entry, by a strategy's own signal or by Claude, is cut in code so
+that the trade risks at most `max_risk_per_trade_bps` (at most 10%) of the
+paper equity: the stake plus the net result, with open positions valued at
+the tick's prices (a position without a price counts as lost). The risk of
+an entry is what it loses when its version's stop is hit:
+
+    (size + entry fees) × min(stop_loss_bps + exit_slippage_bps, 100%) + exit fees
+
+The stop already measures the pool fee and price impact against the cost;
+the exit slippage is the allowance on top. Without a stop distance the whole
+cost counts. An entry is cut to the largest size, in cents, within the
+limit; when nothing is left (the equity is gone or too small for the fees)
+the entry is not made, and Claude's entry is recorded as `skip` with reason
+`risk_limit`. A cut entry of Claude's is recorded as `enter` with the
+`size_bps` it asked for; the trade's cost shows the size it got. The limit
+counts the planned stop: a price gap past the stop between two ticks (60 s)
+can still lose more, as it can in real trading, and the fees of failed entry
+or exit attempts come on top. Backtests size entries without these limits,
+so their results can differ from the paper book's.
+
+On top of that, all open positions together, the new entry included, risk
+at most `max_total_risk_bps` (at most 30%) of the same paper equity. An
+entry is cut to `min(per-trade limit, total limit - open risk)`, in the same
+way; when nothing fits it is not made, and Claude's entry is recorded as
+`skip` with reason `total_risk_limit`. The open risk is the sum, over the
+open positions, of what each can still take off the equity, from the value
+the equity counts it at down to its stop:
+
+    loss at stop = cost × min(stop_loss_bps + exit_slippage_bps, 100%) + exit fees
+    open risk    = max(0, value - cost + loss at stop)
+
+with the value what selling it would return at the tick's price and the
+stop and exit slippage of the version that opened it. So a gain above the
+cost is at risk as well, and a loss already in the equity is not counted
+twice. Where that is unsure, it fails closed:
+
+- A position without a price counts as if it were worth the higher of its
+  cost and its peak value (the highest executable value seen since entry,
+  stored with the trip; its cost when it was never priced since entry).
+  The equity counts it at zero, but the price can come back.
+- A position without a usable stop counts its whole remaining value, at
+  least its cost, plus the exit fees. That is one whose version has no
+  typed config that fits the profile (a legacy version, one that no longer
+  fits, or one without usable rules), or one that is stuck.
+
+A position already below its stop (its exit failed) counts only what is
+left of its planned loss, down to nothing; like a price gap, it can still
+lose more. Each entry made during a tick adds its risk at entry (the
+per-trade formula above) for the rest of that tick; an exit Claude makes
+frees its risk from the next tick. When the equity or the open risk cannot
+be counted (the ledger does not replay, or the numbers overflow) no entry
+is made.
 
 ## Claude decisions
 
@@ -156,9 +259,12 @@ whatever Claude does or whether it answers at all.
   the strategy's open, daily and cooldown limits, and the hard filter. Its
   size is `size_bps` of what the strategy would enter (its share of
   `max_position_usd`, capped by its liquidity share), within the free paper
-  stake. A refused action is recorded as `skip` with the reason (for example
-  `strategy_limit`, `no_slot`, `liquidity_too_low`). Exits sell at the tick's
-  price with exit reason `agent_exit`.
+  stake and cut to the risk limits (above). The seed strategies enter their
+  full `max_position_usd`, so Claude chooses any size up to it; a version
+  Claude proposes can lower its `position_share_bps`. A refused action is
+  recorded as `skip` with the reason (for example `strategy_limit`,
+  `no_slot`, `risk_limit`, `total_risk_limit`, `liquidity_too_low`). Exits
+  sell at the tick's price with exit reason `agent_exit`.
 - **Recorded.** Every call starts with a `skip` row with reason
   `call_started`, written before the call is made; if it cannot be written,
   the call is not made. Then every action and failure is a decision row:
@@ -215,8 +321,8 @@ reason it was refused.
 - **Disable** is immediate and needs only the owner's session: entries of
   that strategy stop within the running tick (also when the database cannot
   be reached; a `503` then means the disable holds only until the next
-  restart, so retry), and it holds as the owner's disable. Its positions keep exiting. Audited as
-  `memecoin.strategy.disable`.
+  restart, so retry), and it holds as the owner's disable. Its positions
+  keep exiting. Audited as `memecoin.strategy.disable`.
 - What a signature enables is the **strategy**, not one version: while it
   stays enabled, later versions Claude writes for it become active without a
   new signature, each within `StrategyConfig::validate` against the
@@ -320,7 +426,11 @@ cost a candidate, never let one through.
   book; with `agent` set, Claude's call budget (`agent`). The top-level `strategy_version` is **deprecated** and kept for
   older clients: it is the active version of the first strategy by id
   (normally `a-survivor-momentum`) and scopes nothing else in the response.
-- `GET /v1/trading/meme/candidates?limit=1..100` (default 50).
+- `GET /v1/trading/meme/candidates?limit=1..100&before=<cursor>` (default
+  50): filter decisions, newest first (`observed_at`, then record id). The
+  response carries `next_before` only when older rows exist; pass it as
+  `before` for the next page. The cursor is opaque, URL-safe and at most 128
+  bytes; a malformed one is a `400`.
 - `GET /v1/trading/meme/trades?limit=1..100`: closed paper trades.
 - `POST /v1/trading/meme/pause`: stops entries at once and persists the pause
   (security audit `memecoin.paper.pause`). Exits continue. A `503` means the

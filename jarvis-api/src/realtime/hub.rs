@@ -107,6 +107,7 @@ impl Inner {
             Event::RoadmapChanged { .. } => "roadmap.changed",
             Event::JobRunFinished { .. } => "jobs.run_finished",
             Event::CryptoUpdated { .. } => "trading.crypto.updated",
+            Event::MemoryChanged { .. } => "memory.changed",
         };
         let Some(envelope) = self.envelope(event) else {
             return;

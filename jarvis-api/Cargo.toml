@@ -1,6 +1,6 @@
 [package]
 name = "jarvis-api"
-version = "0.1.58"
+version = "0.1.63"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -51,6 +51,7 @@ jarvis-observability.workspace = true
 jarvis-identity.workspace = true
 jarvis-portfolio.workspace = true
 jarvis-ibkr.workspace = true
+jarvis-page-reader.workspace = true
 jarvis-llm.workspace = true
 jarvis-speech.workspace = true
 jarvis-registry.workspace = true

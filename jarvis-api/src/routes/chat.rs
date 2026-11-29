@@ -293,23 +293,25 @@ pub(super) async fn execute_chat(
         .map_err(|_| internal_error())?,
     };
     // Only the runs API carries photos: their labels for this run.
-    let (canonical_history, photo_labels) = if user_already_published {
-        // A web search never sees photos, so none are read for one.
-        let research =
-            req.mode.as_deref().map(llm::RoutingMode::parse) == Some(llm::RoutingMode::Research);
-        let (messages, labels) = super::chat_context::load(
-            &state.db,
-            &state.photos,
-            authed.user.id,
-            &user_message,
-            !research,
-        )
-        .await
-        .map_err(|_| internal_error())?;
-        (Some(messages), labels)
-    } else {
-        (None, Vec::new())
-    };
+    // Not loaded (the legacy endpoint) counts as tainted: fail closed.
+    let (canonical_history, photo_labels, last_sources, recalled, tainted) =
+        if user_already_published {
+            // A web search never sees photos, so none are read for one.
+            let research = req.mode.as_deref().map(llm::RoutingMode::parse)
+                == Some(llm::RoutingMode::Research);
+            let (messages, labels, sources, recalled, tainted) = super::chat_context::load(
+                &state.db,
+                &state.photos,
+                authed.user.id,
+                &user_message,
+                !research,
+            )
+            .await
+            .map_err(|_| internal_error())?;
+            (Some(messages), labels, sources, recalled, tainted)
+        } else {
+            (None, Vec::new(), Vec::new(), false, true)
+        };
     if let Some(run) = &realtime_run {
         if !user_already_published {
             state.realtime.publish(
@@ -413,17 +415,64 @@ pub(super) async fn execute_chat(
         }
     }
 
+    // One page per turn, only on a runs-API turn outside Research and only
+    // from the owner's own link or a "source N": never a URL of the model's.
+    let page = match &state.page_reader {
+        Some(reader) if user_already_published && requested_mode != llm::RoutingMode::Research => {
+            match crate::page_read::pick(&new_msg, &last_sources) {
+                // The turn as sent: the owner's text plus any photo notes.
+                Some(url) => {
+                    let turn = chat
+                        .messages
+                        .last()
+                        .map_or(new_msg.as_str(), |turn| &turn.content);
+                    Some(reader.read(&url, turn).await)
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    if let (Some(page), Some(turn)) = (&page, chat.messages.last_mut()) {
+        turn.content = page.add_to(&turn.content);
+    }
+    // Only a page that was read makes a page turn; a refusal is a note.
+    let page_source = match &page {
+        Some(crate::page_read::PageOutcome::Read { url, .. }) => Some(url.as_str()),
+        _ => None,
+    };
+    let page_turn = page_source.is_some();
+
+    // Photos in the model input, new or from recent turns: no web search
+    // follows and none is offered.
+    let image_turn = photo_turn || chat.has_images();
+    // Only an ordinary runs-API answer saves to memory, and only in a
+    // conversation that never held text other than the owner's and Jarvis's
+    // own: web, page, job or earlier-chat answers, photos, an untrusted
+    // summary. Such text could steer what is saved and so every later turn.
+    let memory_open = state.memory_enabled
+        && realtime_run.is_some()
+        && user_already_published
+        && requested_mode != llm::RoutingMode::Research
+        && !page_turn
+        && !image_turn
+        && !tainted;
+
     // Built only on the paths that send it, after the early refusals.
     if requested_mode != llm::RoutingMode::Research {
-        let mut system = super::runtime_facts::system_prompt(&state, user_already_published).await;
+        let headroom = chat_headroom(!photo_labels.is_empty());
+        let mut system = super::runtime_facts::system_prompt(
+            &state,
+            user_already_published,
+            memory_open,
+            headroom,
+        )
+        .await;
         if !photo_labels.is_empty() {
             add_photo_sentence(&mut system);
         }
         chat.system = Some(system);
     }
-    // Photos in the model input, new or from recent turns: no web search
-    // follows and none is offered.
-    let image_turn = photo_turn || chat.has_images();
 
     let llm_started = Instant::now();
     let request_id = realtime_run
@@ -441,7 +490,8 @@ pub(super) async fn execute_chat(
             &new_msg,
         )
         .await)
-    } else if let Some(run) = &realtime_run {
+    } else if let (Some(run), false) = (&realtime_run, page_turn) {
+        // A page turn is not streamed: only its cleaned answer is shown.
         let hub = state.realtime.clone();
         let run = run.clone();
         let user = authed.user.id;
@@ -485,16 +535,54 @@ pub(super) async fn execute_chat(
     }
     match reply {
         Ok(mut reply) => {
-            let (research_advised, markers) =
-                research_advised(&mut reply.text, requested_mode, intent_kind);
-            // Only an ordinary runs-API answer may propose or make jobs; a
-            // research answer and the legacy endpoint only lose the markers.
+            let (research_advised, markers) = research_advised(
+                &mut reply.text,
+                requested_mode,
+                intent_kind,
+                state.chat_search.is_some(),
+                state.memory_enabled,
+            );
+            // A page turn's answer was written with web text in its input:
+            // it loses every marker and never leads to a web search.
+            let research_advised = research_advised && !page_turn;
+            // Only an ordinary runs-API answer may propose or make jobs or
+            // propose a roadmap; a research answer, a page turn and the
+            // legacy endpoint only lose the markers.
             // A job of Jarvis's own searches the web without the owner's
             // click, so a turn with photos never makes one.
             let honoured = realtime_run.is_some()
                 && user_already_published
-                && requested_mode != llm::RoutingMode::Research;
-            let own_lines: &[String] = if honoured && !image_turn {
+                && requested_mode != llm::RoutingMode::Research
+                && !page_turn;
+            let chat_search = markers.any_chat_search;
+            if !honoured && (markers.any_job || markers.any_roadmap || chat_search) {
+                let reason = if requested_mode == llm::RoutingMode::Research {
+                    "research mode"
+                } else if page_turn {
+                    "page turn"
+                } else {
+                    "not a runs-API turn"
+                };
+                tracing::info!(
+                    reason,
+                    jobs = markers.any_job,
+                    roadmap = markers.any_roadmap,
+                    chat_search,
+                    "chat markers not honoured"
+                );
+            }
+            // A job of Jarvis's own searches the web with model-written text,
+            // so none comes of a turn whose context holds an answer written
+            // from the owner's earlier chats.
+            if honoured && (image_turn || recalled) && !markers.job_self.is_empty() {
+                tracing::info!(
+                    dropped = markers.job_self.len(),
+                    photo = image_turn,
+                    recalled,
+                    "job_self markers not honoured"
+                );
+            }
+            let own_lines: &[String] = if honoured && !image_turn && !recalled {
                 &markers.job_self
             } else {
                 &[]
@@ -518,24 +606,123 @@ pub(super) async fn execute_chat(
                 held.as_deref(),
             )
             .await;
-            if markers.any_job && reply.text.trim().is_empty() {
+            let roadmap = if honoured && markers.any_roadmap {
+                Some(crate::roadmap_markers::proposal(&state, &markers.roadmaps).await)
+            } else {
+                None
+            };
+            // The owner asked for a roadmap: say what follows, or that no
+            // card does.
+            let roadmap_note = match &roadmap {
+                None => None,
+                Some(Ok(_)) => reply
+                    .text
+                    .trim()
+                    .is_empty()
+                    .then_some(ROADMAP_PROPOSED_REPLY.to_owned()),
+                Some(Err(crate::roadmap_markers::Refused { split: true })) => {
+                    Some(format!("{ROADMAP_REFUSED_REPLY} {ROADMAP_SPLIT_HINT}"))
+                }
+                Some(Err(_)) => Some(ROADMAP_REFUSED_REPLY.to_owned()),
+            };
+            if let Some(note) = roadmap_note {
+                reply.text = if reply.text.trim().is_empty() {
+                    note
+                } else {
+                    format!("{}\n\n{note}", reply.text.trim_end())
+                };
+            }
+            let roadmap_proposals: Vec<_> = roadmap.and_then(Result::ok).into_iter().collect();
+            // A page turn says nothing about markers it never honours.
+            if !page_turn
+                && (markers.any_job || markers.any_roadmap)
+                && reply.text.trim().is_empty()
+            {
                 reply.text = if requested_mode == llm::RoutingMode::Research {
                     RESEARCH_EMPTY
                 } else if !job_proposals.is_empty() {
                     JOB_PROPOSED_REPLY
                 } else if own_job.is_some() {
                     OWN_JOB_REPLY
-                } else {
+                } else if markers.any_job {
                     JOB_REFUSED_REPLY
+                } else {
+                    ROADMAP_REFUSED_REPLY
                 }
                 .into();
             } else if honoured && !markers.jobs.is_empty() && job_proposals.is_empty() {
                 // The owner asked for a job and no card follows: say so.
                 reply.text = format!("{}\n\n{JOB_REFUSED_REPLY}", reply.text.trim_end());
             }
-            // A web answer never shows a photo; a chat answer only one of
-            // this run's photos.
-            let labels: &[(u8, Uuid)] = if requested_mode == llm::RoutingMode::Research {
+            // Only an ordinary runs-API answer without photos searches
+            // earlier chats; its slot is taken now, so the reply can say
+            // whether one follows.
+            let recall = match &state.chat_search {
+                Some(caps) if honoured && !image_turn && markers.chat_search.is_some() => {
+                    caps.try_start()
+                }
+                _ => None,
+            };
+            if !page_turn && chat_search {
+                if reply.text.trim().is_empty() {
+                    reply.text = if requested_mode == llm::RoutingMode::Research {
+                        RESEARCH_EMPTY.into()
+                    } else if recall.is_some() {
+                        CHAT_SEARCH_REPLY.into()
+                    } else if research_advised {
+                        // The web search still follows: say so first.
+                        format!("{MARKER_ONLY_REPLY}\n\n{CHAT_SEARCH_OFF_REPLY}")
+                    } else {
+                        CHAT_SEARCH_OFF_REPLY.into()
+                    };
+                } else if honoured && recall.is_none() {
+                    reply.text = format!("{}\n\n{CHAT_SEARCH_OFF_REPLY}", reply.text.trim_end());
+                }
+            }
+            // Memory lines are carried out only where they were offered; a
+            // page turn, a Research answer and the legacy endpoint only lose
+            // them.
+            let memory_notes = if !markers.any_memory {
+                Vec::new()
+            } else if memory_open {
+                crate::memory_markers::apply(
+                    &state,
+                    authed.user.id,
+                    authed.device.id,
+                    conv_id,
+                    &new_msg,
+                    &[],
+                    &markers.remember,
+                    &markers.updates,
+                )
+                .await
+            } else if honoured {
+                tracing::info!(photo = image_turn, tainted, "memory markers not honoured");
+                super::memories::audit_refusal(&state, authed.device.id, "tainted").await;
+                vec![crate::memory_markers::TAINTED_NOTE.to_owned()]
+            } else {
+                tracing::info!("memory markers not honoured: not an ordinary runs-API turn");
+                Vec::new()
+            };
+            if !memory_notes.is_empty() {
+                let notes = memory_notes.join("\n");
+                reply.text = if reply.text.trim().is_empty() {
+                    notes
+                } else {
+                    format!("{}\n\n{notes}", reply.text.trim_end())
+                };
+            } else if markers.any_memory && !page_turn && reply.text.trim().is_empty() {
+                reply.text = if requested_mode == llm::RoutingMode::Research {
+                    RESEARCH_EMPTY
+                } else {
+                    crate::memory_markers::NOT_HERE_REPLY
+                }
+                .into();
+            }
+            // A web or page answer never shows a photo; a chat answer only
+            // one of this run's photos.
+            let labels: &[(u8, Uuid)] = if requested_mode == llm::RoutingMode::Research || page_turn
+            {
                 &[]
             } else {
                 &photo_labels
@@ -545,19 +732,10 @@ pub(super) async fn execute_chat(
             if had_markers && reply.text.trim().is_empty() && shown.is_empty() {
                 reply.text = PHOTO_NOT_FOUND_REPLY.into();
             }
-            let input_bytes = chat
-                .messages
-                .iter()
-                .map(|m| {
-                    let images = m.images.iter().map(|image| image.bytes().len() / 4);
-                    m.content
-                        .len()
-                        .saturating_add(32)
-                        .saturating_add(images.sum())
-                })
-                .sum::<usize>()
-                .saturating_add(chat.system.as_ref().map_or(0, String::len));
-            let status = estimate_missing_usage(&mut reply, input_bytes, chat.max_tokens);
+            if let Some(source) = page_source {
+                reply.text = page_answer(&reply.text, source);
+            }
+            let status = estimate_missing_usage(&mut reply, input_bytes(&chat), chat.max_tokens);
             record_usage_with_metadata(
                 &state,
                 &reply,
@@ -573,7 +751,7 @@ pub(super) async fn execute_chat(
                 authed.user.id,
                 "assistant",
                 &reply.text,
-                Some(stored_model(requested_mode, &reply).as_str()),
+                Some(stored_model(requested_mode, page_turn, &reply).as_str()),
                 &shown,
             )
             .await;
@@ -589,7 +767,7 @@ pub(super) async fn execute_chat(
                         conv_id,
                         authed.user.id,
                         &note,
-                        JOB_NOTE_MODEL,
+                        crate::jobs::chat::NOTICE_MODEL,
                     ),
                 )
                 .await;
@@ -611,12 +789,15 @@ pub(super) async fn execute_chat(
                 // Only a runs-API run (its user message was persisted first)
                 // may search by itself; the legacy endpoint never does. A
                 // turn with photos never leads to a web search.
-                let auto = if user_already_published && !image_turn {
-                    crate::auto_research::start(&state, research_advised, &new_msg).await
-                } else {
-                    None
-                };
-                let research_offer = if auto.is_some() || image_turn {
+                // At most one follow-up: the chat search the answer asked
+                // for wins; a web search can still be offered.
+                let auto =
+                    if user_already_published && !image_turn && !page_turn && recall.is_none() {
+                        crate::auto_research::start(&state, research_advised, &new_msg).await
+                    } else {
+                        None
+                    };
+                let research_offer = if auto.is_some() || image_turn || page_turn {
                     None
                 } else {
                     crate::intent::research_offer(
@@ -632,6 +813,7 @@ pub(super) async fn execute_chat(
                         message,
                         research_offer,
                         job_proposals,
+                        roadmap_proposals,
                     },
                 );
                 state.realtime.publish(
@@ -649,6 +831,15 @@ pub(super) async fn execute_chat(
                         authed.user.id,
                         run.clone(),
                         new_msg.clone(),
+                    ));
+                } else if let (Some(slot), Some(terms)) = (recall, markers.chat_search) {
+                    tokio::spawn(chat_search_run(
+                        state.clone(),
+                        slot,
+                        authed.user.id,
+                        run.clone(),
+                        chat.clone(),
+                        terms,
                     ));
                 }
             }
@@ -695,6 +886,7 @@ pub(super) async fn execute_chat(
                         message,
                         research_offer: None,
                         job_proposals: Vec::new(),
+                        roadmap_proposals: Vec::new(),
                     },
                 );
             }
@@ -730,8 +922,17 @@ your Claude or Codex subscription worker, and neither is available. Your photo i
 with your message.";
 /// Stored when a reply was nothing but photo markers that matched no photo.
 const PHOTO_NOT_FOUND_REPLY: &str = "I can't show that photo.";
-const PHOTO_SENTENCE: &str = "The owner attached photos labelled [photo N]. To show one \
-of them back, put a line that is exactly [[photo:N]].";
+pub(super) const PHOTO_SENTENCE: &str = "The owner attached photos labelled [photo N]. To \
+show one of them back, put a line that is exactly [[photo:N]].";
+/// Spare room below the worker's system cap on the chat path.
+const CHAT_MARGIN: usize = 64;
+
+/// Room the chat path keeps below the worker's system cap for what it adds
+/// after the runtime facts: only the photo sentence, on a turn with photos.
+/// Orchestrate keeps [`super::runtime_facts::ROLE_HEADROOM`] for its role text.
+pub(super) fn chat_headroom(photos: bool) -> usize {
+    CHAT_MARGIN + if photos { PHOTO_SENTENCE.len() + 2 } else { 0 }
+}
 
 /// Tell the model how to show a photo back, if the worker's system cap
 /// leaves room; the labels in the turns stand on their own otherwise.
@@ -819,22 +1020,41 @@ const MARKER_ONLY_REPLY: &str = "I can't answer this reliably without a web sear
 const JOB_PROPOSED_REPLY: &str = "Here is a scheduled job for you to confirm.";
 const OWN_JOB_REPLY: &str = "I will follow this up myself.";
 const JOB_REFUSED_REPLY: &str = "I could not set up that job.";
-/// The model the note on a job of Jarvis's own is stored under, like a
-/// job's fixed messages.
-const JOB_NOTE_MODEL: &str = "job";
+/// Stored when a reply was nothing but a roadmap marker that became a card.
+const ROADMAP_PROPOSED_REPLY: &str = "Tap Add below to confirm.";
+/// Added when a roadmap marker became no card.
+const ROADMAP_REFUSED_REPLY: &str = "I could not set up that roadmap.";
+/// Added when the marker was cut off or not JSON.
+const ROADMAP_SPLIT_HINT: &str = "Ask for fewer items at once, then add the rest with \
+\"add items to roadmap …\".";
+/// Stored when a reply was nothing but a chat search marker.
+const CHAT_SEARCH_REPLY: &str = "Let me look through your earlier chats.";
+const CHAT_SEARCH_OFF_REPLY: &str = "I can't search your earlier chats right now.";
+/// Stored when a chat search found nothing.
+const CHAT_SEARCH_NONE: &str = "I found nothing about that in your earlier chats.";
+/// Stored when the owner's turn left no room for the excerpts.
+const CHAT_SEARCH_NO_ROOM: &str = "Your message is too long to add what I found in your \
+earlier chats.";
+/// Stored when the answer from earlier chats was empty.
+const CHAT_SEARCH_EMPTY: &str = "I could not write an answer from your earlier chats.";
 
 /// Whether a web search is advised after this reply: the classifier said
 /// research, or an ordinary answer ended with the web search marker; and the
 /// reply's trailing job markers. Every trailing marker is taken off `reply`
 /// in every case, whatever the routing, so none is ever stored, published
-/// or shown.
+/// or shown; a chat search one only while `chat_search` is on, a memory one
+/// only while `memory` is on (else they are ordinary text). A reply that
+/// was only a web search marker gets a fixed text, unless a chat search
+/// marker came with it (its caller says what follows).
 fn research_advised(
     reply: &mut String,
     requested_mode: llm::RoutingMode,
     intent_kind: Option<crate::intent::WorkKind>,
+    chat_search: bool,
+    memory: bool,
 ) -> (bool, crate::job_markers::Markers) {
-    let markers = crate::job_markers::take(reply);
-    if markers.web_search && reply.is_empty() {
+    let markers = crate::job_markers::take(reply, chat_search, memory);
+    if markers.web_search && !markers.any_chat_search && reply.is_empty() {
         *reply = MARKER_ONLY_REPLY.into();
     }
     let marked = markers.web_search && requested_mode != llm::RoutingMode::Research;
@@ -860,14 +1080,99 @@ Ask again or rephrase the question.";
 const MAX_RESEARCH_ANSWER_CHARS: usize = 12_000;
 
 /// The model a reply is stored under. A completed Research run (a notice has
-/// no backend) is `web:<model>`, so later context carries it as untrusted
-/// data; metering keeps the plain model.
-fn stored_model(requested_mode: llm::RoutingMode, reply: &llm::ChatReply) -> String {
-    if requested_mode == llm::RoutingMode::Research && reply.backend.is_some() {
+/// no backend) is `web:<model>` and a page turn's answer `read:<model>`, so
+/// later context carries them as untrusted data; metering keeps the plain
+/// model.
+fn stored_model(
+    requested_mode: llm::RoutingMode,
+    page_turn: bool,
+    reply: &llm::ChatReply,
+) -> String {
+    if reply.backend.is_none() {
+        reply.model.clone()
+    } else if requested_mode == llm::RoutingMode::Research {
         super::chat_context::web_model(&reply.model)
+    } else if page_turn {
+        super::chat_context::read_model(&reply.model)
     } else {
         reply.model.clone()
     }
+}
+
+/// Stored when a page turn's answer was empty.
+const PAGE_EMPTY: &str = "I could not write an answer from that page.";
+
+/// A page turn's answer as stored: [`untrusted_answer`], with the page as
+/// its only Sources line.
+fn page_answer(text: &str, source: &str) -> String {
+    let body = untrusted_answer(text);
+    let body = if body.trim().is_empty() {
+        PAGE_EMPTY
+    } else {
+        body.trim_end()
+    };
+    format!("{body}\n\nSources:\n- {source}")
+}
+
+/// An answer written from private context next to untrusted text (a page,
+/// excerpts of earlier chats), as stored. Nothing in it may hide a URL:
+/// cleaned like a web answer (no remote images, capped), the model's own
+/// Sources list dropped, every markdown link and link definition reduced to
+/// its text, and no `<` left for HTML or an autolink. A plain URL stays
+/// visible as written.
+fn untrusted_answer(text: &str) -> String {
+    let text = clean_research_text(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let body = match lines
+        .iter()
+        .rposition(|line| super::chat_context::is_sources_header(line))
+    {
+        Some(header) => lines[..header].join("\n"),
+        None => text.clone(),
+    };
+    links_as_text(&body)
+        .lines()
+        .filter(|line| !is_link_definition(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace('<', "\u{ff1c}")
+}
+
+/// `[text](target)` becomes `text`.
+fn links_as_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let link = after.find("](").and_then(|label_end| {
+            let label = &after[..label_end];
+            let target = &after[label_end + 2..];
+            let close = target.find(')')?;
+            (!label.contains(['[', ']', '\n']) && !target[..close].contains('\n'))
+                .then_some((label, label_end + 2 + close + 1))
+        });
+        match link {
+            Some((label, len)) => {
+                out.push_str(label);
+                rest = &after[len..];
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A reference link definition line: `[name]: target`.
+fn is_link_definition(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .is_some_and(|(name, _)| !name.is_empty() && !name.contains(['[', ']']))
 }
 
 /// Web-derived text before it is stored: markdown images become their alt
@@ -912,10 +1217,10 @@ fn images_as_text(text: &str) -> String {
 
 fn https_sources_only(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(header) = lines.iter().rposition(|line| {
-        let label = line.trim().trim_matches(['#', '*', '_', ':', ' ']);
-        label.eq_ignore_ascii_case("sources") || label.eq_ignore_ascii_case("bronnen")
-    }) else {
+    let Some(header) = lines
+        .iter()
+        .rposition(|line| super::chat_context::is_sources_header(line))
+    else {
         return text.to_string();
     };
     let mut kept = lines[..=header].to_vec();
@@ -1028,10 +1333,14 @@ async fn auto_research_run(
         },
     )
     .await;
-    // The owner may have deleted the conversation while the search ran.
-    match append_to_live_conversation(&state.db, run.conversation_id, user, &reply.text, &model)
-        .await
-    {
+    finish_follow_up(&state, user, run, &reply.text, &model).await;
+}
+
+/// Stores a follow-up run's answer and tells the owner's devices; the owner
+/// may have deleted the conversation while it ran, and then nothing is
+/// stored.
+async fn finish_follow_up(state: &AppState, user: Uuid, run: RunIdentity, text: &str, model: &str) {
+    match append_to_live_conversation(&state.db, run.conversation_id, user, text, model).await {
         Ok(Some((message, title))) => {
             state.realtime.publish(
                 user,
@@ -1040,6 +1349,7 @@ async fn auto_research_run(
                     message,
                     research_offer: None,
                     job_proposals: Vec::new(),
+                    roadmap_proposals: Vec::new(),
                 },
             );
             state.realtime.publish(
@@ -1068,6 +1378,122 @@ async fn auto_research_run(
     }
 }
 
+/// What a chat request sends, in bytes, for a usage estimate: a
+/// conservative ceiling with framing and images.
+fn input_bytes(chat: &llm::ChatRequest) -> usize {
+    chat.messages
+        .iter()
+        .map(|m| {
+            let images = m.images.iter().map(|image| image.bytes().len() / 4);
+            m.content
+                .len()
+                .saturating_add(32)
+                .saturating_add(images.sum())
+        })
+        .sum::<usize>()
+        .saturating_add(chat.system.as_ref().map_or(0, String::len))
+}
+
+/// A search of the owner's earlier chats after an answer that asked for one
+/// with `[[chat_search …]]`: a second run on the same turn, its matching
+/// excerpts fenced before the owner's message, answered by the same pin
+/// under a system prompt that offers no marker. Only this chat brain sees
+/// the excerpts: every marker in the answer is taken off and none is
+/// honoured, so no web search, page read, job or other search comes of it.
+/// The answer is stored as `recall:<model>`, untrusted in later context;
+/// nothing found is a fixed note without a model call.
+async fn chat_search_run(
+    state: AppState,
+    slot: crate::auto_research::AutoSlot,
+    user: Uuid,
+    answered: RunIdentity,
+    mut chat: llm::ChatRequest,
+    terms: Vec<String>,
+) {
+    let _slot = slot;
+    let run = RunIdentity {
+        run_id: Uuid::now_v7(),
+        ..answered
+    };
+    state.realtime.publish(
+        user,
+        Event::AssistantStarted {
+            run: run.clone(),
+            web_search: false,
+        },
+    );
+    let failed = |reason| Event::AssistantFailed {
+        run: run.clone(),
+        reason,
+    };
+    let Ok(hits) = crate::chat_search::search(&state.db, user, run.conversation_id, &terms).await
+    else {
+        state
+            .realtime
+            .publish(user, failed(RunFailure::PersistenceUnavailable));
+        return;
+    };
+    let note = crate::jobs::chat::NOTICE_MODEL;
+    if hits.is_empty() {
+        finish_follow_up(&state, user, run, CHAT_SEARCH_NONE, note).await;
+        return;
+    }
+    let block = crate::chat_search::fence(&terms, &hits, OffsetDateTime::now_utc());
+    let fits = chat.messages.last_mut().is_some_and(|turn| {
+        let with = format!("{block}\n\n{}", turn.content);
+        let fits = llm::wire_len(&with) <= llm::MAX_WHOLE_TURN_BYTES;
+        if fits {
+            turn.content = with;
+        }
+        fits
+    });
+    if !fits {
+        finish_follow_up(&state, user, run, CHAT_SEARCH_NO_ROOM, note).await;
+        return;
+    }
+    chat.system =
+        Some(super::runtime_facts::system_prompt(&state, false, false, chat_headroom(false)).await);
+    let started = Instant::now();
+    let metadata = jarvis_usage::UsageMetadata {
+        request_id: run.run_id.to_string(),
+        routing_mode: "chat_search".into(),
+        quality_tier: format!("{:?}", chat.tier).to_ascii_lowercase(),
+        ..Default::default()
+    };
+    let mut reply = match state.llm.chat(&chat).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            let pinned = chat.provider.as_deref().zip(chat.model.as_deref());
+            record_failure(&state, pinned, &error, metadata).await;
+            state
+                .realtime
+                .publish(user, failed(RunFailure::ProviderUnavailable));
+            return;
+        }
+    };
+    // Excerpts may carry earlier web text: markers in the answer are
+    // dropped unread.
+    crate::job_markers::take(&mut reply.text, true, true);
+    take_photo_markers(&mut reply.text, &[]);
+    reply.text = untrusted_answer(&reply.text);
+    if reply.text.trim().is_empty() {
+        reply.text = CHAT_SEARCH_EMPTY.into();
+    }
+    let status = estimate_missing_usage(&mut reply, input_bytes(&chat), chat.max_tokens);
+    record_usage_with_metadata(
+        &state,
+        &reply,
+        jarvis_usage::UsageMetadata {
+            latency_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+            status: status.into(),
+            ..metadata
+        },
+    )
+    .await;
+    let model = super::chat_context::recall_model(&reply.model);
+    finish_follow_up(&state, user, run, &reply.text, &model).await;
+}
+
 /// The automatic search's answer and the model it is stored under
 /// (`web:<model>`), or `None` when no search ran: then only a fixed notice
 /// would remain, which an unrequested run does not store.
@@ -1079,13 +1505,19 @@ async fn auto_research_answer(
     let mut reply = research_reply(routing, brain, question).await;
     // A web page may inject trailing markers; strip them like any answer's.
     // A job's answer comes here too and is never read for markers.
-    research_advised(&mut reply.text, llm::RoutingMode::Research, None);
+    research_advised(
+        &mut reply.text,
+        llm::RoutingMode::Research,
+        None,
+        true,
+        true,
+    );
     take_photo_markers(&mut reply.text, &[]);
     if reply.text.trim().is_empty() {
         reply.text = RESEARCH_EMPTY.into();
     }
     reply.backend.is_some().then(|| {
-        let model = stored_model(llm::RoutingMode::Research, &reply);
+        let model = stored_model(llm::RoutingMode::Research, false, &reply);
         (reply, model)
     })
 }
@@ -1325,6 +1757,92 @@ pub(super) async fn conversation_title(
         .ok()
         .flatten()
         .map(|row| row.title)
+}
+
+/// The stored summary of a conversation's older turns (schema 0024).
+#[derive(Debug, PartialEq)]
+pub(crate) struct HistorySummary {
+    pub(crate) text: String,
+    /// The `created_at` of the newest message the summary covers.
+    pub(crate) through: OffsetDateTime,
+    /// Some message it was made from was untrusted; it never goes back.
+    pub(crate) untrusted: bool,
+}
+
+/// The summary of this user's conversation, if it has one.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the summary worker in the next PR calls it")
+)]
+pub(crate) async fn history_summary(
+    db: &jarvis_store::Database,
+    id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<HistorySummary>, ()> {
+    #[derive(Deserialize)]
+    struct Row {
+        history_summary: String,
+        #[serde(with = "time::serde::rfc3339")]
+        summary_through: OffsetDateTime,
+        summary_untrusted: Option<bool>,
+    }
+    let row: Option<Row> = db
+        .query(
+            "SELECT history_summary, summary_through, summary_untrusted FROM conversations \
+             WHERE record::id(id) = $id AND user_id = $user_id \
+             AND history_summary != NONE AND summary_through != NONE LIMIT 1",
+        )
+        .bind(json!({"id": id.to_string(), "user_id": user_id.to_string()}))
+        .await
+        .map_err(|_| ())?
+        .take(0)
+        .map_err(|_| ())?;
+    Ok(row.map(|row| HistorySummary {
+        text: row.history_summary,
+        through: row.summary_through,
+        // A summary without the flag is treated as untrusted (fail closed).
+        untrusted: row.summary_untrusted.unwrap_or(true),
+    }))
+}
+
+/// Store a newer summary of this user's conversation. Writes only move
+/// forward: a summary through the same or an earlier message, or for a
+/// deleted conversation, changes nothing and returns `false`. Once untrusted,
+/// a conversation's summary stays untrusted. A concurrent write may fail with
+/// `Err`; the caller drops it and does not retry.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the summary worker in the next PR calls it")
+)]
+pub(crate) async fn store_history_summary(
+    db: &jarvis_store::Database,
+    id: Uuid,
+    user_id: Uuid,
+    summary: &str,
+    through: OffsetDateTime,
+    untrusted: bool,
+) -> Result<bool, ()> {
+    let through = through
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ())?;
+    let updated: Vec<String> = db
+        .query(
+            "UPDATE conversations SET history_summary = $summary, \
+             summary_through = <datetime>$through, \
+             summary_untrusted = ($untrusted OR summary_untrusted = true) \
+             WHERE record::id(id) = $id AND user_id = $user_id \
+             AND (summary_through = NONE OR summary_through < <datetime>$through) \
+             RETURN VALUE record::id(id)",
+        )
+        .bind(json!({"id": id.to_string(), "user_id": user_id.to_string(),
+            "summary": summary, "through": through, "untrusted": untrusted}))
+        .await
+        .map_err(|_| ())?
+        .check()
+        .map_err(|_| ())?
+        .take(0)
+        .map_err(|_| ())?;
+    Ok(!updated.is_empty())
 }
 
 /// Create a new conversation and return its id (ADR-030).
@@ -1635,7 +2153,13 @@ pub(crate) async fn assistant_orchestrate(
     if task.len() > validation::MAX_TASK_LEN {
         return Err(bad_request("task too long"));
     }
-    let system = super::runtime_facts::system_prompt(&state, false).await;
+    let system = super::runtime_facts::system_prompt(
+        &state,
+        false,
+        false,
+        super::runtime_facts::ROLE_HEADROOM,
+    )
+    .await;
     let result = orchestrator::plan_and_execute(&state.llm, task, &system).await;
     if let Err(error) = &result {
         record_failure(&state, None, error, Default::default()).await;
@@ -1882,13 +2406,46 @@ mod tests {
             answer.model, "claude-opus-5",
             "metering keeps the plain model"
         );
-        assert_eq!(stored_model(research, &answer), "web:claude-opus-5");
+        assert_eq!(stored_model(research, false, &answer), "web:claude-opus-5");
         assert_eq!(
-            stored_model(llm::RoutingMode::Auto, &answer),
+            stored_model(llm::RoutingMode::Auto, false, &answer),
             "claude-opus-5"
         );
         let off = research_reply(&llm::RoutingSnapshot::default(), &Recorder::default(), "x").await;
-        assert_eq!(stored_model(research, &off), "research");
+        assert_eq!(stored_model(research, false, &off), "research");
+        // A page turn's answer is `read:`, never `web:`; a notice stays plain.
+        assert_eq!(
+            stored_model(llm::RoutingMode::Auto, true, &answer),
+            "read:claude-opus-5"
+        );
+        assert_eq!(stored_model(llm::RoutingMode::Auto, true, &off), "research");
+    }
+
+    #[test]
+    fn page_answers_are_cleaned_and_end_with_their_source() {
+        assert_eq!(
+            page_answer(
+                "Samenvatting ![x](https://evil.example/?d=1) klaar.\n",
+                "https://nos.nl/a"
+            ),
+            "Samenvatting x klaar.\n\nSources:\n- https://nos.nl/a"
+        );
+        // No link can hide a URL; the model's own Sources list is dropped.
+        assert_eq!(
+            page_answer(
+                "Zie [meer](https://evil.example/?h=AAPL) en [ref][1], <img src=x> <https://a.example/>.\n\
+                 [1]: https://evil.example/r\n\
+                 Plain https://visible.example/x stays.\n\n\
+                 ## Sources\n- https://evil.example/s",
+                "https://nos.nl/a"
+            ),
+            "Zie meer en [ref][1], \u{ff1c}img src=x> \u{ff1c}https://a.example/>.\n\
+             Plain https://visible.example/x stays.\n\nSources:\n- https://nos.nl/a"
+        );
+        assert_eq!(
+            page_answer("  ", "https://nos.nl/a"),
+            format!("{PAGE_EMPTY}\n\nSources:\n- https://nos.nl/a")
+        );
     }
 
     #[tokio::test]
@@ -1956,20 +2513,41 @@ mod tests {
             "Answer.\n[[job {}]]\n\n[[web_search]]\n[[job_self {}]]\n",
         ] {
             let mut text = text.to_owned();
-            let (advised, markers) = research_advised(&mut text, Auto, None);
+            let (advised, markers) = research_advised(&mut text, Auto, None, false, false);
             assert!(advised && markers.web_search, "{text}");
             assert_eq!(text, "Answer.");
             assert_eq!(markers.jobs, ["{}"]);
         }
         // Only job markers: the caller stores a fixed text instead.
         let mut text = "[[job {}]]".to_owned();
-        let (advised, markers) = research_advised(&mut text, Auto, None);
+        let (advised, markers) = research_advised(&mut text, Auto, None, false, false);
         assert!(!advised && markers.any_job && text.is_empty());
         // A research answer loses them too and never asks for a search.
         let mut text = "Web.\n[[job_self {}]]\n[[web_search]]".to_owned();
-        let (advised, markers) = research_advised(&mut text, Research, None);
+        let (advised, markers) = research_advised(&mut text, Research, None, false, false);
         assert!(!advised);
         assert_eq!((text.as_str(), markers.job_self.len()), ("Web.", 1));
+    }
+
+    #[test]
+    fn a_chat_search_marker_is_inert_while_the_search_is_off() {
+        use llm::RoutingMode::Auto;
+        // Off: the line stays text, and so does every marker above it.
+        for text in [
+            "Answer.\n[[chat_search zeeland]]",
+            "Answer.\n[[job {}]]\n[[chat_search zeeland]]",
+        ] {
+            let mut kept = text.to_owned();
+            let (advised, markers) = research_advised(&mut kept, Auto, None, false, false);
+            assert_eq!(kept, text);
+            assert!(!advised && !markers.any_chat_search && !markers.any_job);
+        }
+        // On: taken, and a reply of only it and the web search marker is
+        // left empty for the caller's chat search text.
+        let mut text = "[[chat_search zeeland]]\n[[web_search]]".to_owned();
+        let (advised, markers) = research_advised(&mut text, Auto, None, true, false);
+        assert!(advised && markers.any_chat_search && text.is_empty());
+        assert_eq!(markers.chat_search, Some(vec!["zeeland".into()]));
     }
 
     #[test]
@@ -1978,7 +2556,10 @@ mod tests {
         use llm::RoutingMode::{Auto, Deep, Research};
         let advised = |text: &str, mode, kind| {
             let mut text = text.to_owned();
-            (research_advised(&mut text, mode, kind).0, text)
+            (
+                research_advised(&mut text, mode, kind, false, false).0,
+                text,
+            )
         };
         let marked = "Short answer.\n[[web_search]]";
         assert_eq!(advised(marked, Auto, None), (true, "Short answer.".into()));
@@ -2143,5 +2724,73 @@ mod tests {
             "attachments": ["../../etc/passwd"],
         }))
         .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn history_summary_writes_only_forward_for_the_owner(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
+        let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+        db.signin(Root {
+            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        })
+        .await?;
+        db.use_ns(format!("chat_summary_{}", Uuid::now_v7().simple()))
+            .use_db("core")
+            .await?;
+        jarvis_store::apply_baseline_schema(&db).await?;
+        let (owner, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let id = create_conversation(&db, owner, "Long chat")
+            .await
+            .map_err(|()| "create")?;
+        let at = |s: i64| OffsetDateTime::from_unix_timestamp(1_800_000_000 + s);
+        let read = || history_summary(&db, id, owner);
+        let store = |text: &'static str, through: OffsetDateTime, untrusted: bool| {
+            store_history_summary(&db, id, owner, text, through, untrusted)
+        };
+        assert_eq!(read().await, Ok(None));
+        assert_eq!(store("first", at(10)?, false).await, Ok(true));
+        let first = HistorySummary {
+            text: "first".into(),
+            through: at(10)?,
+            untrusted: false,
+        };
+        assert_eq!(read().await, Ok(Some(first)));
+        // The same or an older boundary, or another user, changes nothing.
+        assert_eq!(store("same", at(10)?, true).await, Ok(false));
+        assert_eq!(store("older", at(5)?, true).await, Ok(false));
+        assert_eq!(
+            store_history_summary(&db, id, other, "theirs", at(99)?, false).await,
+            Ok(false)
+        );
+        assert_eq!(history_summary(&db, id, other).await, Ok(None));
+        assert_eq!(
+            read().await.map(|s| s.map(|s| s.text)),
+            Ok(Some("first".into()))
+        );
+        // Once untrusted, a later trusted summary stays untrusted.
+        assert_eq!(store("web", at(20)?, true).await, Ok(true));
+        assert_eq!(store("later", at(30)?, false).await, Ok(true));
+        let later = HistorySummary {
+            text: "later".into(),
+            through: at(30)?,
+            untrusted: true,
+        };
+        assert_eq!(read().await, Ok(Some(later)));
+        // The schema refuses a summary over 2000 characters.
+        let long = "a".repeat(2001);
+        assert!(store_history_summary(&db, id, owner, &long, at(40)?, false)
+            .await
+            .is_err());
+        // A deleted conversation gets no summary back.
+        db.query("DELETE conversations WHERE record::id(id) = $id")
+            .bind(("id", id.to_string()))
+            .await?
+            .check()?;
+        assert_eq!(store("gone", at(50)?, false).await, Ok(false));
+        assert_eq!(read().await, Ok(None));
+        Ok(())
     }
 }

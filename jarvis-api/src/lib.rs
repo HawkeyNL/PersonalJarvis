@@ -29,6 +29,9 @@ pub mod auto_research;
 #[cfg(unix)]
 pub mod broker_replay;
 pub mod budget_gate;
+// Wired into chat by the cross-chat search second pass (next change).
+#[allow(dead_code)]
+mod chat_search;
 pub mod crypto;
 mod error;
 mod extract;
@@ -40,14 +43,18 @@ pub mod jobs;
 pub mod local_devices;
 mod mcp;
 pub mod memecoin;
+mod memory;
+mod memory_markers;
 mod metering;
 pub mod model_control;
 pub mod notify;
+pub mod page_read;
 mod peer;
 mod persona;
 pub mod photos;
 mod rate_limit;
 pub mod realtime;
+mod roadmap_markers;
 pub mod roadmaps;
 mod routes;
 mod state;
@@ -250,6 +257,11 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(routes::roadmaps::BODY_LIMIT)),
         )
         .route(
+            "/v1/roadmaps/{id}/items/batch",
+            post(routes::roadmaps::create_items)
+                .layer(DefaultBodyLimit::max(routes::roadmaps::BODY_LIMIT)),
+        )
+        .route(
             "/v1/roadmaps/{id}/items/{item}",
             patch(routes::roadmaps::update_item)
                 .delete(routes::roadmaps::delete_item)
@@ -287,6 +299,13 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/jobs/{id}/run",
             post(routes::jobs::run_now).layer(DefaultBodyLimit::max(routes::jobs::BODY_LIMIT)),
+        )
+        .route("/v1/memories", get(routes::memories::list))
+        .route(
+            "/v1/memories/{id}",
+            patch(routes::memories::update)
+                .delete(routes::memories::delete)
+                .layer(DefaultBodyLimit::max(routes::memories::BODY_LIMIT)),
         )
         .route("/v1/jobs/{id}/runs", get(routes::jobs::runs))
         .route("/v1/jobs/runs/{run_id}", get(routes::jobs::run))

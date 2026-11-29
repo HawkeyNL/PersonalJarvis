@@ -1,6 +1,6 @@
 [package]
 name = "jarvis-admin"
-version = "0.1.57"
+version = "0.1.62"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -26,6 +26,7 @@ thiserror.workspace = true
 jarvis-llm.workspace = true
 jarvis-usage.workspace = true
 jarvis-config.workspace = true
+jarvis-onchain.workspace = true
 jarvis-privileged.workspace = true
 uuid.workspace = true
 rand.workspace = true

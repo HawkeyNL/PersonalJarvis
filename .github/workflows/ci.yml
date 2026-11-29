@@ -112,12 +112,20 @@ jobs:
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs -- --ignored --skip concurrent_creates_conflict_on_the_guard_row
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8001 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs::store::tests::concurrent_creates_conflict_on_the_guard_row -- --ignored --exact
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib photos -- --ignored
+          JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib routes::chat::tests::history_summary -- --ignored
+          JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib memory::tests -- --ignored
+          JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib chat_search -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --bin jarvis-codex-broker -- --ignored
       - name: IBKR broker under real systemd
         run: |
           cargo build --locked -p jarvis-ibkr --bin jarvis-ibkr-broker
           sudo env GITHUB_ACTIONS=true JARVIS_IBKR_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-ibkr-broker" \
             bash deploy/systemd/tests/test-ibkr-broker-systemd.sh
+      - name: Page reader under real systemd
+        run: |
+          cargo build --locked -p jarvis-page-reader --bin jarvis-page-reader
+          sudo env GITHUB_ACTIONS=true JARVIS_PAGE_READER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-page-reader" \
+            bash deploy/systemd/tests/test-page-reader-systemd.sh
       - name: Protected-input Core startup regression
         run: sudo env GITHUB_ACTIONS=true JARVIS_API_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-api" bash deploy/systemd/tests/test-core-startup-protected-inputs.sh
 

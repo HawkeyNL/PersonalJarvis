@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use time::Duration;
 
 use crate::filter::{FilterRules, Loosening};
+use crate::paper::CostModel;
 use crate::signals::{self, Series, SignalId};
 use crate::strategy::{bounds, within, ExitRules, OutOfBounds};
 
@@ -330,6 +331,130 @@ impl StrategyConfig {
             .round_dp_with_strategy(2, RoundingStrategy::ToZero);
         (size > Decimal::ZERO).then_some(size)
     }
+
+    /// `size` cut so the trade risks at most `max_risk_bps` (never above
+    /// [`bounds::RISK_PER_TRADE_BPS`]) of `equity_usd`, rounded down to
+    /// cents. `None` when nothing is left, the equity is gone or the numbers
+    /// overflow.
+    ///
+    /// Risk is [`loss_at_stop`] of the trade's cost (size and entry fees).
+    /// A price gap past the stop between two observations can still lose
+    /// more, and so can the fees of failed attempts (at most one per tick,
+    /// until the position is stuck), which are not counted here.
+    pub fn risk_capped_size(
+        &self,
+        size: Decimal,
+        costs: &CostModel,
+        equity_usd: Decimal,
+        max_risk_bps: u32,
+    ) -> Option<Decimal> {
+        let max_risk_bps = max_risk_bps.min(bounds::RISK_PER_TRADE_BPS.1);
+        let cap = equity_usd.checked_mul(Decimal::from(max_risk_bps))? / BPS;
+        self.size_within(size, costs, cap)
+    }
+
+    /// `size` cut so that the open positions, which already risk
+    /// `open_risk_usd` (the sum of their [`open_risk`]), and this trade
+    /// together risk at most `max_total_risk_bps` (never above
+    /// [`bounds::TOTAL_RISK_BPS`]) of `equity_usd`, rounded down to cents.
+    /// The trade's risk is as in [`Self::risk_capped_size`]. `None` when
+    /// nothing fits or the numbers overflow.
+    pub fn total_risk_capped_size(
+        &self,
+        size: Decimal,
+        costs: &CostModel,
+        equity_usd: Decimal,
+        open_risk_usd: Decimal,
+        max_total_risk_bps: u32,
+    ) -> Option<Decimal> {
+        let max_total_risk_bps = max_total_risk_bps.min(bounds::TOTAL_RISK_BPS.1);
+        let cap = equity_usd.checked_mul(Decimal::from(max_total_risk_bps))? / BPS;
+        self.size_within(size, costs, cap.checked_sub(open_risk_usd)?)
+    }
+
+    /// The largest `size` up to the given one, in cents, whose
+    /// [`loss_at_stop`] stays within `budget_usd`.
+    fn size_within(
+        &self,
+        size: Decimal,
+        costs: &CostModel,
+        budget_usd: Decimal,
+    ) -> Option<Decimal> {
+        let loss = loss_share(Some(self));
+        let fees = attempt_fees(costs)?;
+        // loss_at_stop(size + fees) = (size + fees) x loss + fees <= budget
+        let max_size = budget_usd
+            .checked_sub(fees.checked_mul(Decimal::ONE + loss)?)?
+            .checked_div(loss)?;
+        let size = size
+            .min(max_size)
+            .round_dp_with_strategy(2, RoundingStrategy::ToZero);
+        (size > Decimal::ZERO).then_some(size)
+    }
+}
+
+const BPS: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
+
+/// The share of its cost a position loses when its stop is hit: the stop
+/// loss plus the exit slippage allowance, at most all of it. `None` (no
+/// usable stop) or a zero stop: all of it.
+fn loss_share(stop: Option<&StrategyConfig>) -> Decimal {
+    let loss_bps = match stop {
+        Some(c) if c.stop_loss_bps > 0 => c.stop_loss_bps.saturating_add(c.exit_slippage_bps),
+        _ => 10_000,
+    };
+    Decimal::from(loss_bps.min(10_000)) / BPS
+}
+
+/// Network and priority fee of one attempt.
+fn attempt_fees(costs: &CostModel) -> Option<Decimal> {
+    costs.network_fee_usd.checked_add(costs.priority_fee_usd)
+}
+
+/// What a position that cost `cost_usd` (size and entry fees) loses when the
+/// stop of `stop` is hit: the stop loss plus the exit slippage allowance on
+/// its cost (the stop already measures the pool fee and price impact), plus
+/// the exit fees. Without a usable stop the whole cost counts. `None` when
+/// the numbers overflow.
+pub fn loss_at_stop(
+    stop: Option<&StrategyConfig>,
+    cost_usd: Decimal,
+    costs: &CostModel,
+) -> Option<Decimal> {
+    cost_usd
+        .checked_mul(loss_share(stop))?
+        .checked_add(attempt_fees(costs)?)
+}
+
+/// What an open position counts against the total risk limit. With a
+/// value (`value_usd`, what selling it would return, as the paper equity
+/// counts it): from that value down to its [`loss_at_stop`], never below
+/// zero, so a gain above the cost counts and a loss already taken does not.
+/// Fails closed where that is unsure. Without a price (`None`; the equity
+/// counts it at zero, but the price can come back) it counts as if worth
+/// the higher of its cost and `peak_value_usd`, the highest value seen
+/// since entry; never priced since entry, as if worth its cost. Without a
+/// usable stop (`stop` is `None`) it counts at least its whole cost plus the
+/// exit fees. `None` when the numbers overflow.
+pub fn open_risk(
+    stop: Option<&StrategyConfig>,
+    cost_usd: Decimal,
+    value_usd: Option<Decimal>,
+    peak_value_usd: Option<Decimal>,
+    costs: &CostModel,
+) -> Option<Decimal> {
+    let at_stop = loss_at_stop(stop, cost_usd, costs)?;
+    let value =
+        value_usd.unwrap_or_else(|| peak_value_usd.map_or(cost_usd, |peak| peak.max(cost_usd)));
+    let risk = value
+        .checked_sub(cost_usd)?
+        .checked_add(at_stop)?
+        .max(Decimal::ZERO);
+    Some(if stop.is_none() {
+        risk.max(at_stop)
+    } else {
+        risk
+    })
 }
 
 /// Seconds as a duration; values beyond `i64` saturate (and fail any bound).
@@ -440,7 +565,7 @@ pub fn seeds() -> [StrategyConfig; 3] {
 mod tests {
     use super::*;
     use crate::filter::tests::rules;
-    use crate::testutil::{d, Rng};
+    use crate::testutil::{costs, d, Rng};
 
     fn config() -> StrategyConfig {
         seeds()[0].clone()
@@ -609,5 +734,113 @@ mod tests {
         let tight = c.validate(&base).unwrap();
         assert_eq!(tight.max_sell_impact_bps, 1);
         assert_eq!(tight.min_pool_age, Duration::MAX);
+    }
+
+    #[test]
+    fn open_risk_is_what_the_equity_can_still_lose() {
+        let costs = costs(); // 0.011 USD per attempt
+        let a = seeds()[0].clone(); // stop 20% + exit slippage 8%
+        let risk = |stop, value: Option<&str>| {
+            open_risk(stop, d("20"), value.map(d), Some(d("0")), &costs)
+        };
+        // Bought for 20, worth 20: 20 x 28% plus the exit fees.
+        assert_eq!(risk(Some(&a), Some("20")), Some(d("5.611")));
+        // A gain above the cost is at risk as well; a loss already counts.
+        assert_eq!(risk(Some(&a), Some("30")), Some(d("15.611")));
+        assert_eq!(risk(Some(&a), Some("16")), Some(d("1.611")));
+        assert_eq!(risk(Some(&a), Some("10")), Some(d("0")));
+        // Without a stop the whole remaining value counts, at least the cost.
+        assert_eq!(risk(None, Some("30")), Some(d("30.011")));
+        assert_eq!(risk(None, Some("16")), Some(d("20.011")));
+        assert_eq!(risk(None, Some("0")), Some(d("20.011")));
+        // Without a price it counts as if worth its cost or its peak, if
+        // higher; with no peak, its cost.
+        assert_eq!(risk(Some(&a), None), Some(d("5.611")));
+        assert_eq!(risk(None, None), Some(d("20.011")));
+        let unpriced = |peak: Option<&str>| open_risk(Some(&a), d("20"), None, peak.map(d), &costs);
+        assert_eq!(unpriced(Some("16")), Some(d("5.611")));
+        assert_eq!(unpriced(Some("30")), Some(d("15.611")));
+        assert_eq!(unpriced(None), Some(d("5.611")));
+        // A price beats the peak.
+        assert_eq!(
+            open_risk(Some(&a), d("20"), Some(d("16")), Some(d("30")), &costs),
+            Some(d("1.611"))
+        );
+        // The loss of a new entry is the per-trade model.
+        assert_eq!(loss_at_stop(Some(&a), d("20"), &costs), Some(d("5.611")));
+        assert_eq!(loss_at_stop(None, d("20"), &costs), Some(d("20.011")));
+    }
+
+    #[test]
+    fn entries_fit_what_the_open_positions_leave_of_the_total_risk() {
+        let costs = costs(); // 0.011 USD per attempt
+        let a = seeds()[0].clone(); // stop 20% + exit slippage 8%
+        let capped =
+            |size, open, bps| a.total_risk_capped_size(d(size), &costs, d("100"), d(open), bps);
+        // 30% of 100 is 30; nothing open: unchanged.
+        assert_eq!(capped("20", "0", 3_000), Some(d("20")));
+        // 10 at risk leaves 20: (20 - 0.011 x 1.28) / 0.28 = 71.378.
+        assert_eq!(capped("100", "10", 3_000), Some(d("71.37")));
+        let left = loss_at_stop(Some(&a), d("71.37") + d("0.011"), &costs).unwrap();
+        assert!(left <= d("20"), "{left}");
+        // The share can only go down from the code cap of 30%.
+        assert_eq!(capped("100", "10", 5_000), Some(d("71.37")));
+        assert_eq!(capped("100", "10", 2_000), Some(d("35.66")));
+        // Full, over full, or only the fees left: no entry.
+        assert_eq!(capped("20", "30", 3_000), None);
+        assert_eq!(capped("20", "45", 3_000), None);
+        assert_eq!(capped("20", "29.99", 3_000), None);
+        // No equity: no entry.
+        assert_eq!(
+            a.total_risk_capped_size(d("20"), &costs, d("0"), d("0"), 3_000),
+            None
+        );
+    }
+
+    #[test]
+    fn entries_risk_at_most_the_share_of_equity_at_their_stop() {
+        let costs = costs(); // 0.011 USD per attempt
+        let mut a = seeds()[0].clone(); // stop 20% + exit slippage 8%
+        let capped = |c: &StrategyConfig, size, equity, bps| {
+            c.risk_capped_size(d(size), &costs, d(equity), bps)
+        };
+        // 10% of 100 is 10; 20 x 28% plus fees is about 5.6: unchanged.
+        assert_eq!(capped(&a, "20", "100", 1_000), Some(d("20")));
+        // 10% of 50 is 5: (5 - 0.011 x 1.28) / 0.28 = 17.807.
+        assert_eq!(capped(&a, "20", "50", 1_000), Some(d("17.80")));
+        // The share can only go down from the code cap of 10%.
+        assert_eq!(capped(&a, "20", "50", 5_000), Some(d("17.80")));
+        assert_eq!(capped(&a, "20", "50", 500), Some(d("8.87")));
+        // No equity left, or not enough for the fees: no entry.
+        assert_eq!(capped(&a, "20", "0", 1_000), None);
+        assert_eq!(capped(&a, "20", "-5", 1_000), None);
+        assert_eq!(capped(&a, "20", "0.1", 1_000), None);
+        // Stop plus slippage at or beyond 100%, or no stop: the whole cost
+        // is at risk.
+        a.stop_loss_bps = 9_000;
+        a.exit_slippage_bps = 5_000;
+        assert_eq!(capped(&a, "20", "100", 1_000), Some(d("9.97")));
+        a.stop_loss_bps = 0;
+        a.exit_slippage_bps = 1;
+        assert_eq!(capped(&a, "20", "100", 1_000), Some(d("9.97")));
+        // Whatever the numbers, the risk stays within the cap.
+        let mut rng = Rng::new(11);
+        for _ in 0..500 {
+            let mut c = seeds()[rng.below(3) as usize].clone();
+            c.stop_loss_bps = 100 + rng.below(8_901) as u32;
+            c.exit_slippage_bps = 1 + rng.below(5_000) as u32;
+            let size = Decimal::new(rng.below(1_000_000) as i64 + 1, 2);
+            let equity = Decimal::new(rng.below(10_000_000) as i64, 2);
+            let Some(cut) = c.risk_capped_size(size, &costs, equity, 1_000) else {
+                continue;
+            };
+            let loss = Decimal::from((c.stop_loss_bps + c.exit_slippage_bps).min(10_000))
+                / Decimal::from(10_000);
+            let risk = (cut + d("0.011")) * loss + d("0.011");
+            assert!(
+                cut <= size && risk <= equity / Decimal::TEN,
+                "{c:?} {size} {equity}"
+            );
+        }
     }
 }

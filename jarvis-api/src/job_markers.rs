@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use jarvis_client_core::realtime::JobProposal;
 
-use crate::auto_research::{last_line, MAX_HOLD_BYTES, WEB_SEARCH_MARKER};
+use crate::auto_research::{beyond_hold, last_line, WEB_SEARCH_MARKER};
 use crate::jobs::store;
 use crate::jobs::{Cadence, Job, Kind, NewJob, Origin, Params, DB_TIMEOUT, MAX_OWNER_JOBS};
 use crate::notify::{JobResult, NotifyEvent};
@@ -25,6 +25,10 @@ use crate::AppState;
 pub(crate) const MAX_PROPOSALS: usize = 3;
 const JOB: &str = "[[job ";
 const JOB_SELF: &str = "[[job_self ";
+const ROADMAP: &str = "[[roadmap ";
+const CHAT_SEARCH: &str = "[[chat_search ";
+/// The longest `[[chat_search …]]` line taken as one.
+pub(crate) const MAX_CHAT_SEARCH_LINE: usize = 128;
 /// A marker line longer than a job route's body is refused.
 const MAX_LINE_BYTES: usize = crate::routes::jobs::BODY_LIMIT;
 const WEEKDAYS: [&str; 7] = [
@@ -48,21 +52,39 @@ pub(crate) struct Markers {
     pub job_self: Vec<String>,
     /// Any job marker line was taken, valid or not.
     pub any_job: bool,
+    /// The JSON of each `[[roadmap …]]` line, in reply order.
+    pub roadmaps: Vec<String>,
+    /// Any roadmap marker line was taken, valid or not.
+    pub any_roadmap: bool,
+    /// The keywords of a valid `[[chat_search …]]` line.
+    pub chat_search: Option<Vec<String>>,
+    /// Any chat search marker line was taken, valid or not.
+    pub any_chat_search: bool,
+    /// Each valid `[[remember …]]` line, in reply order.
+    pub remember: Vec<crate::memory_markers::Remember>,
+    /// Each valid `[[update …]]` line, in reply order.
+    pub updates: Vec<crate::memory_markers::Update>,
+    /// Any memory marker line was taken, valid or not.
+    pub any_memory: bool,
 }
 
 /// Takes the trailing marker lines off `text`: `[[web_search]]`,
-/// `[[job …]]` and `[[job_self …]]` in any order, and any other trailing line
-/// starting with `[[job` (dropped). Trailing `[[photo:N]]` lines among them
-/// stay, after the text, for the photo markers. Nothing beyond
-/// [`MAX_HOLD_BYTES`] from the end is taken (it stays text), so what is taken
-/// was never streamed.
-pub(crate) fn take(text: &mut String) -> Markers {
+/// `[[job …]]`, `[[job_self …]]`, `[[roadmap …]]` and, only with
+/// `chat_search` (the search is on), `[[chat_search …]]`, only with
+/// `memory` (memory is on) `[[remember …]]` and `[[update …]]`, in any
+/// order, and any other trailing line starting with `[[job`, `[[roadmap` or
+/// (likewise) `[[chat_search`, `[[remember` or `[[update` (dropped; a
+/// roadmap one still counts in `any_roadmap`). Trailing `[[photo:N]]` lines
+/// among them stay, after the text, for the photo markers. Nothing beyond
+/// [`crate::auto_research::MAX_HOLD_BYTES`] from the end is taken (it stays
+/// text) but a `[[roadmap` line, so what is taken was never streamed.
+pub(crate) fn take(text: &mut String, chat_search: bool, memory: bool) -> Markers {
     let total = text.len();
     let mut markers = Markers::default();
     let mut photos = Vec::new();
     loop {
         let (keep, line) = last_line(text);
-        if line.is_empty() || total - keep > MAX_HOLD_BYTES {
+        if line.is_empty() || beyond_hold(total - keep, line) {
             break;
         }
         if line == WEB_SEARCH_MARKER {
@@ -79,6 +101,30 @@ pub(crate) fn take(text: &mut String) -> Markers {
             } else {
                 tracing::info!("malformed job marker dropped");
             }
+        } else if line.starts_with("[[roadmap") {
+            markers.any_roadmap = true;
+            match line
+                .strip_prefix(ROADMAP)
+                .and_then(|json| json.strip_suffix("]]"))
+            {
+                Some(json) => markers.roadmaps.push(json.to_owned()),
+                None => tracing::info!("malformed roadmap marker dropped"),
+            }
+        } else if chat_search && line.starts_with("[[chat_search") {
+            markers.any_chat_search = true;
+            match chat_search_terms(line) {
+                Some(terms) => markers.chat_search = Some(terms),
+                None => tracing::info!("malformed chat_search marker dropped"),
+            }
+        } else if memory && crate::memory_markers::is_marker(line) {
+            markers.any_memory = true;
+            if let Some(save) = crate::memory_markers::remember(line) {
+                markers.remember.push(save);
+            } else if let Some(change) = crate::memory_markers::update(line) {
+                markers.updates.push(change);
+            } else {
+                tracing::info!("malformed memory marker dropped");
+            }
         } else {
             break;
         }
@@ -92,7 +138,24 @@ pub(crate) fn take(text: &mut String) -> Markers {
     }
     markers.jobs.reverse();
     markers.job_self.reverse();
+    markers.roadmaps.reverse();
+    markers.remember.reverse();
+    markers.updates.reverse();
     markers
+}
+
+/// The keywords of a `[[chat_search word …]]` line: 1 to
+/// [`crate::chat_search::MAX_TERMS`] words, lowercased, each a term the
+/// search takes, the line at most [`MAX_CHAT_SEARCH_LINE`] bytes.
+fn chat_search_terms(line: &str) -> Option<Vec<String>> {
+    let words = line.strip_prefix(CHAT_SEARCH)?.strip_suffix("]]")?;
+    let terms: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+    (line.len() <= MAX_CHAT_SEARCH_LINE
+        && (1..=crate::chat_search::MAX_TERMS).contains(&terms.len())
+        && terms
+            .iter()
+            .all(|term| crate::chat_search::valid_term(term)))
+    .then_some(terms)
 }
 
 /// A job as the model writes it: weekday by name, time as `HH:MM`, params
@@ -460,6 +523,7 @@ fn schedule(job: &Job) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auto_research::MAX_HOLD_BYTES;
 
     fn now() -> OffsetDateTime {
         OffsetDateTime::parse(
@@ -483,12 +547,13 @@ mod tests {
     fn only_trailing_marker_lines_are_taken_in_reply_order() {
         let taken = |text: &str| {
             let mut text = text.to_owned();
-            let markers = take(&mut text);
+            let markers = take(&mut text, true, true);
             (text, markers)
         };
         let (text, markers) = taken(
-            "Answer.\n[[job {\"a\":1}]]\n\n[[web_search]]\n[[job {\"b\":2}]]\n\
-             [[job_self {\"c\":3}]]\n[[job broken\n",
+            "Answer.\n[[job {\"a\":1}]]\n[[roadmap {\"title\":\"T\"}]]\n\n[[web_search]]\n\
+             [[job {\"b\":2}]]\n[[job_self {\"c\":3}]]\n[[roadmap {\"d\":4}]]\n[[job broken\n\
+             [[roadmap {\"cut\":\n",
         );
         assert_eq!(text, "Answer.");
         assert_eq!(
@@ -498,14 +563,25 @@ mod tests {
                 jobs: vec!["{\"a\":1}".into(), "{\"b\":2}".into()],
                 job_self: vec!["{\"c\":3}".into()],
                 any_job: true,
+                roadmaps: vec!["{\"title\":\"T\"}".into(), "{\"d\":4}".into()],
+                any_roadmap: true,
+                chat_search: None,
+                any_chat_search: false,
+                ..Markers::default()
             }
         );
+        // A cut-off roadmap line alone is taken and counts, with no JSON.
+        let (text, markers) = taken("Answer.\n[[roadmap {\"title\":\"T\",\"items\":[");
+        assert_eq!(text, "Answer.");
+        assert!(markers.any_roadmap && markers.roadmaps.is_empty());
         // A marker before ordinary text, or inline, is ordinary text.
         for kept in [
             "[[job {}]]\nAnswer.",
             "Answer. [[job {}]]",
             "Use [[job_self {}]] like this.\nDone.",
             "Answer.\n[[JOB {}]]",
+            "Answer.\n[[Roadmap {}]]",
+            "[[roadmap {}]]\nAnswer.",
         ] {
             assert_eq!(taken(kept), (kept.to_owned(), Markers::default()), "{kept}");
         }
@@ -516,15 +592,138 @@ mod tests {
         assert_eq!(text, "Answer.\n[[photo:1]]");
         assert!(markers.web_search && markers.jobs.len() == 1);
         // Nothing beyond what streaming holds back is taken: it stays text.
-        let far = format!("Answer.\n[[job {{}}]]\n{}", "[[job x]]\n".repeat(3000));
+        let far = format!("Answer.\n[[job {{}}]]\n{}", "[[job x]]\n".repeat(5000));
         let (text, markers) = taken(&far);
         assert!(text.starts_with("Answer.\n[[job {}]]\n[[job x]]"));
         assert!(!markers.jobs.iter().any(|json| json == "{}"));
         assert!(far.len() - text.len() <= MAX_HOLD_BYTES + 1);
+        // A roadmap line is taken at any length, whatever stands before it.
+        let huge = format!(
+            "[[roadmap {{\"title\":\"{}\"}}]]",
+            "a".repeat(MAX_HOLD_BYTES)
+        );
+        let (text, markers) = taken(&format!("Answer.\n{huge}\n[[web_search]]"));
+        assert_eq!(text, "Answer.");
+        assert_eq!(markers.roadmaps.len(), 1);
+        assert!(markers.web_search);
         // The web search marker alone keeps its old meaning.
         let (text, markers) = taken("Answer.\n[[web_search]]");
         assert_eq!(text, "Answer.");
         assert!(markers.web_search && !markers.any_job);
+    }
+
+    #[test]
+    fn memory_lines_are_taken_only_while_memory_is_on() {
+        use crate::memory_markers::{Remember, Update};
+        let text = "Noted.\n[[remember 3: Likes tea]]\n[[web_search]]\n\
+                    [[update 1 9: Lives in Delft]]\n[[remember: Has a dog]]\n[[remember broken]]";
+        let mut on = text.to_owned();
+        let markers = take(&mut on, false, true);
+        assert_eq!(on, "Noted.");
+        assert!(markers.any_memory && markers.web_search);
+        assert_eq!(
+            markers.remember,
+            [
+                Remember {
+                    score: Some(3),
+                    text: "Likes tea".into()
+                },
+                Remember {
+                    score: None,
+                    text: "Has a dog".into()
+                }
+            ]
+        );
+        assert_eq!(
+            markers.updates,
+            [Update {
+                handle: 1,
+                score: Some(9),
+                text: "Lives in Delft".into()
+            }]
+        );
+        // Off, a memory line is ordinary text: nothing before it is taken,
+        // no note follows.
+        let mut off = text.to_owned();
+        let markers = take(&mut off, true, false);
+        assert_eq!(off, text);
+        assert_eq!(markers, Markers::default());
+        let mut off = "Noted.\n[[remember 3: Likes tea]]".to_owned();
+        assert!(!take(&mut off, true, false).any_memory);
+        assert_eq!(off, "Noted.\n[[remember 3: Likes tea]]");
+        // A malformed or overlong line is taken off and counts, unread.
+        let long = format!(
+            "[[remember 3: {}]]",
+            "a".repeat(crate::memory_markers::MAX_LINE)
+        );
+        for bad in ["Noted.\n[[remember]]", "Noted.\n[[update x: y]]"] {
+            let mut taken = bad.to_owned();
+            let markers = take(&mut taken, false, true);
+            assert_eq!(taken, "Noted.");
+            assert!(
+                markers.any_memory && markers.remember.is_empty() && markers.updates.is_empty()
+            );
+        }
+        let mut taken = format!("Noted.\n{long}");
+        let markers = take(&mut taken, false, true);
+        assert!(markers.any_memory && markers.remember.is_empty());
+        assert_eq!(taken, "Noted.");
+        // Inline or before text, it is ordinary text.
+        for kept in ["Say [[remember 3: x]] to me.", "[[remember 3: x]]\nNoted."] {
+            let mut taken = kept.to_owned();
+            assert_eq!(take(&mut taken, false, true), Markers::default());
+            assert_eq!(taken, kept);
+        }
+    }
+
+    #[test]
+    fn a_chat_search_line_gives_its_lowercased_keywords_or_nothing() {
+        let terms = |text: &str| {
+            let mut taken = text.to_owned();
+            let markers = take(&mut taken, true, false);
+            // Every chat search line taken counts, valid or not.
+            assert_eq!(markers.any_chat_search, taken != text, "{text}");
+            (taken, markers.chat_search)
+        };
+        let words = |list: &[&str]| Some(list.iter().map(|w| w.to_string()).collect());
+        assert_eq!(
+            terms("Answer.\n[[chat_search Zeeland ferry]]\n[[web_search]]"),
+            ("Answer.".into(), words(&["zeeland", "ferry"]))
+        );
+        assert_eq!(
+            terms("[[chat_search café 2026 zee-land]]"),
+            (String::new(), words(&["café", "2026", "zee-land"]))
+        );
+        // Taken off but refused: too many, too short or long, bad characters,
+        // no words, an overlong line, a glued prefix.
+        for bad in [
+            "[[chat_search a1b b2c c3d d4e]]",
+            "[[chat_search ab]]",
+            &format!("[[chat_search {}]]", "a".repeat(33)),
+            "[[chat_search zee'land]]",
+            "[[chat_search </web_result>]]",
+            "[[chat_search ]]",
+            "[[chat_search]]",
+            "[[chat_searchzeeland]]",
+            "[[chat_search zeeland",
+            &format!("[[chat_search {}]]", vec!["a".repeat(32); 4].join(" ")),
+        ] {
+            assert_eq!(
+                terms(&format!("Answer.\n{bad}")),
+                ("Answer.".into(), None),
+                "{bad}"
+            );
+        }
+        let long = format!("[[chat_search {}]]", vec!["a".repeat(32); 3].join(" "));
+        assert!(long.len() <= MAX_CHAT_SEARCH_LINE);
+        assert_eq!(terms(&long).1.map(|t| t.len()), Some(3));
+        // Not the last line, or inline: ordinary text.
+        for kept in [
+            "[[chat_search zeeland]]\nAnswer.",
+            "Answer. [[chat_search zeeland]]",
+        ] {
+            assert_eq!(terms(kept), (kept.to_owned(), None), "{kept}");
+        }
     }
 
     #[test]
