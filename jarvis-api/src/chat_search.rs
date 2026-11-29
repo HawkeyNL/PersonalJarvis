@@ -87,16 +87,19 @@ fn query(terms: usize, with_local_only: bool) -> String {
     let matches: String = (0..terms)
         .map(|n| format!(" AND string::contains(string::lowercase(content), $t{n})"))
         .collect();
-    let local_only = if with_local_only {
-        ""
+    // The kept chats are read once, not per row.
+    let locked = if with_local_only {
+        "LET $locked = [];"
     } else {
-        " AND conversation_id NOT IN (SELECT VALUE conversation_id FROM chat_messages \
-         WHERE user_id = $user AND model != NONE AND string::starts_with(model, $local))"
+        "LET $locked = array::distinct((SELECT VALUE conversation_id FROM chat_messages \
+         WHERE user_id = $user AND model != NONE AND string::starts_with(model, $local) \
+         TIMEOUT 2s));"
     };
     format!(
-        "SELECT conversation_id, role, content, created_at FROM chat_messages \
+        "{locked} SELECT conversation_id, role, content, created_at FROM chat_messages \
          WHERE user_id = $user AND conversation_id != $current \
-         AND (model = NONE OR !({} OR model = '{NOTICE_MODEL}')){local_only}{matches} \
+         AND conversation_id NOTINSIDE $locked \
+         AND (model = NONE OR !({} OR model = '{NOTICE_MODEL}')){matches} \
          ORDER BY created_at DESC LIMIT {MAX_ROWS} TIMEOUT 2s",
         untrusted.join(" OR ")
     )
@@ -142,7 +145,7 @@ async fn find(
         .bind(bind)
         .await
         .map_err(|_| ())?
-        .take(0)
+        .take(1)
         .map_err(|_| ())?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -295,7 +298,9 @@ mod tests {
 
     #[test]
     fn the_query_excludes_every_untrusted_model_and_binds_the_terms() {
-        assert!(query(1, false).contains("string::starts_with(model, $local))"));
+        assert!(query(1, false).starts_with("LET $locked = array::distinct("));
+        assert!(query(1, false).contains("string::starts_with(model, $local)"));
+        assert!(query(1, true).starts_with("LET $locked = [];"));
         assert!(!query(1, true).contains("$local"));
         let query = query(3, true);
         for prefix in UNTRUSTED_MODEL_PREFIXES {

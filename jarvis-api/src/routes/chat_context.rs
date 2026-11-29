@@ -23,6 +23,7 @@ const RECALL_MODEL_PREFIX: &str = "recall:";
 /// An answer written with strict memory notes in its input (only ever by
 /// the local brain): its conversation stays on the local brain.
 pub(crate) const LOCAL_MODEL_PREFIX: &str = "local:";
+const LOCAL_ONLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The stored models whose answers later context carries as untrusted data,
 /// and that the cross-chat search never returns.
 pub(crate) const UNTRUSTED_MODEL_PREFIXES: [&str; 4] = [
@@ -85,14 +86,14 @@ pub(super) fn local_model(model: &str) -> String {
 /// Whether the owner's conversation holds an answer written with strict
 /// memory notes in its input (`local:`), at any age: then only the local
 /// brain may answer in it, no cloud model may read it (chat search, a
-/// summary, jobs) and every memory write from it is strict. Unreadable
-/// counts as such (fail closed).
+/// summary, jobs) and every memory write from it is strict. Unreadable or
+/// slow counts as such (fail closed).
 pub(crate) async fn local_only(
     db: &jarvis_store::Database,
     user: Uuid,
     conversation: Uuid,
 ) -> bool {
-    let found: Result<Vec<String>, _> = async {
+    let found = tokio::time::timeout(LOCAL_ONLY_TIMEOUT, async {
         db.query(
             "SELECT VALUE record::id(id) FROM chat_messages \
              WHERE conversation_id = $conversation AND user_id = $user \
@@ -103,12 +104,12 @@ pub(crate) async fn local_only(
             "local": LOCAL_MODEL_PREFIX}),
         )
         .await?
-        .take(0)
-    }
+        .take::<Vec<String>>(0)
+    })
     .await;
     match found {
-        Ok(found) => !found.is_empty(),
-        Err(_) => {
+        Ok(Ok(found)) => !found.is_empty(),
+        _ => {
             tracing::warn!("local-only check unreadable; chat kept on the local brain");
             true
         }

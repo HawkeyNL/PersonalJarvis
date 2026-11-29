@@ -367,11 +367,15 @@ pub(super) async fn execute_chat(
     // System-1 classifies a bounded copy of the latest user turn. The owner-selected
     // mode and deterministic safety floor retain final authority. A classifier result
     // cannot name a model, trigger a tool, or approve a side effect.
-    let intent_kind = if crate::intent::should_classify(requested_mode, owner_brain_pinned) {
-        crate::intent::decide(&state, &new_msg).await
-    } else {
-        None
-    };
+    // A chat that held strict memory notes stays on the local brain (see
+    // below): no classifier reads a turn there either.
+    let locked = super::chat_context::local_only(&state.db, authed.user.id, conv_id).await;
+    let intent_kind =
+        if !locked && crate::intent::should_classify(requested_mode, owner_brain_pinned) {
+            crate::intent::decide(&state, &new_msg).await
+        } else {
+            None
+        };
     let mode = crate::intent::available_route_mode(
         requested_mode,
         intent_kind,
@@ -426,7 +430,6 @@ pub(super) async fn execute_chat(
     // A chat that held strict memory notes stays on the local brain: any
     // other turn in it is refused before a model sees it, the legacy
     // endpoint's (with client history) included.
-    let locked = super::chat_context::local_only(&state.db, authed.user.id, conv_id).await;
     if locked && !local {
         tracing::info!("turn refused: the chat stays on the local brain");
         return fixed_answer(

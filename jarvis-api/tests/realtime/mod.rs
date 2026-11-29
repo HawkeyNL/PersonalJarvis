@@ -2781,8 +2781,8 @@ async fn memory_notes_reach_only_their_turn_and_strict_ones_only_the_local_brain
     // That answer keeps its chat on the local brain.
     let models: Vec<Option<String>> = db
         .query(
-            "SELECT VALUE model FROM chat_messages WHERE conversation_id = $chat \
-             AND role = 'assistant' ORDER BY created_at",
+            "SELECT VALUE model FROM (SELECT model, created_at FROM chat_messages \
+             WHERE conversation_id = $chat AND role = 'assistant' ORDER BY created_at)",
         )
         .bind(json!({"chat": local.to_string()}))
         .await?
