@@ -491,6 +491,38 @@ pub async fn for_prompt(db: &Database, user: &str, local: bool) -> Result<(Vec<F
     Ok((facts, hidden))
 }
 
+/// At most `limit` of the owner's facts with a score of at most
+/// `max_sensitivity` whose normalised text contains every one of `terms`
+/// (lowercase words, bound as values), most recently changed first.
+pub async fn matching(
+    db: &Database,
+    user: &str,
+    terms: &[&str],
+    max_sensitivity: u8,
+    limit: usize,
+) -> Result<Vec<Fact>> {
+    let mut bindings = json!({ "user": user, "max": max_sensitivity });
+    for (n, term) in terms.iter().enumerate() {
+        bindings[format!("t{n}")] = json!(term);
+    }
+    let matches: String = (0..terms.len())
+        .map(|n| format!(" AND string::contains(key, $t{n})"))
+        .collect();
+    let mut facts: Vec<Fact> = db
+        .query(format!(
+            "SELECT {FIELDS} FROM memories WHERE user_id = $user AND sensitivity <= $max\
+             {matches} ORDER BY updated_at DESC, id DESC LIMIT {limit} TIMEOUT 2s"
+        ))
+        .bind(bindings)
+        .await?
+        .check()?
+        .take(0)?;
+    // The query already bounds the score; never trust it alone.
+    facts.retain(|fact| fact.sensitivity <= max_sensitivity);
+    facts.truncate(limit);
+    Ok(facts)
+}
+
 /// Words too common to tell facts apart, English and Dutch. Words below
 /// four letters never count anyway.
 const STOPWORDS: &[&str] = &[
