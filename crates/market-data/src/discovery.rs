@@ -32,7 +32,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::pools::PUMPSWAP_PROGRAM;
 use crate::rpc::{CrossCheckedRpc, RpcClient, Transaction};
-use crate::{validate_address, validate_signature, MarketDataError, Provider};
+use crate::{validate_address, MarketDataError};
 
 pub const PUMP_PROGRAM: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 /// `withdraw_authority` of the pump.fun Global account
@@ -120,20 +120,11 @@ impl Discovery {
         let page = rpc
             .signatures_for_address(
                 MIGRATION_AUTHORITY,
+                None,
                 self.until.as_deref(),
                 MAX_SIGNATURES_PER_POLL,
             )
             .await?;
-        // A bad entry would become the cursor and break every later poll.
-        if page
-            .iter()
-            .any(|s| validate_signature(&s.signature).is_err())
-        {
-            return Err(MarketDataError::InvalidData {
-                provider: Provider::SolanaRpc(0),
-                reason: "signature list holds an invalid signature",
-            });
-        }
         // ponytail: a full page after the cursor skips what lies between; at
         // a two-minute poll that needs 200 migration-account transactions in
         // two minutes. Page back with `before` if `gap` ever shows up.
@@ -274,16 +265,7 @@ fn parse(tx: &Transaction) -> Vec<(String, String)> {
         return Vec::new();
     };
     let message = &tx.transaction.message;
-    let keys: Vec<&str> = message
-        .account_keys
-        .iter()
-        .chain(
-            meta.loaded_addresses
-                .iter()
-                .flat_map(|l| l.writable.iter().chain(&l.readonly)),
-        )
-        .map(String::as_str)
-        .collect();
+    let keys = tx.account_keys();
     let key = |index: usize| keys.get(index).copied();
     let created_pool = |at: usize| {
         meta.inner_instructions

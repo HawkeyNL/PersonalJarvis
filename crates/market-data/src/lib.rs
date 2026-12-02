@@ -34,6 +34,7 @@ pub mod pools;
 pub mod rpc;
 pub mod rugcheck;
 pub mod snapshot;
+pub mod swaps;
 pub mod token2022;
 pub mod wallet;
 

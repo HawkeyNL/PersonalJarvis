@@ -1,14 +1,17 @@
 //! Read-only Solana JSON-RPC reads against two independent providers.
 //!
 //! Only `getAccountInfo`, `getTokenLargestAccounts`, for
-//! [`crate::discovery`] `getSignaturesForAddress` and `getTransaction`, and
-//! for [`crate::balances`] `getBalance` and `getTokenAccountsByOwner`, are
-//! called, at `confirmed` commitment. [`CrossCheckedRpc`] asks both providers
-//! and fails with [`MarketDataError::ProviderDisagreement`] unless they agree
-//! exactly; only values built from its reads (here and in
-//! [`crate::pools::read`]) are wrapped in the [`CrossChecked`] type the
-//! snapshot mapping takes. Discovery reads the primary provider alone and
-//! never produces a [`CrossChecked`] value.
+//! [`crate::discovery`] and wallet polling `getSignaturesForAddress` and
+//! `getTransaction`, and for [`crate::balances`] `getBalance` and
+//! `getTokenAccountsByOwner`, are called, at `confirmed` commitment.
+//! [`CrossCheckedRpc`] asks both providers and fails with
+//! [`MarketDataError::ProviderDisagreement`] unless they agree exactly;
+//! only values built from its reads (here and in [`crate::pools::read`]) are
+//! wrapped in the [`CrossChecked`] type the snapshot mapping takes.
+//! Discovery and wallet polling
+//! ([`CrossCheckedRpc::signatures_for_address`],
+//! [`CrossCheckedRpc::transaction`]) read the primary provider alone and
+//! never produce a [`CrossChecked`] value.
 // ponytail: response slots are not compared, so two providers that lag the
 // same way agree on stale state; pass `minContextSlot` if that shows up.
 
@@ -191,30 +194,73 @@ pub(crate) struct TokenAmount {
 }
 
 /// Most signatures one `getSignaturesForAddress` call may ask for (RPC spec).
-const MAX_SIGNATURES_PER_CALL: usize = 1000;
+pub const MAX_SIGNATURES_PER_CALL: usize = 1000;
+
+/// Most account keys (static plus loaded) a transaction can reference: its
+/// instructions index them with one byte.
+const MAX_ACCOUNT_KEYS: usize = 256;
 
 /// One entry of `getSignaturesForAddress`, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SignatureInfo {
+pub struct SignatureInfo {
     pub signature: String,
     pub block_time: Option<i64>,
     /// `Some` when the transaction failed.
     pub err: Option<Value>,
 }
 
-/// The parts of a `getTransaction` reply (`json` encoding) discovery reads.
-/// Legacy, v0 and v1 transactions share this shape.
+/// The parts of a `getTransaction` reply (`json` encoding) that discovery
+/// and [`crate::swaps`] read. Legacy, v0 and v1 transactions share this
+/// shape.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Transaction {
-    pub block_time: Option<i64>,
-    pub meta: Option<TransactionMeta>,
-    pub transaction: TransactionBody,
+pub struct Transaction {
+    pub(crate) slot: u64,
+    pub(crate) block_time: Option<i64>,
+    pub(crate) meta: Option<TransactionMeta>,
+    pub(crate) transaction: TransactionBody,
+}
+
+impl Transaction {
+    /// The message keys followed by a v0 transaction's loaded writable and
+    /// then readonly keys: the order every account index refers to.
+    pub(crate) fn account_keys(&self) -> Vec<&str> {
+        self.transaction
+            .message
+            .account_keys
+            .iter()
+            .chain(
+                self.meta
+                    .iter()
+                    .flat_map(|meta| &meta.loaded_addresses)
+                    .flat_map(|l| l.writable.iter().chain(&l.readonly)),
+            )
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// No list larger than a transaction can hold. The body cap already
+    /// bounds memory; this refuses replies no real transaction produces.
+    fn within_bounds(&self) -> bool {
+        let fits = |len: usize| len <= MAX_ACCOUNT_KEYS;
+        fits(self.account_keys().len())
+            && fits(self.transaction.signatures.len())
+            && self.meta.as_ref().is_none_or(|meta| {
+                fits(meta.pre_balances.len())
+                    && fits(meta.post_balances.len())
+                    && [&meta.pre_token_balances, &meta.post_token_balances]
+                        .into_iter()
+                        .all(|list| list.as_ref().is_none_or(|list| fits(list.len())))
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TransactionBody {
+    /// The first one is the transaction's id.
+    #[serde(default)]
+    pub signatures: Vec<String>,
     pub message: Message,
 }
 
@@ -238,10 +284,31 @@ pub(crate) struct Instruction {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionMeta {
     pub err: Option<Value>,
+    /// Lamports the fee payer (account key 0) paid, priority fee included.
+    pub fee: u64,
+    /// Lamports of every account key, before and after.
+    pub pre_balances: Vec<u64>,
+    pub post_balances: Vec<u64>,
+    /// Token accounts that existed before / after; `None` when the node did
+    /// not record them.
+    pub pre_token_balances: Option<Vec<TokenBalance>>,
+    pub post_token_balances: Option<Vec<TokenBalance>>,
     pub inner_instructions: Option<Vec<InnerInstructions>>,
     /// Address-lookup-table keys of a v0 transaction, appended to the
     /// message keys in this order.
     pub loaded_addresses: Option<LoadedAddresses>,
+}
+
+/// One token account in `pre`/`postTokenBalances`. Only the raw amount and
+/// decimals are read, never the float `uiAmount`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TokenBalance {
+    pub account_index: usize,
+    pub mint: String,
+    /// Absent in very old transactions.
+    pub owner: Option<String>,
+    pub ui_token_amount: TokenAmount,
 }
 
 #[derive(Debug, Deserialize)]
@@ -398,10 +465,13 @@ impl RpcClient {
     }
 
     /// Up to `limit` signatures of transactions that touched `address`,
-    /// newest first, stopping before `until` (exclusive) when given.
+    /// newest first, starting after `before` and stopping before `until`
+    /// (both exclusive) when given. Every returned signature is valid, so
+    /// callers may use any of them as the next cursor.
     pub(crate) async fn signatures_for_address(
         &self,
         address: &str,
+        before: Option<&str>,
         until: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SignatureInfo>, MarketDataError> {
@@ -410,9 +480,11 @@ impl RpcClient {
             return Err(MarketDataError::InvalidInput("signature limit"));
         }
         let mut config = json!({ "limit": limit, "commitment": "confirmed" });
-        if let Some(until) = until {
-            validate_signature(until)?;
-            config["until"] = json!(until);
+        for (name, cursor) in [("before", before), ("until", until)] {
+            if let Some(cursor) = cursor {
+                validate_signature(cursor)?;
+                config[name] = json!(cursor);
+            }
         }
         let list: Vec<SignatureInfo> = self
             .call("getSignaturesForAddress", json!([address, config]))
@@ -420,25 +492,43 @@ impl RpcClient {
         if list.len() > limit {
             return Err(self.invalid("more signatures than requested"));
         }
+        if list
+            .iter()
+            .any(|s| validate_signature(&s.signature).is_err())
+        {
+            return Err(self.invalid("signature list holds an invalid signature"));
+        }
         Ok(list)
     }
 
-    /// One transaction, `None` when the provider does not have it.
+    /// One transaction, `None` when the provider does not have it. A reply
+    /// whose first signature is not `signature` is refused, so callers may
+    /// trust that it is the transaction they asked for.
     /// Versions up to 1 are accepted (pump.fun already sends v1).
     pub(crate) async fn transaction(
         &self,
         signature: &str,
     ) -> Result<Option<Transaction>, MarketDataError> {
         validate_signature(signature)?;
-        self.call(
-            "getTransaction",
-            json!([signature, {
-                "encoding": "json",
-                "commitment": "confirmed",
-                "maxSupportedTransactionVersion": 1
-            }]),
-        )
-        .await
+        let tx: Option<Transaction> = self
+            .call(
+                "getTransaction",
+                json!([signature, {
+                    "encoding": "json",
+                    "commitment": "confirmed",
+                    "maxSupportedTransactionVersion": 1
+                }]),
+            )
+            .await?;
+        if let Some(tx) = &tx {
+            if !tx.within_bounds() {
+                return Err(self.invalid("transaction lists more accounts than it can hold"));
+            }
+            if tx.transaction.signatures.first().map(String::as_str) != Some(signature) {
+                return Err(self.invalid("transaction is not the one asked for"));
+            }
+        }
+        Ok(tx)
     }
 }
 
@@ -471,6 +561,33 @@ impl CrossCheckedRpc {
     /// The primary provider alone, for reads that need no agreement.
     pub(crate) fn primary(&self) -> &RpcClient {
         &self.primary
+    }
+
+    /// Up to `limit` (1 to [`MAX_SIGNATURES_PER_CALL`]) signatures of
+    /// transactions that touched `address`, newest first, between `before`
+    /// and `until` (both exclusive) when given.
+    ///
+    /// Reads the primary provider alone, like discovery: for polling a
+    /// wallet, never for a filter decision.
+    pub async fn signatures_for_address(
+        &self,
+        address: &str,
+        before: Option<&str>,
+        until: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SignatureInfo>, MarketDataError> {
+        self.primary
+            .signatures_for_address(address, before, until, limit)
+            .await
+    }
+
+    /// One transaction from the primary provider alone, `None` when it does
+    /// not have it. See [`crate::swaps::parse_swap`].
+    pub async fn transaction(
+        &self,
+        signature: &str,
+    ) -> Result<Option<Transaction>, MarketDataError> {
+        self.primary.transaction(signature).await
     }
 
     pub async fn mint(&self, mint: &str) -> Result<CrossChecked<MintAccount>, MarketDataError> {
@@ -741,6 +858,82 @@ mod tests {
                 .largest_accounts(mint)
                 .await,
             Err(MarketDataError::ProviderDisagreement(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wallet_polling_reads_the_primary_with_cursors() {
+        let address = "So11111111111111111111111111111111111111112";
+        let sig = |c: char| c.to_string().repeat(88);
+        let page = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":[{{"signature":"{}","blockTime":1,"err":null}}]}}"#,
+            sig('b')
+        );
+        let (a, seen) = client(0, &page).await;
+        // The secondary would fail every read: it is never asked.
+        let (b, _) = client(1, "{}").await;
+        let rpc = CrossCheckedRpc::from_clients(a, b);
+        let list = rpc
+            .signatures_for_address(address, Some(&sig('c')), Some(&sig('a')), 1000)
+            .await
+            .unwrap();
+        assert_eq!(list[0].signature, sig('b'));
+        let request = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(request.contains(&format!(r#""before":"{}""#, sig('c'))));
+        assert!(request.contains(&format!(r#""until":"{}""#, sig('a'))));
+        assert!(request.contains(r#""limit":1000"#));
+
+        for (before, limit) in [
+            (None, 0),
+            (None, MAX_SIGNATURES_PER_CALL + 1),
+            (Some("x/y"), 1),
+        ] {
+            assert!(matches!(
+                rpc.signatures_for_address(address, before, None, limit)
+                    .await,
+                Err(MarketDataError::InvalidInput(_))
+            ));
+        }
+        // A returned signature that could not serve as a cursor fails the page.
+        let bad = r#"{"jsonrpc":"2.0","id":1,"result":[{"signature":"not/valid","blockTime":1,"err":null}]}"#;
+        let (a, _) = client(0, bad).await;
+        let (b, _) = client(1, "{}").await;
+        assert!(matches!(
+            CrossCheckedRpc::from_clients(a, b)
+                .signatures_for_address(address, None, None, 5)
+                .await,
+            Err(MarketDataError::InvalidData { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn transactions_with_impossible_sizes_are_refused() {
+        let reply = include_str!("../fixtures/swaps/pump_curve_buy.json");
+        let signature = "4rnsnsk6HDumbtjkuG6EXJ21gEsyyjTXUNkhm8Q4UBWMW1iQLKWQYYZuipf8eeZUaaaBi67529G1k83y3ycc6vau";
+        let (a, _) = client(0, reply).await;
+        let (b, _) = client(1, "{}").await;
+        let tx = CrossCheckedRpc::from_clients(a, b)
+            .transaction(signature)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.slot, 384_841_558);
+
+        // The provider answers with another transaction.
+        let (rpc, _) = client(0, reply).await;
+        assert!(matches!(
+            rpc.transaction(&"5".repeat(88)).await,
+            Err(MarketDataError::InvalidData { .. })
+        ));
+
+        let mut big: Value = serde_json::from_str(reply).unwrap();
+        let keys = big["result"]["transaction"]["message"]["accountKeys"].clone();
+        big["result"]["meta"]["loadedAddresses"] =
+            json!({ "writable": vec![keys[0].clone(); MAX_ACCOUNT_KEYS], "readonly": [] });
+        let (rpc, _) = client(0, &big.to_string()).await;
+        assert!(matches!(
+            rpc.transaction(signature).await,
+            Err(MarketDataError::InvalidData { .. })
         ));
     }
 
