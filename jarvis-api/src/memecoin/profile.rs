@@ -114,7 +114,7 @@ pub(crate) mod tests {
 
     #[test]
     fn refuses_unsafe_or_unknown_input() {
-        let cases: [(&str, serde_json::Value); 14] = [
+        let cases: [(&str, serde_json::Value); 17] = [
             ("/unknown", serde_json::json!(1)),
             ("/watchlist", serde_json::json!([])),
             (
@@ -135,6 +135,10 @@ pub(crate) mod tests {
             ("/max_total_risk_bps", serde_json::json!(999)),
             ("/strategy/stop_loss_bps", serde_json::json!(1)),
             ("/costs/failure_rate", serde_json::json!("1")),
+            // The rug exit floor can only be tightened, down to 1%.
+            ("/rug_exit_liquidity_drop_bps", serde_json::json!(5_001)),
+            ("/rug_exit_liquidity_drop_bps", serde_json::json!(99)),
+            ("/bundle_check", serde_json::json!("yes")),
         ];
         for (pointer, value) in cases {
             let mut json = fixture_json();
@@ -148,6 +152,21 @@ pub(crate) mod tests {
         let mut json = fixture_json();
         json["filter"]["allowed_extensions"] = serde_json::json!(["unknown"]);
         assert!(PaperProfile::parse(&json.to_string()).is_err());
+    }
+
+    #[test]
+    fn rug_settings_default_to_the_code_floor_and_no_bundle_check() {
+        let profile = fixture();
+        assert_eq!(profile.rug_exit_liquidity_drop_bps, 5_000);
+        assert!(!profile.bundle_check);
+        let mut json = fixture_json();
+        json["rug_exit_liquidity_drop_bps"] = 3_000.into();
+        json["bundle_check"] = true.into();
+        let tighter = PaperProfile::parse(&json.to_string()).unwrap();
+        assert_eq!(tighter.rug_exit_liquidity_drop_bps, 3_000);
+        assert!(tighter.bundle_check);
+        // Not recorded with a legacy version: it applies to every position.
+        assert_eq!(tighter.versioned_params, profile.versioned_params);
     }
 
     #[test]

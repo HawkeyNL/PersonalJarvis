@@ -93,6 +93,41 @@ pub fn sell(
     })
 }
 
+/// A sell of `tokens_in` priced by a fresh quote of `usd_quoted`: no pool
+/// fee on top of the quote, `slippage_bps` off what we receive, network and
+/// priority fees per attempt. Our price is what we keep per token after
+/// fees, never below zero.
+// Kept identical to the copy (C2) branch's definition; whichever merges
+// second drops the duplicate.
+pub fn sell_at_quote(
+    tokens_in: Decimal,
+    usd_quoted: Decimal,
+    slippage_bps: u32,
+    costs: &CostModel,
+    roll: Decimal,
+) -> Option<(Fill, Decimal)> {
+    if tokens_in <= Decimal::ZERO {
+        return None;
+    }
+    let usd = haircut(usd_quoted, slippage_bps)?;
+    let fill = attempt(costs, roll, || Some(usd))?;
+    let kept = usd.checked_sub(attempt_fees(costs)?)?.max(Decimal::ZERO);
+    Some((fill, kept.checked_div(tokens_in)?))
+}
+
+/// `amount` less `slippage_bps`, rounded down to 12 decimals.
+fn haircut(amount: Decimal, slippage_bps: u32) -> Option<Decimal> {
+    if slippage_bps >= 10_000 {
+        return None;
+    }
+    let kept = amount.checked_mul(BPS - Decimal::from(slippage_bps))? / BPS;
+    Some(kept.round_dp_with_strategy(12, RoundingStrategy::ToZero))
+}
+
+fn attempt_fees(costs: &CostModel) -> Option<Decimal> {
+    costs.network_fee_usd.checked_add(costs.priority_fee_usd)
+}
+
 /// What selling `tokens` would return after the pool fee and price impact,
 /// before transaction fees. Used to value positions at an executable price.
 /// A collapsed price can value a position at exactly zero. `None` for an
@@ -527,6 +562,47 @@ mod tests {
             buy(d("10"), d("0.001"), d("100000"), &costs(), d("0.1")),
             Some(Fill::Filled { .. })
         ));
+    }
+
+    #[test]
+    fn quoted_sell_takes_the_slippage_and_fails_like_any_attempt() {
+        // 1000 tokens quoted 12 USD; 8% slippage leaves 11.04, less fees.
+        let (fill, price) = sell_at_quote(d("1000"), d("12"), 800, &costs(), d("0.5")).unwrap();
+        assert_eq!(
+            fill,
+            Fill::Filled {
+                amount_out: d("11.04"),
+                fees_usd: d("0.011")
+            }
+        );
+        assert_eq!(price, d("0.011029"));
+        let (fill, _) = sell_at_quote(d("1000"), d("12"), 800, &costs(), d("0.05")).unwrap();
+        assert_eq!(
+            fill,
+            Fill::Failed {
+                fees_usd: d("0.011")
+            }
+        );
+        // Nothing in, nothing quoted, 100% slippage or a bad roll.
+        assert_eq!(
+            sell_at_quote(d("0"), d("12"), 800, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(
+            sell_at_quote(d("1000"), d("0"), 800, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(
+            sell_at_quote(d("1000"), d("12"), 10_000, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(
+            sell_at_quote(d("1000"), d("12"), 800, &costs(), d("1")),
+            None
+        );
+        // Fees above the proceeds: a price of zero, not below.
+        let (_, price) = sell_at_quote(d("1000"), d("0.005"), 0, &costs(), d("0.5")).unwrap();
+        assert_eq!(price, Decimal::ZERO);
     }
 
     #[test]

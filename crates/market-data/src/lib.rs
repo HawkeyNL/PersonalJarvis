@@ -30,6 +30,7 @@ pub mod dexscreener;
 pub mod discovery;
 mod http;
 pub mod jupiter;
+pub mod launch;
 pub mod pools;
 pub mod rpc;
 pub mod rugcheck;
