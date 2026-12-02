@@ -84,7 +84,7 @@ Line numbers come from `76668a7`.
 ### 2.1 Schema files and migration runner
 
 - **Schema files:** `schema/surreal/0001_baseline.surql` …
-  `0025_memories.surql`, 1018 lines, 54 tables.
+  `0026_memecoin_signals.surql`, 1092 lines, 56 tables.
 - **Statement shape:**
   - Every file is one `BEGIN TRANSACTION; … COMMIT TRANSACTION;` block.
   - Tables are all `SCHEMAFULL PERMISSIONS NONE`.
@@ -157,6 +157,18 @@ Line numbers come from `76668a7`.
     indexes on the new table (`memories_id` and `memories_user_key (user_id,
     key)` UNIQUE, `memories_user_updated`). No existing table or index
     changes. Tested on 2.6.5, the migration tests on RocksDB.
+  - Since `0026_memecoin_signals.surql`: two new, empty tables for the
+    paper copy strategy, `memecoin_copy_wallets` (keyed by address, status
+    and drop-reason enums tied by an `ASSERT`, decimal-string and int stats)
+    and `memecoin_copy_signals` (outcome and skip-reason enums tied by an
+    `ASSERT`), with four indexes on them (`memecoin_copy_wallets_id` and
+    `memecoin_copy_signals_id` UNIQUE, `memecoin_copy_signals_wallet_at
+    (wallet, detected_at)`, `memecoin_copy_signals_detected`). Existing
+    tables only gain `option<…>` fields (`memecoin_observations`,
+    `memecoin_universe`) and widened enum `ASSERT`s via `DEFINE FIELD
+    OVERWRITE` (`family`, `exit_reason`, candidate `reason`), as 0017 did.
+    No existing index changes. Tested on 2.6.5, the migration tests on
+    RocksDB.
 - **Index rule (v0.0.87 incident):** 2.x builds an index over existing rows
   in transactions of its own, outside the migration. 0021 first redefined
   the index under its old name; the builder rewrote keys the migration had
@@ -503,7 +515,7 @@ tagged otherwise.
    - Compare names and kinds after normalising the output; the format
      differs between majors [unverified].
    - `schema_version:baseline.version` must equal the current version
-     (25 since `0025_memories.surql`).
+     (26 since `0026_memecoin_signals.surql`).
 3. **Content checksums per table:**
    - Run `SELECT * FROM <t> ORDER BY id` on both sides with `--json`.
    - Normalise with jq: sort keys, canonical datetimes in UTC RFC 3339,

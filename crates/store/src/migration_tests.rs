@@ -26,7 +26,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     let mut result = db.query("SELECT version FROM schema_version:baseline; SELECT VALUE display_name FROM users:fixture;").await?.check()?;
     let version: Option<SchemaVersion> = result.take(0)?;
     let names: Vec<String> = result.take(1)?;
-    assert_eq!(version.unwrap().version, 25);
+    assert_eq!(version.unwrap().version, 26);
     assert_eq!(names, ["Migration fixture"]);
     // Cold on-disk rollback is tested against RocksDB by the deployment
     // fixture; WebSocket connections intentionally do not implement exports.
@@ -47,7 +47,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take(0)?;
-    assert_eq!(from_eleven.unwrap().version, 25);
+    assert_eq!(from_eleven.unwrap().version, 26);
     db.use_db("from_twelve").await?;
     apply_through_twelve(&db).await?;
     // A v12 pairing row has none of the new optional fields and stays valid.
@@ -59,7 +59,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twelve_version: Option<SchemaVersion> = from_twelve.take(0)?;
-    assert_eq!(from_twelve_version.unwrap().version, 25);
+    assert_eq!(from_twelve_version.unwrap().version, 26);
     let legacy_has_no_ip: Vec<bool> = from_twelve.take(1)?;
     assert_eq!(legacy_has_no_ip, [true]);
     // The database bounds the new fields even if Core validation regressed.
@@ -88,7 +88,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let migrated_version: Option<SchemaVersion> = migrated.take(0)?;
-    assert_eq!(migrated_version.unwrap().version, 25);
+    assert_eq!(migrated_version.unwrap().version, 26);
     let legacy: Vec<String> = migrated.take(1)?;
     assert_eq!(legacy, ["password-set"]);
     db.query("CREATE account_actions SET id = 'reset', user_id = 'fixture', device_id = 'e', action = 'password-reset', target = 'fixture', nonce = <bytes>'n', verifier = NONE, created_at = time::now(), expires_at = time::now() + 5m, consumed_at = NONE;")
@@ -134,7 +134,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take(0)?;
-    assert_eq!(from_thirteen.unwrap().version, 25);
+    assert_eq!(from_thirteen.unwrap().version, 26);
     // The paper tables enforce their shape even if Core validation regressed.
     let (mint, other) = (
         "So11111111111111111111111111111111111111112",
@@ -187,7 +187,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take(0)?;
-    assert_eq!(from_fourteen.unwrap().version, 25);
+    assert_eq!(from_fourteen.unwrap().version, 26);
     // The IBKR read model enforces its shape even if Core validation regressed.
     let position = |id: &str, extra: &str| {
         format!("CREATE ibkr_positions SET id = '{id}', conid = {id}, symbol = 'VWCE', asset_class = 'STK', currency = 'EUR', quantity = '12.5', avg_cost = '101.25', last_price = '120', market_value = '1500', unrealized_pnl = '-3.5'{extra};")
@@ -232,7 +232,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_fifteen_version: Option<SchemaVersion> = from_fifteen.take(0)?;
-    assert_eq!(from_fifteen_version.unwrap().version, 25);
+    assert_eq!(from_fifteen_version.unwrap().version, 26);
     let legacy_has_no_anchor: Vec<bool> = from_fifteen.take(1)?;
     assert_eq!(legacy_has_no_anchor, [true]);
     db.query(session(
@@ -269,7 +269,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_sixteen_version: Option<SchemaVersion> = from_sixteen.take(0)?;
-    assert_eq!(from_sixteen_version.unwrap().version, 25);
+    assert_eq!(from_sixteen_version.unwrap().version, 26);
     let legacy_has_no_lineage: Vec<bool> = from_sixteen.take(1)?;
     assert_eq!(legacy_has_no_lineage, [true]);
     // Legacy rows still pass every rule when they are written again.
@@ -371,7 +371,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_seventeen_version: Option<SchemaVersion> = from_seventeen.take(0)?;
-    assert_eq!(from_seventeen_version.unwrap().version, 25);
+    assert_eq!(from_seventeen_version.unwrap().version, 26);
     let kept: Vec<String> = from_seventeen.take(1)?;
     assert_eq!(kept, ["momentum-a"]);
     // The roadmap tables enforce their shape even if Core validation regressed.
@@ -507,7 +507,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_eighteen_version: Option<SchemaVersion> = from_eighteen.take(0)?;
-    assert_eq!(from_eighteen_version.unwrap().version, 25);
+    assert_eq!(from_eighteen_version.unwrap().version, 26);
     let kept: Vec<String> = from_eighteen.take(1)?;
     assert_eq!(kept, [r]);
     // The job tables enforce their shape even if Core validation regressed.
@@ -610,7 +610,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_nineteen_version: Option<SchemaVersion> = from_nineteen.take(0)?;
-    assert_eq!(from_nineteen_version.unwrap().version, 25);
+    assert_eq!(from_nineteen_version.unwrap().version, 26);
     let legacy_has_no_attachments: Vec<bool> = from_nineteen.take(1)?;
     assert_eq!(legacy_has_no_attachments, [true]);
     db.query(message(i, &format!(", attachments = ['{r}', '{d}']")))
@@ -661,7 +661,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twenty_version: Option<SchemaVersion> = from_twenty.take(0)?;
-    assert_eq!(from_twenty_version.unwrap().version, 25);
+    assert_eq!(from_twenty_version.unwrap().version, 26);
     #[derive(serde::Deserialize)]
     struct TableInfo {
         indexes: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
@@ -749,7 +749,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentyone_version: Option<SchemaVersion> = from_twentyone.take(0)?;
-    assert_eq!(from_twentyone_version.unwrap().version, 25);
+    assert_eq!(from_twentyone_version.unwrap().version, 26);
     let kinds: Vec<String> = from_twentyone.take(1)?;
     assert_eq!(kinds, ["dependency_review", "prompt"]);
     db.query("UPDATE scheduled_jobs SET at_minute = 0; UPDATE scheduled_job_runs SET summary = 'Kept.', summary_source = 'deterministic';")
@@ -787,7 +787,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take(0)?;
-    assert_eq!(from_twentytwo.unwrap().version, 25);
+    assert_eq!(from_twentytwo.unwrap().version, 26);
     // The wallet tables enforce their shape even if Core validation regressed.
     let evm = format!("0x{}", "ab".repeat(20));
     let wallet = |id: &str, extra: &str| {
@@ -858,7 +858,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentythree_version: Option<SchemaVersion> = from_twentythree.take(0)?;
-    assert_eq!(from_twentythree_version.unwrap().version, 25);
+    assert_eq!(from_twentythree_version.unwrap().version, 26);
     let legacy: Vec<(String, bool, bool, bool)> = from_twentythree.take(1)?;
     assert_eq!(legacy, [("Old chat".to_owned(), true, true, true)]);
     // The database caps the summary even if Core's cap regressed.
@@ -895,7 +895,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentyfour_version: Option<SchemaVersion> = from_twentyfour.take(0)?;
-    assert_eq!(from_twentyfour_version.unwrap().version, 25);
+    assert_eq!(from_twentyfour_version.unwrap().version, 26);
     let legacy: Vec<String> = from_twentyfour.take(1)?;
     assert_eq!(legacy, ["Kept."]);
     // The memory table enforces its shape even if Core validation regressed.
@@ -945,6 +945,193 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .take(0)?;
     kept.sort();
     assert_eq!(kept, ["fixture", "other"]);
+    db.use_db("from_twentyfive").await?;
+    apply_through_twentyfive(&db).await?;
+    // v25 memecoin rows have none of the new fields.
+    db.query(version(1, "")).await?.check()?;
+    db.query(version(
+        2,
+        ", strategy_id = 'momentum-a', family = 'c', author = 'seed'",
+    ))
+    .await?
+    .check()?;
+    db.query(trip("old", mint, "")).await?.check()?;
+    db.query("UPDATE memecoin_paper_trips:old SET status = 'closed', slot = 'old', closed_at = time::now(), usd_out = '20', exit_fees_usd = '0.02', net_pnl_usd = '-5.03', exit_reason = 'agent_exit';")
+        .await?
+        .check()?;
+    db.query(observation("o1", "")).await?.check()?;
+    db.query(universe(mint, "")).await?.check()?;
+    let candidate = |id: &str, reason: &str| {
+        format!("CREATE memecoin_candidates SET id = '{id}', mint = '{mint}', observed_at = time::now(), strategy_version = 1, reason = '{reason}';")
+    };
+    db.query(candidate("c1", "sell_impact_too_high"))
+        .await?
+        .check()?;
+    apply_baseline_schema(&db).await?;
+    apply_baseline_schema(&db).await?; // Idempotent.
+    let mut from_twentyfive = db
+        .query("SELECT version FROM schema_version:baseline; SELECT VALUE volume_1h_usd = NONE AND buys_1h = NONE AND sells_1h = NONE FROM memecoin_observations:o1; SELECT VALUE creator = NONE FROM memecoin_universe; SELECT VALUE [family, exit_reason] FROM memecoin_strategy_versions:v2, memecoin_paper_trips:old;")
+        .await?
+        .check()?;
+    let from_twentyfive_version: Option<SchemaVersion> = from_twentyfive.take(0)?;
+    assert_eq!(from_twentyfive_version.unwrap().version, 26);
+    let legacy_has_no_activity: Vec<bool> = from_twentyfive.take(1)?;
+    assert_eq!(legacy_has_no_activity, [true]);
+    let legacy_has_no_creator: Vec<bool> = from_twentyfive.take(2)?;
+    assert_eq!(legacy_has_no_creator, [true]);
+    let legacy_values: Vec<Vec<Option<String>>> = from_twentyfive.take(3)?;
+    assert_eq!(
+        legacy_values,
+        [
+            vec![Some("c".to_owned()), None],
+            vec![None, Some("agent_exit".to_owned())]
+        ]
+    );
+    // Legacy rows still pass every rule when they are written again.
+    db.query("UPDATE memecoin_strategy_versions SET created_at = time::now(); UPDATE memecoin_paper_trips SET exit_failures = 0; UPDATE memecoin_observations SET daily = false; UPDATE memecoin_universe SET migrated_at = time::now(); UPDATE memecoin_candidates SET observed_at = time::now();")
+        .await?
+        .check()?;
+    // The widened values are accepted.
+    for family in ["copy", "trend"] {
+        let n = if family == "copy" { 3 } else { 4 };
+        db.query(version(
+            n,
+            &format!(", strategy_id = '{family}', family = '{family}', author = 'seed'"),
+        ))
+        .await?
+        .check()?;
+    }
+    for reason in ["leader_exit", "rug_exit"] {
+        db.query(format!(
+            "UPDATE memecoin_paper_trips:old SET exit_reason = '{reason}';"
+        ))
+        .await?
+        .check()?;
+    }
+    for reason in [
+        "creator_holds_too_much",
+        "bundled_launch",
+        "creator_selling",
+    ] {
+        db.query(candidate(reason, reason)).await?.check()?;
+    }
+    db.query(observation(
+        "o2",
+        ", volume_1h_usd = '125000.5', buys_1h = 40, sells_1h = 0",
+    ))
+    .await?
+    .check()?;
+    db.query(format!("UPDATE memecoin_universe SET creator = '{other}';"))
+        .await?
+        .check()?;
+    // The copy tables enforce their shape even if Core validation regressed.
+    let third = "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R";
+    let wallet = |id: &str, extra: &str| {
+        format!("CREATE memecoin_copy_wallets SET id = '{id}', source = 'owner', status = 'candidate', disabled_by_owner = false, round_trips = 0, mints = 0, active_days = 0, losing_streak = 0, shadow_signals = 0, changed_at = time::now(), changed_by = 'seed'{extra};")
+    };
+    db.query(wallet(mint, "")).await?.check()?;
+    db.query(
+        wallet(other, ", drop_reason = 'rug_exposure', disabled_by_owner = true, score = '-12.5', round_trips = 31, mints = 12, active_days = 9, losing_streak = 2, shadow_signals = 14, median_hold_secs = 95, median_return_bps = -40, median_lateness_bps = 310, net_pnl_usd = '-3.2', max_drawdown_usd = '12', profit_factor = '1.35', last_trade_at = time::now(), scored_at = time::now()")
+            .replace("source = 'owner'", "source = 'discovered'")
+            .replace("status = 'candidate', disabled_by_owner = false", "status = 'dropped'")
+            .replace("round_trips = 0, mints = 0, active_days = 0, losing_streak = 0, shadow_signals = 0, ", ""),
+    )
+    .await?
+    .check()?;
+    let sig = "5".repeat(88);
+    let signal = |id: &str, extra: &str| {
+        format!("CREATE memecoin_copy_signals SET id = '{id}', wallet = '{mint}', mint = '{other}', side = 'buy', leader_signature = '{sig}', slot = 312000000, leader_at = time::now(), detected_at = time::now(), leader_price_usd = '0.00012', strategy_version = 3{extra};")
+    };
+    db.query(signal(
+        "entered",
+        ", outcome = 'entered', fill_at = time::now(), our_price_usd = '0.000125', lateness_bps = 416, trip_id = 'old'",
+    ))
+    .await?
+    .check()?;
+    db.query(
+        signal(
+            "shadow",
+            ", outcome = 'shadow', fill_at = time::now(), our_price_usd = '0.00011', lateness_bps = -833",
+        )
+        .replace("side = 'buy'", "side = 'sell'"),
+    )
+    .await?
+    .check()?;
+    for reason in [
+        "price_ran",
+        "stale",
+        "leader_already_out",
+        "small_leader",
+        "queue_full",
+        "filter",
+        "caps",
+        "paused",
+        "disabled",
+    ] {
+        db.query(signal(
+            reason,
+            &format!(", outcome = 'skipped', skip_reason = '{reason}'"),
+        ))
+        .await?
+        .check()?;
+    }
+    // Each case breaks exactly one rule.
+    for bad in [
+        version(
+            5,
+            ", strategy_id = 'x', family = 'momentum', author = 'seed'",
+        ),
+        "UPDATE memecoin_paper_trips:old SET exit_reason = 'rugged';".to_owned(),
+        candidate("c2", "creator_dumped"),
+        observation("o3", ", buys_1h = -1"),
+        observation("o4", ", sells_1h = 'many'"),
+        observation("o5", ", volume_1h_usd = '1e5'"),
+        "UPDATE memecoin_universe SET creator = 'not-base58-0OIl';".to_owned(),
+        wallet("not-base58-0OIl", ""),
+        wallet(third, "").replace("'owner'", "'claude'"),
+        wallet(third, "").replace("'candidate'", "'following'"),
+        // Dropped without a reason, and a reason without the drop.
+        wallet(third, "").replace("'candidate'", "'dropped'"),
+        wallet(third, ", drop_reason = 'drawdown'"),
+        wallet(third, ", drop_reason = 'bored'").replace("'candidate'", "'dropped'"),
+        wallet(third, ", score = '1e3'"),
+        wallet(third, "").replace("round_trips = 0", "round_trips = -1"),
+        wallet(third, "").replace("active_days = 0", "active_days = 367"),
+        wallet(third, ", median_return_bps = -10001"),
+        wallet(third, ", max_drawdown_usd = '-1'"),
+        wallet(third, ", profit_factor = '-1'"),
+        wallet(third, "").replace("'seed'", "''"),
+        signal("x1", ""),
+        signal("x2", ", outcome = 'skipped'"),
+        signal("x3", ", outcome = 'entered', skip_reason = 'stale'"),
+        signal("x4", ", outcome = 'skipped', skip_reason = 'bored'"),
+        signal("x5", ", outcome = 'copied'"),
+        signal("x6", ", outcome = 'shadow'").replace("'buy'", "'swap'"),
+        signal("x7", ", outcome = 'shadow'").replace(&sig, &"5".repeat(63)),
+        signal("x8", ", outcome = 'shadow'").replace(&sig, &"0".repeat(88)),
+        signal("x9", ", outcome = 'shadow'")
+            .replace(&format!("wallet = '{mint}'"), "wallet = 'not-base58-0OIl'"),
+        signal("x10", ", outcome = 'shadow'").replace("slot = 312000000", "slot = -1"),
+        signal("x11", ", outcome = 'shadow'").replace("'0.00012'", "'1e-4'"),
+        signal("x12", ", outcome = 'shadow', lateness_bps = -10001"),
+        signal("x13", ", outcome = 'entered', trip_id = ''"),
+        signal("x14", ", outcome = 'shadow'")
+            .replace("strategy_version = 3", "strategy_version = 0"),
+        signal("x15", ", outcome = 'shadow', fill_at = 'soon'"),
+    ] {
+        assert!(db.query(&bad).await?.check().is_err(), "{bad}");
+    }
+    apply_baseline_schema(&db).await?; // A rerun keeps the rows.
+    let mut kept = db
+        .query("SELECT VALUE record::id(id) FROM memecoin_copy_wallets; SELECT count() FROM memecoin_copy_signals WHERE wallet = $w AND detected_at > time::now() - 1h GROUP ALL;")
+        .bind(("w", mint))
+        .await?
+        .check()?;
+    let mut wallets: Vec<String> = kept.take(0)?;
+    wallets.sort();
+    assert_eq!(wallets, [other, mint]);
+    let signals: Option<i64> = kept.take((1, "count"))?;
+    assert_eq!(signals, Some(11));
     // A fresh database goes straight to the current schema.
     db.use_db("fresh").await?;
     apply_baseline_schema(&db).await?;
@@ -953,7 +1140,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take(0)?;
-    assert_eq!(fresh.unwrap().version, 25);
+    assert_eq!(fresh.unwrap().version, 26);
     db.query(photo(r, "")).await?.check()?;
     db.query("UPDATE schema_version:baseline SET version = 99;")
         .await?
