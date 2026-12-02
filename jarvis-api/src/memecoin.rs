@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
-use jarvis_market_data::dexscreener::{DexScreenerClient, Pair};
+use jarvis_market_data::dexscreener::{token_batches, DexScreenerClient, Pair};
 use jarvis_market_data::discovery::{self, Discovery, Migration, PollStats};
 use jarvis_market_data::jupiter::{JupiterClient, QuoteRequest};
 use jarvis_market_data::pools;
@@ -361,7 +361,14 @@ impl LiveMarket {
 #[async_trait]
 impl MarketSource for LiveMarket {
     async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
-        self.dex.tokens(mints).await
+        let reply = self.dex.tokens(mints).await?;
+        if reply.dropped > 0 {
+            tracing::warn!(
+                dropped = reply.dropped,
+                "memecoin paper: skipped DexScreener pools that failed to decode"
+            );
+        }
+        Ok(reply.pairs)
     }
 
     async fn entry_snapshot(
@@ -858,6 +865,26 @@ async fn load_book(db: &Database) -> Result<Book, &'static str> {
     })
 }
 
+/// DexScreener pools for `mints`, one paced call per batch of at most 30.
+/// A failed call costs only its own batch.
+async fn fetch_pairs(
+    source: &dyn MarketSource,
+    mints: &[&str],
+    stats: &mut TickStats,
+) -> Vec<Pair> {
+    let mut pairs = Vec::new();
+    for batch in token_batches(mints) {
+        match source.pairs(&batch).await {
+            Ok(more) => pairs.extend(more),
+            Err(error) => {
+                stats.provider_errors += 1;
+                tracing::warn!(%error, mints = batch.len(), "memecoin paper: no market data for one batch");
+            }
+        }
+    }
+    pairs
+}
+
 /// Price and liquidity of each of `mints` with a main pool in `pairs`.
 fn marks_of(pairs: &[Pair], mints: &[&str], now: OffsetDateTime) -> BTreeMap<String, Mark> {
     mints
@@ -1104,14 +1131,7 @@ impl PaperTask {
                 .map(String::as_str)
                 .filter(|m| !held_mints.contains(*m)),
         );
-        let mut pairs = match source.pairs(&mints).await {
-            Ok(pairs) => pairs,
-            Err(error) => {
-                stats.provider_errors += 1;
-                tracing::warn!(%error, "memecoin paper: no market data this tick");
-                Vec::new()
-            }
-        };
+        let mut pairs = fetch_pairs(source, &mints, &mut stats).await;
         let now = OffsetDateTime::now_utc();
         let mut marks = marks_of(&pairs, &mints, now);
 
@@ -1327,18 +1347,9 @@ impl PaperTask {
             .map(|m| m.as_str())
             .filter(|m| !mints.contains(m))
             .collect();
-        if !extra.is_empty() {
-            match source.pairs(&extra).await {
-                Ok(more) => {
-                    marks.extend(marks_of(&more, &extra, now));
-                    pairs.extend(more);
-                }
-                Err(error) => {
-                    stats.provider_errors += 1;
-                    tracing::warn!(%error, "memecoin paper: no market data for discovered mints");
-                }
-            }
-        }
+        let more = fetch_pairs(source, &extra, &mut stats).await;
+        marks.extend(marks_of(&more, &extra, now));
+        pairs.extend(more);
         record_observations(db, &marks, now).await;
 
         let deny_list = BTreeSet::new();
@@ -2688,6 +2699,55 @@ mod tests {
             s.lp = LpStatus::Burned;
             Ok(s)
         }
+    }
+
+    /// Records each call; fails any call that asks for `failing`.
+    struct BatchMarket {
+        calls: Mutex<Vec<usize>>,
+        failing: String,
+    }
+
+    #[async_trait]
+    impl MarketSource for BatchMarket {
+        async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+            self.calls.lock().unwrap().push(mints.len());
+            if mints.contains(&self.failing.as_str()) {
+                return Err(MarketDataError::NotFound("batch"));
+            }
+            Ok(mints.iter().map(|m| pair(m, "1", "100000")).collect())
+        }
+
+        async fn entry_snapshot(
+            &self,
+            _pair: &Pair,
+            _sell_usd: Decimal,
+            _now: OffsetDateTime,
+        ) -> Result<TokenSnapshot, MarketDataError> {
+            Err(MarketDataError::NotFound("snapshot"))
+        }
+    }
+
+    #[tokio::test]
+    async fn pairs_are_fetched_in_batches_and_a_failed_batch_costs_only_its_mints() {
+        let mints: Vec<String> = (0..65).map(|i| format!("mint{i}")).collect();
+        let wanted: Vec<&str> = mints.iter().map(String::as_str).collect();
+        let market = BatchMarket {
+            calls: Mutex::new(Vec::new()),
+            failing: "mint40".into(),
+        };
+        let mut stats = TickStats::default();
+        let pairs = fetch_pairs(&market, &wanted, &mut stats).await;
+        assert_eq!(*market.calls.lock().unwrap(), [30, 30, 5]);
+        assert_eq!(stats.provider_errors, 1);
+        let got: Vec<&str> = pairs
+            .iter()
+            .map(|p| p.base_token.address.as_str())
+            .collect();
+        let expected: Vec<&str> = wanted[..30].iter().chain(&wanted[60..]).copied().collect();
+        assert_eq!(got, expected);
+
+        assert!(fetch_pairs(&market, &[], &mut stats).await.is_empty());
+        assert_eq!(market.calls.lock().unwrap().len(), 3);
     }
 
     const MINT_C: &str = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";

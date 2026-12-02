@@ -329,8 +329,8 @@ mod tests {
         bare.price_usd = None;
         bare.liquidity = Some(Liquidity { usd: None });
         bare.pair_created_at = None;
-        bare.txns = Some(Txns { m5: None });
-        bare.price_change = Some(PriceChange { m5: None });
+        bare.txns = Some(Txns::default());
+        bare.price_change = Some(PriceChange::default());
         bare.boosts = None;
         let base = Observation {
             pair: Some(&bare),
@@ -561,8 +561,12 @@ mod tests {
             let mut wild = pair();
             wild.txns = Some(Txns {
                 m5: Some(BuysSells { buys: 1, sells: 1 }),
+                ..Txns::default()
             });
-            wild.price_change = Some(PriceChange { m5: Some(value) });
+            wild.price_change = Some(PriceChange {
+                m5: Some(value),
+                ..PriceChange::default()
+            });
             let s = to_snapshot(&Observation {
                 pair: Some(&wild),
                 sell_quote: Some(&quote),
