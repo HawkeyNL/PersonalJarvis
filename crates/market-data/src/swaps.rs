@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rpc::Transaction;
+use crate::{validate_address, validate_signature};
 
 pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -69,7 +70,8 @@ pub enum SkipReason {
     Failed,
     /// Neither the wallet nor a token account it owns is in the transaction.
     NotInvolved,
-    /// Balances are missing or do not line up with the account keys.
+    /// Balances are missing or do not line up with the account keys, or
+    /// the signature or mint is not valid base58.
     Malformed,
     /// No token other than SOL, USDC and USDT changed for the wallet.
     NoTokenChange,
@@ -98,7 +100,15 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
         .transaction
         .signatures
         .first()
+        .filter(|signature| validate_signature(signature).is_ok())
         .ok_or(SkipReason::Malformed)?;
+    // Keys are unique in a real transaction; a repeated wallet key would
+    // count its lamports twice.
+    let mut wallet_keys = (0..keys.len()).filter(|&i| keys[i] == wallet);
+    let wallet_index = wallet_keys.next();
+    if wallet_keys.next().is_some() {
+        return Err(SkipReason::Malformed);
+    }
     let lamports = |i: usize| i128::from(meta.post_balances[i]) - i128::from(meta.pre_balances[i]);
 
     // The wallet's token accounts and its net change per mint. An account
@@ -106,11 +116,15 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
     let mut accounts = BTreeSet::new();
     let mut mints: BTreeMap<&str, (i128, u8)> = BTreeMap::new();
     for (balances, sign) in [(pre_tokens, -1), (post_tokens, 1)] {
+        let mut listed = BTreeSet::new();
         for balance in balances {
+            if !listed.insert(balance.account_index) {
+                return Err(SkipReason::Malformed);
+            }
             if balance.owner.as_deref() != Some(wallet) {
                 continue;
             }
-            if balance.account_index >= keys.len() {
+            if balance.account_index >= keys.len() || Some(balance.account_index) == wallet_index {
                 return Err(SkipReason::Malformed);
             }
             accounts.insert(balance.account_index);
@@ -123,7 +137,6 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
         }
     }
 
-    let wallet_index = keys.iter().position(|key| *key == wallet);
     if wallet_index.is_none() && accounts.is_empty() {
         return Err(SkipReason::NotInvolved);
     }
@@ -151,6 +164,9 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
     let (mint, (delta, decimals)) = moved.next().ok_or(SkipReason::NoTokenChange)?;
     if moved.next().is_some() {
         return Err(SkipReason::Ambiguous);
+    }
+    if validate_address(mint).is_err() {
+        return Err(SkipReason::Malformed);
     }
     let mut paid = quotes
         .into_iter()
@@ -185,6 +201,8 @@ mod tests {
     const RAYDIUM_CPMM_BUY: &str = include_str!("../fixtures/swaps/raydium_cpmm_buy.json");
     const JUPITER_MULTIHOP_BUY: &str = include_str!("../fixtures/swaps/jupiter_multihop_buy.json");
     const WSOL_UNWRAP_SELL: &str = include_str!("../fixtures/swaps/wsol_unwrap_sell.json");
+    const PUMPSWAP_BUY_LOOKUP: &str =
+        include_str!("../fixtures/swaps/pumpswap_buy_lookup_accounts.json");
     const FAILED_BUY: &str = include_str!("../fixtures/swaps/failed_buy.json");
     const TRANSFER_IN: &str = include_str!("../fixtures/swaps/transfer_in.json");
     const WALLET_NOT_IN_TX: &str = include_str!("../fixtures/swaps/wallet_not_in_tx.json");
@@ -249,6 +267,24 @@ mod tests {
                 6,
                 Quote::Sol,
                 800_000_000
+            )
+        );
+    }
+
+    #[test]
+    fn wallet_accounts_from_a_lookup_table_follow_the_v0_key_order() {
+        // Static, then loaded writable (the wallet's wSOL and token
+        // accounts), then loaded readonly keys: a wrong order would read
+        // another account's lamports and miss the 0.3 SOL.
+        assert_eq!(
+            summary(&swap(PUMPSWAP_BUY_LOOKUP).unwrap()),
+            (
+                Side::Buy,
+                "TUvwHusXyM5dF7skKD6UPgjCQhwCwMEZhLN3eaeJpump",
+                2_468_000_000_000,
+                6,
+                Quote::Sol,
+                300_000_000
             )
         );
     }
@@ -347,6 +383,27 @@ mod tests {
     }
 
     #[test]
+    fn a_non_quote_intermediate_mint_that_nets_to_zero_is_ignored() {
+        // Route through the wallet's account of another memecoin instead of
+        // USDC, leaving it where it was.
+        let tx = edited(JUPITER_MULTIHOP_BUY, |r| {
+            for list in ["preTokenBalances", "postTokenBalances"] {
+                r["meta"][list][0]["mint"] = "4de4R5EtpWTGK2y2UzAv73f2zxGY2Bmb3giWkRz8pump".into();
+            }
+        });
+        let event = parse_swap(&tx, WALLET).unwrap();
+        assert_eq!(
+            (
+                event.side,
+                event.token_amount,
+                event.quote,
+                event.quote_amount
+            ),
+            (Side::Buy, 3_333_000_000, Quote::Sol, 1_000_000_000)
+        );
+    }
+
+    #[test]
     fn two_tokens_moving_is_ambiguous() {
         // The intermediate leg leaves a remainder of a second token.
         let tx = edited(JUPITER_MULTIHOP_BUY, |r| {
@@ -359,7 +416,7 @@ mod tests {
     #[test]
     fn malformed_balances_are_skipped() {
         type Edit = fn(&mut Value);
-        let cases: [(&str, Edit); 6] = [
+        let cases: [(&str, Edit); 11] = [
             (PUMP_CURVE_BUY, |r| r["meta"] = Value::Null),
             (PUMP_CURVE_BUY, |r| {
                 r["meta"]["preBalances"].as_array_mut().unwrap().truncate(3)
@@ -372,6 +429,28 @@ mod tests {
             }),
             (PUMP_CURVE_BUY, |r| {
                 r["transaction"]["signatures"] = serde_json::json!([])
+            }),
+            (PUMP_CURVE_BUY, |r| {
+                r["transaction"]["signatures"][0] = "not/a/signature".into()
+            }),
+            (PUMP_CURVE_BUY, |r| {
+                r["meta"]["postTokenBalances"][1]["mint"] = "not/a/mint".into()
+            }),
+            // The same token account listed twice.
+            (PUMP_CURVE_BUY, |r| {
+                let first = r["meta"]["postTokenBalances"][0].clone();
+                r["meta"]["postTokenBalances"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(first)
+            }),
+            // A wallet token account at the wallet's own key.
+            (PUMP_CURVE_BUY, |r| {
+                r["meta"]["postTokenBalances"][1]["accountIndex"] = 0.into()
+            }),
+            // The wallet key twice.
+            (PUMP_CURVE_BUY, |r| {
+                r["transaction"]["message"]["accountKeys"][12] = WALLET.into()
             }),
             // The wallet's token account changes decimals.
             (PUMPSWAP_SELL, |r| {

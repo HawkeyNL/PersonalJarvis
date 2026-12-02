@@ -501,7 +501,9 @@ impl RpcClient {
         Ok(list)
     }
 
-    /// One transaction, `None` when the provider does not have it.
+    /// One transaction, `None` when the provider does not have it. A reply
+    /// whose first signature is not `signature` is refused, so callers may
+    /// trust that it is the transaction they asked for.
     /// Versions up to 1 are accepted (pump.fun already sends v1).
     pub(crate) async fn transaction(
         &self,
@@ -518,8 +520,13 @@ impl RpcClient {
                 }]),
             )
             .await?;
-        if tx.as_ref().is_some_and(|tx| !tx.within_bounds()) {
-            return Err(self.invalid("transaction lists more accounts than it can hold"));
+        if let Some(tx) = &tx {
+            if !tx.within_bounds() {
+                return Err(self.invalid("transaction lists more accounts than it can hold"));
+            }
+            if tx.transaction.signatures.first().map(String::as_str) != Some(signature) {
+                return Err(self.invalid("transaction is not the one asked for"));
+            }
         }
         Ok(tx)
     }
@@ -902,15 +909,22 @@ mod tests {
     #[tokio::test]
     async fn transactions_with_impossible_sizes_are_refused() {
         let reply = include_str!("../fixtures/swaps/pump_curve_buy.json");
-        let signature = "5".repeat(88);
+        let signature = "4rnsnsk6HDumbtjkuG6EXJ21gEsyyjTXUNkhm8Q4UBWMW1iQLKWQYYZuipf8eeZUaaaBi67529G1k83y3ycc6vau";
         let (a, _) = client(0, reply).await;
         let (b, _) = client(1, "{}").await;
         let tx = CrossCheckedRpc::from_clients(a, b)
-            .transaction(&signature)
+            .transaction(signature)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(tx.slot, 384_841_558);
+
+        // The provider answers with another transaction.
+        let (rpc, _) = client(0, reply).await;
+        assert!(matches!(
+            rpc.transaction(&"5".repeat(88)).await,
+            Err(MarketDataError::InvalidData { .. })
+        ));
 
         let mut big: Value = serde_json::from_str(reply).unwrap();
         let keys = big["result"]["transaction"]["message"]["accountKeys"].clone();
@@ -918,7 +932,7 @@ mod tests {
             json!({ "writable": vec![keys[0].clone(); MAX_ACCOUNT_KEYS], "readonly": [] });
         let (rpc, _) = client(0, &big.to_string()).await;
         assert!(matches!(
-            rpc.transaction(&signature).await,
+            rpc.transaction(signature).await,
             Err(MarketDataError::InvalidData { .. })
         ));
     }
