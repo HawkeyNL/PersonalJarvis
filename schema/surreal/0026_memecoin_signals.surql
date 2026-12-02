@@ -34,7 +34,9 @@ DEFINE INDEX IF NOT EXISTS memecoin_copy_wallets_id ON memecoin_copy_wallets FIE
 
 -- One swap of a copy wallet and what paper did with it. A skipped signal
 -- names why; `fill_at` and our price are NONE when nothing was quoted.
--- Lateness is our price against the leader's, in basis points. Pruned after
+-- Lateness is our price against the leader's, in basis points. Exactly an
+-- entered signal names its paper trip: the trip a buy opened or a sell
+-- (`leader_exit`) closed; shadow and skipped signals never do. Pruned after
 -- 90 days.
 DEFINE TABLE IF NOT EXISTS memecoin_copy_signals SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON memecoin_copy_signals TYPE string;
@@ -49,7 +51,7 @@ DEFINE FIELD fill_at ON memecoin_copy_signals TYPE option<datetime>;
 DEFINE FIELD leader_price_usd ON memecoin_copy_signals TYPE string ASSERT $value = /^[0-9]{1,20}(\.[0-9]{1,28})?$/;
 DEFINE FIELD our_price_usd ON memecoin_copy_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[0-9]{1,20}(\.[0-9]{1,28})?$/;
 DEFINE FIELD lateness_bps ON memecoin_copy_signals TYPE option<int> ASSERT $value = NONE OR ($value >= -10000 AND $value <= 100000000);
-DEFINE FIELD outcome ON memecoin_copy_signals TYPE string ASSERT $value IN ['entered', 'shadow', 'skipped'] AND ($value = 'skipped') = (skip_reason != NONE);
+DEFINE FIELD outcome ON memecoin_copy_signals TYPE string ASSERT $value IN ['entered', 'shadow', 'skipped'] AND ($value = 'skipped') = (skip_reason != NONE) AND ($value = 'entered') = (trip_id != NONE);
 DEFINE FIELD skip_reason ON memecoin_copy_signals TYPE option<string> ASSERT $value = NONE OR $value IN ['price_ran', 'stale', 'leader_already_out', 'small_leader', 'queue_full', 'filter', 'caps', 'paused', 'disabled'];
 DEFINE FIELD trip_id ON memecoin_copy_signals TYPE option<string> ASSERT $value = NONE OR (string::len($value) >= 1 AND string::len($value) <= 64);
 DEFINE FIELD strategy_version ON memecoin_copy_signals TYPE int ASSERT $value >= 1;

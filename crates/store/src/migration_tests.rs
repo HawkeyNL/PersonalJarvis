@@ -1057,6 +1057,15 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     )
     .await?
     .check()?;
+    db.query(
+        signal(
+            "exit",
+            ", outcome = 'entered', fill_at = time::now(), our_price_usd = '0.0001', lateness_bps = 0, trip_id = 'old'",
+        )
+        .replace("side = 'buy'", "side = 'sell'"),
+    )
+    .await?
+    .check()?;
     for reason in [
         "price_ran",
         "stale",
@@ -1101,9 +1110,21 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         wallet(third, ", max_drawdown_usd = '-1'"),
         wallet(third, ", profit_factor = '-1'"),
         wallet(third, "").replace("'seed'", "''"),
+        wallet(third, "").replace("'seed'", &format!("'{}'", "s".repeat(65))),
+        wallet(third, ", median_hold_secs = -1"),
+        wallet(third, ", median_hold_secs = 100000001"),
+        wallet(third, ", median_lateness_bps = -10001"),
+        wallet(third, ", median_lateness_bps = 100000001"),
+        wallet(third, ", net_pnl_usd = '1e3'"),
+        wallet(third, "").replace("mints = 0", "mints = 1000001"),
+        wallet(third, "").replace("losing_streak = 0", "losing_streak = 1000001"),
+        wallet(third, "").replace("shadow_signals = 0", "shadow_signals = 1000001"),
         signal("x1", ""),
         signal("x2", ", outcome = 'skipped'"),
-        signal("x3", ", outcome = 'entered', skip_reason = 'stale'"),
+        signal(
+            "x3",
+            ", outcome = 'entered', skip_reason = 'stale', trip_id = 'old'",
+        ),
         signal("x4", ", outcome = 'skipped', skip_reason = 'bored'"),
         signal("x5", ", outcome = 'copied'"),
         signal("x6", ", outcome = 'shadow'").replace("'buy'", "'swap'"),
@@ -1118,6 +1139,18 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         signal("x14", ", outcome = 'shadow'")
             .replace("strategy_version = 3", "strategy_version = 0"),
         signal("x15", ", outcome = 'shadow', fill_at = 'soon'"),
+        // Only an entered signal names a trip, and it always does.
+        signal("x16", ", outcome = 'entered'"),
+        signal("x17", ", outcome = 'shadow', trip_id = 'old'"),
+        signal(
+            "x18",
+            ", outcome = 'skipped', skip_reason = 'stale', trip_id = 'old'",
+        ),
+        signal("x19", ", outcome = 'shadow'")
+            .replace(&format!("mint = '{other}'"), "mint = 'not-base58-0OIl'"),
+        signal("x20", ", outcome = 'shadow', our_price_usd = '1,5'"),
+        signal("x21", ", outcome = 'shadow'")
+            .replace("detected_at = time::now()", "detected_at = 'now'"),
     ] {
         assert!(db.query(&bad).await?.check().is_err(), "{bad}");
     }
@@ -1131,7 +1164,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     wallets.sort();
     assert_eq!(wallets, [other, mint]);
     let signals: Option<i64> = kept.take((1, "count"))?;
-    assert_eq!(signals, Some(11));
+    assert_eq!(signals, Some(12));
     // A fresh database goes straight to the current schema.
     db.use_db("fresh").await?;
     apply_baseline_schema(&db).await?;
