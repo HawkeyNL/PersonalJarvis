@@ -348,7 +348,7 @@ impl RpcClient {
         }
     }
 
-    async fn call<T: DeserializeOwned>(
+    pub(crate) async fn call<T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: Value,
@@ -412,6 +412,40 @@ impl RpcClient {
                 TokenData::Raw(_) => None,
             })
             .collect())
+    }
+
+    /// What `owner` holds of `mint` over all its token accounts, in raw
+    /// units. An account the provider could not parse, or one of another
+    /// owner or mint, fails the read.
+    pub(crate) async fn owner_balance(
+        &self,
+        owner: &str,
+        mint: &str,
+    ) -> Result<u64, MarketDataError> {
+        validate_address(owner)?;
+        validate_address(mint)?;
+        let reply: WithContext<Vec<KeyedTokenAccount>> = self
+            .call(
+                "getTokenAccountsByOwner",
+                json!([
+                    owner,
+                    { "mint": mint },
+                    { "encoding": "jsonParsed", "commitment": "confirmed" }
+                ]),
+            )
+            .await?;
+        reply
+            .value
+            .into_iter()
+            .try_fold(0u64, |sum, keyed| match keyed.account.data {
+                TokenData::Parsed(data)
+                    if data.parsed.info.mint == mint && data.parsed.info.owner == owner =>
+                {
+                    sum.checked_add(data.parsed.info.token_amount.amount)
+                        .ok_or_else(|| self.invalid("token balances overflow"))
+                }
+                _ => Err(self.invalid("token account is not the owner's account of the mint")),
+            })
     }
 
     /// Read any account; `what` names it in the not-found error.
@@ -629,6 +663,39 @@ impl CrossCheckedRpc {
             v
         };
         agree(mint, sort(a?), sort(b?), "largest token accounts")
+    }
+
+    /// What `owner` holds of `mint`, in raw units, read identically by both
+    /// providers. Used for a creator's balance in the rug checks.
+    pub async fn owner_balance(
+        &self,
+        owner: &str,
+        mint: &str,
+    ) -> Result<CrossChecked<u64>, MarketDataError> {
+        let (a, b) = tokio::join!(
+            self.primary.owner_balance(owner, mint),
+            self.secondary.owner_balance(owner, mint)
+        );
+        agree(mint, a?, b?, "owner balance")
+    }
+
+    /// Any account, `None` when it does not exist; both providers must give
+    /// the same answer, absence included.
+    pub(crate) async fn optional_account(
+        &self,
+        address: &str,
+        what: &'static str,
+    ) -> Result<Option<RawAccount>, MarketDataError> {
+        let read = |result: Result<RawAccount, MarketDataError>| match result {
+            Ok(account) => Ok(Some(account)),
+            Err(MarketDataError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let (a, b) = tokio::join!(
+            self.primary.account(address, what),
+            self.secondary.account(address, what)
+        );
+        agree(address, read(a)?, read(b)?, what).map(|agreed| agreed.value)
     }
 }
 

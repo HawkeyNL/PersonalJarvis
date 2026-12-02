@@ -531,6 +531,7 @@ fn exit_reason(reason: ExitReason) -> &'static str {
         ExitReason::TakeProfit => "take_profit",
         ExitReason::TimeStop => "time_stop",
         ExitReason::TrailingStop => "trailing_stop",
+        ExitReason::RugExit => "rug_exit",
     }
 }
 

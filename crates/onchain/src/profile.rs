@@ -15,6 +15,7 @@ use std::path::Path;
 
 use crate::filter::FilterRules;
 use crate::paper::CostModel;
+use crate::rug::RUG_EXIT_LIQUIDITY_DROP_BPS;
 use crate::strategy::{bounds, StrategyParams};
 use crate::types::ExtensionKind;
 
@@ -58,6 +59,17 @@ struct ProfileFile {
     /// default, and at least `max_risk_per_trade_bps`.
     #[serde(default = "max_total_risk_bps")]
     max_total_risk_bps: u32,
+    /// Force a rug exit once pool liquidity falls this far below its level at
+    /// entry, whatever the strategy. At most the code floor (50%), which is
+    /// also the default.
+    #[serde(default = "rug_exit_liquidity_drop_bps")]
+    rug_exit_liquidity_drop_bps: u32,
+    /// Reject launches bundled in their first slots. Costs extra RPC calls
+    /// per new mint, and plain RPC only pages back 5000 signatures, so most
+    /// established mints cannot be judged and are rejected as missing data.
+    /// Off unless set true.
+    #[serde(default)]
+    bundle_check: bool,
     filter: FilterFile,
     /// Deprecated: the single strategy of profiles written before typed
     /// strategies. It no longer enters; it only names the exit rules of the
@@ -127,6 +139,10 @@ fn max_risk_per_trade_bps() -> u32 {
 
 fn max_total_risk_bps() -> u32 {
     bounds::TOTAL_RISK_BPS.1
+}
+
+fn rug_exit_liquidity_drop_bps() -> u32 {
+    RUG_EXIT_LIQUIDITY_DROP_BPS
 }
 
 /// Everything that decided the results of a legacy strategy. It is recorded
@@ -230,6 +246,11 @@ pub struct PaperProfile {
     /// Every entry is cut so all open positions together risk at most this
     /// share of the equity.
     pub max_total_risk_bps: u32,
+    /// Held positions are forced out at this liquidity drop from entry; see
+    /// [`crate::rug::held_trigger`].
+    pub rug_exit_liquidity_drop_bps: u32,
+    /// Bundled launches are rejected at entry.
+    pub bundle_check: bool,
     pub rules: FilterRules,
     /// Deprecated legacy strategy, if the profile still has one. Its version
     /// is below [`STRATEGY_VERSION_FLOOR`].
@@ -332,6 +353,12 @@ impl PaperProfile {
                 "max_total_risk_bps must be {min_total} to {max_total} and at least max_risk_per_trade_bps"
             ));
         }
+        let min_rug = bounds::LIQUIDITY_DROP_BPS.0;
+        if !(min_rug..=RUG_EXIT_LIQUIDITY_DROP_BPS).contains(&v.rug_exit_liquidity_drop_bps) {
+            return Err(format!(
+                "rug_exit_liquidity_drop_bps must be {min_rug} to {RUG_EXIT_LIQUIDITY_DROP_BPS}"
+            ));
+        }
         if file.goal_multiple <= Decimal::ONE {
             return Err("goal_multiple must be above 1".into());
         }
@@ -391,6 +418,8 @@ impl PaperProfile {
             max_open_positions: file.max_open_positions,
             max_risk_per_trade_bps: file.max_risk_per_trade_bps,
             max_total_risk_bps: file.max_total_risk_bps,
+            rug_exit_liquidity_drop_bps: file.rug_exit_liquidity_drop_bps,
+            bundle_check: file.bundle_check,
             rules,
             strategy,
             costs,

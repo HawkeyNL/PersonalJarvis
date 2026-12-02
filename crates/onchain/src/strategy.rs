@@ -176,6 +176,9 @@ pub enum ExitReason {
     TakeProfit,
     TimeStop,
     TrailingStop,
+    /// A rug trigger of [`crate::rug::held_trigger`]. It is checked before
+    /// every other exit, and the exit is priced from a fresh sell quote.
+    RugExit,
 }
 
 /// The exit side of a parameter set. A `trailing_stop_bps` of `None` turns

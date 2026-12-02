@@ -15,6 +15,8 @@
 //!
 //! 1. [`filter`]: hard safety rules. A token must pass every rule or it is
 //!    rejected with a reason. Promotion ("boosted", trending) is ignored.
+//!    [`rug`] adds the creator and bundled-launch rejects, and forces a held
+//!    position out on a rug.
 //! 2. [`strategy`]: versioned, bounded parameters turn a snapshot that passed
 //!    the filter into an entry [`strategy::TradeIntent`], and an open position
 //!    into an exit intent.
@@ -40,6 +42,7 @@ pub mod goals;
 pub mod paper;
 pub mod profile;
 pub mod research;
+pub mod rug;
 pub mod signals;
 pub mod strategy;
 pub mod types;
