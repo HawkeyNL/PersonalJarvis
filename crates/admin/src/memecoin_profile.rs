@@ -66,6 +66,8 @@ fn default_profile() -> serde_json::Value {
         "max_open_positions": 5,
         "max_risk_per_trade_bps": 1000,
         "max_total_risk_bps": 3000,
+        "rug_exit_liquidity_drop_bps": 5000,
+        "bundle_check": false,
         "filter": {
             "min_liquidity_usd": "50000",
             "min_pool_age_secs": 3600,
@@ -155,6 +157,8 @@ mod tests {
         assert_eq!(profile.max_open_positions, 5);
         assert_eq!(profile.max_risk_per_trade_bps, 1_000);
         assert_eq!(profile.max_total_risk_bps, 3_000);
+        assert_eq!(profile.rug_exit_liquidity_drop_bps, 5_000);
+        assert!(!profile.bundle_check);
         assert_eq!(profile.rules.min_liquidity_usd, "50000".parse().unwrap());
         assert_eq!(profile.rules.min_pool_age.whole_seconds(), 3_600);
         assert_eq!(profile.rules.max_top_holders_share, "0.3".parse().unwrap());

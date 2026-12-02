@@ -119,6 +119,7 @@ fn curve_creator(account: &RawAccount) -> Creator {
         return Creator::Unresolvable;
     }
     let wallet = key_at(data, CURVE_TAX_EXEMPT_CREATOR)
+        .filter(|key| is_wallet(key))
         .or_else(|| key_at(data, CURVE_CREATOR).filter(|key| is_wallet(key)));
     match wallet {
         Some(key) => Creator::Wallet(base58(key)),
@@ -413,6 +414,15 @@ mod tests {
                 wallet(CREATOR)
             );
         }
+        // A tax-exempt creator that is not a wallet is ignored too.
+        assert_eq!(
+            curve_creator(&curve_with(CREATOR, Some(sharing))),
+            wallet(CREATOR)
+        );
+        assert_eq!(
+            curve_creator(&curve_with(holder_rewards, Some(sharing))),
+            Creator::Unresolvable
+        );
         // An unset tax-exempt creator falls back to a wallet `creator`.
         let mut unset = curve_with(CREATOR, Some(CREATOR));
         unset.data[CURVE_TAX_EXEMPT_CREATOR..].fill(0);

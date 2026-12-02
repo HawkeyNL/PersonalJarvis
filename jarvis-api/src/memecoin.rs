@@ -16,6 +16,7 @@
 
 pub mod agent;
 pub mod profile;
+pub mod rug;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -27,6 +28,7 @@ use async_trait::async_trait;
 use jarvis_market_data::dexscreener::{token_batches, DexScreenerClient, Pair};
 use jarvis_market_data::discovery::{self, Discovery, Migration, PollStats};
 use jarvis_market_data::jupiter::{JupiterClient, QuoteRequest};
+use jarvis_market_data::launch::{self, Creator, Launch, LaunchBuys};
 use jarvis_market_data::pools;
 use jarvis_market_data::rpc::{CrossCheckedRpc, RpcEndpoint};
 use jarvis_market_data::snapshot::{to_snapshot, Observation};
@@ -98,6 +100,19 @@ const AGENT_ENTRY_OBSERVE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// passed are skipped (`apply_deadline`), so applying a decision leaves the
 /// tick most of [`TICK_TIMEOUT`].
 const AGENT_APPLY_DEADLINE: StdDuration = StdDuration::from_secs(20);
+/// Time the rug checks may spend in a tick, each budget counted from when
+/// its checks start: the held positions (a sell quote each, the creator's
+/// balance when due) get [`HELD_RUG_TIMEOUT`] together, and each entry
+/// candidate an equal share of [`ENTRY_RUG_TIMEOUT`], so at most 6 + 9 =
+/// 15 s per tick. Together with the discovery poll (15 s) and applying
+/// Claude's decision (20 s, its rug checks included) that is 50 s, 5 s
+/// inside [`TICK_TIMEOUT`] for the market data and database calls. What
+/// does not finish in time counts as not read.
+const HELD_RUG_TIMEOUT: StdDuration = StdDuration::from_secs(6);
+const ENTRY_RUG_TIMEOUT: StdDuration = StdDuration::from_secs(9);
+/// The rug checks of one entry Claude chose, within
+/// [`AGENT_APPLY_DEADLINE`].
+const AGENT_RUG_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// Sell quotes are taken into USDC.
 const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
@@ -331,6 +346,32 @@ pub trait MarketSource: Send + Sync {
     ) -> Result<PollStats, MarketDataError> {
         Ok(PollStats::default())
     }
+    /// Supply and decimals of `mint`. A source without them fails, which
+    /// rejects entries and leaves held positions unquoted.
+    async fn launch(&self, _mint: &str) -> Result<Launch, MarketDataError> {
+        Err(MarketDataError::NotFound("launch"))
+    }
+    /// The creator of `mint`, from its pump.fun bonding curve.
+    async fn creator(&self, _mint: &str) -> Result<Creator, MarketDataError> {
+        Err(MarketDataError::NotFound("creator"))
+    }
+    /// What `owner` holds of `mint`, in raw units, cross-checked.
+    async fn owner_balance(&self, _owner: &str, _mint: &str) -> Result<u64, MarketDataError> {
+        Err(MarketDataError::NotFound("owner balance"))
+    }
+    /// The buys of `mint`'s first slots; `None` when out of reach.
+    async fn launch_buys(&self, _mint: &str) -> Result<Option<LaunchBuys>, MarketDataError> {
+        Err(MarketDataError::NotFound("launch buys"))
+    }
+    /// USD that selling `amount` raw units of `mint` returns now; `None`
+    /// without a route.
+    async fn sell_quote(
+        &self,
+        _mint: &str,
+        _amount: u64,
+    ) -> Result<Option<Decimal>, MarketDataError> {
+        Err(MarketDataError::NotFound("sell quote"))
+    }
 }
 
 pub struct LiveMarket {
@@ -441,6 +482,44 @@ impl MarketSource for LiveMarket {
     ) -> Result<PollStats, MarketDataError> {
         discovery.poll(&self.rpc, now).await
     }
+
+    async fn launch(&self, mint: &str) -> Result<Launch, MarketDataError> {
+        launch::launch(&self.rpc, mint).await
+    }
+
+    async fn creator(&self, mint: &str) -> Result<Creator, MarketDataError> {
+        launch::creator(&self.rpc, mint).await
+    }
+
+    async fn owner_balance(&self, owner: &str, mint: &str) -> Result<u64, MarketDataError> {
+        Ok(*self.rpc.owner_balance(owner, mint).await?.get())
+    }
+
+    async fn launch_buys(&self, mint: &str) -> Result<Option<LaunchBuys>, MarketDataError> {
+        launch::launch_buys(&self.rpc, mint).await
+    }
+
+    async fn sell_quote(
+        &self,
+        mint: &str,
+        amount: u64,
+    ) -> Result<Option<Decimal>, MarketDataError> {
+        let request = QuoteRequest {
+            input_mint: mint.to_owned(),
+            output_mint: USDC_MINT.to_owned(),
+            amount,
+            slippage_bps: None,
+        };
+        match self.jupiter.quote(&request).await {
+            // USDC has 6 decimals.
+            Ok(quote) => Ok(Some(Decimal::from_i128_with_scale(
+                quote.out_amount.into(),
+                6,
+            ))),
+            Err(MarketDataError::NoRoute) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -532,6 +611,17 @@ fn exit_reason(reason: ExitReason) -> &'static str {
         ExitReason::TimeStop => "time_stop",
         ExitReason::TrailingStop => "trailing_stop",
         ExitReason::RugExit => "rug_exit",
+    }
+}
+
+/// The exit slippage of `version`, clamped into its code bounds like
+/// [`strategy::evaluate_exit`] does, so it can never block an exit; the
+/// widest allowed for a version without a typed config.
+fn exit_slippage_bps(versions: &HashMap<u32, Version>, version: u32) -> u32 {
+    let (min, max) = strategy::bounds::EXIT_SLIPPAGE_BPS;
+    match versions.get(&version).map(|v| &v.rules) {
+        Some(Rules::Config { config, .. }) => config.exit_slippage_bps.clamp(min, max),
+        _ => max,
     }
 }
 
@@ -770,6 +860,7 @@ pub struct PaperTask {
     versions: HashMap<u32, Version>,
     /// `None` while Claude takes no part.
     agent: Option<AgentState>,
+    rug: rug::RugState,
 }
 
 /// Claude's part in the task.
@@ -1017,6 +1108,7 @@ impl PaperTask {
             universe_saved: HashSet::new(),
             versions: HashMap::new(),
             agent: None,
+            rug: rug::RugState::default(),
         }
     }
 
@@ -1136,53 +1228,102 @@ impl PaperTask {
         let now = OffsetDateTime::now_utc();
         let mut marks = marks_of(&pairs, &mints, now);
 
+        let rug_deadline = tokio::time::Instant::now() + HELD_RUG_TIMEOUT;
+        let rug_checks = self
+            .rug
+            .held(
+                source,
+                &held,
+                &marks,
+                p.rug_exit_liquidity_drop_bps,
+                now,
+                rug_deadline,
+            )
+            .await;
+        // A position without a sell route is worth nothing right now.
+        for (trip, check) in held
+            .iter()
+            .filter_map(|t| Some((t, rug_checks.get(&t.id)?)))
+        {
+            if check.quote == rug::Quote::NoRoute {
+                marks.remove(&trip.mint);
+            }
+        }
+
         let mut unusable = 0;
         // Exits first, for every held position, by the rules of the version
         // that opened it, also while paused or its strategy is disabled. A
-        // position whose exit failed EXIT_FAILURE_CAP times is stuck.
+        // rug exit comes before every other exit and sells at this tick's
+        // quote less the version's exit slippage. Without a route (valued at
+        // zero) it fails and is retried next tick; without a quote (no time
+        // left, a provider error) it waits for the next tick without counting
+        // as a failure. A position whose exit failed EXIT_FAILURE_CAP times
+        // is stuck.
         for trip in held.iter_mut().filter(|t| !t.stuck) {
-            let Some(mark) = marks.get(&trip.mint).copied() else {
-                continue;
-            };
-            let known = versions
-                .get(&trip.strategy_version)
-                .and_then(|v| v.rules.exit_rules());
-            if known.is_none() {
-                unusable += 1;
-            }
-            let rules = known.unwrap_or(TIME_STOP_ONLY);
-            let held_position = position(trip);
-            // Without rules of its own only the time stop applies.
-            let reason = strategy::exit_reason(
-                &held_position,
-                trip.peak_value_usd,
-                known.and(Some(mark)),
-                &rules,
-                &p.costs,
-                now,
-            );
-            let Some(reason) = reason else {
-                let peak =
-                    strategy::track_peak(trip.peak_value_usd, &held_position, mark, &p.costs);
-                if let Some(peak) = peak.filter(|_| peak > trip.peak_value_usd) {
-                    // Best effort: a lost peak only lets the trail start lower.
-                    match bounded("peak value", store::set_peak_value(db, &trip.id, peak)).await {
-                        Ok(true) => trip.peak_value_usd = Some(peak),
-                        Ok(false) => {
-                            tracing::warn!(mint = %trip.mint, "memecoin paper: peak of a trip that is not open")
-                        }
-                        Err(_) => {}
+            let rug_exit = rug_checks
+                .get(&trip.id)
+                .and_then(|check| Some((check.trigger?, check.quote)));
+            let (reason, fill) = if let Some((trigger, quote)) = rug_exit {
+                tracing::warn!(mint = %trip.mint, ?trigger, "memecoin paper: rug exit");
+                let fill = match quote {
+                    rug::Quote::Usd(usd) => {
+                        let slippage = exit_slippage_bps(versions, trip.strategy_version);
+                        paper::sell_at_quote(trip.tokens, usd, slippage, &p.costs, roll())
+                            .map(|(fill, _)| fill)
                     }
+                    rug::Quote::NoRoute => None,
+                    rug::Quote::Unknown => continue,
+                };
+                (ExitReason::RugExit, fill)
+            } else {
+                let Some(mark) = marks.get(&trip.mint).copied() else {
+                    continue;
+                };
+                let known = versions
+                    .get(&trip.strategy_version)
+                    .and_then(|v| v.rules.exit_rules());
+                if known.is_none() {
+                    unusable += 1;
                 }
-                continue;
+                let rules = known.unwrap_or(TIME_STOP_ONLY);
+                let held_position = position(trip);
+                // Without rules of its own only the time stop applies.
+                let reason = strategy::exit_reason(
+                    &held_position,
+                    trip.peak_value_usd,
+                    known.and(Some(mark)),
+                    &rules,
+                    &p.costs,
+                    now,
+                );
+                let Some(reason) = reason else {
+                    let peak =
+                        strategy::track_peak(trip.peak_value_usd, &held_position, mark, &p.costs);
+                    if let Some(peak) = peak.filter(|_| peak > trip.peak_value_usd) {
+                        // Best effort: a lost peak only lets the trail start lower.
+                        match bounded("peak value", store::set_peak_value(db, &trip.id, peak)).await
+                        {
+                            Ok(true) => trip.peak_value_usd = Some(peak),
+                            Ok(false) => {
+                                tracing::warn!(mint = %trip.mint, "memecoin paper: peak of a trip that is not open")
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    continue;
+                };
+                (
+                    reason,
+                    paper::sell(
+                        trip.tokens,
+                        mark.price_usd,
+                        mark.liquidity_usd,
+                        &p.costs,
+                        roll(),
+                    ),
+                )
             };
-            match paper::sell(
-                trip.tokens,
-                mark.price_usd,
-                mark.liquidity_usd,
-                &p.costs,
-                roll(),
-            ) {
+            match fill {
                 Some(Fill::Filled {
                     amount_out,
                     fees_usd,
@@ -1299,6 +1440,7 @@ impl PaperTask {
                 book_ok: book.is_ok(),
                 equity_usd,
                 open_risk_usd: &mut open_risk_usd,
+                rug: &mut self.rug,
             };
             agent_apply(agent, &mut env).await?;
         }
@@ -1354,6 +1496,9 @@ impl PaperTask {
         record_observations(db, &marks, now).await;
 
         let deny_list = BTreeSet::new();
+        // Each candidate gets its own share, so one slow launch walk cannot
+        // leave the others unread.
+        let entry_rug_share = ENTRY_RUG_TIMEOUT / u32::try_from(due.len().max(1)).unwrap_or(1);
         'mints: for mint in due {
             if paused() || open >= p.max_open_positions {
                 break;
@@ -1372,7 +1517,7 @@ impl PaperTask {
             };
             let at = OffsetDateTime::now_utc();
             // The hard filter, with each strategy's tightened rules.
-            let verdicts: BTreeMap<u32, Option<&'static str>> = enabled
+            let mut verdicts: BTreeMap<u32, Option<&'static str>> = enabled
                 .iter()
                 .map(|(_, version, _, rules)| {
                     let reason = match &observed {
@@ -1385,6 +1530,20 @@ impl PaperTask {
                     (*version, reason)
                 })
                 .collect();
+            // Then the rug checks, once per mint, for the versions it passed.
+            if observed.is_some() && verdicts.values().any(Option::is_none) {
+                let deadline = tokio::time::Instant::now() + entry_rug_share;
+                let reject = self
+                    .rug
+                    .entry_reject(source, mint, p.bundle_check, at, deadline)
+                    .await;
+                if reject.is_some() {
+                    verdicts
+                        .values_mut()
+                        .filter(|v| v.is_none())
+                        .for_each(|v| *v = reject);
+                }
+            }
             let before = self.seen.get(mint).map(|(verdicts, _)| verdicts);
             for (&version, &reason) in &verdicts {
                 if before.is_some_and(|b| b.get(&version) == Some(&reason)) {
@@ -1504,6 +1663,17 @@ impl PaperTask {
             }
         }
 
+        let held_ids: HashSet<&str> = held
+            .iter()
+            .filter(|t| t.close.is_none())
+            .map(|t| t.id.as_str())
+            .collect();
+        let seen = &self.seen;
+        self.rug.retain(
+            |mint| seen.contains_key(mint) || held_mints.contains(mint),
+            &held_ids,
+        );
+
         if let Some(agent) = self.agent.as_mut() {
             let mut env = AgentEnv {
                 db,
@@ -1523,6 +1693,7 @@ impl PaperTask {
                 book_ok: book.is_ok(),
                 equity_usd,
                 open_risk_usd: &mut open_risk_usd,
+                rug: &mut self.rug,
             };
             agent_schedule(agent, &mut env, book.as_ref().ok()).await?;
         }
@@ -1691,6 +1862,7 @@ struct AgentEnv<'t, 'a> {
     equity_usd: Option<Decimal>,
     /// What the open positions risk; `None` when it cannot be counted.
     open_risk_usd: &'t mut Option<Decimal>,
+    rug: &'t mut rug::RugState,
 }
 
 impl AgentEnv<'_, '_> {
@@ -2065,6 +2237,16 @@ async fn agent_enter(
     let at = OffsetDateTime::now_utc();
     if let Verdict::Reject(reason) = filter::check(&snapshot, rules, &BTreeSet::new(), at) {
         return Ok(Err(reject_reason(reason)));
+    }
+    // The rug checks again: the creator may have sold since the mint was
+    // offered.
+    let deadline = tokio::time::Instant::now() + AGENT_RUG_TIMEOUT;
+    let rug_reject = env
+        .rug
+        .entry_reject(env.source, mint, p.bundle_check, at, deadline)
+        .await;
+    if let Some(reason) = rug_reject {
+        return Ok(Err(reason));
     }
     let free = match *free_stake {
         Some(free) => free,
@@ -2700,6 +2882,18 @@ mod tests {
             s.lp = LpStatus::Burned;
             Ok(s)
         }
+
+        /// No pump.fun curve: the rug checks only apply the liquidity floor.
+        async fn launch(&self, _: &str) -> Result<Launch, MarketDataError> {
+            Ok(Launch {
+                supply: 1_000_000_000,
+                decimals: 6,
+            })
+        }
+
+        async fn creator(&self, _: &str) -> Result<Creator, MarketDataError> {
+            Ok(Creator::NotPump)
+        }
     }
 
     /// Records each call; fails any call that asks for `failing`.
@@ -2991,6 +3185,86 @@ mod tests {
             closed[0].close.as_ref().ok_or("open")?.exit_reason,
             "time_stop"
         );
+        Ok(())
+    }
+
+    /// [`FixtureMarket`] with rug data: no creator, and a fixed sell quote
+    /// per mint (`None`: no route).
+    struct RugFixture {
+        market: FixtureMarket,
+        quotes: HashMap<&'static str, Option<Decimal>>,
+    }
+
+    #[async_trait]
+    impl MarketSource for RugFixture {
+        async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+            self.market.pairs(mints).await
+        }
+
+        async fn entry_snapshot(
+            &self,
+            pair: &Pair,
+            sell_usd: Decimal,
+            now: OffsetDateTime,
+        ) -> Result<TokenSnapshot, MarketDataError> {
+            self.market.entry_snapshot(pair, sell_usd, now).await
+        }
+
+        async fn launch(&self, mint: &str) -> Result<Launch, MarketDataError> {
+            self.market.launch(mint).await
+        }
+
+        async fn creator(&self, mint: &str) -> Result<Creator, MarketDataError> {
+            self.market.creator(mint).await
+        }
+
+        async fn sell_quote(&self, mint: &str, _: u64) -> Result<Option<Decimal>, MarketDataError> {
+            Ok(self.quotes.get(mint).copied().flatten())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn rug_exits_sell_at_the_quote_or_count_as_unpriced(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect("memecoin_rug").await?;
+        // A: liquidity fell from 1M to 100k. B: no sell route.
+        let mut drained = trip("drained", MINT_A, 0, None);
+        drained.entry_liquidity_usd = d("1000000");
+        let mut unroutable = trip("unroutable", MINT_B, 0, None);
+        for t in [&mut drained, &mut unroutable] {
+            t.opened_at = OffsetDateTime::now_utc() - Duration::minutes(10);
+            store::open_trip(&db, t).await?;
+        }
+        let mut task = PaperTask::new(
+            watching(&[MINT_A, MINT_B]),
+            Arc::new(PaperHandle::new(true)),
+        );
+        store::pause(&db, "device").await?;
+        let market = RugFixture {
+            market: FixtureMarket::new(&[
+                (MINT_A, "0.25", Duration::hours(2)),
+                (MINT_B, "0.25", Duration::hours(2)),
+            ]),
+            quotes: HashMap::from([(MINT_A, Some(d("20"))), (MINT_B, None)]),
+        };
+        let fill = &mut || Decimal::new(999_999, 6);
+        let first = task.tick(&db, &market, fill).await?;
+        assert_eq!((first.exits, first.unpriced_exits), (1, 0));
+        let closed = store::recent_closed_trips(&db, 1).await?;
+        let close = closed[0].close.as_ref().ok_or("open")?;
+        // The quote less the widest exit slippage (50%): the trip's version
+        // was never recorded.
+        assert_eq!((close.exit_reason, close.usd_out), ("rug_exit", d("10")));
+
+        // The second tick without a route forces B out, valued at zero.
+        let second = task.tick(&db, &market, fill).await?;
+        assert_eq!((second.exits, second.unpriced_exits), (0, 1));
+        let held = store::load_held_trips(&db).await?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].exit_failures, 1);
+        let view = task.handle.view().ok_or("no view")?;
+        assert_eq!(view.open[0].value_usd, None);
         Ok(())
     }
 
