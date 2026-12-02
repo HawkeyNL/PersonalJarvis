@@ -1,0 +1,172 @@
+{
+ "jsonrpc": "2.0",
+ "result": {
+  "blockTime": 1796228423,
+  "meta": {
+   "computeUnitsConsumed": 224285,
+   "err": null,
+   "fee": 105000,
+   "innerInstructions": [],
+   "logMessages": [
+    "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+    "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]",
+    "Program log: Instruction: Buy",
+    "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P success"
+   ],
+   "postBalances": [
+    1492605720,
+    2039280,
+    30500000000,
+    41139848363,
+    905000000,
+    10250000,
+    40665272320,
+    48758686449,
+    1141440,
+    1141440,
+    1141440,
+    1141440,
+    41210390726,
+    1141440
+   ],
+   "postTokenBalances": [
+    {
+     "accountIndex": 3,
+     "mint": "JsXXDUNF67wnJJUPRftWJrHWAJWs1SDWLCkRbmyspump",
+     "owner": "57yWvcmTrrjkyWxQU7J3HTmzKvDLrvH6H8MB9uB8ukUW",
+     "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+     "uiTokenAmount": {
+      "amount": "777865432109877",
+      "decimals": 6,
+      "uiAmount": 777865432.109877,
+      "uiAmountString": "777865432.109877"
+     }
+    },
+    {
+     "accountIndex": 1,
+     "mint": "JsXXDUNF67wnJJUPRftWJrHWAJWs1SDWLCkRbmyspump",
+     "owner": "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ",
+     "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+     "uiTokenAmount": {
+      "amount": "15234567890123",
+      "decimals": 6,
+      "uiAmount": 15234567.890123,
+      "uiAmountString": "15234567.890123"
+     }
+    }
+   ],
+   "preBalances": [
+    2000000000,
+    0,
+    30000000000,
+    41139848363,
+    900000000,
+    10000000,
+    40665272320,
+    48758686449,
+    1141440,
+    1141440,
+    1141440,
+    1141440,
+    41210390726,
+    1141440
+   ],
+   "preTokenBalances": [
+    {
+     "accountIndex": 3,
+     "mint": "JsXXDUNF67wnJJUPRftWJrHWAJWs1SDWLCkRbmyspump",
+     "owner": "57yWvcmTrrjkyWxQU7J3HTmzKvDLrvH6H8MB9uB8ukUW",
+     "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+     "uiTokenAmount": {
+      "amount": "793100000000000",
+      "decimals": 6,
+      "uiAmount": 793100000.0,
+      "uiAmountString": "793100000"
+     }
+    }
+   ],
+   "rewards": [],
+   "status": {
+    "Ok": null
+   }
+  },
+  "slot": 384841558,
+  "transaction": {
+   "message": {
+    "accountKeys": [
+     "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ",
+     "2Uij8WGucQEndm683fQJMGNWesHxNi1tTeMCUSUrZT9L",
+     "57yWvcmTrrjkyWxQU7J3HTmzKvDLrvH6H8MB9uB8ukUW",
+     "Hgc6WYKHymMmTm2mtQKrk2rbyzxXPMntYY1NoipQi1G8",
+     "HHcrTsBStgntRaNzgVokRwTd5Gr6L6Pr4jf5kPd4C8wW",
+     "Gmw8ddCAQ225bXqEZJvZqzor6Ckj2oLLXfnkPbNppPhS",
+     "DzaJcM1rXTvP6rBCQ1EwN4PEujwQvvDuzsLkNg8FZW4",
+     "JsXXDUNF67wnJJUPRftWJrHWAJWs1SDWLCkRbmyspump",
+     "11111111111111111111111111111111",
+     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+     "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+     "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+     "4VUrfVcxehvS5TxgZpNoJmEhJsy8UWc1PbL2NP9RwLUr",
+     "ComputeBudget111111111111111111111111111111"
+    ],
+    "header": {
+     "numRequiredSignatures": 1,
+     "numReadonlySignedAccounts": 0,
+     "numReadonlyUnsignedAccounts": 8
+    },
+    "instructions": [
+     {
+      "accounts": [],
+      "data": "3DdGGhkhJbjm",
+      "programIdIndex": 13,
+      "stackHeight": null
+     },
+     {
+      "accounts": [],
+      "data": "Fj2Eoy",
+      "programIdIndex": 13,
+      "stackHeight": null
+     },
+     {
+      "accounts": [
+       0,
+       1,
+       0,
+       7,
+       8,
+       9
+      ],
+      "data": "2",
+      "programIdIndex": 10,
+      "stackHeight": null
+     },
+     {
+      "accounts": [
+       6,
+       4,
+       7,
+       2,
+       3,
+       1,
+       0,
+       8,
+       9,
+       5,
+       12,
+       11
+      ],
+      "data": "26kdQ4B8LKNwmRG2mxJbgs18M7ckTauiB3",
+      "programIdIndex": 11,
+      "stackHeight": null
+     }
+    ],
+    "recentBlockhash": "3VK4Q6E7Ngg7RF4bxMDgLzoTJ3MtYM1B8zeTqqzFUStV"
+   },
+   "signatures": [
+    "4rnsnsk6HDumbtjkuG6EXJ21gEsyyjTXUNkhm8Q4UBWMW1iQLKWQYYZuipf8eeZUaaaBi67529G1k83y3ycc6vau"
+   ]
+  },
+  "version": "legacy"
+ },
+ "id": 1
+}
