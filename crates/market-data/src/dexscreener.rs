@@ -9,9 +9,11 @@
 //! the `info` block (image, websites, socials) are never deserialized. A
 //! window DexScreener leaves out stays `None`; a number outside a sane range
 //! (see the `MAX_*` caps) also becomes `None`, so the caller sees "unknown"
-//! and takes the strict side, while text where a number belongs still fails
-//! the whole reply.
+//! and takes the strict side. A pool with text where a number belongs is
+//! dropped on its own (see [`TokenPairs::dropped`]), so one junk pool cannot
+//! hide the other mints of a batch.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -117,25 +119,67 @@ pub struct PriceChange {
 
 /// A USD amount in `0..=MAX_USD`, else `None`.
 fn usd<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
-    Ok(opt_decimal(d)?.filter(|v| (Decimal::ZERO..=Decimal::from(MAX_USD)).contains(v)))
+    in_range(d, Decimal::ZERO..=Decimal::from(MAX_USD))
 }
 
 /// A price change in `-100..=MAX_PRICE_CHANGE_PCT` percent, else `None`.
 fn pct<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
-    let range = -Decimal::ONE_HUNDRED..=Decimal::from(MAX_PRICE_CHANGE_PCT);
-    Ok(opt_decimal(d)?.filter(|v| range.contains(v)))
+    in_range(
+        d,
+        -Decimal::ONE_HUNDRED..=Decimal::from(MAX_PRICE_CHANGE_PCT),
+    )
 }
 
-/// A window whose counts are both at most `MAX_TXNS`, else `None`. Negative
-/// or fractional counts fail the reply, as they always have for `m5`.
+/// Like [`opt_decimal`], but a value outside `range`, or a JSON number too
+/// large for `Decimal`, is `None`. Text that is not a number still fails.
+fn in_range<'de, D: Deserializer<'de>>(
+    d: D,
+    range: RangeInclusive<Decimal>,
+) -> Result<Option<Decimal>, D::Error> {
+    use serde::de::Error;
+    let value = Option::<serde_json::Value>::deserialize(d)?.unwrap_or_default();
+    let is_number = value.is_number();
+    let parsed = match opt_decimal(value) {
+        Ok(parsed) => parsed,
+        Err(_) if is_number => None,
+        Err(error) => return Err(D::Error::custom(error)),
+    };
+    Ok(parsed.filter(|v| range.contains(v)))
+}
+
+#[derive(Deserialize)]
+struct RawCounts {
+    buys: Option<u64>,
+    sells: Option<u64>,
+}
+
+/// A window with both counts at most `MAX_TXNS`, else `None`. Negative or
+/// fractional counts still fail the pool.
 fn counts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BuysSells>, D::Error> {
-    Ok(Option::<BuysSells>::deserialize(d)?.filter(|t| t.buys.max(t.sells) <= MAX_TXNS))
+    let Some(raw) = Option::<RawCounts>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let count = |n: Option<u64>| {
+        n.filter(|n| *n <= u64::from(MAX_TXNS))
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    Ok(count(raw.buys)
+        .zip(count(raw.sells))
+        .map(|(buys, sells)| BuysSells { buys, sells }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct Boosts {
     #[serde(default)]
     pub active: u32,
+}
+
+/// What [`DexScreenerClient::tokens`] could decode.
+#[derive(Debug, Default)]
+pub struct TokenPairs {
+    pub pairs: Vec<Pair>,
+    /// Pools in the reply that failed to decode and were left out.
+    pub dropped: usize,
 }
 
 #[derive(Deserialize)]
@@ -171,8 +215,9 @@ impl DexScreenerClient {
     }
 
     /// Pairs for up to [`MAX_TOKENS_PER_CALL`] Solana token mints
-    /// (`GET /tokens/v1/solana/{addresses}`).
-    pub async fn tokens(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+    /// (`GET /tokens/v1/solana/{addresses}`). Each pool is decoded on its
+    /// own: one that fails is left out and counted, the rest come through.
+    pub async fn tokens(&self, mints: &[&str]) -> Result<TokenPairs, MarketDataError> {
         if mints.is_empty() || mints.len() > MAX_TOKENS_PER_CALL {
             return Err(MarketDataError::InvalidInput("1 to 30 token addresses"));
         }
@@ -180,8 +225,16 @@ impl DexScreenerClient {
             validate_address(mint)?;
         }
         let url = self.url(&format!("/tokens/v1/solana/{}", mints.join(",")))?;
-        let pairs: Vec<Pair> = self.http.json(self.http.get(url)).await?;
-        Ok(solana_only(pairs))
+        let pools: Vec<serde_json::Value> = self.http.json(self.http.get(url)).await?;
+        let mut dropped = 0;
+        let pairs = pools
+            .into_iter()
+            .filter_map(|pool| serde_json::from_value(pool).map_err(|_| dropped += 1).ok())
+            .collect();
+        Ok(TokenPairs {
+            pairs: solana_only(pairs),
+            dropped,
+        })
     }
 
     /// One Solana pair by pool address (`GET /latest/dex/pairs/solana/{pair}`).
@@ -227,10 +280,12 @@ mod tests {
     async fn parses_tokens_fixture_and_drops_other_chains() {
         let (base, seen) =
             serve(ok_json(include_str!("../fixtures/dexscreener_tokens.json"))).await;
-        let pairs = DexScreenerClient::plain(&base)
+        let reply = DexScreenerClient::plain(&base)
             .tokens(&[MINT])
             .await
             .unwrap();
+        assert_eq!(reply.dropped, 0);
+        let pairs = reply.pairs;
         assert_eq!(pairs.len(), 2);
         let main = &pairs[0];
         assert_eq!(main.base_token.address, MINT);
@@ -337,16 +392,17 @@ mod tests {
         let pair = parse(serde_json::json!({
             "txns": {
                 "m5": { "buys": 10_000_001, "sells": 0 },
-                "h1": { "buys": 1, "sells": 4_000_000_000_u32 },
+                "h1": { "buys": 1, "sells": 18_000_000_000_000_000_000_u64 },
                 "h6": { "buys": 10_000_000, "sells": 0 },
+                "h24": { "buys": 5 },
             },
-            "volume": { "m5": -1, "h1": 1e13, "h6": "1000000000001", "h24": 1e12 },
+            "volume": { "m5": -1, "h1": 1e300, "h6": "1000000000001", "h24": 1e12 },
             "priceChange": { "m5": -100.5, "h1": 1000001, "h6": -100 },
             "liquidity": { "usd": -5 },
         }))
         .unwrap();
         let txns = pair.txns.unwrap();
-        assert_eq!((txns.m5, txns.h1), (None, None));
+        assert_eq!((txns.m5, txns.h1, txns.h24), (None, None, None));
         assert_eq!(
             txns.h6,
             Some(BuysSells {
@@ -372,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn text_or_negative_counts_fail_the_reply() {
+    fn text_or_negative_counts_fail_the_pool() {
         for extra in [
             serde_json::json!({ "txns": { "h1": { "buys": -1, "sells": 0 } } }),
             serde_json::json!({ "txns": { "h24": { "buys": 1.5, "sells": 0 } } }),
@@ -381,7 +437,7 @@ mod tests {
             serde_json::json!({ "volume": { "m5": "lots" } }),
             serde_json::json!({ "priceChange": { "h1": "Infinity" } }),
             serde_json::json!({ "priceChange": { "h6": [1] } }),
-            serde_json::json!({ "volume": { "h24": 1e300 } }),
+            serde_json::json!({ "liquidity": { "usd": "1e300" } }),
         ] {
             assert!(parse(extra.clone()).is_err(), "{extra}");
         }
@@ -433,6 +489,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_junk_pool_does_not_hide_the_rest_of_the_batch() {
+        let suffixes = "ABCDEFGHJKLMNPQRSTUVWXYZabcdef";
+        let mints: Vec<String> = (0..30)
+            .map(|i| format!("{}{}", &MINT[..43], &suffixes[i..=i]))
+            .collect();
+        let pool = |i: usize, mint: &str| {
+            serde_json::json!({
+                "chainId": "solana", "dexId": "raydium", "pairAddress": format!("pool{i}"),
+                "baseToken": { "address": mint }, "quoteToken": { "address": MINT },
+                "priceUsd": "1", "txns": { "h1": { "buys": 1, "sells": 1 } },
+            })
+        };
+        let mut pools: Vec<_> = mints.iter().enumerate().map(|(i, m)| pool(i, m)).collect();
+        // A second pool of the first mint with a junk count.
+        let mut junk = pool(99, &mints[0]);
+        junk["txns"]["h1"]["buys"] = serde_json::json!(-1);
+        pools.insert(1, junk);
+        let (base, _) = serve(ok_json(&serde_json::Value::from(pools).to_string())).await;
+        let batch: Vec<&str> = mints.iter().map(String::as_str).collect();
+        let reply = DexScreenerClient::plain(&base)
+            .tokens(&batch)
+            .await
+            .unwrap();
+        assert_eq!(reply.dropped, 1);
+        let got: Vec<&str> = reply
+            .pairs
+            .iter()
+            .map(|p| p.base_token.address.as_str())
+            .collect();
+        assert_eq!(got, batch);
+    }
+
+    #[tokio::test]
     async fn parses_pair_fixture() {
         let (base, _) = serve(ok_json(include_str!("../fixtures/dexscreener_pair.json"))).await;
         let pair = DexScreenerClient::plain(&base)
@@ -458,17 +547,24 @@ mod tests {
         assert!(client.tokens(&["a,b"]).await.is_err());
         assert!(client.pair("../../x").await.is_err());
 
+        let (base, _) = serve(ok_json(r#"{"pairs":[]}"#)).await;
+        let error = DexScreenerClient::plain(&base)
+            .tokens(&[MINT])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MarketDataError::Decode { .. }));
+
+        // Malformed pools are dropped one by one.
         for body in [
-            r#"{"pairs":[]}"#,
             r#"[{"chainId":"solana"}]"#,
             r#"[{"chainId":"solana","dexId":"raydium","pairAddress":"p","baseToken":{"address":"a"},"quoteToken":{"address":"b"},"priceUsd":"NaN"}]"#,
         ] {
             let (base, _) = serve(ok_json(body)).await;
-            let error = DexScreenerClient::plain(&base)
+            let reply = DexScreenerClient::plain(&base)
                 .tokens(&[MINT])
                 .await
-                .unwrap_err();
-            assert!(matches!(error, MarketDataError::Decode { .. }), "{body}");
+                .unwrap();
+            assert_eq!((reply.pairs.len(), reply.dropped), (0, 1), "{body}");
         }
     }
 
