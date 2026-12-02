@@ -98,6 +98,15 @@ ships no values.
   positions together may lose at their stops, as a share of the paper
   equity (below). The code caps it at 30%; a higher value, or one below
   `max_risk_per_trade_bps`, is refused.
+- `rug_exit_liquidity_drop_bps` (optional, 100–5000, default 5000): a held
+  position is forced out as a rug once pool liquidity falls this far below
+  its level at entry, whatever its strategy says. The code caps it at 50%;
+  a higher value is refused, and a strategy's own looser liquidity drop
+  exit does not move it.
+- `bundle_check` (optional, default `false`): also reject bundled launches
+  (below). It costs up to 45 extra RPC calls per new mint, and plain RPC
+  cannot reach the launch of a mint with more than 5000 transactions, so
+  most established mints are then rejected as `data_unavailable`.
 - `filter`: `min_liquidity_usd`, `min_pool_age_secs`, `max_top_holders_share`
   (fraction), `max_sell_impact_bps`, `allowed_extensions` (snake_case
   Token-2022 extension names), `max_snapshot_age_secs`,
@@ -386,6 +395,67 @@ venues such as CLMM or DLMM, LP in a wallet, a Raydium pool authority or a
 third-party locker, unreadable data, the two RPC providers disagreeing) is
 rejected with `lp_not_secured`; time locks are never recognised. The verified
 pool vaults are left out of the top-holder share.
+
+## Rug checks
+
+Code, not Claude, for every strategy.
+
+**At entry**, after a mint passed the hard filter for at least one strategy:
+
+- The creator is read from the mint's pump.fun bonding curve (it stays after
+  the coin graduates), through both RPC providers. It is the curve's
+  `tax_exempt_creator` (the wallet that created the coin; curves from before
+  2026-11-27 lack it), or else its `creator`, each only when it is a
+  wallet. Fee
+  sharing and holder rewards put a program address there, which holds no
+  tokens; such a coin, without a tax-exempt creator, is rejected with
+  `data_unavailable`. PumpSwap pools are not used: anyone can create one
+  and name any `coin_creator`.
+- Only a mint without a pump.fun bonding curve (for example an older
+  watchlist token) skips the creator checks. Otherwise the creator's
+  balance of the mint is read through both providers (they must agree) and
+  the mint is rejected with `creator_holds_too_much` above 5% of the supply,
+  or with `creator_selling` when it fell by at least 1% of the supply since
+  the previous observation.
+- With `bundle_check`, the mint's signatures are walked back from the newest
+  (at most 5 pages of 1000) to its first transaction, and the successful
+  transactions of its first 2 slots (at most 40) are read; one of them must
+  create the mint's first token accounts, or the provider's history did not
+  reach the launch. When at least 3 distinct signers together received more
+  than 20% of the supply there, the mint is rejected with `bundled_launch`,
+  a verdict kept until restart. **Depth limit:** plain RPC
+  `getSignaturesForAddress` pages back newest first, so a mint with more
+  than 5000 transactions cannot be judged. Most tokens that pass the other
+  filters (an hour old, $50k liquidity) have that many, so with
+  `bundle_check` on expect most candidates to be rejected with
+  `data_unavailable`; such an unknown launch is walked again after 6 hours.
+- A read that fails or does not finish in time rejects with
+  `data_unavailable`. The candidates of a tick share 9 s, each an equal
+  part.
+- An entry Claude chose is checked again (within 5 s) right before it is
+  simulated.
+
+**While held**, every tick (within 6 s for all positions together, least
+recently quoted first): the sale of the whole position is quoted with
+Jupiter, and every 5 minutes the creator's balance is read again (one call
+per RPC provider). A position without a sell route is valued at zero. It is
+closed with `rug_exit`, before any other exit, when:
+
+- the creator sold at least 1% of the supply since our entry;
+- pool liquidity fell by `rug_exit_liquidity_drop_bps` from entry (also
+  when the mint itself could not be read);
+- no sell route was found on 2 quotes in a row.
+
+A rug exit sells at the fresh quote less the strategy version's exit
+slippage (the widest allowed, 50%, for a version without a typed config).
+Without a route it counts as a failed exit and is retried next tick, until
+it is `stuck`; without a quote (no time left, a provider error or rate
+limit) it waits for the next tick without counting. The rug checks take at
+most 15 s of a tick (6 s held, 9 s entries), so with discovery (15 s) and
+Claude's decision (20 s) they stay inside the 55 s tick, and no provider
+call starts once a check's time is up. This state is kept in memory: after a restart the creator's balance
+at entry is taken from the first read, so a sale while Core was down is
+missed.
 
 ## Discovery
 

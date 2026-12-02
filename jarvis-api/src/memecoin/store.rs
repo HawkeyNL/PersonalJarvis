@@ -194,6 +194,9 @@ const CANDIDATE_REASONS: &[&str] = &[
     "holder_concentration_too_high",
     "no_sell_route",
     "sell_impact_too_high",
+    "creator_holds_too_much",
+    "bundled_launch",
+    "creator_selling",
 ];
 const EXIT_REASONS: &[&str] = &[
     "liquidity_drop",
@@ -202,6 +205,8 @@ const EXIT_REASONS: &[&str] = &[
     "time_stop",
     "trailing_stop",
     "agent_exit",
+    "leader_exit",
+    "rug_exit",
 ];
 
 fn rfc3339(at: OffsetDateTime) -> Result<String> {
