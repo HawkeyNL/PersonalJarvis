@@ -81,6 +81,93 @@ struct ProfileFile {
     /// daily. Absent: off, and each strategy enters on its own signal.
     #[serde(default)]
     agent: Option<AgentFile>,
+    /// Copy trading. Absent: off.
+    #[serde(default)]
+    copy: Option<CopyFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyFile {
+    /// The owner's seed wallets.
+    #[serde(default)]
+    wallets: Vec<String>,
+    #[serde(default = "max_polled_wallets")]
+    max_polled_wallets: usize,
+    #[serde(default = "min_leader_hold_secs")]
+    min_leader_hold_secs: u64,
+    #[serde(default = "min_launch_age_secs")]
+    min_launch_age_secs: u64,
+}
+
+/// Most owner seed wallets in the profile.
+pub const MAX_COPY_WALLETS: usize = 20;
+/// Most wallets polled at once; the default is 5.
+pub const MAX_POLLED_WALLETS: usize = 10;
+/// Most a copy threshold below may be raised to.
+const MAX_COPY_SECS: u64 = 24 * 60 * 60;
+
+fn max_polled_wallets() -> usize {
+    5
+}
+
+fn min_leader_hold_secs() -> u64 {
+    crate::copy::MIN_LEADER_HOLD_SECS
+}
+
+fn min_launch_age_secs() -> u64 {
+    crate::copy::MIN_LAUNCH_AGE_SECS
+}
+
+/// What the profile sets for copy trading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopySettings {
+    /// Distinct base58 addresses the owner seeds.
+    pub wallets: Vec<String>,
+    pub max_polled_wallets: usize,
+    /// The thresholds the copy gates use; the profile can only raise them.
+    pub gates: crate::copy::GateRules,
+}
+
+impl CopyFile {
+    fn validate(self) -> Result<CopySettings, String> {
+        if self.wallets.len() > MAX_COPY_WALLETS
+            || !self.wallets.iter().all(|wallet| is_mint(wallet))
+            || self.wallets.iter().collect::<BTreeSet<_>>().len() != self.wallets.len()
+        {
+            return Err(format!(
+                "copy.wallets must hold at most {MAX_COPY_WALLETS} distinct base58 addresses"
+            ));
+        }
+        if !(1..=MAX_POLLED_WALLETS).contains(&self.max_polled_wallets) {
+            return Err(format!(
+                "copy.max_polled_wallets must be 1 to {MAX_POLLED_WALLETS}"
+            ));
+        }
+        let floor = |value: u64, min: u64, field: &str| {
+            if (min..=MAX_COPY_SECS).contains(&value) {
+                seconds(value, field)
+            } else {
+                Err(format!("copy.{field} must be {min} to {MAX_COPY_SECS}"))
+            }
+        };
+        Ok(CopySettings {
+            wallets: self.wallets,
+            max_polled_wallets: self.max_polled_wallets,
+            gates: crate::copy::GateRules {
+                min_leader_hold: floor(
+                    self.min_leader_hold_secs,
+                    crate::copy::MIN_LEADER_HOLD_SECS,
+                    "min_leader_hold_secs",
+                )?,
+                min_launch_age: floor(
+                    self.min_launch_age_secs,
+                    crate::copy::MIN_LAUNCH_AGE_SECS,
+                    "min_launch_age_secs",
+                )?,
+            },
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -261,6 +348,8 @@ pub struct PaperProfile {
     pub versioned_params: Option<String>,
     /// `None`: Claude takes no part.
     pub agent: Option<AgentSettings>,
+    /// `None`: copy trading is off.
+    pub copy: Option<CopySettings>,
 }
 
 fn seconds(value: u64, field: &str) -> Result<Duration, String> {
@@ -434,6 +523,7 @@ impl PaperProfile {
                     )
                 })
                 .transpose()?,
+            copy: file.copy.map(CopyFile::validate).transpose()?,
         })
     }
 
@@ -470,5 +560,87 @@ impl PaperProfile {
             .read_to_string(&mut json)
             .map_err(|error| format!("paper profile unreadable: {error}"))?;
         Self::parse(&json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const WALLET: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+
+    fn profile(copy: Option<Value>) -> Result<PaperProfile, String> {
+        let mut json = json!({
+            "watchlist": ["So11111111111111111111111111111111111111112"],
+            "goal_multiple": "2",
+            "stake_usd": "100",
+            "max_position_usd": "20",
+            "max_open_positions": 5,
+            "filter": {
+                "min_liquidity_usd": "50000",
+                "min_pool_age_secs": 3600,
+                "max_top_holders_share": "0.3",
+                "max_sell_impact_bps": 300,
+                "allowed_extensions": [],
+                "max_snapshot_age_secs": 60,
+                "min_lp_lock_remaining_secs": 2592000
+            },
+            "costs": {
+                "dex_fee_bps": 25, "network_fee_usd": "0.001",
+                "priority_fee_usd": "0.01", "failure_rate": "0.1"
+            }
+        });
+        if let Some(copy) = copy {
+            json["copy"] = copy;
+        }
+        PaperProfile::parse(&json.to_string())
+    }
+
+    #[test]
+    fn copy_is_off_without_its_section_and_defaults_with_it() {
+        assert_eq!(profile(None).unwrap().copy, None);
+        let copy = profile(Some(json!({}))).unwrap().copy.unwrap();
+        assert!(copy.wallets.is_empty());
+        assert_eq!(copy.max_polled_wallets, 5);
+        assert_eq!(copy.gates, crate::copy::GateRules::default());
+        let copy = profile(Some(json!({
+            "wallets": [WALLET],
+            "max_polled_wallets": 10,
+            "min_leader_hold_secs": 90,
+            "min_launch_age_secs": 600
+        })))
+        .unwrap()
+        .copy
+        .unwrap();
+        assert_eq!(copy.wallets, [WALLET]);
+        assert_eq!(copy.max_polled_wallets, 10);
+        assert_eq!(copy.gates.min_leader_hold, Duration::seconds(90));
+        assert_eq!(copy.gates.min_launch_age, Duration::minutes(10));
+    }
+
+    #[test]
+    fn copy_section_is_validated() {
+        // Distinct valid addresses, one more than allowed.
+        let too_many: Vec<String> = "123456789ABCDEFGHJKLM"
+            .chars()
+            .map(|c| format!("{}{c}", &WALLET[..43]))
+            .collect();
+        assert_eq!(too_many.len(), MAX_COPY_WALLETS + 1);
+        assert!(profile(Some(json!({"wallets": too_many[1..]}))).is_ok());
+        for bad in [
+            json!({"unknown": 1}),
+            json!({"wallets": ["not-base58-0OIl"]}),
+            json!({"wallets": [WALLET, WALLET]}),
+            json!({"wallets": too_many}),
+            json!({"max_polled_wallets": 0}),
+            json!({"max_polled_wallets": 11}),
+            // The floors can only be raised.
+            json!({"min_leader_hold_secs": 29}),
+            json!({"min_launch_age_secs": 59}),
+            json!({"min_leader_hold_secs": 86_401}),
+        ] {
+            assert!(profile(Some(bad.clone())).is_err(), "{bad}");
+        }
     }
 }

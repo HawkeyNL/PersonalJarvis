@@ -30,12 +30,16 @@
 //! sizes and exits. [`backtest`] replays a config over recorded series with
 //! the paper fills and ledger.
 //!
+//! [`copy`] scores wallets to copy, from their swaps, and decides when to
+//! stop following one.
+//!
 //! Money and token amounts are `rust_decimal::Decimal` (USD for money), never
 //! floats. Ratios are basis points (`bps`, 10 000 = 100%) or `Decimal`
 //! fractions where noted.
 
 pub mod backtest;
 pub mod config;
+pub mod copy;
 pub mod filter;
 pub mod gate;
 pub mod goals;
