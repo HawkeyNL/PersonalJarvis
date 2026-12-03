@@ -84,6 +84,11 @@ struct ProfileFile {
     /// Copy trading. Absent: off.
     #[serde(default)]
     copy: Option<CopyFile>,
+    /// Opt in to the trend strategy: seed it (disabled until the owner
+    /// enables it) and sweep the discovered mints' activity every 5 minutes.
+    /// Off unless set true.
+    #[serde(default)]
+    trend: bool,
 }
 
 #[derive(Deserialize)]
@@ -350,6 +355,8 @@ pub struct PaperProfile {
     pub agent: Option<AgentSettings>,
     /// `None`: copy trading is off.
     pub copy: Option<CopySettings>,
+    /// The owner opted in to the trend strategy.
+    pub trend: bool,
 }
 
 fn seconds(value: u64, field: &str) -> Result<Duration, String> {
@@ -524,6 +531,7 @@ impl PaperProfile {
                 })
                 .transpose()?,
             copy: file.copy.map(CopyFile::validate).transpose()?,
+            trend: file.trend,
         })
     }
 

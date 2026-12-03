@@ -376,6 +376,9 @@ mod tests {
                     at: t0() + Duration::minutes(10 * i as i64),
                     price_usd: Decimal::try_from(*p).unwrap(),
                     liquidity_usd: d("200000"),
+                    volume_1h_usd: None,
+                    buys_1h: None,
+                    sells_1h: None,
                 })
                 .collect(),
         }

@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
-use jarvis_market_data::dexscreener::{token_batches, DexScreenerClient, Pair};
+use jarvis_market_data::dexscreener::{
+    token_batches, DexScreenerClient, Pair, TokenPairs, MAX_TOKENS_PER_CALL,
+};
 use jarvis_market_data::discovery::{self, Discovery, Migration, PollStats};
 use jarvis_market_data::jupiter::{JupiterClient, QuoteRequest};
 use jarvis_market_data::launch::{self, Creator, Launch, LaunchBuys};
@@ -33,7 +35,7 @@ use jarvis_market_data::pools;
 use jarvis_market_data::rpc::{CrossCheckedRpc, RpcEndpoint};
 use jarvis_market_data::snapshot::{to_snapshot, Observation};
 use jarvis_market_data::{ApiKey, MarketDataError};
-use jarvis_onchain::config::{self, seeds, StrategyConfig};
+use jarvis_onchain::config::{self, seeds, trend_seed, Family, StrategyConfig};
 use jarvis_onchain::filter::{self, FilterRules, RejectReason, Verdict};
 use jarvis_onchain::gate::{self, GateReport, GateRules};
 use jarvis_onchain::goals::{self, Progress};
@@ -74,6 +76,22 @@ const DISCOVERY_EVERY: Duration = Duration::minutes(2);
 const DISCOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(15);
 /// A mint is observed again for an entry at most this often.
 const OBSERVE_COOLDOWN: Duration = Duration::minutes(15);
+/// The trend watch sweep runs this often, when the profile opts in ...
+const SWEEP_EVERY: Duration = Duration::minutes(5);
+/// ... with at most this many DexScreener calls (30 mints each: every
+/// mint discovery keeps) ...
+pub const MAX_SWEEP_CALLS: usize = 67;
+const _: () = assert!(MAX_SWEEP_CALLS * MAX_TOKENS_PER_CALL >= discovery::MAX_MINTS);
+/// ... within this time; calls not made by then wait for the next sweep.
+const SWEEP_TIMEOUT: StdDuration = StdDuration::from_secs(20);
+/// The sweep runs last in a tick, with what is left of [`TICK_TIMEOUT`]
+/// after this: the write of its observations ([`DB_TIMEOUT`]) and a margin.
+const SWEEP_RESERVE: StdDuration = StdDuration::from_secs(12);
+/// Swept points kept in memory to rank by: the 6 hours `VolumeAccel1h`
+/// reads, and one more.
+const SWEEP_KEEP: Duration = Duration::hours(7);
+/// Swept mints put in front of the observe queue, best first.
+const TREND_FRONT: usize = 3;
 const GATE_SNAPSHOT_EVERY: Duration = Duration::hours(1);
 /// Failed or unpriceable exits before a position is marked stuck.
 pub const EXIT_FAILURE_CAP: u32 = 10;
@@ -402,14 +420,7 @@ impl LiveMarket {
 #[async_trait]
 impl MarketSource for LiveMarket {
     async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
-        let reply = self.dex.tokens(mints).await?;
-        if reply.dropped > 0 {
-            tracing::warn!(
-                dropped = reply.dropped,
-                "memecoin paper: skipped DexScreener pools that failed to decode"
-            );
-        }
-        Ok(reply.pairs)
+        Ok(log_dropped(self.dex.tokens(mints).await?))
     }
 
     async fn entry_snapshot(
@@ -627,10 +638,67 @@ fn exit_slippage_bps(versions: &HashMap<u32, Version>, version: u32) -> u32 {
 
 /// The deepest Solana pool whose base token is `mint`.
 fn main_pair<'a>(pairs: &'a [Pair], mint: &str) -> Option<&'a Pair> {
-    pairs
-        .iter()
-        .filter(|pair| pair.chain_id == "solana" && pair.base_token.address == mint)
-        .max_by_key(|pair| pair.liquidity.as_ref().and_then(|l| l.usd))
+    main_pairs(pairs).remove(mint)
+}
+
+/// The deepest Solana pool of each base token in `pairs`, in one pass.
+fn main_pairs(pairs: &[Pair]) -> HashMap<&str, &Pair> {
+    let depth = |pair: &Pair| pair.liquidity.as_ref().and_then(|l| l.usd);
+    let mut main: HashMap<&str, &Pair> = HashMap::new();
+    for pair in pairs.iter().filter(|pair| pair.chain_id == "solana") {
+        let slot = main.entry(pair.base_token.address.as_str()).or_insert(pair);
+        // The later of two equally deep pools, as `max_by_key` picks.
+        if depth(pair) >= depth(slot) {
+            *slot = pair;
+        }
+    }
+    main
+}
+
+/// The signal values Claude sees for an entry by `config`. Only the trend
+/// family enters on the last hour's activity, so only its candidates show it.
+fn candidate_signals(
+    config: &StrategyConfig,
+    series: &Series,
+    at: OffsetDateTime,
+) -> BTreeMap<SignalId, i64> {
+    SignalId::ALL
+        .into_iter()
+        .filter(|signal| config.family == Family::Trend || !SignalId::ACTIVITY.contains(signal))
+        .filter_map(|signal| Some((signal, signals::compute(signal, series, at)?)))
+        .collect()
+}
+
+/// The decoded pools of `reply`. Each pool that failed to decode is logged
+/// with its mint, louder when it was deeper than the mint's main pool.
+// ponytail: such a mint is still priced from its shallower pool, which keeps
+// held positions exiting; skip it for entries only once MarketSource reports
+// dropped pools to the tick.
+fn log_dropped(reply: TokenPairs) -> Vec<Pair> {
+    for lost in &reply.dropped {
+        let Some(mint) = &lost.mint else {
+            tracing::warn!("memecoin paper: skipped a DexScreener pool that failed to decode");
+            continue;
+        };
+        let main = main_pair(&reply.pairs, mint).and_then(|p| p.liquidity.as_ref()?.usd);
+        let deeper = match (lost.liquidity_usd, main) {
+            (Some(depth), Some(main)) => depth > main,
+            _ => false,
+        };
+        if deeper {
+            tracing::warn!(%mint, "memecoin paper: the deepest DexScreener pool failed to decode; priced from a shallower one");
+        } else {
+            tracing::warn!(%mint, "memecoin paper: skipped a DexScreener pool that failed to decode");
+        }
+    }
+    reply.pairs
+}
+
+/// The pool's volume, buys and sells over the last hour: numbers only.
+fn activity(pair: &Pair) -> (Option<Decimal>, Option<u32>, Option<u32>) {
+    let volume = pair.volume.as_ref().and_then(|v| v.h1);
+    let txns = pair.txns.as_ref().and_then(|t| t.h1);
+    (volume, txns.map(|t| t.buys), txns.map(|t| t.sells))
 }
 
 /// Price and liquidity from DexScreener alone: enough to value and exit a
@@ -861,6 +929,113 @@ pub struct PaperTask {
     /// `None` while Claude takes no part.
     agent: Option<AgentState>,
     rug: rug::RugState,
+    sweep: Sweep,
+}
+
+/// The trend watch sweep's state.
+#[derive(Default)]
+struct Sweep {
+    last_at: Option<OffsetDateTime>,
+    /// What the sweep recorded per mint over [`SWEEP_KEEP`], to rank by.
+    // ponytail: memory only, so ranking warms up for 6 hours after a
+    // restart; load the stored series if that ever matters.
+    series: HashMap<String, Series>,
+    /// Mints to observe first, best `VolumeAccel1h` first.
+    front: Vec<String>,
+    /// When the sweep last got an answer for each due mint.
+    fetched: HashMap<String, OffsetDateTime>,
+}
+
+impl Sweep {
+    /// The `due` mints not answered within [`OBSERVE_COOLDOWN`], least
+    /// recently answered first, so a sweep cut short is picked up where it
+    /// stopped.
+    fn wanted<'a>(&self, due: &[&'a str], now: OffsetDateTime) -> Vec<&'a str> {
+        let mut wanted: Vec<(Option<OffsetDateTime>, &str)> = due
+            .iter()
+            .map(|m| (self.fetched.get(*m).copied(), *m))
+            .filter(|(at, _)| at.is_none_or(|at| now - at >= OBSERVE_COOLDOWN))
+            .collect();
+        wanted.sort();
+        wanted.into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// Note the `answered` mints, and forget mints no longer `due`.
+    fn fetched(&mut self, answered: &[&str], due: &[&str], now: OffsetDateTime) {
+        let due: HashSet<&str> = due.iter().copied().collect();
+        self.fetched.retain(|m, _| due.contains(m.as_str()));
+        for mint in answered {
+            self.fetched.insert((*mint).to_owned(), now);
+        }
+    }
+
+    /// Take in one sweep's `marks` and `pairs` at `now`. A mint deep enough
+    /// for `min_liquidity_usd` gets a point at most every
+    /// [`OBSERVE_COOLDOWN`]; returns the marks of those, to record. Then
+    /// ranks the mints with a recent point by `VolumeAccel1h`.
+    fn take(
+        &mut self,
+        marks: BTreeMap<String, Mark>,
+        pairs: &[Pair],
+        min_liquidity_usd: Decimal,
+        now: OffsetDateTime,
+    ) -> BTreeMap<String, Mark> {
+        self.series.retain(|_, series| {
+            series.points.retain(|p| now - p.at <= SWEEP_KEEP);
+            !series.points.is_empty()
+        });
+        let main = main_pairs(pairs);
+        let mut record = BTreeMap::new();
+        for (mint, mark) in marks {
+            if mark.liquidity_usd < min_liquidity_usd {
+                continue;
+            }
+            let series = self.series.entry(mint.clone()).or_insert_with(|| Series {
+                // Unknown here, and not read by `VolumeAccel1h`.
+                pool_created_at: OffsetDateTime::UNIX_EPOCH,
+                points: Vec::new(),
+            });
+            if series
+                .points
+                .last()
+                .is_some_and(|p| now - p.at < OBSERVE_COOLDOWN)
+            {
+                continue;
+            }
+            let (volume_1h_usd, buys_1h, sells_1h) = main
+                .get(mint.as_str())
+                .map_or((None, None, None), |pair| activity(pair));
+            series.points.push(SeriesPoint {
+                at: now,
+                price_usd: mark.price_usd,
+                liquidity_usd: mark.liquidity_usd,
+                volume_1h_usd,
+                buys_1h,
+                sells_1h,
+            });
+            record.insert(mint, mark);
+        }
+        let mut ranked: Vec<(i64, &String)> = self
+            .series
+            .iter()
+            .filter(|(_, s)| {
+                s.points
+                    .last()
+                    .is_some_and(|p| now - p.at < OBSERVE_COOLDOWN)
+            })
+            .filter_map(|(mint, s)| {
+                let accel = signals::compute(SignalId::VolumeAccel1h, s, now)?;
+                (accel > 0).then_some((accel, mint))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        self.front = ranked
+            .into_iter()
+            .take(TREND_FRONT)
+            .map(|(_, mint)| mint.clone())
+            .collect();
+        record
+    }
 }
 
 /// Claude's part in the task.
@@ -886,22 +1061,30 @@ enum InFlight {
 }
 
 /// Up to [`MAX_ENTRY_CANDIDATES_PER_TICK`] mints to observe: not held, not
-/// observed within [`OBSERVE_COOLDOWN`], watchlist before discovered mints,
-/// then least recently observed first.
+/// observed within [`OBSERVE_COOLDOWN`], the sweep's `front` in its order,
+/// then the watchlist, then discovered mints, each least recently observed
+/// first.
 fn entry_candidates<'a, T>(
+    front: &'a [String],
     watchlist: &'a [String],
     discovered: impl Iterator<Item = &'a String>,
     held: &BTreeSet<String>,
     seen: &HashMap<String, (T, OffsetDateTime)>,
     now: OffsetDateTime,
 ) -> Vec<&'a String> {
-    let mut due: Vec<(bool, &String)> = watchlist
+    let mut due: Vec<(u8, &String)> = front
         .iter()
-        .map(|m| (false, m))
+        .map(|m| (0, m))
+        .chain(
+            watchlist
+                .iter()
+                .filter(|m| !front.contains(m))
+                .map(|m| (1, m)),
+        )
         .chain(
             discovered
-                .filter(|m| !watchlist.contains(m))
-                .map(|m| (true, m)),
+                .filter(|m| !watchlist.contains(m) && !front.contains(m))
+                .map(|m| (2, m)),
         )
         .filter(|(_, m)| !held.contains(*m))
         .filter(|(_, m)| {
@@ -909,7 +1092,11 @@ fn entry_candidates<'a, T>(
                 .is_none_or(|(_, at)| now - *at >= OBSERVE_COOLDOWN)
         })
         .collect();
-    due.sort_by_key(|(discovered, m)| (*discovered, seen.get(*m).map(|(_, at)| *at)));
+    // Stable: the front keeps its order.
+    due.sort_by_key(|(queue, m)| {
+        let last_seen = (*queue > 0).then(|| seen.get(*m).map(|(_, at)| *at));
+        (*queue, last_seen)
+    });
     due.truncate(MAX_ENTRY_CANDIDATES_PER_TICK);
     due.into_iter().map(|(_, m)| m).collect()
 }
@@ -977,12 +1164,48 @@ async fn fetch_pairs(
     pairs
 }
 
+/// The trend watch sweep's DexScreener pools: at most [`MAX_SWEEP_CALLS`]
+/// paced calls for `mints` in their order, within `limit`, and the mints
+/// whose call was answered. A failed call costs only its own batch.
+async fn sweep_pairs<'a>(
+    source: &dyn MarketSource,
+    mints: &[&'a str],
+    limit: StdDuration,
+    stats: &mut TickStats,
+) -> (Vec<Pair>, Vec<&'a str>) {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut pairs = Vec::new();
+    let mut answered = Vec::new();
+    for batch in token_batches(mints).into_iter().take(MAX_SWEEP_CALLS) {
+        match tokio::time::timeout_at(deadline, source.pairs(&batch)).await {
+            Ok(Ok(more)) => {
+                pairs.extend(more);
+                answered.extend(batch);
+            }
+            Ok(Err(error)) => {
+                stats.provider_errors += 1;
+                tracing::warn!(%error, mints = batch.len(), "memecoin paper: no sweep data for one batch");
+                // The rest would only be refused too, and hold up the tick.
+                if matches!(error, MarketDataError::RateLimited { .. }) {
+                    break;
+                }
+            }
+            Err(_) => {
+                tracing::warn!("memecoin paper: watch sweep stopped at its time limit");
+                break;
+            }
+        }
+    }
+    (pairs, answered)
+}
+
 /// Price and liquidity of each of `mints` with a main pool in `pairs`.
 fn marks_of(pairs: &[Pair], mints: &[&str], now: OffsetDateTime) -> BTreeMap<String, Mark> {
+    let main = main_pairs(pairs);
     mints
         .iter()
         .filter_map(|mint| {
-            let snapshot = main_pair(pairs, mint).and_then(|pair| pair_snapshot(pair, now))?;
+            let snapshot = pair_snapshot(main.get(mint)?, now)?;
             Some((
                 (*mint).to_owned(),
                 Mark {
@@ -994,18 +1217,39 @@ fn marks_of(pairs: &[Pair], mints: &[&str], now: OffsetDateTime) -> BTreeMap<Str
         .collect()
 }
 
-/// Store what was seen of each mint this tick, for the signals. Best
-/// effort: a lost observation only thins a series.
-async fn record_observations(db: &Database, marks: &BTreeMap<String, Mark>, now: OffsetDateTime) {
+/// Store what was seen of each mint this tick, with its main pool's last
+/// hour of activity in `pairs`, for the signals. Best effort: a lost
+/// observation only thins a series.
+async fn record_observations(
+    db: &Database,
+    marks: &BTreeMap<String, Mark>,
+    pairs: &[Pair],
+    now: OffsetDateTime,
+) {
+    let main = main_pairs(pairs);
     let _ = bounded("observations", async {
         for (mint, mark) in marks {
+            let (volume_1h_usd, buys_1h, sells_1h) = main
+                .get(mint.as_str())
+                .map_or((None, None, None), |pair| activity(pair));
             let observation = store::Observation {
                 mint: mint.clone(),
                 at: now,
                 price_usd: mark.price_usd,
                 liquidity_usd: mark.liquidity_usd,
+                volume_1h_usd,
+                buys_1h,
+                sells_1h,
             };
-            store::record_observation(db, &observation).await?;
+            // One invalid row must not cost the others; anything else
+            // (the database itself) ends the batch.
+            match store::record_observation(db, &observation).await {
+                Ok(()) => {}
+                Err(store::MemecoinStoreError::InvalidData) => {
+                    tracing::warn!(%mint, "memecoin paper: invalid observation not recorded");
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     })
@@ -1023,18 +1267,18 @@ async fn load_series(
     let stored = store::load_series(db, mint, at, store::MAX_SERIES_POINTS);
     let mut points: Vec<SeriesPoint> = bounded("series", stored)
         .await?
-        .into_iter()
-        .map(|o| SeriesPoint {
-            at: o.at,
-            price_usd: o.price_usd,
-            liquidity_usd: o.liquidity_usd,
-        })
+        .iter()
+        .map(store::Observation::point)
         .collect();
     if points.last().is_none_or(|last| last.at < at) {
+        // Without its activity, which the snapshot does not carry.
         points.push(SeriesPoint {
             at,
             price_usd: snapshot.price_usd,
             liquidity_usd: snapshot.liquidity_usd,
+            volume_1h_usd: None,
+            buys_1h: None,
+            sells_1h: None,
         });
     }
     Ok(Series {
@@ -1109,6 +1353,7 @@ impl PaperTask {
             versions: HashMap::new(),
             agent: None,
             rug: rug::RugState::default(),
+            sweep: Sweep::default(),
         }
     }
 
@@ -1166,6 +1411,7 @@ impl PaperTask {
         source: &dyn MarketSource,
         roll: &mut (dyn FnMut() -> Decimal + Send),
     ) -> Result<TickStats, &'static str> {
+        let started = tokio::time::Instant::now();
         let mut stats = TickStats::default();
         let mut held = bounded("held trips", store::load_held_trips(db)).await?;
         let latest_close = bounded("latest trip", store::recent_closed_trips(db, 1)).await?;
@@ -1394,6 +1640,9 @@ impl PaperTask {
                 }) if *owner == s.id => Some((s.id.as_str(), s.active_version, &**config, filter)),
                 _ => None,
             })
+            // Without the profile's opt-in a trend strategy never enters,
+            // even one the owner enabled before; its positions still exit.
+            .filter(|(_, _, config, _)| p.trend || config.family != Family::Trend)
             .collect();
         let entries_possible = book.is_ok() && !enabled.is_empty();
         let mut open = held.iter().filter(|t| t.close.is_none()).count();
@@ -1480,7 +1729,20 @@ impl PaperTask {
             .into_iter()
             .flat_map(|d| d.due(now))
             .map(|migration| &migration.mint);
-        let mut due = entry_candidates(&p.watchlist, discovered, &held_mints, &self.seen, now);
+        // The sweep's picks go first only while a trend strategy can enter.
+        let front: &[String] = if enabled.iter().any(|e| e.2.family == Family::Trend) {
+            &self.sweep.front
+        } else {
+            &[]
+        };
+        let mut due = entry_candidates(
+            front,
+            &p.watchlist,
+            discovered,
+            &held_mints,
+            &self.seen,
+            now,
+        );
         if !entries_possible {
             due.clear();
         }
@@ -1493,7 +1755,7 @@ impl PaperTask {
         let more = fetch_pairs(source, &extra, &mut stats).await;
         marks.extend(marks_of(&more, &extra, now));
         pairs.extend(more);
-        record_observations(db, &marks, now).await;
+        record_observations(db, &marks, &pairs, now).await;
 
         let deny_list = BTreeSet::new();
         // Each candidate gets its own share, so one slow launch walk cannot
@@ -1590,10 +1852,7 @@ impl PaperTask {
                 };
                 if let Some(agent) = self.agent.as_mut() {
                     // Claude decides whether and how much to enter.
-                    let signals = SignalId::ALL
-                        .into_iter()
-                        .filter_map(|signal| Some((signal, signals::compute(signal, &series, at)?)))
-                        .collect();
+                    let signals = candidate_signals(config, &series, at);
                     let eligible = agent::Eligible {
                         mint: mint.clone(),
                         strategy_id: id.to_owned(),
@@ -1783,6 +2042,42 @@ impl PaperTask {
                     net_expectancy_usd: report.net_expectancy_usd,
                 };
                 let _ = bounded("gate snapshot", store::insert_gate_snapshot(db, &snapshot)).await;
+            }
+        }
+
+        // The trend watch sweep, when the profile opts in: the last hour's
+        // activity of the due discovered mints, numbers only. It runs last,
+        // with what the tick has left, so it never delays exits or entries;
+        // its front is used from the next tick on.
+        let sweep_due = self.sweep.last_at.is_none_or(|at| now - at >= SWEEP_EVERY);
+        let sweep_limit = SWEEP_TIMEOUT.min(
+            TICK_TIMEOUT
+                .saturating_sub(SWEEP_RESERVE)
+                .saturating_sub(started.elapsed()),
+        );
+        if let Some(discovery) = self.discovery.as_ref() {
+            if p.trend && sweep_due && !sweep_limit.is_zero() && entries_possible && !paused() {
+                self.sweep.last_at = Some(now);
+                let known: Vec<&str> = discovery
+                    .due(now)
+                    .into_iter()
+                    .map(|m| m.mint.as_str())
+                    .collect();
+                // Held, watchlist and observed mints were recorded this tick.
+                let due: Vec<&str> = known
+                    .iter()
+                    .copied()
+                    .filter(|m| !mints.contains(m) && !marks.contains_key(*m))
+                    .collect();
+                let wanted = self.sweep.wanted(&due, now);
+                let (swept, answered) = sweep_pairs(source, &wanted, sweep_limit, &mut stats).await;
+                let swept_at = OffsetDateTime::now_utc();
+                self.sweep.fetched(&answered, &known, swept_at);
+                let marks = marks_of(&swept, &answered, swept_at);
+                let record = self
+                    .sweep
+                    .take(marks, &swept, p.rules.min_liquidity_usd, swept_at);
+                record_observations(db, &record, &swept, swept_at).await;
             }
         }
         Ok(stats)
@@ -2370,37 +2665,91 @@ pub async fn seed_strategies(db: &Database, base: &FilterRules) -> Result<(), &'
     for (index, mut config) in seeds().into_iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| "too many seeds")?;
         config.version = STRATEGY_VERSION_FLOOR + 1 + index;
-        if let Err(error) = config.validate(base) {
-            tracing::warn!(strategy = %config.id, %error, "memecoin paper: seed strategy left out; it would loosen the profile");
-            continue;
+        record_seed(db, base, config, true).await?;
+    }
+    Ok(())
+}
+
+/// Record the trend seed, disabled: only the owner's signed enable starts
+/// it. Only for a profile that opts in, since apps before 0.1.38 cannot
+/// show the `trend` family. Idempotent: once its strategy exists, nothing
+/// changes. Its version is the next free one above the A, B and C seeds'.
+pub async fn seed_trend(db: &Database, base: &FilterRules) -> Result<(), &'static str> {
+    let mut config = trend_seed();
+    let strategies = bounded("strategies", store::list_strategies(db)).await?;
+    if strategies.iter().any(|s| s.id == config.id) {
+        return Ok(());
+    }
+    // A version recorded by a start that stopped before its strategy row.
+    let recorded = store::list_strategy_versions(db, &config.id, 1);
+    let recorded = bounded("strategy versions", recorded).await?;
+    config.version = match recorded.first() {
+        Some(version) => version.version,
+        None => {
+            let reserved = STRATEGY_VERSION_FLOOR
+                + u32::try_from(seeds().len()).map_err(|_| "too many seeds")?;
+            let newest = bounded("max version", store::max_version(db)).await?;
+            newest
+                .unwrap_or(0)
+                .max(reserved)
+                .checked_add(1)
+                .ok_or("no strategy version left")?
         }
-        let params =
-            serde_json::to_string(&config).map_err(|_| "seed strategy cannot be recorded")?;
-        let version = StrategyVersion {
-            version: config.version,
-            strategy_id: config.id.clone(),
-            family: config.family.into(),
-            parent_version: None,
-            author: StrategyAuthor::Seed,
-            params,
-            rationale: None,
-            backtest: None,
-            created_at: OffsetDateTime::now_utc(),
-        };
-        match tokio::time::timeout(DB_TIMEOUT, store::insert_strategy_version(db, &version)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(store::MemecoinStoreError::VersionConflict)) => {
-                tracing::error!(strategy = %config.id, version = config.version, "memecoin paper: seed strategy left out; its version is recorded with other content");
-                continue;
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "memecoin paper database call failed");
-                return Err("database call failed");
-            }
-            Err(_) => return Err("database call timed out"),
+    };
+    record_seed(db, base, config, false).await
+}
+
+/// Record one seed version and its strategy. A seed that would loosen the
+/// profile's filter rules, or whose version is recorded with other content,
+/// is left out and logged.
+async fn record_seed(
+    db: &Database,
+    base: &FilterRules,
+    config: StrategyConfig,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    if let Err(error) = config.validate(base) {
+        tracing::warn!(strategy = %config.id, %error, "memecoin paper: seed strategy left out; it would loosen the profile");
+        return Ok(());
+    }
+    let params = serde_json::to_string(&config).map_err(|_| "seed strategy cannot be recorded")?;
+    let version = StrategyVersion {
+        version: config.version,
+        strategy_id: config.id.clone(),
+        family: config.family.into(),
+        parent_version: None,
+        author: StrategyAuthor::Seed,
+        params,
+        rationale: None,
+        backtest: None,
+        created_at: OffsetDateTime::now_utc(),
+    };
+    match tokio::time::timeout(DB_TIMEOUT, store::insert_strategy_version(db, &version)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(store::MemecoinStoreError::VersionConflict)) => {
+            tracing::error!(strategy = %config.id, version = config.version, "memecoin paper: seed strategy left out; its version is recorded with other content");
+            return Ok(());
         }
-        let insert = store::insert_strategy(db, &config.id, config.version, true, "seed");
-        bounded("seed strategy", insert).await?;
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "memecoin paper database call failed");
+            return Err("database call failed");
+        }
+        Err(_) => return Err("database call timed out"),
+    }
+    let insert = store::insert_strategy(db, &config.id, config.version, enabled, "seed");
+    bounded("seed strategy", insert).await?;
+    Ok(())
+}
+
+/// Seed A, B and C, and the trend strategy only when the profile opts in.
+async fn seed_profile(db: &Database, profile: &PaperProfile) -> Result<(), String> {
+    seed_strategies(db, &profile.rules)
+        .await
+        .map_err(|error| format!("strategies cannot be seeded ({error})"))?;
+    if profile.trend {
+        seed_trend(db, &profile.rules)
+            .await
+            .map_err(|error| format!("the trend strategy cannot be seeded ({error})"))?;
     }
     Ok(())
 }
@@ -2440,9 +2789,7 @@ pub async fn start(
             )
         })?;
     }
-    seed_strategies(&db, &profile.rules)
-        .await
-        .map_err(|error| format!("strategies cannot be seeded ({error})"))?;
+    seed_profile(&db, &profile).await?;
     if let Some(paused_at) = resume_paused_at {
         match bounded("resume", store::resume(&db, paused_at)).await {
             Ok(true) => tracing::warn!(%paused_at, "memecoin paper pause cleared by configuration"),
@@ -2506,6 +2853,7 @@ mod tests {
     use std::str::FromStr;
     use std::sync::Mutex;
 
+    use jarvis_market_data::dexscreener::DroppedPool;
     use jarvis_onchain::config::{Condition, FilterOverrides, Op};
     use jarvis_onchain::signals::SignalId;
     use jarvis_onchain::types::LpStatus;
@@ -2620,6 +2968,7 @@ mod tests {
         // A discovered mint already on the watchlist counts once.
         let extra = "w2".to_owned();
         let picked = entry_candidates(
+            &[],
             &watchlist,
             discovered.iter().chain([&extra]),
             &held,
@@ -2629,6 +2978,212 @@ mod tests {
         // w0 is held, w1 cooling down; never-observed discovered mints come
         // before d0, which was observed an hour ago.
         assert_eq!(picked, ["w2", "d1", "d2", "d3", "d4"]);
+
+        // The sweep's front comes first, in its order, with the same
+        // rules: d5 and d0 before the watchlist, the held w0 not at all.
+        let front = ["d5".to_owned(), "w0".to_owned(), "d0".to_owned()];
+        let picked = entry_candidates(
+            &front,
+            &watchlist,
+            discovered.iter().chain([&extra]),
+            &held,
+            &seen,
+            now,
+        );
+        assert_eq!(picked, ["d5", "d0", "w2", "d1", "d2"]);
+    }
+
+    /// A pool with the last hour's activity, paid promotion and text a
+    /// strategy must never read.
+    fn active_pair(mint: &str, liquidity: &str, volume_1h: &str, buys: u32, boosts: u32) -> Pair {
+        let mut pair = serde_json::json!({
+            "chainId": "solana", "dexId": "raydium", "pairAddress": format!("pool-{mint}"),
+            "baseToken": {"address": mint, "name": "BUY NOW", "symbol": "MOON"},
+            "quoteToken": {"address": USDC_MINT},
+            "priceUsd": "1", "liquidity": {"usd": liquidity},
+            "volume": {"h1": volume_1h, "h6": "1"},
+            "txns": {"h1": {"buys": buys, "sells": 10}},
+            "boosts": {"active": boosts},
+            "info": {"websites": [{"url": "https://example.com"}]},
+        });
+        pair["pairCreatedAt"] =
+            ((OffsetDateTime::now_utc() - Duration::days(3)).unix_timestamp() * 1000).into();
+        serde_json::from_value(pair).unwrap()
+    }
+
+    #[test]
+    fn the_sweep_ranks_deep_mints_by_volume_acceleration_and_reads_numbers_only() {
+        // 4 accelerates, 2 is flat, 3 is too shallow to ever pass the
+        // filter; 1 has 4's numbers with boosts and text on top.
+        let mints = ["mint1", "mint2", "mint3", "mint4"];
+        let start = OffsetDateTime::now_utc() - Duration::hours(6);
+        let mut sweep = Sweep::default();
+        for hour in 0..=6 {
+            let now = start + Duration::hours(hour);
+            let busy = if hour == 6 { "400" } else { "100" };
+            let pairs = [
+                active_pair("mint1", "100000", busy, 30, 500),
+                active_pair("mint2", "100000", "100", 10, 0),
+                active_pair("mint3", "10000", busy, 30, 0),
+                active_pair("mint4", "100000", busy, 30, 0),
+            ];
+            let marks = marks_of(&pairs, &mints, now);
+            let recorded = sweep.take(marks, &pairs, d("50000"), now);
+            let recorded: Vec<&str> = recorded.keys().map(String::as_str).collect();
+            assert_eq!(recorded, ["mint1", "mint2", "mint4"]);
+            // A sweep within the cooldown records nothing new.
+            let marks = marks_of(&pairs, &mints, now + Duration::minutes(5));
+            let again = sweep.take(marks, &pairs, d("50000"), now + Duration::minutes(5));
+            assert!(again.is_empty());
+        }
+        // Boosts and text never reach a point: 1 and 4 are the same.
+        assert_eq!(sweep.series["mint1"].points, sweep.series["mint4"].points);
+        let last = sweep.series["mint4"].points.last().copied().unwrap();
+        assert_eq!(
+            (last.volume_1h_usd, last.buys_1h, last.sells_1h),
+            (Some(d("400")), Some(30), Some(10))
+        );
+        assert!(!sweep.series.contains_key("mint3"));
+        // Only accelerating mints are put in front.
+        assert_eq!(sweep.front, ["mint1", "mint4"]);
+
+        // Points older than the window are let go, and so are mints that
+        // stop being deep enough.
+        let later = start + Duration::hours(20);
+        let pairs = [active_pair("mint2", "100000", "100", 10, 0)];
+        sweep.take(
+            marks_of(&pairs, &["mint2"], later),
+            &pairs,
+            d("50000"),
+            later,
+        );
+        assert_eq!(sweep.series.len(), 1);
+        assert_eq!(sweep.series["mint2"].points.len(), 1);
+        assert!(sweep.front.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sweep_stays_under_its_call_cap() {
+        let mints: Vec<String> = (0..MAX_SWEEP_CALLS * 30 + 95)
+            .map(|i| format!("mint{i}"))
+            .collect();
+        let wanted: Vec<&str> = mints.iter().map(String::as_str).collect();
+        let market = BatchMarket {
+            calls: Mutex::new(Vec::new()),
+            failing: "none".into(),
+        };
+        let mut stats = TickStats::default();
+        let (pairs, answered) = sweep_pairs(&market, &wanted, SWEEP_TIMEOUT, &mut stats).await;
+        assert_eq!(answered, wanted[..MAX_SWEEP_CALLS * 30]);
+        let calls = market.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), MAX_SWEEP_CALLS);
+        assert!(calls.iter().all(|&n| n == 30));
+        // In their order: the mints past the cap wait.
+        assert_eq!(pairs.len(), MAX_SWEEP_CALLS * 30);
+        assert_eq!(pairs[0].base_token.address, "mint0");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_stops_at_its_time_limit() {
+        /// Answers each call after 40 ms.
+        struct SlowMarket(Mutex<usize>);
+
+        #[async_trait]
+        impl MarketSource for SlowMarket {
+            async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+                *self.0.lock().unwrap() += 1;
+                tokio::time::sleep(StdDuration::from_millis(40)).await;
+                Ok(mints.iter().map(|m| pair(m, "1", "100000")).collect())
+            }
+
+            async fn entry_snapshot(
+                &self,
+                _pair: &Pair,
+                _sell_usd: Decimal,
+                _now: OffsetDateTime,
+            ) -> Result<TokenSnapshot, MarketDataError> {
+                Err(MarketDataError::NotFound("snapshot"))
+            }
+        }
+
+        let mints: Vec<String> = (0..300).map(|i| format!("mint{i}")).collect();
+        let wanted: Vec<&str> = mints.iter().map(String::as_str).collect();
+        let market = SlowMarket(Mutex::new(0));
+        let limit = StdDuration::from_millis(100);
+        let (pairs, answered) =
+            sweep_pairs(&market, &wanted, limit, &mut TickStats::default()).await;
+        // About two answers fit; the call running at the limit is cut off,
+        // and no later one starts.
+        let calls = *market.0.lock().unwrap();
+        assert!((1..10).contains(&calls), "{calls}");
+        assert_eq!(pairs.len(), (calls - 1) * 30);
+        assert_eq!(answered, wanted[..(calls - 1) * 30]);
+    }
+
+    #[test]
+    fn the_sweep_asks_for_the_least_recently_answered_mints_first() {
+        let now = OffsetDateTime::now_utc();
+        let mut sweep = Sweep::default();
+        sweep.fetched(
+            &["a", "b"],
+            &["a", "b", "gone"],
+            now - Duration::minutes(20),
+        );
+        sweep.fetched(
+            &["c", "gone"],
+            &["a", "b", "c", "gone"],
+            now - Duration::minutes(30),
+        );
+        sweep.fetched(
+            &["d"],
+            &["a", "b", "c", "d", "gone"],
+            now - Duration::minutes(5),
+        );
+        // Never answered first, then the oldest answers; d is cooling down.
+        let due = ["d", "b", "a", "e", "c"];
+        assert_eq!(sweep.wanted(&due, now), ["e", "c", "a", "b"]);
+        // Mints no longer due are forgotten.
+        sweep.fetched(&[], &due, now);
+        assert!(!sweep.fetched.contains_key("gone"));
+        assert_eq!(sweep.fetched.len(), 4);
+    }
+
+    #[test]
+    fn dropped_pools_never_cost_a_mint_its_price() {
+        // Held positions must keep exiting: a mint that lost even its
+        // deepest pool keeps the pools that decoded (the loss is logged).
+        let pools = vec![pair(MINT_A, "1", "500"), pair(MINT_B, "1", "5000")];
+        let reply = TokenPairs {
+            pairs: pools.clone(),
+            dropped: vec![
+                DroppedPool {
+                    mint: Some(MINT_A.into()),
+                    liquidity_usd: Some(d("900")),
+                },
+                DroppedPool {
+                    mint: None,
+                    liquidity_usd: None,
+                },
+            ],
+        };
+        assert_eq!(log_dropped(reply), pools);
+    }
+
+    #[test]
+    fn seed_config_hashes_are_unchanged() {
+        // An enable binds the SHA-256 of a version's recorded JSON, and
+        // seeding compares that JSON byte for byte: the trend family and
+        // signals must not change what A, B and C record.
+        use sha2::{Digest, Sha256};
+        let pinned = [
+            "f8fc5405bd41a0dbf60ca56d8311bfbe5624fe0b4ae4994f941a37393750e417",
+            "4c2129d8f4b7b0f753840dacb6537f7c7a87ddfd338e15570e1e615e64dfcd97",
+            "8d38ee3d08f6eaeaae4abd166dcd70ee887e760e4ccf786d50cef63e834c3250",
+        ];
+        for (seed, hash) in seeds().iter().zip(pinned) {
+            let json = serde_json::to_string(seed).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(json.as_bytes())), hash, "{json}");
+        }
     }
 
     #[test]
@@ -3355,6 +3910,164 @@ mod tests {
         assert!(after.knows(MINT_A) && !after.knows(MINT_C));
         assert_eq!(restored, HashSet::from([MINT_A.to_owned()]));
         Ok(())
+    }
+
+    async fn trend_versions(db: &Database) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let query = "SELECT VALUE version FROM memecoin_strategy_versions WHERE family = 'trend'";
+        Ok(db.query(query).await?.check()?.take(0)?)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn the_trend_strategy_is_seeded_disabled_and_only_on_opt_in(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect("memecoin_trend_seed").await?;
+        let profile = fixture();
+        assert!(!profile.trend, "absent means off");
+        // Claude versions up to the floor + 13 exist already.
+        pool_age_strategies(&db, &profile).await?;
+        seed_profile(&db, &profile).await?;
+        assert!(trend_versions(&db).await?.is_empty());
+        let ids = |s: &[store::Strategy]| s.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(store::list_strategies(&db).await?.len(), 3);
+
+        let mut json = fixture_json();
+        json["trend"] = true.into();
+        let opted = PaperProfile::parse(&json.to_string())?;
+        seed_profile(&db, &opted).await?;
+        seed_profile(&db, &opted).await?;
+        let strategies = store::list_strategies(&db).await?;
+        assert_eq!(
+            ids(&strategies),
+            [
+                "a-survivor-momentum",
+                "b-base-reclaim",
+                "c-established-trend",
+                "t-volume-trend"
+            ]
+        );
+        let trend = &strategies[3];
+        // Disabled, but not by the owner: the owner's signed enable starts it.
+        assert!(!trend.enabled && !trend.disabled_by_owner);
+        assert!(strategies[..3].iter().all(|s| s.enabled));
+        // The next free version, recorded once.
+        assert_eq!(trend.active_version, STRATEGY_VERSION_FLOOR + 14);
+        assert_eq!(trend_versions(&db).await?, [trend.active_version]);
+        let versions = store::list_strategy_versions(&db, &trend.id, 10).await?;
+        assert_eq!(
+            (versions[0].family, versions[0].author),
+            (StrategyFamily::Trend, StrategyAuthor::Seed)
+        );
+        Ok(())
+    }
+
+    /// Pools with the last hour's activity for every mint asked; every call
+    /// is recorded by its size. No snapshot, so nothing enters.
+    #[derive(Default)]
+    struct SweepMarket {
+        calls: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl MarketSource for SweepMarket {
+        async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+            self.calls.lock().unwrap().push(mints.len());
+            Ok(mints
+                .iter()
+                .map(|m| active_pair(m, "100000", "400", 30, 0))
+                .collect())
+        }
+
+        async fn entry_snapshot(
+            &self,
+            _pair: &Pair,
+            _sell_usd: Decimal,
+            _now: OffsetDateTime,
+        ) -> Result<TokenSnapshot, MarketDataError> {
+            Err(MarketDataError::NotFound("snapshot"))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn the_sweep_runs_only_on_opt_in_and_activity_is_recorded(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect("memecoin_sweep").await?;
+        let plain = watching(&[MINT_A]);
+        seed_strategies(&db, &plain.rules).await?;
+        let mut opted = plain.clone();
+        opted.trend = true;
+        let mut no_failure = || Decimal::new(999_999, 6);
+        // Eight discovered mints: four are observed as entry candidates
+        // (with the watchlist mint, five a tick), the sweep takes the rest.
+        let discovered: Vec<String> = "ABCDEFGH"
+            .chars()
+            .map(|c| format!("{}{c}", &MINT_C[..MINT_C.len() - 1]))
+            .collect();
+        // The watchlist call, the candidates' call, then the sweep's last
+        // (opt-in only), which also records what it fetched.
+        for (profile, calls, swept) in [(plain, vec![1, 4], 0), (opted, vec![1, 4, 4], 4)] {
+            let mut task = PaperTask::new(profile, Arc::new(PaperHandle::new(true)));
+            let now = OffsetDateTime::now_utc();
+            let discovery = task.discovery.as_mut().ok_or("discovery is off")?;
+            for mint in &discovered {
+                let migration = Migration {
+                    mint: mint.clone(),
+                    pool: MINT_D.into(),
+                    migrated_at: now - Duration::hours(2),
+                };
+                assert!(discovery.remember(migration, now));
+            }
+            let market = SweepMarket::default();
+            task.tick(&db, &market, &mut no_failure).await?;
+            assert_eq!(*market.calls.lock().unwrap(), calls);
+            assert_eq!(task.sweep.fetched.len(), swept);
+        }
+        // 5 rows without the sweep, 9 with it; each carries the main pool's
+        // last hour.
+        #[derive(serde::Deserialize)]
+        struct Row {
+            volume_1h_usd: Option<String>,
+            buys_1h: Option<u32>,
+            sells_1h: Option<u32>,
+        }
+        let rows: Vec<Row> = db
+            .query("SELECT volume_1h_usd, buys_1h, sells_1h FROM memecoin_observations")
+            .await?
+            .check()?
+            .take(0)?;
+        assert_eq!(rows.len(), 14);
+        for row in rows {
+            assert_eq!(
+                (row.volume_1h_usd.as_deref(), row.buys_1h, row.sells_1h),
+                (Some("400"), Some(30), Some(10))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_sees_activity_only_for_trend_candidates() {
+        let at = OffsetDateTime::now_utc();
+        let series = Series {
+            pool_created_at: at - Duration::hours(2),
+            points: vec![SeriesPoint {
+                at,
+                price_usd: d("1"),
+                liquidity_usd: d("100000"),
+                volume_1h_usd: Some(d("20000")),
+                buys_1h: Some(30),
+                sells_1h: Some(10),
+            }],
+        };
+        for seed in seeds() {
+            let signals = candidate_signals(&seed, &series, at);
+            assert_eq!(signals.get(&SignalId::PoolAgeMinutes), Some(&120));
+            assert!(SignalId::ACTIVITY.iter().all(|s| !signals.contains_key(s)));
+        }
+        let signals = candidate_signals(&trend_seed(), &series, at);
+        assert_eq!(signals.get(&SignalId::BuyRatio1h), Some(&7_500));
+        assert_eq!(signals.get(&SignalId::VolumeToLiquidity1h), Some(&2_000));
     }
 
     /// Move every recorded call an hour back, past the decision cadence.

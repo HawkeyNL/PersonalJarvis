@@ -97,6 +97,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_trend_strategy_is_opt_in() {
+        assert!(!fixture().trend, "absent means off");
+        let mut json = fixture_json();
+        json["trend"] = true.into();
+        assert!(PaperProfile::parse(&json.to_string()).unwrap().trend);
+        json["trend"] = "yes".into();
+        assert!(PaperProfile::parse(&json.to_string()).is_err());
+    }
+
+    #[test]
     fn load_refuses_symlinks_and_unprotected_files() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("profile.json");
