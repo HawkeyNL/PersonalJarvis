@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use jarvis_llm::claude_worker_protocol::{WorkerTask, MAX_TASK_PROMPT_BYTES};
 use jarvis_llm::{ChatReply, ClaudeCliProvider, LlmError};
 use jarvis_onchain::backtest::backtest;
-use jarvis_onchain::config::{ConfigError, StrategyConfig};
+use jarvis_onchain::config::{ConfigError, Family, StrategyConfig};
 use jarvis_onchain::filter::FilterRules;
 use jarvis_onchain::paper::CostModel;
 use jarvis_onchain::signals::{Series, SignalId};
@@ -798,6 +798,11 @@ pub fn parse_review(text: &str, strategies: usize) -> Result<Vec<Proposal>, &'st
             };
             if p.config.id != p.strategy_id {
                 return Err("id_mismatch");
+            }
+            // Copy strategies follow wallets: only the owner's profile
+            // brings one in, never a review.
+            if target == Target::New && p.config.family == Family::Copy {
+                return Err("family_not_allowed");
             }
             Ok(Proposal {
                 target,
@@ -1701,6 +1706,10 @@ pub(crate) mod tests {
         assert_eq!(proposals[1].target, Target::New);
         assert!(parse_review(&reply(json!([])), 3).unwrap().is_empty());
 
+        let mut new_copy = new.clone();
+        new_copy["family"] = "copy".into();
+        new_copy["entry"] = json!([]);
+        new_copy["copy"] = json!(jarvis_onchain::config::CopyParams::default());
         let mut unknown_field = config("s0");
         unknown_field["max_leverage"] = 3.into();
         let cases = [
@@ -1721,6 +1730,10 @@ pub(crate) mod tests {
             (
                 reply(json!([{"strategy_id": "new", "config": config("s0")}])),
                 "id_mismatch",
+            ),
+            (
+                reply(json!([{"strategy_id": "new", "config": new_copy}])),
+                "family_not_allowed",
             ),
             (
                 reply(json!([{"strategy_id": "s0", "config": unknown_field}])),

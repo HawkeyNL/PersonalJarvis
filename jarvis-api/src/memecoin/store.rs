@@ -370,6 +370,7 @@ pub enum StrategyFamily {
     A,
     B,
     C,
+    Copy,
 }
 
 impl From<Family> for StrategyFamily {
@@ -378,6 +379,7 @@ impl From<Family> for StrategyFamily {
             Family::A => Self::A,
             Family::B => Self::B,
             Family::C => Self::C,
+            Family::Copy => Self::Copy,
         }
     }
 }
@@ -388,6 +390,7 @@ impl StrategyFamily {
             Self::A => "a",
             Self::B => "b",
             Self::C => "c",
+            Self::Copy => "copy",
         }
     }
 
@@ -396,6 +399,7 @@ impl StrategyFamily {
             "a" => Ok(Self::A),
             "b" => Ok(Self::B),
             "c" => Ok(Self::C),
+            "copy" => Ok(Self::Copy),
             _ => Err(MemecoinStoreError::InvalidData),
         }
     }
@@ -1902,6 +1906,7 @@ mod tests {
             StrategyFamily::A => 0,
             StrategyFamily::B => 1,
             StrategyFamily::C => 2,
+            StrategyFamily::Copy => unreachable!("no copy seed"),
         };
         let mut config = jarvis_onchain::config::seeds()[index].clone();
         config.id = id.into();

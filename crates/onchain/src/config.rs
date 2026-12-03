@@ -30,11 +30,17 @@ pub enum Family {
     B,
     /// Trend following on established tokens, days to weeks.
     C,
+    /// Copy trading: a followed wallet's buy is the entry signal (see
+    /// [`crate::copy`]). Needs a [`CopyParams`] block; entry conditions are
+    /// optional confirmations.
+    Copy,
 }
 
 /// Per-family bounds, narrower than the code bounds.
 struct FamilyBounds {
     signals: &'static [SignalId],
+    /// Fewest entry conditions; the most is [`bounds::ENTRY_CONDITIONS`].
+    min_entry: usize,
     max_hold: (Duration, Duration),
     entries_per_day: (u32, u32),
 }
@@ -44,6 +50,7 @@ impl Family {
         use SignalId::*;
         match self {
             Family::A => FamilyBounds {
+                min_entry: bounds::ENTRY_CONDITIONS.0,
                 signals: &[
                     Return15m,
                     Return1h,
@@ -58,6 +65,7 @@ impl Family {
                 entries_per_day: (1, 6),
             },
             Family::B => FamilyBounds {
+                min_entry: bounds::ENTRY_CONDITIONS.0,
                 signals: &[
                     Return1h,
                     Return6h,
@@ -73,6 +81,7 @@ impl Family {
                 entries_per_day: (1, 4),
             },
             Family::C => FamilyBounds {
+                min_entry: bounds::ENTRY_CONDITIONS.0,
                 signals: &[
                     Return24h,
                     PriceVsSma20d,
@@ -83,6 +92,19 @@ impl Family {
                 ],
                 max_hold: (Duration::days(1), bounds::CONFIG_MAX_HOLD.1),
                 entries_per_day: (1, 2),
+            },
+            Family::Copy => FamilyBounds {
+                min_entry: 0,
+                signals: &[
+                    Return15m,
+                    Return1h,
+                    DrawdownFromHigh,
+                    LiquidityChange1h,
+                    LiquidityDrawdownFromPeak,
+                    PoolAgeMinutes,
+                ],
+                max_hold: (Duration::minutes(5), Duration::hours(24)),
+                entries_per_day: (1, 10),
             },
         }
     }
@@ -181,6 +203,80 @@ pub struct StrategyConfig {
     pub token_cooldown_secs: u64,
     #[serde(default)]
     pub filters: FilterOverrides,
+    /// Required for [`Family::Copy`], refused for every other family. Never
+    /// serialized when absent, so configs without it keep their recorded
+    /// JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyParams>,
+}
+
+/// When a copy strategy follows a leader's swap. Each bound's loose end is
+/// the default, so a proposed config can only tighten these. Every field is
+/// required in JSON: a proposal that leaves one out is refused rather than
+/// silently reset to the loose default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyParams {
+    /// Skip when our quoted price is this far above the leader's.
+    pub max_chase_bps: u32,
+    /// Skip a leader swap older than this when detected.
+    pub max_signal_age_secs: u64,
+    /// Simulated time from detection to our fill.
+    pub decision_delay_ms: u64,
+    /// Exit when the leader sold at least this share of its position.
+    pub leader_exit_share_bps: u32,
+    /// Skip a leader buy smaller than this.
+    pub min_leader_buy_lamports: u64,
+}
+
+impl Default for CopyParams {
+    fn default() -> Self {
+        Self {
+            max_chase_bps: copy_bounds::MAX_CHASE_BPS.1,
+            max_signal_age_secs: copy_bounds::MAX_SIGNAL_AGE_SECS.1,
+            decision_delay_ms: copy_bounds::DECISION_DELAY_MS.0,
+            leader_exit_share_bps: copy_bounds::LEADER_EXIT_SHARE_BPS.1,
+            min_leader_buy_lamports: copy_bounds::MIN_LEADER_BUY_LAMPORTS.0,
+        }
+    }
+}
+
+/// Code-fixed [`CopyParams`] bounds; the default is the loose end of each.
+pub mod copy_bounds {
+    pub const MAX_CHASE_BPS: (u32, u32) = (100, 1_500);
+    pub const MAX_SIGNAL_AGE_SECS: (u64, u64) = (10, 120);
+    /// A longer delay is a more pessimistic fill.
+    pub const DECISION_DELAY_MS: (u64, u64) = (2_000, 30_000);
+    pub const LEADER_EXIT_SHARE_BPS: (u32, u32) = (1_000, 5_000);
+    /// 0.2 SOL to 100 SOL.
+    pub const MIN_LEADER_BUY_LAMPORTS: (u64, u64) = (200_000_000, 100_000_000_000);
+}
+
+impl CopyParams {
+    fn validate(&self) -> Result<(), OutOfBounds> {
+        use copy_bounds::*;
+        within("max_chase_bps", self.max_chase_bps, MAX_CHASE_BPS)?;
+        within(
+            "max_signal_age_secs",
+            self.max_signal_age_secs,
+            MAX_SIGNAL_AGE_SECS,
+        )?;
+        within(
+            "decision_delay_ms",
+            self.decision_delay_ms,
+            DECISION_DELAY_MS,
+        )?;
+        within(
+            "leader_exit_share_bps",
+            self.leader_exit_share_bps,
+            LEADER_EXIT_SHARE_BPS,
+        )?;
+        within(
+            "min_leader_buy_lamports",
+            self.min_leader_buy_lamports,
+            MIN_LEADER_BUY_LAMPORTS,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -217,7 +313,11 @@ impl StrategyConfig {
         if let Some(parent) = self.parent {
             within("parent", parent, (1, self.version - 1))?;
         }
-        within("entry", self.entry.len(), ENTRY_CONDITIONS)?;
+        within(
+            "entry",
+            self.entry.len(),
+            (family.min_entry, ENTRY_CONDITIONS.1),
+        )?;
         for (index, c) in self.entry.iter().enumerate() {
             if !family.signals.contains(&c.signal) {
                 return Err(ConfigError::SignalNotAllowed {
@@ -274,6 +374,11 @@ impl StrategyConfig {
             secs(self.token_cooldown_secs),
             TOKEN_COOLDOWN,
         )?;
+        match (self.family, &self.copy) {
+            (Family::Copy, Some(copy)) => copy.validate()?,
+            (Family::Copy, None) | (_, Some(_)) => return Err(OutOfBounds { field: "copy" }.into()),
+            _ => {}
+        }
         Ok(self.filter_rules(base)?)
     }
 
@@ -297,9 +402,10 @@ impl StrategyConfig {
         base.tighten(rules)
     }
 
-    /// All entry conditions hold at `now`.
+    /// All entry conditions hold at `now`. Never for [`Family::Copy`]: its
+    /// entries come from a leader's buy, not from the series.
     pub fn entry_signal(&self, series: &Series, now: time::OffsetDateTime) -> bool {
-        self.entry.iter().all(|c| c.holds(series, now))
+        self.family != Family::Copy && self.entry.iter().all(|c| c.holds(series, now))
     }
 
     pub fn exit_rules(&self) -> ExitRules {
@@ -499,6 +605,7 @@ pub fn seeds() -> [StrategyConfig; 3] {
                 min_liquidity_usd: Some(Decimal::from(50_000)),
                 ..FilterOverrides::default()
             },
+            copy: None,
         },
         StrategyConfig {
             id: "b-base-reclaim".to_owned(),
@@ -528,6 +635,7 @@ pub fn seeds() -> [StrategyConfig; 3] {
                 min_pool_age_secs: Some(6 * hour),
                 ..FilterOverrides::default()
             },
+            copy: None,
         },
         StrategyConfig {
             id: "c-established-trend".to_owned(),
@@ -557,6 +665,7 @@ pub fn seeds() -> [StrategyConfig; 3] {
                 min_pool_age_secs: Some(14 * day),
                 ..FilterOverrides::default()
             },
+            copy: None,
         },
     ]
 }
@@ -594,6 +703,146 @@ mod tests {
         assert!(serde_json::from_str::<Condition>(bad_signal).is_err());
         let bad_filter = r#"{"allowed_extensions":[]}"#;
         assert!(serde_json::from_str::<FilterOverrides>(bad_filter).is_err());
+    }
+
+    #[test]
+    fn configs_without_copy_keep_their_recorded_json() {
+        // The seed JSON as recorded before `copy` existed. A stored version
+        // is compared byte for byte, so it must not change.
+        let recorded = [
+            r#"{"id":"a-survivor-momentum","version":1,"parent":null,"family":"a","entry":[{"signal":"pool_age_minutes","op":"between","a":30,"b":1440},{"signal":"price_vs_sma30m","op":"gt","a":0},{"signal":"breakout_high1h","op":"gt","a":0},{"signal":"return1h","op":"between","a":1000,"b":8000},{"signal":"liquidity_change1h","op":"gt","a":0},{"signal":"liquidity_drawdown_from_peak","op":"lt","a":2000}],"position_share_bps":10000,"max_liquidity_share_bps":100,"take_profit_bps":15000,"stop_loss_bps":2000,"trailing_stop_bps":2500,"liquidity_drop_exit_bps":3000,"max_hold_secs":21600,"entry_slippage_bps":150,"exit_slippage_bps":800,"max_entries_per_day":4,"token_cooldown_secs":21600,"filters":{"min_liquidity_usd":"50000"}}"#,
+            r#"{"id":"b-base-reclaim","version":1,"parent":null,"family":"b","entry":[{"signal":"pool_age_minutes","op":"between","a":360,"b":4320},{"signal":"drawdown_from_high","op":"gt","a":6000},{"signal":"range_width2h","op":"lt","a":3000},{"signal":"breakout_high2h","op":"gt","a":0},{"signal":"liquidity_change2h","op":"between","a":-1500,"b":1500}],"position_share_bps":10000,"max_liquidity_share_bps":100,"take_profit_bps":3500,"stop_loss_bps":1800,"trailing_stop_bps":null,"liquidity_drop_exit_bps":2500,"max_hold_secs":86400,"entry_slippage_bps":150,"exit_slippage_bps":800,"max_entries_per_day":2,"token_cooldown_secs":86400,"filters":{"min_liquidity_usd":"50000","min_pool_age_secs":21600}}"#,
+            r#"{"id":"c-established-trend","version":1,"parent":null,"family":"c","entry":[{"signal":"pool_age_minutes","op":"gt","a":20160},{"signal":"price_vs_sma20d","op":"gt","a":0},{"signal":"breakout_high10d","op":"gt","a":0}],"position_share_bps":10000,"max_liquidity_share_bps":50,"take_profit_bps":100000,"stop_loss_bps":2500,"trailing_stop_bps":3000,"liquidity_drop_exit_bps":3000,"max_hold_secs":2592000,"entry_slippage_bps":100,"exit_slippage_bps":500,"max_entries_per_day":2,"token_cooldown_secs":604800,"filters":{"min_liquidity_usd":"250000","min_pool_age_secs":1209600}}"#,
+        ];
+        for (seed, json) in seeds().iter().zip(recorded) {
+            assert_eq!(serde_json::to_string(seed).unwrap(), json);
+            let parsed: StrategyConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed.copy, None);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+    }
+
+    fn copy_config() -> StrategyConfig {
+        StrategyConfig {
+            family: Family::Copy,
+            entry: Vec::new(),
+            copy: Some(CopyParams::default()),
+            ..config()
+        }
+    }
+
+    #[test]
+    fn copy_params_stay_within_bounds_and_only_tighten() {
+        let oob = |field| Err(ConfigError::OutOfBounds(OutOfBounds { field }));
+        let defaults = CopyParams::default();
+        assert_eq!(
+            (
+                defaults.max_chase_bps,
+                defaults.max_signal_age_secs,
+                defaults.decision_delay_ms,
+                defaults.leader_exit_share_bps,
+                defaults.min_leader_buy_lamports,
+            ),
+            (1_500, 120, 2_000, 5_000, 200_000_000)
+        );
+        assert!(copy_config().validate(&rules()).is_ok());
+        // Every field is required; unknown fields fail.
+        let json = serde_json::to_value(defaults).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CopyParams>(json.clone()).unwrap(),
+            defaults
+        );
+        for field in json.as_object().unwrap().keys() {
+            let mut partial = json.clone();
+            partial.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<CopyParams>(partial).is_err(),
+                "{field}"
+            );
+        }
+        let mut extra = json.clone();
+        extra["max_chase"] = 1.into();
+        assert!(serde_json::from_value::<CopyParams>(extra).is_err());
+
+        type Mutation = fn(&mut CopyParams);
+        // One step looser than each default is refused ...
+        let looser: &[(Mutation, &str)] = &[
+            (|p| p.max_chase_bps += 1, "max_chase_bps"),
+            (|p| p.max_signal_age_secs += 1, "max_signal_age_secs"),
+            (|p| p.decision_delay_ms -= 1, "decision_delay_ms"),
+            (|p| p.leader_exit_share_bps += 1, "leader_exit_share_bps"),
+            (
+                |p| p.min_leader_buy_lamports -= 1,
+                "min_leader_buy_lamports",
+            ),
+        ];
+        // ... a tighter value inside the bounds is accepted ...
+        let tighter: &[Mutation] = &[
+            |p| p.max_chase_bps = 100,
+            |p| p.max_signal_age_secs = 10,
+            |p| p.decision_delay_ms = 30_000,
+            |p| p.leader_exit_share_bps = 1_000,
+            |p| p.min_leader_buy_lamports = 100_000_000_000,
+        ];
+        // ... and one beyond the tight end is refused.
+        let too_tight: &[(Mutation, &str)] = &[
+            (|p| p.max_chase_bps = 99, "max_chase_bps"),
+            (|p| p.max_signal_age_secs = 9, "max_signal_age_secs"),
+            (|p| p.decision_delay_ms = 30_001, "decision_delay_ms"),
+            (|p| p.leader_exit_share_bps = 999, "leader_exit_share_bps"),
+            (
+                |p| p.min_leader_buy_lamports = 100_000_000_001,
+                "min_leader_buy_lamports",
+            ),
+        ];
+        let check = |mutate: &Mutation| {
+            let mut c = copy_config();
+            mutate(c.copy.as_mut().unwrap());
+            c.validate(&rules()).map(|_| ())
+        };
+        for (mutate, field) in looser.iter().chain(too_tight) {
+            assert_eq!(check(mutate), oob(field));
+        }
+        for mutate in tighter {
+            assert_eq!(check(mutate), Ok(()));
+        }
+
+        // The block is required for copy and refused for every other family.
+        let mut c = copy_config();
+        c.copy = None;
+        assert_eq!(c.validate(&rules()).map(|_| ()), oob("copy"));
+        let mut c = config();
+        c.copy = Some(CopyParams::default());
+        assert_eq!(c.validate(&rules()).map(|_| ()), oob("copy"));
+        // Copy entry conditions are optional confirmations from its own list.
+        let mut c = copy_config();
+        c.entry = vec![config().entry[1]];
+        assert_eq!(
+            c.validate(&rules()),
+            Err(ConfigError::SignalNotAllowed {
+                signal: SignalId::PriceVsSma30m,
+                family: Family::Copy,
+            })
+        );
+        // Its entries never come from the series, even with no conditions.
+        let series = Series {
+            pool_created_at: crate::testutil::t0(),
+            points: Vec::new(),
+        };
+        assert!(!copy_config().entry_signal(&series, crate::testutil::t0()));
+        assert!(StrategyConfig {
+            family: Family::A,
+            entry: Vec::new(),
+            ..config()
+        }
+        .entry_signal(&series, crate::testutil::t0()));
+        // The family serializes as `copy`.
+        let json = serde_json::to_string(&copy_config()).unwrap();
+        assert!(json.contains(r#""family":"copy""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<StrategyConfig>(&json).unwrap(),
+            copy_config()
+        );
     }
 
     #[test]

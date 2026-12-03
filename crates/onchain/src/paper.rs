@@ -20,9 +20,11 @@
 
 use std::collections::BTreeMap;
 
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use time::OffsetDateTime;
 
+use crate::copy::{Side, MAX_STORED_BPS, MIN_STORED_BPS};
 use crate::types::Position;
 
 const BPS: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
@@ -93,12 +95,34 @@ pub fn sell(
     })
 }
 
-/// A sell of `tokens_in` priced by a fresh quote of `usd_quoted`: no pool
-/// fee on top of the quote, `slippage_bps` off what we receive, network and
-/// priority fees per attempt. Our price is what we keep per token after
-/// fees, never below zero.
-// Kept identical to the copy (C2) branch's definition; whichever merges
-// second drops the duplicate.
+/// A buy priced by a fresh quote instead of the pool curve: `tokens_quoted`
+/// is the quote's out amount for `usd_in`. The quote is assumed to hold the
+/// route's pool fees already, so `dex_fee_bps` is not applied again.
+/// `slippage_bps` (the version's `entry_slippage_bps`) comes off what we
+/// receive, and the attempt pays the network and priority fees. Returns the
+/// fill and our price in USD per token, fees included. The price is given
+/// for a failed attempt too: what the fill would have cost. `None` when the
+/// inputs cannot be priced.
+pub fn buy_at_quote(
+    usd_in: Decimal,
+    tokens_quoted: Decimal,
+    slippage_bps: u32,
+    costs: &CostModel,
+    roll: Decimal,
+) -> Option<(Fill, Decimal)> {
+    if usd_in <= Decimal::ZERO {
+        return None;
+    }
+    let tokens = haircut(tokens_quoted, slippage_bps)?;
+    let fill = attempt(costs, roll, || Some(tokens))?;
+    let paid = usd_in.checked_add(attempt_fees(costs)?)?;
+    Some((fill, paid.checked_div(tokens)?))
+}
+
+/// A sell of `tokens_in` priced by a fresh quote of `usd_quoted`, as for
+/// [`buy_at_quote`]: no pool fee on top of the quote, `slippage_bps` off
+/// what we receive, network and priority fees per attempt. Our price is
+/// what we keep per token after fees, never below zero.
 pub fn sell_at_quote(
     tokens_in: Decimal,
     usd_quoted: Decimal,
@@ -113,6 +137,26 @@ pub fn sell_at_quote(
     let fill = attempt(costs, roll, || Some(usd))?;
     let kept = usd.checked_sub(attempt_fees(costs)?)?.max(Decimal::ZERO);
     Some((fill, kept.checked_div(tokens_in)?))
+}
+
+/// How much worse our price is than the leader's, as a share of the
+/// leader's price in basis points: positive when we paid more on a buy or
+/// got less on a sell. Rounded up (against us) and held within the schema
+/// bounds. `None` for a price that is not positive or does not fit.
+pub fn lateness_bps(side: Side, price_ours: Decimal, price_leader: Decimal) -> Option<i64> {
+    if price_ours <= Decimal::ZERO || price_leader <= Decimal::ZERO {
+        return None;
+    }
+    let worse = match side {
+        Side::Buy => price_ours.checked_sub(price_leader)?,
+        Side::Sell => price_leader.checked_sub(price_ours)?,
+    };
+    worse
+        .checked_mul(BPS)?
+        .checked_div(price_leader)?
+        .ceil()
+        .clamp(MIN_STORED_BPS.into(), MAX_STORED_BPS.into())
+        .to_i64()
 }
 
 /// `amount` less `slippage_bps`, rounded down to 12 decimals.
@@ -603,6 +647,88 @@ mod tests {
         // Fees above the proceeds: a price of zero, not below.
         let (_, price) = sell_at_quote(d("1000"), d("0.005"), 0, &costs(), d("0.5")).unwrap();
         assert_eq!(price, Decimal::ZERO);
+    }
+
+    #[test]
+    fn quoted_fills_take_slippage_and_fees_but_no_pool_fee() {
+        // 10 USD quoted 1000 tokens; 1.5% slippage leaves 985, and the
+        // 0.011 USD of fees make our price 10.011 / 985.
+        let (fill, price) = buy_at_quote(d("10"), d("1000"), 150, &costs(), d("0.5")).unwrap();
+        assert_eq!(
+            fill,
+            Fill::Filled {
+                amount_out: d("985"),
+                fees_usd: d("0.011")
+            }
+        );
+        assert_eq!(price, d("10.011") / d("985"));
+        assert!(price > d("0.010163") && price < d("0.010164"), "{price}");
+        // A failed attempt pays the fees and still reports the price.
+        let (fill, failed_price) =
+            buy_at_quote(d("10"), d("1000"), 150, &costs(), d("0.05")).unwrap();
+        assert_eq!(
+            fill,
+            Fill::Failed {
+                fees_usd: d("0.011")
+            }
+        );
+        assert_eq!(failed_price, price);
+        // 1000 tokens quoted 12 USD; 8% slippage leaves 11.04, less fees.
+        let (fill, price) = sell_at_quote(d("1000"), d("12"), 800, &costs(), d("0.5")).unwrap();
+        assert_eq!(
+            fill,
+            Fill::Filled {
+                amount_out: d("11.04"),
+                fees_usd: d("0.011")
+            }
+        );
+        assert_eq!(price, d("0.011029"));
+        // Unpriceable: nothing in, nothing quoted, 100% slippage, bad roll.
+        assert_eq!(
+            buy_at_quote(d("0"), d("1000"), 150, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(buy_at_quote(d("10"), d("0"), 150, &costs(), d("0.5")), None);
+        assert_eq!(
+            buy_at_quote(d("10"), d("1000"), 10_000, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(
+            sell_at_quote(d("0"), d("12"), 800, &costs(), d("0.5")),
+            None
+        );
+        assert_eq!(
+            sell_at_quote(d("1000"), d("12"), 800, &costs(), d("1")),
+            None
+        );
+        // Fees above the proceeds: a price of zero, not below.
+        let (_, price) = sell_at_quote(d("1000"), d("0.005"), 0, &costs(), d("0.5")).unwrap();
+        assert_eq!(price, Decimal::ZERO);
+    }
+
+    #[test]
+    fn lateness_rounds_against_us_on_both_sides() {
+        let (buy, sell) = (Side::Buy, Side::Sell);
+        // Paying more on a buy, or getting less on a sell, is late.
+        assert_eq!(lateness_bps(buy, d("0.0105"), d("0.01")), Some(500));
+        assert_eq!(lateness_bps(sell, d("0.0095"), d("0.01")), Some(500));
+        assert_eq!(lateness_bps(buy, d("0.0095"), d("0.01")), Some(-500));
+        assert_eq!(lateness_bps(sell, d("0.0105"), d("0.01")), Some(-500));
+        // Fractions round up on both sides: a hair worse is a full bps,
+        // a hair better is not.
+        assert_eq!(lateness_bps(buy, d("0.0100001"), d("0.01")), Some(1));
+        assert_eq!(lateness_bps(sell, d("0.0099999"), d("0.01")), Some(1));
+        assert_eq!(lateness_bps(buy, d("0.0099999"), d("0.01")), Some(0));
+        assert_eq!(lateness_bps(sell, d("0.0100001"), d("0.01")), Some(0));
+        // Held within the schema bounds.
+        assert_eq!(lateness_bps(sell, d("1"), d("0.01")), Some(-10_000));
+        assert_eq!(
+            lateness_bps(buy, d("1000000"), d("0.01")),
+            Some(100_000_000)
+        );
+        assert_eq!(lateness_bps(buy, d("0.01"), d("0")), None);
+        assert_eq!(lateness_bps(sell, d("0"), d("0.01")), None);
+        assert_eq!(lateness_bps(buy, Decimal::MAX, d("0.0000001")), None);
     }
 
     #[test]

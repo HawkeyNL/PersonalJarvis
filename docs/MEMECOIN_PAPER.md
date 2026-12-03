@@ -304,6 +304,8 @@ model reviews the strategies: their active configs, with the strategy id
 replaced by `s0`…, enabled as 0 or 1, and their paper results, again numbers
 and enum names only. It may return at most 3 proposals: a changed config for
 an existing strategy, or a config for a new one (`strategy_id` `"new"`).
+A new strategy of the `copy` family drops the whole reply
+(`family_not_allowed`): only the owner's profile brings in copy trading.
 Each one is checked before it is recorded:
 
 - `StrategyConfig::validate` against the profile's filter rules: anything
