@@ -2111,7 +2111,7 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use jarvis_api::memecoin::copy::store as copy_store;
     use jarvis_client_core::realtime::Event;
-    use jarvis_onchain::copy::{GateRules, Side, WalletSource};
+    use jarvis_onchain::copy::{GateRules, Side, WalletSource, WalletStatus};
     use rust_decimal::Decimal;
     use time::{Duration, OffsetDateTime};
 
@@ -2387,7 +2387,14 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     );
     assert!(handle.copy.disabled(WALLET));
     assert!(heard().is_empty());
-    // A good signature clears the owner's flag, once; the status stays.
+    // A good signature clears the owner's flag, once. A followed wallet
+    // starts probation over: shadow only, its shadow count reset.
+    copy_store::set_status(&db, WALLET, WalletStatus::Followed, None, "score").await?;
+    let shadowed = copy_store::WalletStats {
+        shadow_signals: 25,
+        ..copy_store::WalletStats::default()
+    };
+    copy_store::upsert_wallet(&db, WALLET, WalletSource::Owner, &shadowed, "score").await?;
     let second = new_challenge().await;
     let good = sign(&second, WALLET);
     assert_eq!(enable(good.clone()).await?.status(), StatusCode::OK);
@@ -2395,8 +2402,12 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
     let detail = json_body(call("GET", w.clone(), None).await?).await;
     assert_eq!(
-        (&detail["disabled_by_owner"], &detail["status"]),
-        (&json!(false), &json!("candidate"))
+        (
+            &detail["disabled_by_owner"],
+            &detail["status"],
+            &detail["shadow_signals"]
+        ),
+        (&json!(false), &json!("probation"), &json!(0))
     );
     assert_eq!(enable(good).await?.status(), StatusCode::CONFLICT);
 

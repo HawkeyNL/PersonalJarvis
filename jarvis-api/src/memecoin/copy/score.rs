@@ -428,13 +428,15 @@ fn copy_trades(signals: &[Signal], trips: &HashMap<&str, &Trip>) -> Vec<CopyTrad
     copies
 }
 
-/// Each shadow buy closed by a later shadow sale of the same mint, as the
-/// return copying it would have made and its lateness.
-fn shadow_signals(signals: &[Signal]) -> Vec<ShadowSignal> {
-    let shadows: Vec<&Signal> = signals
-        .iter()
-        .filter(|s| s.outcome == Outcome::Shadow)
-        .collect();
+/// A shadow signal seen at or after `since`, if given.
+fn shadow_since(signal: &Signal, since: Option<OffsetDateTime>) -> bool {
+    signal.outcome == Outcome::Shadow && since.is_none_or(|at| signal.detected_at >= at)
+}
+
+/// Each shadow buy seen since `since` closed by a later shadow sale of the
+/// same mint, as the return copying it would have made and its lateness.
+fn shadow_signals(signals: &[Signal], since: Option<OffsetDateTime>) -> Vec<ShadowSignal> {
+    let shadows: Vec<&Signal> = signals.iter().filter(|s| shadow_since(s, since)).collect();
     shadows
         .iter()
         .enumerate()
@@ -658,7 +660,10 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             continue;
         };
         let copies = copy_trades(&signals, &trips);
-        let shadows = shadow_signals(&signals);
+        // Probation counts the shadows since it began (the wallet's last
+        // change), so a wallet the owner enabled again starts over.
+        let since = (wallet.status == WalletStatus::Probation).then_some(wallet.changed_at);
+        let shadows = shadow_signals(&signals, since);
         let (net, drawdown, streak) = copy_results(&copies);
         let lateness = signals
             .iter()
@@ -679,7 +684,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             losing_streak: streak,
             shadow_signals: signals
                 .iter()
-                .filter(|s| s.side == Side::Buy && s.outcome == Outcome::Shadow)
+                .filter(|s| s.side == Side::Buy && shadow_since(s, since))
                 .count() as u64,
             median_hold_secs: st.median_hold_secs,
             median_return_bps: st.median_return_bps,
@@ -1261,7 +1266,29 @@ mod tests {
             // Still open: not counted.
             row(Side::Buy, Outcome::Shadow, Some("2"), Some(50)),
         ];
-        assert_eq!(shadow_signals(&signals), [shadow(1_000, 400)]);
+        assert_eq!(shadow_signals(&signals, None), [shadow(1_000, 400)]);
+    }
+
+    #[test]
+    fn probation_counts_only_the_shadows_since_it_began() {
+        let mut signals = vec![
+            row(Side::Buy, Outcome::Shadow, Some("1.00"), Some(400)),
+            row(Side::Sell, Outcome::Shadow, Some("1.10"), Some(100)),
+            row(Side::Buy, Outcome::Shadow, Some("1.00"), Some(300)),
+            row(Side::Sell, Outcome::Shadow, Some("0.90"), Some(100)),
+        ];
+        let started = signals[2].detected_at;
+        for old in &mut signals[..2] {
+            old.detected_at = started - time::Duration::days(3);
+        }
+        assert_eq!(shadow_signals(&signals, None).len(), 2);
+        assert_eq!(
+            shadow_signals(&signals, Some(started)),
+            [shadow(-1_000, 300)]
+        );
+        // An enable just now: nothing counts yet.
+        let now = started + time::Duration::seconds(1);
+        assert!(shadow_signals(&signals, Some(now)).is_empty());
     }
 
     #[test]

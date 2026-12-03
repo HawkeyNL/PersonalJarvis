@@ -380,6 +380,29 @@ pub async fn set_owner_disabled(
     Ok(changed.len() == 1)
 }
 
+/// The owner's enable of `address`: clears the owner's flag, and a followed
+/// or probation wallet starts probation over, shadow only with its shadow
+/// count reset (the scoring counts a probation wallet's shadows from its
+/// `changed_at`). Any other status stays. `false` when there is no such
+/// wallet.
+pub async fn owner_enable(db: &Database, address: &str, changed_by: &str) -> Result<bool> {
+    if !valid_address(address) || !valid_changed_by(changed_by) {
+        return Err(MemecoinStoreError::InvalidData);
+    }
+    let changed: Vec<String> = record_rows(
+        db,
+        "UPDATE $rid SET disabled_by_owner = false, \
+         shadow_signals = IF status IN ['followed', 'probation'] THEN 0 ELSE shadow_signals END, \
+         status = IF status = 'followed' THEN 'probation' ELSE status END, \
+         changed_at = time::now(), changed_by = $changed_by RETURN VALUE record::id(id)",
+        "memecoin_copy_wallets",
+        address,
+        json!({"changed_by": changed_by}),
+    )
+    .await?;
+    Ok(changed.len() == 1)
+}
+
 /// Remove `address` if it is a discovered candidate. `true` when removed.
 pub async fn remove_candidate(db: &Database, address: &str) -> Result<bool> {
     let removed: Vec<serde::de::IgnoredAny> = record_rows(
@@ -811,6 +834,38 @@ mod tests {
             (w.status, w.drop_reason, w.disabled_by_owner),
             (WalletStatus::Followed, None, true)
         );
+        // The owner's enable puts a followed wallet back on probation with
+        // its shadow count reset; a candidate stays a candidate.
+        let shadowed = WalletStats {
+            shadow_signals: 12,
+            ..WalletStats::default()
+        };
+        upsert_wallet(&db, WALLET, WalletSource::Owner, &shadowed, "score").await?;
+        assert!(owner_enable(&db, WALLET, "device-1").await?);
+        assert!(!owner_enable(&db, "4".repeat(44).as_str(), "device-1").await?);
+        let w = wallet(&db, WALLET).await?.unwrap();
+        assert_eq!(
+            (w.status, w.disabled_by_owner, w.stats.shadow_signals),
+            (WalletStatus::Probation, false, 0)
+        );
+        assert_eq!(w.changed_by, "device-1");
+        upsert_wallet(&db, WALLET, WalletSource::Owner, &shadowed, "score").await?;
+        set_owner_disabled(&db, WALLET, true, "owner").await?;
+        assert!(owner_enable(&db, WALLET, "device-1").await?);
+        let w = wallet(&db, WALLET).await?.unwrap();
+        assert_eq!(
+            (w.status, w.stats.shadow_signals),
+            (WalletStatus::Probation, 0)
+        );
+        let o = wallet(&db, other).await?.unwrap();
+        assert!(owner_enable(&db, other, "device-1").await?);
+        let o2 = wallet(&db, other).await?.unwrap();
+        assert_eq!(
+            (o2.status, o2.stats.shadow_signals),
+            (WalletStatus::Candidate, o.stats.shadow_signals)
+        );
+        set_status(&db, WALLET, WalletStatus::Followed, None, "score").await?;
+        set_owner_disabled(&db, WALLET, true, "owner").await?;
         // Only a discovered candidate is removed.
         assert!(!remove_candidate(&db, WALLET).await?);
         let third = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
