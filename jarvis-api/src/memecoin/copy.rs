@@ -786,7 +786,12 @@ impl PaperTask {
                 let entry = source.swap(&leader.leader_signature, Some(wallet));
                 let held_then = match tokio::time::timeout(QUOTE_TIMEOUT, entry).await {
                     Ok(Ok(TxSwap::Swap(_, event))) => Some(event.token_after),
-                    _ => None,
+                    // Not there (any more), or not a swap: the balance alone.
+                    Ok(Ok(TxSwap::Missing | TxSwap::NotSwap)) => None,
+                    _ => {
+                        tracing::warn!(mint = %trip.mint, "memecoin paper: copied buy not read; retried next tick");
+                        continue;
+                    }
                 };
                 let (base, out) = match held_then {
                     Some(base) => (base.max(balance), leader_out(balance, base, share)),
@@ -880,6 +885,11 @@ pub(super) async fn take_turns(
     rx: &mut tokio::sync::mpsc::Receiver<LeaderSwap>,
 ) {
     loop {
+        // Swaps received while a tick or copy run was busy are queued
+        // first, so they never wait behind the next tick.
+        while let Ok(swap) = rx.try_recv() {
+            turns.receive(swap).await;
+        }
         let due = turns.copy_due_at();
         tokio::select! {
             biased;
@@ -935,6 +945,12 @@ async fn on_sale(env: &mut Env<'_, '_>, sale: &LeaderSwap, seq: u64) -> Result<(
         .map(|(id, _)| id.clone())
         .collect();
     for id in ours {
+        // A sale from before our position opened is not its exit (block
+        // times are whole seconds).
+        let opened = env.held.iter().find(|t| t.id == id).map(|t| t.opened_at);
+        if opened.is_some_and(|opened| sale.leader_at + time::Duration::SECOND < opened) {
+            continue;
+        }
         let Some(leader) = env.state.leaders.get_mut(&id) else {
             continue;
         };
@@ -1132,14 +1148,19 @@ async fn on_buy(
         .map(|t| t.id.as_str())
         .collect();
     env.state.leaders.retain(|id, _| open.contains(id.as_str()));
-    // A buy on top of a position we copy moves the base of its exit.
+    // A buy on top of a position we copy moves the base of its exit, unless
+    // the leader has sold out since: then the copy exits.
     if let Some(leader) = env
         .state
         .leaders
         .values_mut()
         .find(|l| l.wallet == buy.wallet && l.mint == buy.mint && !l.exit_due)
     {
-        leader.base = buy.held_after;
+        if sold_out {
+            leader.exit_due = true;
+        } else {
+            leader.base = buy.held_after;
+        }
         return Ok(());
     }
     let key = (buy.wallet.clone(), buy.mint.clone());
@@ -1518,6 +1539,7 @@ mod tests {
     struct Recorder {
         log: Vec<(&'static str, Instant)>,
         copy_takes: StdDuration,
+        received: usize,
     }
 
     #[async_trait]
@@ -1537,7 +1559,9 @@ mod tests {
             Some(Instant::now())
         }
 
-        async fn receive(&mut self, _: LeaderSwap) {}
+        async fn receive(&mut self, _: LeaderSwap) {
+            self.received += 1;
+        }
     }
 
     #[tokio::test]
@@ -1546,10 +1570,15 @@ mod tests {
         let mut turns = Recorder {
             log: Vec::new(),
             copy_takes: ms(100),
+            received: 0,
         };
         let mut interval = tokio::time::interval_at(Instant::now() + ms(200), ms(200));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let sale = swap(MINT_A, Side::Sell, "0.001", 1, 0, 0);
+        for _ in 0..3 {
+            tx.try_send(sale.clone()).unwrap();
+        }
         let run = take_turns(&mut turns, &mut interval, &mut rx);
         let _ = tokio::time::timeout(ms(2_000), run).await;
         let ticks: Vec<Instant> = turns
@@ -1562,6 +1591,7 @@ mod tests {
         // run (100 ms; the rest is slack for a slow machine).
         assert!(ticks.len() >= 4, "{} ticks", ticks.len());
         assert!(ticks.windows(2).all(|w| w[1] - w[0] <= ms(200 + 100 + 250)));
+        assert_eq!(turns.received, 3);
         // A due copy run follows each tick at once.
         for (i, (what, _)) in turns.log.iter().enumerate() {
             if *what == "tick" {
@@ -1909,7 +1939,7 @@ mod tests {
             &mut task,
             &db,
             &market,
-            swap(MINT_A, Side::Sell, "0.0011", 1, 1_400_000_000, 1),
+            swap(MINT_A, Side::Sell, "0.0011", 1, 1_400_000_000, 0),
         )
         .await?;
         assert_eq!(paper_store::load_held_trips(&db).await?.len(), 1);
@@ -1917,7 +1947,7 @@ mod tests {
             &mut task,
             &db,
             &market,
-            swap(MINT_A, Side::Sell, "0.0011", 1, 1_000_000_000, 1),
+            swap(MINT_A, Side::Sell, "0.0011", 1, 1_000_000_000, 0),
         )
         .await?;
         assert!(paper_store::load_held_trips(&db).await?.is_empty());
@@ -2049,7 +2079,7 @@ mod tests {
                 &mut task,
                 &db,
                 &market,
-                swap(MINT_A, Side::Sell, "0.001", 1, 0, 1),
+                swap(MINT_A, Side::Sell, "0.001", 1, 0, 0),
             )
             .await?;
             assert!(paper_store::load_held_trips(&db).await?.is_empty());
@@ -2136,7 +2166,7 @@ mod tests {
         buy.probation = true;
         handle(&mut task, &db, &market, buy).await?;
         market.quote(MINT_A, "0.0015");
-        let mut sale = swap(MINT_A, Side::Sell, "0.0015", 1, 0, 1);
+        let mut sale = swap(MINT_A, Side::Sell, "0.0015", 1, 0, 0);
         sale.probation = true;
         handle(&mut task, &db, &market, sale).await?;
         assert!(paper_store::load_trips(&db).await?.is_empty());
@@ -2190,7 +2220,7 @@ mod tests {
             &mut task,
             &db,
             &market,
-            swap(MINT_B, Side::Sell, "0.001", 1, 250, 1),
+            swap(MINT_B, Side::Sell, "0.001", 1, 250, 0),
         )
         .await?;
         assert!(paper_store::load_held_trips(&db).await?.is_empty());
