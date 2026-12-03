@@ -575,6 +575,51 @@ of held copy positions whatever their state.
 - **Measure the paper trader's own RPC use before enabling copy:** both use
   the same provider and its free tier.
 
+**The copy strategy.** With a `copy` section Core seeds `copy-leaders`
+(family `copy`) **disabled**, at the next free version above the A, B and C
+seeds; only the owner's signed enable starts it.
+- Its filter overrides (pool at least an hour old, $50k liquidity) can only
+  tighten the profile's rules. If the profile's own rules are stricter, the
+  seed would loosen them, so it is left out and a warning is logged: then
+  there is no copy strategy until the rules allow it.
+- It never enters from the tick's scan, but it shares the slots: enabling it
+  splits `max_open_positions` among one more strategy, and its positions
+  count against the per-trade and total risk limits like any other.
+
+**Copy signals.** Probation and followed wallets' swaps reach the paper task
+through a queue of 64 (sales get room up to 128). The paper task stays the
+ledger's only writer: ticks and copy runs take turns, a due copy run follows
+each tick, and a tick waits at most one copy run.
+- A run takes swaps one at a time in the order received. Each has 20 s, and
+  no new one starts 25 s into the run.
+- A failed run backs off from 5 s up to 5 minutes; its sale is tried again
+  up to 5 times.
+- A followed wallet's buy fills `decision_delay_ms` after it was seen, at a
+  fresh Jupiter quote. Before that it must pass, in order:
+  - the sold-out, owner-disable, stale (also when its turn came too late),
+    small-leader, strategy-disable and pause checks;
+  - the slots, the strategy's share and daily limits, one position per mint,
+    and the cooldown (also for a mint closed earlier in the same run);
+  - the hard filter and the rug checks.
+
+  It is then cut to the risk limits. A quote more than `max_chase_bps` above
+  the leader's price is skipped as `price_ran`. Every outcome is recorded as
+  a copy signal with our price and lateness.
+- A buy on top of a position we copy only moves the base of its exit and is
+  handled at once.
+- **Leader exit:** when a sale leaves the leader at most
+  (1 − `leader_exit_share_bps`) of what it held right after its last buy,
+  the copy sells at a fresh quote (`leader_exit`). The position's code stops
+  apply as for any position.
+- A probation wallet's swaps are quoted the same way and recorded as
+  `shadow`; they open nothing.
+- After each tick, the leader of a held copy position not known yet (after a
+  restart) is checked once: its balance now against what it held after the
+  buy we copied. If it sold at least the exit share meanwhile, the copy
+  exits.
+- **Removing the `copy` section** stops the follower and new copy entries;
+  positions already held then exit only by their code stops.
+
 ## API (owner session, like every `/v1` route)
 
 - `GET /v1/trading/meme/overview`: enabled, running, paused, stake, equity,

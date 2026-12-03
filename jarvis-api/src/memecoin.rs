@@ -1695,7 +1695,14 @@ impl PaperTask {
             equity_usd,
             mut open_risk_usd,
         } = limits(p, versions, &strategies, &book, &held, &marks, now);
-        let entries_possible = book.is_ok() && !enabled.is_empty();
+        // The copy strategy enters from its leaders' buys, never from this
+        // scan; it only shares the slots.
+        let scanned: Vec<Enabled> = enabled
+            .iter()
+            .copied()
+            .filter(|(_, _, config, _)| config.family != Family::Copy)
+            .collect();
+        let entries_possible = book.is_ok() && !scanned.is_empty();
 
         // A decision Claude finished is carried out first, while the tick
         // has most of its time left.
@@ -1808,7 +1815,7 @@ impl PaperTask {
             };
             let at = OffsetDateTime::now_utc();
             // The hard filter, with each strategy's tightened rules.
-            let mut verdicts: BTreeMap<u32, Option<&'static str>> = enabled
+            let mut verdicts: BTreeMap<u32, Option<&'static str>> = scanned
                 .iter()
                 .map(|(_, version, _, rules)| {
                     let reason = match &observed {
@@ -1852,7 +1859,7 @@ impl PaperTask {
                 // Best effort: a lost decision row must not stop trading.
                 let _ = bounded("candidate", store::insert_candidate(db, &candidate)).await;
             }
-            let accepting: Vec<_> = enabled
+            let accepting: Vec<_> = scanned
                 .iter()
                 .filter(|(_, version, ..)| verdicts.get(version) == Some(&None))
                 .collect();
@@ -2897,6 +2904,77 @@ async fn seed_profile(db: &Database, profile: &PaperProfile) -> Result<(), Strin
     Ok(())
 }
 
+/// The paper task's turns: ticks, and copy swaps between them.
+struct Runner {
+    task: PaperTask,
+    db: Database,
+    market: Arc<dyn MarketSource>,
+    handle: Arc<PaperHandle>,
+}
+
+#[async_trait]
+impl copy::Turns for Runner {
+    async fn tick(&mut self) {
+        let mut dice = roll;
+        let tick = self.task.tick(&self.db, self.market.as_ref(), &mut dice);
+        let outcome = tokio::time::timeout(TICK_TIMEOUT, tick).await;
+        let error = match &outcome {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(*error),
+            Err(_) => Some("tick timed out"),
+        };
+        let changed = self.handle.note_outcome(error);
+        match (outcome, error) {
+            (Ok(Ok(stats)), _) => tracing::info!(
+                discovered = stats.discovered,
+                observed = stats.observed,
+                accepted = stats.accepted,
+                entries = stats.entries,
+                exits = stats.exits,
+                failed_attempts = stats.failed_attempts,
+                unpriced_exits = stats.unpriced_exits,
+                stuck = stats.stuck,
+                provider_errors = stats.provider_errors,
+                "memecoin paper tick"
+            ),
+            (_, Some(error)) if changed => {
+                tracing::error!(%error, "memecoin paper tick stopped")
+            }
+            _ => {}
+        }
+        if self.task.profile.copy.is_some() {
+            let after = self
+                .task
+                .copy_after_tick(&self.db, self.market.as_ref(), &mut dice);
+            match tokio::time::timeout(copy::COPY_TIMEOUT, after).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy exits stopped"),
+                Err(_) => tracing::warn!("memecoin paper: copy exits timed out"),
+            }
+        }
+    }
+
+    async fn copy(&mut self) {
+        let mut dice = roll;
+        let run = self
+            .task
+            .copy_run(&self.db, self.market.as_ref(), &mut dice);
+        match tokio::time::timeout(copy::COPY_TIMEOUT, run).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy signals stopped"),
+            Err(_) => tracing::warn!("memecoin paper: copy signals timed out"),
+        }
+    }
+
+    fn copy_due_at(&self) -> Option<tokio::time::Instant> {
+        self.task.copy_due_at()
+    }
+
+    async fn receive(&mut self, swap: copy::LeaderSwap) {
+        self.task.copy_receive(&self.db, swap).await;
+    }
+}
+
 /// Settings for [`start`]; secrets stay inside `market`.
 pub struct StartConfig {
     pub profile: PaperProfile,
@@ -2973,65 +3051,13 @@ pub async fn start(
         let mut interval =
             tokio::time::interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            // A received copy swap is handled when due, between ticks.
-            let copy_due = task.copy_due_at();
-            tokio::select! {
-                _ = interval.tick() => {}
-                Some(swap) = copy_rx.recv() => {
-                    task.copy_receive(&db, swap).await;
-                    continue;
-                }
-                _ = tokio::time::sleep_until(copy_due.unwrap_or_else(tokio::time::Instant::now)),
-                    if copy_due.is_some() =>
-                {
-                    let mut dice = roll;
-                    let run = task.copy_run(&db, market.as_ref(), &mut dice);
-                    match tokio::time::timeout(copy::COPY_TIMEOUT, run).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy signals stopped"),
-                        Err(_) => tracing::warn!("memecoin paper: copy signals timed out"),
-                    }
-                    continue;
-                }
-            }
-            let mut dice = roll;
-            let outcome =
-                tokio::time::timeout(TICK_TIMEOUT, task.tick(&db, market.as_ref(), &mut dice))
-                    .await;
-            let error = match &outcome {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(*error),
-                Err(_) => Some("tick timed out"),
-            };
-            let changed = handle.note_outcome(error);
-            match (outcome, error) {
-                (Ok(Ok(stats)), _) => tracing::info!(
-                    discovered = stats.discovered,
-                    observed = stats.observed,
-                    accepted = stats.accepted,
-                    entries = stats.entries,
-                    exits = stats.exits,
-                    failed_attempts = stats.failed_attempts,
-                    unpriced_exits = stats.unpriced_exits,
-                    stuck = stats.stuck,
-                    provider_errors = stats.provider_errors,
-                    "memecoin paper tick"
-                ),
-                (_, Some(error)) if changed => {
-                    tracing::error!(%error, "memecoin paper tick stopped")
-                }
-                _ => {}
-            }
-            if task.profile.copy.is_some() {
-                let after = task.copy_after_tick(&db, market.as_ref(), &mut dice);
-                match tokio::time::timeout(copy::COPY_TIMEOUT, after).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy exits stopped"),
-                    Err(_) => tracing::warn!("memecoin paper: copy exits timed out"),
-                }
-            }
-        }
+        let mut runner = Runner {
+            task,
+            db,
+            market,
+            handle,
+        };
+        copy::take_turns(&mut runner, &mut interval, &mut copy_rx).await;
     });
     tracing::info!("memecoin PAPER trader running (no execution path)");
     Ok(())
