@@ -41,7 +41,9 @@ pub const MIN_WINNERS: usize = 2;
 /// A winner rose this much over the last 24 hours.
 pub const MIN_RISE_BPS: i64 = 5_000;
 /// New transactions read per scored wallet a day, the newest first; the
-/// swaps read before are kept in memory, so the history deepens daily.
+/// swaps read before are kept in memory, so the history deepens daily. It
+/// is a sample: on a day with more new transactions the older ones are
+/// skipped.
 pub const SCORE_TXS: usize = 100;
 /// Signature pages of 1,000 read per wallet to reach back over the window.
 const HISTORY_PAGES: usize = 3;
@@ -320,6 +322,9 @@ async fn history(
             break;
         }
     }
+    // The history is a sample: the newest new transactions are read and
+    // the cursor moves past all of them; older new ones beyond SCORE_TXS
+    // are skipped for good. The cache only changes once all were read.
     let newest = found.first().map(|s| s.signature.clone()).or(cached.newest);
     // The newest new ones, read oldest first.
     let mut wanted: Vec<_> = found

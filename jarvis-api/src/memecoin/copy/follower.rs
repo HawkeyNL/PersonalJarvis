@@ -66,9 +66,10 @@ const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 /// A rate limit backs off at least this long, doubling up to the max.
 const BACKOFF_MIN: StdDuration = StdDuration::from_secs(30);
 const BACKOFF_MAX: StdDuration = StdDuration::from_secs(15 * 60);
-/// A transaction the provider does not have yet holds the cursor this many
-/// polls, then is passed.
-const MAX_MISSING_TRIES: u32 = 3;
+/// A transaction that cannot be read (the provider does not have it yet, or
+/// its read fails or times out) holds the cursor this many polls, then is
+/// passed. Rate limits do not count.
+const MAX_TX_TRIES: u32 = 3;
 /// Signatures remembered per wallet, so a swap is never queued twice.
 const SEEN: usize = 64;
 
@@ -206,8 +207,8 @@ struct Polled {
     cursor: Option<(String, Option<i64>)>,
     /// Signatures read lately, never queued twice.
     seen: VecDeque<String>,
-    /// A transaction the provider did not have, and how often.
-    missing: Option<(String, u32)>,
+    /// A transaction that could not be read, and how often.
+    failing: Option<(String, u32)>,
     last_poll: Option<Instant>,
     last_swap_at: Option<OffsetDateTime>,
 }
@@ -265,8 +266,19 @@ async fn poll(
             .is_some_and(|at| at >= now.unix_timestamp() - max_age)
     };
     // The list is newest first.
+    // A lagging node may ignore `until`: nothing older than the cursor.
+    let cursor_time = w.cursor.as_ref().and_then(|(_, at)| *at);
+    let newer = |s: &&SignatureInfo| match (cursor_time, s.block_time) {
+        (Some(cursor), Some(at)) => at >= cursor,
+        _ => true,
+    };
     let mut wanted: Vec<&SignatureInfo> = match cursor {
-        Some(_) => signatures.iter().rev().take(MAX_TX_PER_POLL).collect(),
+        Some(_) => signatures
+            .iter()
+            .rev()
+            .filter(newer)
+            .take(MAX_TX_PER_POLL)
+            .collect(),
         None => signatures
             .iter()
             .filter(fresh)
@@ -287,33 +299,39 @@ async fn poll(
                 break;
             }
             let swap = source.swap(&info.signature, Some(address));
-            match tokio::time::timeout_at(deadline, swap).await {
-                Ok(Ok(TxSwap::Swap(_, event))) => events.push(event),
-                Ok(Ok(TxSwap::NotSwap)) => {}
-                Ok(Ok(TxSwap::Missing)) => {
-                    let tries = match &w.missing {
-                        Some((signature, tries)) if *signature == info.signature => tries + 1,
-                        _ => 1,
-                    };
-                    if tries < MAX_MISSING_TRIES {
-                        w.missing = Some((info.signature.clone(), tries));
+            let failed = match tokio::time::timeout_at(deadline, swap).await {
+                Ok(Ok(TxSwap::Swap(_, event))) => {
+                    events.push(event);
+                    None
+                }
+                Ok(Ok(TxSwap::NotSwap)) => None,
+                Ok(Ok(TxSwap::Missing)) => Some(None),
+                Ok(Err(e)) => match PollError::from(e) {
+                    // A rate limit is the provider's, not this transaction's.
+                    PollError::RateLimited(after) => {
+                        error = Some(PollError::RateLimited(after));
                         all_read = false;
                         break;
                     }
-                    tracing::warn!(
-                        "memecoin copy: a transaction the provider does not have was passed"
-                    );
-                    w.missing = None;
-                }
-                Ok(Err(e)) => {
-                    error = Some(e.into());
+                    other => Some(Some(other)),
+                },
+                Err(_) => Some(None),
+            };
+            if let Some(failure) = failed {
+                // Missing, failing or slow: it holds the cursor a few polls,
+                // then is passed, so one bad transaction cannot pin it.
+                let tries = match &w.failing {
+                    Some((signature, tries)) if *signature == info.signature => tries + 1,
+                    _ => 1,
+                };
+                if tries < MAX_TX_TRIES {
+                    w.failing = Some((info.signature.clone(), tries));
+                    error = failure;
                     all_read = false;
                     break;
                 }
-                Err(_) => {
-                    all_read = false;
-                    break;
-                }
+                tracing::warn!("memecoin copy: a transaction that could not be read was passed");
+                w.failing = None;
             }
         }
         if !known {
@@ -518,6 +536,9 @@ impl Follower {
     /// Start the daily scoring when no wallet was scored today. One run a
     /// UTC day: a run that fails is not retried before the next day, so a
     /// failing provider cannot spend the budget on harvests.
+    // ponytail: "started today" lives in memory (and in the scores once
+    // written), so a crash loop before any score is written reruns the
+    // harvest; persist a marker if that happens (0026 has no field for it).
     fn score_when_due(&mut self, now: OffsetDateTime) {
         let running = self.scoring.as_ref().is_some_and(|run| !run.is_finished());
         if running || self.scored_on == Some(utc_day(now)) {
@@ -685,6 +706,8 @@ mod tests {
         tx_limit: Mutex<Option<usize>>,
         /// Signatures the provider does not have yet.
         missing: Mutex<HashSet<String>>,
+        /// Signatures whose read always fails.
+        broken: Mutex<HashSet<String>>,
         no_price: Mutex<bool>,
         block_time: i64,
     }
@@ -778,6 +801,9 @@ mod tests {
                 .is_some_and(|limit| reads > limit)
             {
                 return Err(Self::rate_limit());
+            }
+            if self.broken.lock().unwrap().contains(signature) {
+                return Err(MarketDataError::NotFound("transaction"));
             }
             if self.missing.lock().unwrap().contains(signature) {
                 return Ok(TxSwap::Missing);
@@ -1046,6 +1072,40 @@ mod tests {
         assert!(poll_now(&mut f, WALLET).await.is_empty());
         assert!(poll_now(&mut f, WALLET).await.is_empty());
         assert_eq!(slots(&poll_now(&mut f, WALLET).await), [5]);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_whose_read_always_fails_is_passed() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(0, 1));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        poll_now(&mut f, WALLET).await;
+        let mut script = buys(1, 2);
+        script.extend(buys(0, 1));
+        source.script(WALLET, script);
+        source.broken.lock().unwrap().insert(sig(2));
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [2]);
+        assert!(f.backoff.is_none(), "not a rate limit");
+    }
+
+    #[tokio::test]
+    async fn nothing_older_than_the_cursor_is_read() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let source = Wallets::at(now);
+        source.script(WALLET, buys(0, 1));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        poll_now(&mut f, WALLET).await;
+        // A lagging node lists older transactions as new.
+        f.polled.get_mut(WALLET).unwrap().cursor = Some((sig(99), Some(now + 60)));
+        let mut script = buys(1, 2);
+        script.extend(buys(0, 1));
+        source.script(WALLET, script);
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert_eq!(f.polled[WALLET].cursor.as_ref().unwrap().0, sig(99));
     }
 
     #[tokio::test]
