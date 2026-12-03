@@ -332,8 +332,8 @@ struct Pending {
     seq: u64,
     due: Instant,
     swap: LeaderSwap,
-    /// The leader sold out before our fill.
-    leader_out: bool,
+    /// The leader's sale that sold out of this buy before our fill.
+    sold_by: Option<LeaderSwap>,
     /// Runs that failed on this sale.
     attempts: u32,
 }
@@ -343,6 +343,9 @@ struct Pending {
 struct Leader {
     wallet: String,
     mint: String,
+    /// The slot of the leader's buy we copied: an earlier sale is not its
+    /// exit.
+    slot: u64,
     /// Known from the copied swap; read again after a restart.
     decimals: Option<u8>,
     /// What the leader held right after its last buy of the mint.
@@ -540,7 +543,7 @@ impl PaperTask {
             seq: self.copy.next_seq,
             due,
             swap,
-            leader_out: false,
+            sold_by: None,
             attempts: 0,
         });
     }
@@ -727,7 +730,7 @@ impl PaperTask {
                     tokio::time::timeout(SWAP_TIMEOUT, sale).await
                 }
                 Side::Buy => {
-                    let buy = on_buy(&mut env, &pending.swap, pending.leader_out);
+                    let buy = on_buy(&mut env, &pending.swap, pending.sold_by.as_ref());
                     tokio::time::timeout(SWAP_TIMEOUT, buy).await
                 }
             };
@@ -839,6 +842,7 @@ impl PaperTask {
                     Leader {
                         wallet: wallet.clone(),
                         mint: trip.mint.clone(),
+                        slot: leader.slot,
                         decimals: None,
                         base,
                         exit_due: out,
@@ -964,8 +968,8 @@ fn mark_out<'p>(
             && p.swap.wallet == sale.wallet
             && p.swap.mint == sale.mint
     }) {
-        if leader_out(sale.held_after, p.swap.held_after, share_bps) {
-            p.leader_out = true;
+        if p.sold_by.is_none() && leader_out(sale.held_after, p.swap.held_after, share_bps) {
+            p.sold_by = Some(sale.clone());
         }
     }
 }
@@ -982,15 +986,15 @@ async fn on_sale(env: &mut Env<'_, '_>, sale: &LeaderSwap, seq: u64) -> Result<(
         .map(|(id, _)| id.clone())
         .collect();
     for id in ours {
-        // A sale from before our position opened is not its exit (block
-        // times are whole seconds).
-        let opened = env.held.iter().find(|t| t.id == id).map(|t| t.opened_at);
-        if opened.is_some_and(|opened| sale.leader_at + time::Duration::SECOND < opened) {
-            continue;
-        }
         let Some(leader) = env.state.leaders.get_mut(&id) else {
             continue;
         };
+        // A sale from before the buy we copied is not its exit. Slots, not
+        // block times against our clock: those are whole seconds and
+        // clocks drift.
+        if sale.slot < leader.slot {
+            continue;
+        }
         if leader_out(sale.held_after, leader.base, share) {
             leader.exit_due = true;
             leader.exit_swap = Some(sale.clone());
@@ -1175,7 +1179,7 @@ async fn checked_snapshot(
 async fn on_buy(
     env: &mut Env<'_, '_>,
     buy: &LeaderSwap,
-    sold_out: bool,
+    sold_by: Option<&LeaderSwap>,
 ) -> Result<(), &'static str> {
     // Forget leaders of positions closed since (by a code stop).
     let open: HashSet<&str> = env
@@ -1186,17 +1190,21 @@ async fn on_buy(
         .collect();
     env.state.leaders.retain(|id, _| open.contains(id.as_str()));
     // A buy on top of a position we copy moves the base of its exit, unless
-    // the leader has sold out since: then the copy exits.
+    // the leader has sold out since: then the copy exits after the next
+    // tick, and that sale is recorded as its exit.
     if let Some(leader) = env
         .state
         .leaders
         .values_mut()
         .find(|l| l.wallet == buy.wallet && l.mint == buy.mint && !l.exit_due)
     {
-        if sold_out {
-            leader.exit_due = true;
-        } else {
-            leader.base = buy.held_after;
+        match sold_by {
+            Some(sale) => {
+                leader.exit_due = true;
+                leader.exit_swap = Some(sale.clone());
+                leader.decimals = Some(sale.decimals);
+            }
+            None => leader.base = buy.held_after,
         }
         return Ok(());
     }
@@ -1218,7 +1226,7 @@ async fn on_buy(
         time::Duration::seconds(i64::try_from(copy.params.max_signal_age_secs).unwrap_or(0));
     let delay =
         time::Duration::milliseconds(i64::try_from(copy.params.decision_delay_ms).unwrap_or(0));
-    let skip = if sold_out {
+    let skip = if sold_by.is_some() {
         Some(SkipReason::LeaderAlreadyOut)
     } else if buy.exits_only || env.handle.copy.disabled(&buy.wallet) {
         Some(SkipReason::Disabled)
@@ -1400,6 +1408,7 @@ async fn on_buy(
                 Leader {
                     wallet: buy.wallet.clone(),
                     mint: buy.mint.clone(),
+                    slot: buy.slot,
                     decimals: Some(buy.decimals),
                     base: buy.held_after,
                     exit_due: false,
@@ -1548,13 +1557,19 @@ mod tests {
                 seq,
                 due: Instant::now(),
                 swap,
-                leader_out: false,
+                sold_by: None,
                 attempts: 0,
             })
             .collect();
         mark_out(pending.iter_mut(), &sale, 3, 5_000);
-        let out: Vec<bool> = pending.iter().map(|p| p.leader_out).collect();
+        let out: Vec<bool> = pending.iter().map(|p| p.sold_by.is_some()).collect();
         assert_eq!(out, [true, false, false]);
+        assert_eq!(pending[0].sold_by.as_ref(), Some(&sale));
+        // The first sale that sold out of it is kept.
+        let mut later = sale.clone();
+        later.held_after = 0;
+        mark_out(pending.iter_mut(), &later, 5, 5_000);
+        assert_eq!(pending[0].sold_by.as_ref(), Some(&sale));
     }
 
     #[test]
@@ -1648,6 +1663,7 @@ mod tests {
             Leader {
                 wallet: WALLET.into(),
                 mint: MINT_A.into(),
+                slot: 1,
                 decimals: Some(6),
                 base: 100,
                 exit_due: false,
@@ -1695,7 +1711,7 @@ mod tests {
             seq: 1,
             due: Instant::now(),
             swap: swap(MINT_A, Side::Sell, "0.001", 1, 0, 0),
-            leader_out: false,
+            sold_by: None,
             attempts: 0,
         });
         let mut steps = Vec::new();
@@ -1718,6 +1734,8 @@ mod tests {
         entries: Mutex<HashMap<String, u128>>,
         /// Observations hang.
         hang: Mutex<bool>,
+        /// Transaction reads fail.
+        swap_fails: Mutex<bool>,
     }
 
     impl CopyMarket {
@@ -1732,6 +1750,7 @@ mod tests {
                 balances: Mutex::new(HashMap::new()),
                 entries: Mutex::new(HashMap::new()),
                 hang: Mutex::new(false),
+                swap_fails: Mutex::new(false),
             }
         }
 
@@ -1820,6 +1839,9 @@ mod tests {
             signature: &str,
             wallet: Option<&str>,
         ) -> Result<TxSwap, MarketDataError> {
+            if *self.swap_fails.lock().unwrap() {
+                return Err(MarketDataError::NotFound("transaction"));
+            }
             let Some(after) = self.entries.lock().unwrap().get(signature).copied() else {
                 return Ok(TxSwap::Missing);
             };
@@ -2387,6 +2409,112 @@ mod tests {
         market.balances.lock().unwrap().insert(MINT_A.into(), 400);
         let mut task = PaperTask::new(profile, Arc::new(PaperHandle::new(true)));
         let mut fill = || LANDS;
+        task.copy_after_tick(&db, &market, &mut fill).await?;
+        assert!(paper_store::load_held_trips(&db).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_sale_from_before_the_copied_buy_is_not_its_exit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect().await?;
+        let profile = copy_profile(|_| ());
+        following(&db, &profile, WalletStatus::Followed).await?;
+        let market = CopyMarket::new();
+        let mut task = PaperTask::new(profile, Arc::new(PaperHandle::new(true)));
+        let mut buy = swap(MINT_A, Side::Buy, "0.001", 1, 1_000, 1);
+        buy.slot = 10;
+        handle(&mut task, &db, &market, buy).await?;
+        assert_eq!(paper_store::load_held_trips(&db).await?.len(), 1);
+        // A sale of everything from an earlier slot, stamped after our fill
+        // and seen after it: not this position's exit.
+        let mut old = swap(MINT_A, Side::Sell, "0.001", 1, 0, 0);
+        old.slot = 9;
+        handle(&mut task, &db, &market, old).await?;
+        assert_eq!(paper_store::load_held_trips(&db).await?.len(), 1);
+        // The same sale in the buy's slot is.
+        let mut sale = swap(MINT_A, Side::Sell, "0.001", 1, 0, 0);
+        sale.slot = 10;
+        handle(&mut task, &db, &market, sale).await?;
+        assert!(paper_store::load_held_trips(&db).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_buy_on_top_the_leader_sold_out_of_exits_with_that_sale(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect().await?;
+        let profile = copy_profile(|_| ());
+        following(&db, &profile, WalletStatus::Followed).await?;
+        let market = CopyMarket::new();
+        let mut task = PaperTask::new(profile, Arc::new(PaperHandle::new(true)));
+        handle(
+            &mut task,
+            &db,
+            &market,
+            swap(MINT_A, Side::Buy, "0.001", 1, 100, 1),
+        )
+        .await?;
+        let trip = paper_store::load_held_trips(&db).await?.remove(0);
+        // It buys up to 1,000, and sells back to 100 before that buy's turn:
+        // no exit of the 100 we copied, but it sold out of the buy on top.
+        task.copy_receive(&db, swap(MINT_A, Side::Buy, "0.001", 1, 1_000, 0))
+            .await;
+        task.copy.pending[0].due = Instant::now() + StdDuration::from_secs(3_600);
+        let sale = swap(MINT_A, Side::Sell, "0.001", 1, 100, 0);
+        task.copy_receive(&db, sale.clone()).await;
+        let mut fill = || LANDS;
+        task.copy_run(&db, &market, &mut fill).await?;
+        assert_eq!(task.copy.pending.len(), 1);
+        assert_eq!(task.copy.pending[0].sold_by.as_ref(), Some(&sale));
+        task.copy.pending[0].due = Instant::now();
+        task.copy_run(&db, &market, &mut fill).await?;
+        let leader = &task.copy.leaders[&trip.id];
+        assert!(leader.exit_due);
+        assert_eq!(leader.exit_swap.as_ref(), Some(&sale));
+        assert_eq!(paper_store::load_held_trips(&db).await?.len(), 1);
+
+        // The exit follows the next tick, with the sale as its signal.
+        task.copy_after_tick(&db, &market, &mut fill).await?;
+        assert!(paper_store::load_held_trips(&db).await?.is_empty());
+        let closed = paper_store::recent_closed_trips(&db, 1).await?;
+        assert_eq!(closed[0].close.as_ref().unwrap().exit_reason, "leader_exit");
+        let rows = signals(&db).await?;
+        let exit = rows.iter().find(|s| s.side == Side::Sell).unwrap();
+        assert_eq!(exit.leader_signature, sale.signature);
+        assert_eq!(exit.outcome, Outcome::Entered { trip_id: trip.id });
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_restart_reads_the_copied_buy_again_after_a_read_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = connect().await?;
+        let profile = copy_profile(|_| ());
+        following(&db, &profile, WalletStatus::Followed).await?;
+        let market = CopyMarket::new();
+        let mut task = PaperTask::new(profile.clone(), Arc::new(PaperHandle::new(true)));
+        let buy = swap(MINT_A, Side::Buy, "0.001", 1, 1_000, 1);
+        market
+            .entries
+            .lock()
+            .unwrap()
+            .insert(buy.signature.clone(), 1_000);
+        handle(&mut task, &db, &market, buy).await?;
+        // Restarted after the leader sold 60%, and the copied buy cannot be
+        // read yet: nothing is decided, the position stays.
+        market.balances.lock().unwrap().insert(MINT_A.into(), 400);
+        *market.swap_fails.lock().unwrap() = true;
+        let mut task = PaperTask::new(profile, Arc::new(PaperHandle::new(true)));
+        let mut fill = || LANDS;
+        task.copy_after_tick(&db, &market, &mut fill).await?;
+        assert_eq!(paper_store::load_held_trips(&db).await?.len(), 1);
+        assert!(task.copy.leaders.is_empty() && task.copy.unmapped.is_empty());
+        // Read after the next tick: the copy exits.
+        *market.swap_fails.lock().unwrap() = false;
         task.copy_after_tick(&db, &market, &mut fill).await?;
         assert!(paper_store::load_held_trips(&db).await?.is_empty());
         Ok(())
