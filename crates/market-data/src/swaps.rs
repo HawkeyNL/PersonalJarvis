@@ -61,6 +61,13 @@ pub struct SwapEvent {
     pub quote: Quote,
     /// Raw units of `quote`, paid or received.
     pub quote_amount: u128,
+    /// Raw units of `mint` in the wallet's token accounts that appear in
+    /// the transaction, after it. An undercount when the wallet also holds
+    /// the mint in an account the transaction does not touch.
+    pub token_after: u128,
+    /// The transaction fee, priority fee included, when the wallet paid it
+    /// (account key 0); otherwise 0.
+    pub fee_lamports: u64,
 }
 
 /// Why a transaction is not read as a swap, for metrics.
@@ -115,6 +122,7 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
     // missing before was opened, one missing after was closed.
     let mut accounts = BTreeSet::new();
     let mut mints: BTreeMap<&str, (i128, u8)> = BTreeMap::new();
+    let mut after: BTreeMap<&str, u128> = BTreeMap::new();
     for (balances, sign) in [(pre_tokens, -1), (post_tokens, 1)] {
         let mut listed = BTreeSet::new();
         for balance in balances {
@@ -134,6 +142,9 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
                 return Err(SkipReason::Malformed);
             }
             *delta += sign * i128::from(amount.amount);
+            if sign > 0 {
+                *after.entry(&balance.mint).or_default() += u128::from(amount.amount);
+            }
         }
     }
 
@@ -145,10 +156,12 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
     // counts that rent as price (about 0.002 SOL); read the program's
     // accounts if small trades need exact prices.
     let mut sol: i128 = accounts.iter().map(|&i| lamports(i)).sum();
+    let mut fee_lamports = 0;
     if let Some(i) = wallet_index {
         sol += lamports(i);
         if i == 0 {
             sol += i128::from(meta.fee);
+            fee_lamports = meta.fee;
         }
     }
     // Wrapped SOL is already in the lamports above.
@@ -185,6 +198,8 @@ pub fn parse_swap(tx: &Transaction, wallet: &str) -> Result<SwapEvent, SkipReaso
         token_decimals: decimals,
         quote,
         quote_amount: quote_amount.unsigned_abs(),
+        token_after: after.get(mint).copied().unwrap_or(0),
+        fee_lamports,
     })
 }
 
@@ -362,6 +377,24 @@ mod tests {
         });
         let event = parse_swap(&tx, WALLET).unwrap();
         assert_eq!(event.quote_amount, 250_000_000 + 65_000);
+        assert_eq!(event.fee_lamports, 0);
+        assert_ne!(tx.fee_payer(), Some(WALLET));
+        assert_eq!(swap(RAYDIUM_CPMM_BUY).unwrap().fee_lamports, 65_000);
+        assert_eq!(edited(RAYDIUM_CPMM_BUY, |_| ()).fee_payer(), Some(WALLET));
+    }
+
+    #[test]
+    fn the_balance_after_is_the_wallets_whole_holding() {
+        // A buy on top of a held bag, a partial sell and a first buy.
+        assert_eq!(
+            swap(RAYDIUM_CPMM_BUY).unwrap().token_after,
+            42_010_000_000_000
+        );
+        assert_eq!(swap(PUMPSWAP_SELL).unwrap().token_after, 1_000_000_000_000);
+        assert_eq!(
+            swap(PUMP_CURVE_BUY).unwrap().token_after,
+            15_234_567_890_123
+        );
     }
 
     #[test]

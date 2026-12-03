@@ -77,7 +77,7 @@ impl From<surrealdb::Error> for MemecoinStoreError {
     }
 }
 
-type Result<T> = std::result::Result<T, MemecoinStoreError>;
+pub(super) type Result<T> = std::result::Result<T, MemecoinStoreError>;
 
 /// One filter decision. `reason` is `None` for an accepted candidate.
 #[derive(Debug, Clone, PartialEq)]
@@ -210,12 +210,12 @@ const EXIT_REASONS: &[&str] = &[
     "rug_exit",
 ];
 
-fn rfc3339(at: OffsetDateTime) -> Result<String> {
+pub(super) fn rfc3339(at: OffsetDateTime) -> Result<String> {
     at.format(&Rfc3339)
         .map_err(|_| MemecoinStoreError::InvalidData)
 }
 
-fn decimal(value: &str) -> Result<Decimal> {
+pub(super) fn decimal(value: &str) -> Result<Decimal> {
     Decimal::from_str(value).map_err(|_| MemecoinStoreError::InvalidData)
 }
 
@@ -230,18 +230,26 @@ fn known(value: &str, set: &[&'static str]) -> Result<&'static str> {
         .ok_or(MemecoinStoreError::InvalidData)
 }
 
-async fn run(db: &Database, query: &str, bindings: Value) -> Result<surrealdb::Response> {
+pub(super) async fn run(
+    db: &Database,
+    query: &str,
+    bindings: Value,
+) -> Result<surrealdb::Response> {
     Ok(db.query(query).bind(bindings).await?.check()?)
 }
 
-async fn rows<T: DeserializeOwned>(db: &Database, query: &str, bindings: Value) -> Result<Vec<T>> {
+pub(super) async fn rows<T: DeserializeOwned>(
+    db: &Database,
+    query: &str,
+    bindings: Value,
+) -> Result<Vec<T>> {
     Ok(run(db, query, bindings).await?.take(0)?)
 }
 
 /// A query on one record. The record id is bound on its own: inside a JSON
 /// binding it would arrive as a plain object (and `type::thing` is gone in
 /// SurrealDB 3).
-async fn record_rows<T: DeserializeOwned>(
+pub(super) async fn record_rows<T: DeserializeOwned>(
     db: &Database,
     query: &str,
     table: &str,
@@ -468,7 +476,7 @@ const MAX_PARAMS: usize = 8192;
 const MAX_CHANGED_BY: usize = 64;
 
 /// A base58 Solana address, as the schema checks it.
-fn valid_address(address: &str) -> bool {
+pub(super) fn valid_address(address: &str) -> bool {
     (32..=44).contains(&address.len())
         && address
             .bytes()
@@ -1720,8 +1728,9 @@ pub async fn strategy_performance(db: &Database, strategy_id: &str) -> Result<St
 /// Delete, in bounded batches: candidate decisions and gate snapshots after
 /// [`RETENTION_DAYS`], agent decisions after [`DECISION_RETENTION_DAYS`],
 /// observations after [`OBSERVATION_FULL_HOURS`] except the daily ones, which
-/// go after [`OBSERVATION_RETENTION_DAYS`], and universe entries
-/// [`UNIVERSE_RETENTION_DAYS`] after their migration. The paper ledger itself
+/// go after [`OBSERVATION_RETENTION_DAYS`], universe entries
+/// [`UNIVERSE_RETENTION_DAYS`] after their migration, and copy signals
+/// after [`super::copy::store::SIGNAL_RETENTION_DAYS`]. The paper ledger itself
 /// (trips and costs) and the strategies are kept: the paper gate needs their
 /// whole history.
 pub async fn prune(db: &Database) -> Result<usize> {
@@ -1750,6 +1759,13 @@ pub async fn prune(db: &Database) -> Result<usize> {
         (
             "memecoin_universe",
             format!("migrated_at < time::now() - {UNIVERSE_RETENTION_DAYS}d"),
+        ),
+        (
+            "memecoin_copy_signals",
+            format!(
+                "detected_at < time::now() - {}d",
+                super::copy::store::SIGNAL_RETENTION_DAYS
+            ),
         ),
     ] {
         let query = format!(

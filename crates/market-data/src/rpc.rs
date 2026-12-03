@@ -223,6 +223,16 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// The fee payer (account key 0): in a pool's transaction, normally the
+    /// trader.
+    pub fn fee_payer(&self) -> Option<&str> {
+        self.transaction
+            .message
+            .account_keys
+            .first()
+            .map(String::as_str)
+    }
+
     /// The message keys followed by a v0 transaction's loaded writable and
     /// then readonly keys: the order every account index refers to.
     pub(crate) fn account_keys(&self) -> Vec<&str> {

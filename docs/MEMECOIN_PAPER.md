@@ -125,6 +125,11 @@ ships no values.
   and `new_strategies_enabled` (default `true`).
 - `trend` (optional, default `false`): opt in to the trend strategy (below).
   Absent or `false`: it is never seeded and the watch sweep does not run.
+- `copy` (optional): copy trading (below). Absent: off; nothing of it runs
+  or is written. Fields, all optional: `wallets` (up to 20 owner seed
+  addresses), `max_polled_wallets` (1–10, default 5), and
+  `min_leader_hold_secs` and `min_launch_age_secs`, which can only raise the
+  code floors (30 s and 60 s).
 
 While the profile has a `strategy`, everything except `watchlist`,
 `discovery` and `goal_multiple` is recorded with its version. Changing any of
@@ -517,6 +522,58 @@ Discovery reads only the primary RPC provider. A discovered mint is just a
 name to look at: it goes through the same DexScreener pair, cross-checked
 RPC reads and hard filters as a watchlist mint, so a wrong answer can only
 cost a candidate, never let one through.
+
+## Copy wallets
+
+Paper only, like everything here. With a `copy` section Core follows a few
+wallets and records what copying them would have done.
+
+**Wallets** move from candidate to probation to followed, or are dropped
+(the reason is stored). An owner's disable sticks until the owner enables
+the wallet again.
+- Owner seed wallets are added as candidates.
+- Once a day, at most 50 candidates are harvested: wallets that bought at
+  least 2 of the day's winners. A winner is a mint that passed the filter and
+  rose at least 50% over 24 hours by our own observations; the top 5 are used,
+  reading 100 transactions of each one's main pool.
+- Once a day every wallet that is not dropped is rescored through the code's
+  gates (sample size, hold time, launch buys, bot activity, wash trading,
+  profit quality). The first day reads its newest 100 transactions; each
+  later day adds its newest 100 new ones, so the history deepens. That memory
+  is lost on a restart.
+- **The insider gate is not evaluated yet:** no wallet's created mints or
+  plain transfers in are read, so it passes every wallet.
+- A candidate that fails the gates rests 7 days before it is scored again,
+  and a discovered one is then removed. Free polling slots go to the best
+  passing candidates, on probation. A probation wallet whose shadow copies
+  work (at least 10, median return above zero, median lateness at most
+  800 bps) is followed.
+- Drop rules apply to probation and followed wallets: drawdown, losing
+  streak, rug exposure, front-running copiers, too-fast holds, inactivity and
+  clusters.
+
+**Polling.** The followed and probation wallets the owner has not disabled
+are polled (followed first, at most `max_polled_wallets`), plus the leaders
+of held copy positions whatever their state.
+- A leader of a held position is polled every 15 s, other wallets every
+  minute, and wallets quiet for two weeks every 15 minutes.
+- A poll is one `getSignaturesForAddress` since the last signature read (up
+  to 1,000 in one call) and at most 10 `getTransaction` calls, oldest unread
+  first, within 5 s. A transaction the provider does not have yet holds the
+  poll back up to 3 times.
+- After a restart only swaps younger than 120 s are read.
+- Polling reads the primary RPC provider only.
+
+**RPC budget.** All copy calls (polling, scoring, harvest) share a budget of
+12,000 calls per UTC day.
+- From 80% of it on, wallets without a held position are polled every 2
+  minutes. Once it is spent, only the leaders of held positions are polled.
+- Scoring uses at most 2,500 calls, about one a second, never past 4,000
+  calls into the day, and stops at the first rate limit.
+- After a restart the share of the day already gone counts as spent.
+- A rate limit backs polling off from 30 s up to 15 minutes.
+- **Measure the paper trader's own RPC use before enabling copy:** both use
+  the same provider and its free tier.
 
 ## API (owner session, like every `/v1` route)
 

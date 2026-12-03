@@ -15,6 +15,7 @@
 //! [`discovery`]: jarvis_market_data::discovery
 
 pub mod agent;
+pub mod copy;
 pub mod profile;
 pub mod rug;
 pub mod store;
@@ -32,8 +33,9 @@ use jarvis_market_data::discovery::{self, Discovery, Migration, PollStats};
 use jarvis_market_data::jupiter::{JupiterClient, QuoteRequest};
 use jarvis_market_data::launch::{self, Creator, Launch, LaunchBuys};
 use jarvis_market_data::pools;
-use jarvis_market_data::rpc::{CrossCheckedRpc, RpcEndpoint};
+use jarvis_market_data::rpc::{CrossCheckedRpc, RpcEndpoint, SignatureInfo};
 use jarvis_market_data::snapshot::{to_snapshot, Observation};
+use jarvis_market_data::swaps::{parse_swap, SwapEvent};
 use jarvis_market_data::{ApiKey, MarketDataError};
 use jarvis_onchain::config::{self, seeds, trend_seed, Family, StrategyConfig};
 use jarvis_onchain::filter::{self, FilterRules, RejectReason, Verdict};
@@ -222,6 +224,8 @@ pub struct PaperHandle {
     disabled_now: Mutex<HashSet<String>>,
     agent: RwLock<Option<AgentStatus>>,
     pub enable_challenges: Mutex<EnableChallenges>,
+    /// Per-wallet copy kill switch and the leaders of held copy positions.
+    pub copy: copy::CopyHandle,
 }
 
 impl PaperHandle {
@@ -390,6 +394,43 @@ pub trait MarketSource: Send + Sync {
     ) -> Result<Option<Decimal>, MarketDataError> {
         Err(MarketDataError::NotFound("sell quote"))
     }
+    /// Raw units of `mint` that `usdc` raw USDC buys now; `None` without a
+    /// route.
+    async fn buy_quote(&self, _mint: &str, _usdc: u64) -> Result<Option<u64>, MarketDataError> {
+        Err(MarketDataError::NotFound("buy quote"))
+    }
+    /// Up to `limit` signatures of `address`'s transactions older than
+    /// `before` and newer than `until`, newest first, from one provider: for
+    /// polling, never for a filter decision.
+    async fn signatures(
+        &self,
+        _address: &str,
+        _before: Option<&str>,
+        _until: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<SignatureInfo>, MarketDataError> {
+        Err(MarketDataError::NotFound("signatures"))
+    }
+    /// The swap `wallet` made in transaction `signature`, or with `None` the
+    /// swap of its fee payer.
+    async fn swap(
+        &self,
+        _signature: &str,
+        _wallet: Option<&str>,
+    ) -> Result<TxSwap, MarketDataError> {
+        Err(MarketDataError::NotFound("swap"))
+    }
+}
+
+/// What one transaction is to a wallet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxSwap {
+    /// The provider does not have the transaction (yet).
+    Missing,
+    /// It is not a swap of the wallet.
+    NotSwap,
+    /// The wallet's swap, with the wallet.
+    Swap(String, SwapEvent),
 }
 
 pub struct LiveMarket {
@@ -530,6 +571,45 @@ impl MarketSource for LiveMarket {
             Err(MarketDataError::NoRoute) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    async fn buy_quote(&self, mint: &str, usdc: u64) -> Result<Option<u64>, MarketDataError> {
+        let request = QuoteRequest {
+            input_mint: USDC_MINT.to_owned(),
+            output_mint: mint.to_owned(),
+            amount: usdc,
+            slippage_bps: None,
+        };
+        match self.jupiter.quote(&request).await {
+            Ok(quote) => Ok(Some(quote.out_amount)),
+            Err(MarketDataError::NoRoute) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn signatures(
+        &self,
+        address: &str,
+        before: Option<&str>,
+        until: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SignatureInfo>, MarketDataError> {
+        self.rpc
+            .signatures_for_address(address, before, until, limit)
+            .await
+    }
+
+    async fn swap(&self, signature: &str, wallet: Option<&str>) -> Result<TxSwap, MarketDataError> {
+        let Some(tx) = self.rpc.transaction(signature).await? else {
+            return Ok(TxSwap::Missing);
+        };
+        let Some(wallet) = wallet.or_else(|| tx.fee_payer()).map(str::to_owned) else {
+            return Ok(TxSwap::NotSwap);
+        };
+        Ok(match parse_swap(&tx, &wallet) {
+            Ok(event) => TxSwap::Swap(wallet, event),
+            Err(_) => TxSwap::NotSwap,
+        })
     }
 }
 
