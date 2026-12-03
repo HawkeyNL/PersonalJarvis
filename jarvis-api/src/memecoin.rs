@@ -399,27 +399,38 @@ pub trait MarketSource: Send + Sync {
     async fn buy_quote(&self, _mint: &str, _usdc: u64) -> Result<Option<u64>, MarketDataError> {
         Err(MarketDataError::NotFound("buy quote"))
     }
-    /// Up to `limit` signatures of `address`'s transactions newer than
-    /// `until`, newest first, from one provider: for polling, never for a
-    /// filter decision.
+    /// Up to `limit` signatures of `address`'s transactions older than
+    /// `before` and newer than `until`, newest first, from one provider: for
+    /// polling, never for a filter decision.
     async fn signatures(
         &self,
         _address: &str,
+        _before: Option<&str>,
         _until: Option<&str>,
         _limit: usize,
     ) -> Result<Vec<SignatureInfo>, MarketDataError> {
         Err(MarketDataError::NotFound("signatures"))
     }
     /// The swap `wallet` made in transaction `signature`, or with `None` the
-    /// swap of its fee payer, with that wallet. `None` when the provider
-    /// does not have the transaction or it is not a swap.
+    /// swap of its fee payer.
     async fn swap(
         &self,
         _signature: &str,
         _wallet: Option<&str>,
-    ) -> Result<Option<(String, SwapEvent)>, MarketDataError> {
+    ) -> Result<TxSwap, MarketDataError> {
         Err(MarketDataError::NotFound("swap"))
     }
+}
+
+/// What one transaction is to a wallet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxSwap {
+    /// The provider does not have the transaction (yet).
+    Missing,
+    /// It is not a swap of the wallet.
+    NotSwap,
+    /// The wallet's swap, with the wallet.
+    Swap(String, SwapEvent),
 }
 
 pub struct LiveMarket {
@@ -579,26 +590,26 @@ impl MarketSource for LiveMarket {
     async fn signatures(
         &self,
         address: &str,
+        before: Option<&str>,
         until: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SignatureInfo>, MarketDataError> {
         self.rpc
-            .signatures_for_address(address, None, until, limit)
+            .signatures_for_address(address, before, until, limit)
             .await
     }
 
-    async fn swap(
-        &self,
-        signature: &str,
-        wallet: Option<&str>,
-    ) -> Result<Option<(String, SwapEvent)>, MarketDataError> {
+    async fn swap(&self, signature: &str, wallet: Option<&str>) -> Result<TxSwap, MarketDataError> {
         let Some(tx) = self.rpc.transaction(signature).await? else {
-            return Ok(None);
+            return Ok(TxSwap::Missing);
         };
         let Some(wallet) = wallet.or_else(|| tx.fee_payer()).map(str::to_owned) else {
-            return Ok(None);
+            return Ok(TxSwap::NotSwap);
         };
-        Ok(parse_swap(&tx, &wallet).ok().map(|event| (wallet, event)))
+        Ok(match parse_swap(&tx, &wallet) {
+            Ok(event) => TxSwap::Swap(wallet, event),
+            Err(_) => TxSwap::NotSwap,
+        })
     }
 }
 

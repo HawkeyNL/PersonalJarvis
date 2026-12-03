@@ -1,25 +1,30 @@
 //! The follower: polls the followed and probation wallets for new swaps and
 //! queues them for the paper task. Reads only, on the primary RPC.
 //!
-//! Each wallet is polled on its own cadence: hot (it swapped within the
-//! last hour) every 15 s, warm every minute, dormant (quiet for two weeks)
-//! every 15 minutes. One poll is one `getSignaturesForAddress` since the
-//! last signature seen plus at most [`MAX_TX_PER_POLL`] transactions, within
-//! [`POLL_TIMEOUT`]. All copy RPC calls share a daily budget: from 80% on
-//! no wallet is polled faster than warm, and once it is spent only the
-//! leaders of held copy positions are polled, so their exits follow. A rate
-//! limit backs every poll off. The cursor lives in memory: after a restart
-//! only swaps younger than the loosest signal age are read again.
+//! Each wallet is polled on its own cadence: a leader of a held copy
+//! position every 15 s, so its exit is seen soon; other wallets every
+//! minute, and every 15 minutes once quiet for two weeks. One poll is one
+//! `getSignaturesForAddress` since the last signature read plus at most
+//! [`MAX_TX_PER_POLL`] transactions, oldest first, within [`POLL_TIMEOUT`].
+//! All copy RPC calls share a daily budget: from 80% on, wallets without a
+//! held position are polled every two minutes, and once it is spent only
+//! the leaders of held positions are polled. A rate limit backs every poll
+//! off. The cursor lives in memory: after a restart only swaps younger than
+//! the loosest signal age are read again (the paper task reconciles held
+//! positions from the leaders' balances).
+//!
+//! Within a slot, swaps keep the order `getSignaturesForAddress` lists them
+//! in; that this is transaction order is not verified for every provider.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-use jarvis_market_data::rpc::SignatureInfo;
+use jarvis_market_data::rpc::{SignatureInfo, MAX_SIGNATURES_PER_CALL};
 use jarvis_market_data::swaps::{SwapEvent, WSOL_MINT};
 use jarvis_market_data::MarketDataError;
 use jarvis_onchain::config::copy_bounds;
-use jarvis_onchain::copy::{self as onchain_copy, Activity, WalletStatus};
+use jarvis_onchain::copy::{self as onchain_copy, Activity, Side, WalletStatus};
 use jarvis_onchain::profile::CopySettings;
 use jarvis_store::Database;
 use rust_decimal::Decimal;
@@ -29,22 +34,27 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{record_queue_full, score, store, LeaderSwap, COPY_STRATEGY_ID, SIGNAL_QUEUE};
-use crate::memecoin::{bounded, store as paper_store, MarketSource, PaperHandle};
+use crate::memecoin::{bounded, store as paper_store, MarketSource, PaperHandle, TxSwap};
 
-/// Signatures read per poll ...
-pub const POLL_LIMIT: usize = 20;
-/// ... and transactions, the newest first.
+/// Signatures read per poll: one call reaches back to the cursor ...
+pub const POLL_LIMIT: usize = MAX_SIGNATURES_PER_CALL;
+/// ... and at most this many transactions are read, the oldest unread
+/// first.
 pub const MAX_TX_PER_POLL: usize = 10;
 /// One poll of one wallet, every call included.
 pub const POLL_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-pub const HOT_EVERY: StdDuration = StdDuration::from_secs(15);
+/// A leader of a held copy position, never slowed down ...
+pub const HELD_EVERY: StdDuration = StdDuration::from_secs(15);
+/// ... other wallets ...
 pub const WARM_EVERY: StdDuration = StdDuration::from_secs(60);
+/// ... from 80% of the budget on ...
+pub const THROTTLED_EVERY: StdDuration = StdDuration::from_secs(120);
+/// ... and wallets quiet for two weeks.
 pub const DORMANT_EVERY: StdDuration = StdDuration::from_secs(15 * 60);
-/// A wallet that swapped this recently is hot.
-pub const HOT_WINDOW: time::Duration = time::Duration::minutes(60);
 /// Copy RPC calls per UTC day: polling, scoring and the harvest.
 pub const DAILY_RPC_BUDGET: u32 = 12_000;
-/// From this share of the budget on, hot wallets are polled as warm.
+/// From this share of the budget on, wallets without a held position slow
+/// down.
 const THROTTLE_BPS: u64 = 8_000;
 const STEP_EVERY: StdDuration = StdDuration::from_secs(5);
 /// The wallets to poll and the copy strategy are read this often.
@@ -56,6 +66,11 @@ const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 /// A rate limit backs off at least this long, doubling up to the max.
 const BACKOFF_MIN: StdDuration = StdDuration::from_secs(30);
 const BACKOFF_MAX: StdDuration = StdDuration::from_secs(15 * 60);
+/// A transaction the provider does not have yet holds the cursor this many
+/// polls, then is passed.
+const MAX_MISSING_TRIES: u32 = 3;
+/// Signatures remembered per wallet, so a swap is never queued twice.
+const SEEN: usize = 64;
 
 /// RPC calls counted per UTC day.
 #[derive(Debug)]
@@ -74,6 +89,21 @@ impl Budget {
         }
     }
 
+    /// After a start the day's use so far is not known: count the share of
+    /// the budget the day has used up in time.
+    // ponytail: an estimate; persist the count if restarts during the day
+    // become common (it needs a schema field).
+    pub fn restarted(limit: u32, now: OffsetDateTime) -> Self {
+        let now = now.to_offset(time::UtcOffset::UTC);
+        let elapsed = u64::try_from((now - now.replace_time(time::Time::MIDNIGHT)).whole_seconds())
+            .unwrap_or(0);
+        let used = u64::from(limit) * elapsed.min(86_400) / 86_400;
+        Self {
+            used: u32::try_from(used).unwrap_or(limit),
+            ..Self::new(limit, now)
+        }
+    }
+
     fn roll(&mut self, now: OffsetDateTime) {
         let today = utc_day(now);
         if today != self.day {
@@ -85,8 +115,13 @@ impl Budget {
     /// Count one call; `false` (nothing counted) when the day's budget is
     /// spent, unless the call is `exempt`.
     pub fn spend(&mut self, now: OffsetDateTime, exempt: bool) -> bool {
+        self.spend_keeping(now, 0, exempt)
+    }
+
+    /// Count one call only while `reserve` calls stay unspent after it.
+    pub fn spend_keeping(&mut self, now: OffsetDateTime, reserve: u32, exempt: bool) -> bool {
         self.roll(now);
-        if self.used >= self.limit && !exempt {
+        if self.used.saturating_add(reserve) >= self.limit && !exempt {
             return false;
         }
         self.used = self.used.saturating_add(1);
@@ -111,33 +146,28 @@ fn utc_day(at: OffsetDateTime) -> Date {
 /// Shared by the follower and the daily scoring.
 pub type SharedBudget = Arc<Mutex<Budget>>;
 
-/// Count one call against `budget`; a poisoned lock spends nothing.
+/// Count one call against `budget`. A poisoned lock lets only exempt calls
+/// through.
 pub(super) fn spend(budget: &SharedBudget, now: OffsetDateTime, exempt: bool) -> bool {
-    budget.lock().is_ok_and(|mut b| b.spend(now, exempt))
+    budget.lock().map_or(exempt, |mut b| b.spend(now, exempt))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
-    Hot,
-    Warm,
-    Dormant,
-}
-
-/// A wallet never seen swapping is warm until it is.
-pub fn tier(last_swap_at: Option<OffsetDateTime>, now: OffsetDateTime) -> Tier {
-    match last_swap_at {
-        None => Tier::Warm,
-        Some(at) if now - at < HOT_WINDOW => Tier::Hot,
-        Some(_) if onchain_copy::activity(last_swap_at, now) == Activity::Active => Tier::Warm,
-        Some(_) => Tier::Dormant,
-    }
-}
-
-pub fn cadence(tier: Tier, throttled: bool) -> StdDuration {
-    match (tier, throttled) {
-        (Tier::Hot, false) => HOT_EVERY,
-        (Tier::Hot, true) | (Tier::Warm, _) => WARM_EVERY,
-        (Tier::Dormant, _) => DORMANT_EVERY,
+/// How often a wallet is polled: a held position's leader always fast, a
+/// wallet quiet for two weeks slowly, others slower once the budget is
+/// throttled.
+pub fn cadence(
+    held: bool,
+    last_swap_at: Option<OffsetDateTime>,
+    throttled: bool,
+    now: OffsetDateTime,
+) -> StdDuration {
+    let dormant =
+        last_swap_at.is_some() && onchain_copy::activity(last_swap_at, now) != Activity::Active;
+    match (held, dormant, throttled) {
+        (true, _, _) => HELD_EVERY,
+        (false, true, _) => DORMANT_EVERY,
+        (false, false, true) => THROTTLED_EVERY,
+        (false, false, false) => WARM_EVERY,
     }
 }
 
@@ -166,44 +196,75 @@ impl From<MarketDataError> for PollError {
     }
 }
 
-/// One poll of `address` since `cursor`, within [`POLL_TIMEOUT`]: the new
-/// cursor and the swaps read, in slot order and within a slot in
-/// transaction order. Transactions are read oldest first and the cursor
-/// moves only past those read, so a poll cut short by its deadline, the
-/// budget or a failed read loses nothing; the next one goes on from there.
-/// Without a cursor (the first poll after a start) only swaps younger than
-/// the loosest signal age are read, and the cursor starts at the newest.
+/// A wallet being polled.
+#[derive(Debug, Default)]
+struct Polled {
+    probation: bool,
+    /// Polled only for the exits of held positions.
+    exits_only: bool,
+    /// The newest signature read, and its block time.
+    cursor: Option<(String, Option<i64>)>,
+    /// Signatures read lately, never queued twice.
+    seen: VecDeque<String>,
+    /// A transaction the provider did not have, and how often.
+    missing: Option<(String, u32)>,
+    last_poll: Option<Instant>,
+    last_swap_at: Option<OffsetDateTime>,
+}
+
+impl Polled {
+    fn saw(&mut self, signature: &str) {
+        if self.seen.len() >= SEEN {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(signature.to_owned());
+    }
+
+    /// Move the cursor to `info`, never to an older block.
+    fn advance(&mut self, info: &SignatureInfo) {
+        let older = matches!(
+            (&self.cursor, info.block_time),
+            (Some((_, Some(at))), Some(time)) if time < *at
+        );
+        if !older {
+            self.cursor = Some((info.signature.clone(), info.block_time));
+        }
+    }
+}
+
+/// One poll of `address` since its cursor, within [`POLL_TIMEOUT`]: the
+/// swaps read, in slot order, and the error that stopped it, if any.
+/// Transactions are read oldest first and the cursor moves only past those
+/// read, so a poll cut short by its deadline, the budget, a failed read or
+/// a transaction the provider does not have yet loses nothing. Without a
+/// cursor (the first poll after a start) only the newest swaps younger than
+/// the loosest signal age are read, and the cursor moves to the newest
+/// signature only once all of them were read.
 async fn poll(
     source: &dyn MarketSource,
     budget: &SharedBudget,
     address: &str,
-    cursor: Option<&str>,
+    w: &mut Polled,
     exempt: bool,
     now: OffsetDateTime,
-) -> Result<(Option<String>, Vec<SwapEvent>), PollError> {
+) -> (Vec<SwapEvent>, Option<PollError>) {
     let deadline = Instant::now() + POLL_TIMEOUT;
     if !spend(budget, now, exempt) {
-        return Err(PollError::Budget);
+        return (Vec::new(), Some(PollError::Budget));
     }
-    let signatures =
-        tokio::time::timeout_at(deadline, source.signatures(address, cursor, POLL_LIMIT))
-            .await
-            .map_err(|_| PollError::Provider)??;
-    if cursor.is_some() && signatures.len() == POLL_LIMIT {
-        tracing::info!("memecoin copy: a wallet made more transactions than one poll reads");
-    }
+    let cursor = w.cursor.as_ref().map(|(signature, _)| signature.clone());
+    let listed = source.signatures(address, None, cursor.as_deref(), POLL_LIMIT);
+    let signatures = match tokio::time::timeout_at(deadline, listed).await {
+        Ok(Ok(signatures)) => signatures,
+        Ok(Err(error)) => return (Vec::new(), Some(error.into())),
+        Err(_) => return (Vec::new(), Some(PollError::Provider)),
+    };
     let max_age = i64::try_from(copy_bounds::MAX_SIGNAL_AGE_SECS.1).unwrap_or(i64::MAX);
-    let mut read = cursor.map(str::to_owned);
-    if cursor.is_none() {
-        // A start: begin at the newest, reading only what is still fresh.
-        read = signatures.first().map(|s| s.signature.clone());
-    }
     let fresh = |s: &&SignatureInfo| {
         s.block_time
             .is_some_and(|at| at >= now.unix_timestamp() - max_age)
     };
-    // The list is newest first. After a start the newest fresh ones are
-    // read; after that the oldest unread ones.
+    // The list is newest first.
     let mut wanted: Vec<&SignatureInfo> = match cursor {
         Some(_) => signatures.iter().rev().take(MAX_TX_PER_POLL).collect(),
         None => signatures
@@ -216,32 +277,59 @@ async fn poll(
         wanted.reverse();
     }
     let mut events = Vec::new();
+    let mut error = None;
+    let mut all_read = true;
     for info in wanted {
-        if info.err.is_none() {
+        let known = w.seen.contains(&info.signature);
+        if info.err.is_none() && !known {
             if !spend(budget, now, exempt) {
+                all_read = false;
                 break;
             }
             let swap = source.swap(&info.signature, Some(address));
             match tokio::time::timeout_at(deadline, swap).await {
-                Ok(Ok(Some((_, event)))) => events.push(event),
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    let error = PollError::from(error);
-                    if events.is_empty() {
-                        return Err(error);
+                Ok(Ok(TxSwap::Swap(_, event))) => events.push(event),
+                Ok(Ok(TxSwap::NotSwap)) => {}
+                Ok(Ok(TxSwap::Missing)) => {
+                    let tries = match &w.missing {
+                        Some((signature, tries)) if *signature == info.signature => tries + 1,
+                        _ => 1,
+                    };
+                    if tries < MAX_MISSING_TRIES {
+                        w.missing = Some((info.signature.clone(), tries));
+                        all_read = false;
+                        break;
                     }
+                    tracing::warn!(
+                        "memecoin copy: a transaction the provider does not have was passed"
+                    );
+                    w.missing = None;
+                }
+                Ok(Err(e)) => {
+                    error = Some(e.into());
+                    all_read = false;
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    all_read = false;
+                    break;
+                }
             }
         }
+        if !known {
+            w.saw(&info.signature);
+        }
         if cursor.is_some() {
-            read = Some(info.signature.clone());
+            w.advance(info);
         }
     }
-    // Read oldest first; the sort keeps that order within a slot.
+    if cursor.is_none() && all_read {
+        if let Some(newest) = signatures.first() {
+            w.advance(newest);
+        }
+    }
     events.sort_by_key(|event| event.slot);
-    Ok((read, events))
+    (events, error)
 }
 
 /// Queue `swaps`; those a full queue refuses come back.
@@ -257,17 +345,6 @@ pub(super) fn deliver(tx: &mpsc::Sender<LeaderSwap>, swaps: Vec<LeaderSwap>) -> 
     dropped
 }
 
-/// A wallet being polled.
-#[derive(Debug)]
-struct Polled {
-    probation: bool,
-    /// Polled only for the exits of held positions.
-    exits_only: bool,
-    cursor: Option<String>,
-    last_poll: Option<Instant>,
-    last_swap_at: Option<OffsetDateTime>,
-}
-
 pub struct Follower {
     db: Database,
     source: Arc<dyn MarketSource>,
@@ -278,15 +355,27 @@ pub struct Follower {
     budget: SharedBudget,
     polled: BTreeMap<String, Polled>,
     backoff: Option<(Instant, StdDuration)>,
+    /// The last SOL price read, and when.
     sol_usd: Option<(Decimal, Instant)>,
     refreshed_at: Option<Instant>,
     /// The copy strategy's active version and enabled flag, as last read.
     strategy: Option<(u32, bool)>,
     scoring: Option<JoinHandle<()>>,
-    /// Sales a full queue refused, sent first next time.
+    history: score::HistoryCache,
+    /// Sales of held positions' leaders a full queue refused, sent first
+    /// next time.
     sales_waiting: Vec<LeaderSwap>,
     /// The UTC day of the last scoring run, or of the last scores read.
     scored_on: Option<Date>,
+}
+
+/// The daily scoring stops with the follower.
+impl Drop for Follower {
+    fn drop(&mut self) {
+        if let Some(run) = self.scoring.take() {
+            run.abort();
+        }
+    }
 }
 
 impl Follower {
@@ -298,6 +387,7 @@ impl Follower {
         max_position_usd: Decimal,
         tx: mpsc::Sender<LeaderSwap>,
     ) -> Self {
+        let now = OffsetDateTime::now_utc();
         Self {
             db,
             source,
@@ -305,16 +395,14 @@ impl Follower {
             settings,
             max_position_usd,
             tx,
-            budget: Arc::new(Mutex::new(Budget::new(
-                DAILY_RPC_BUDGET,
-                OffsetDateTime::now_utc(),
-            ))),
+            budget: Arc::new(Mutex::new(Budget::restarted(DAILY_RPC_BUDGET, now))),
             polled: BTreeMap::new(),
             backoff: None,
             sol_usd: None,
             refreshed_at: None,
             strategy: None,
             scoring: None,
+            history: score::HistoryCache::default(),
             sales_waiting: Vec::new(),
             scored_on: None,
         }
@@ -339,29 +427,35 @@ impl Follower {
             self.score_when_due(now);
             let mut swaps = std::mem::take(&mut self.sales_waiting);
             swaps.extend(self.poll_due(now).await);
-            for swap in deliver(&self.tx, swaps) {
-                // A sale is kept for the next step: it may be a leader's
-                // exit. A buy is dropped and recorded.
-                match (swap.side, self.strategy) {
-                    (jarvis_onchain::copy::Side::Sell, _)
-                        if self.sales_waiting.len() < SIGNAL_QUEUE =>
-                    {
-                        self.sales_waiting.push(swap);
-                    }
-                    (jarvis_onchain::copy::Side::Buy, Some((version, _))) => {
-                        tracing::warn!("memecoin copy: paper queue full; buy dropped");
-                        record_queue_full(&self.db, &swap, version).await;
-                    }
-                    _ => tracing::warn!("memecoin copy: paper queue full; swap dropped"),
-                }
+            self.queue(swaps).await;
+        }
+    }
+
+    /// Queue `swaps`. What a full queue refuses: a sale of a held
+    /// position's leader is kept for the next step, as it may be its exit;
+    /// anything else is dropped and recorded as `queue_full`.
+    async fn queue(&mut self, swaps: Vec<LeaderSwap>) {
+        let held = self.handle.copy.held_leaders();
+        for swap in deliver(&self.tx, swaps) {
+            let keep = swap.side == Side::Sell
+                && held.contains(&swap.wallet)
+                && self.sales_waiting.len() < SIGNAL_QUEUE;
+            if keep {
+                self.sales_waiting.push(swap);
+                continue;
+            }
+            tracing::warn!("memecoin copy: paper queue full; swap dropped");
+            if let Some((version, _)) = self.strategy {
+                record_queue_full(&self.db, &swap, version).await;
             }
         }
     }
 
     /// Read the wallets to poll: the followed and probation wallets the
     /// owner has not disabled, followed first and best scored first, at
-    /// most the profile's `max_polled_wallets`, and the leaders of held
-    /// copy positions whatever their state. Cursors are kept.
+    /// most the profile's `max_polled_wallets`, and on top of those the
+    /// leaders of held copy positions whatever their state, so their exits
+    /// follow. Cursors are kept.
     async fn refresh(&mut self, now: OffsetDateTime) {
         self.refreshed_at = Some(Instant::now());
         let Ok(wallets) = bounded("copy wallets", store::list_wallets(&self.db)).await else {
@@ -412,21 +506,10 @@ impl Follower {
         }
         let mut polled = BTreeMap::new();
         for (address, (probation, exits_only, last_trade_at)) in next {
-            let entry = match self.polled.remove(&address) {
-                Some(mut known) => {
-                    known.probation = probation;
-                    known.exits_only = exits_only;
-                    known.last_swap_at = known.last_swap_at.max(last_trade_at);
-                    known
-                }
-                None => Polled {
-                    probation,
-                    exits_only,
-                    cursor: None,
-                    last_poll: None,
-                    last_swap_at: last_trade_at,
-                },
-            };
+            let mut entry = self.polled.remove(&address).unwrap_or_default();
+            entry.probation = probation;
+            entry.exits_only = exits_only;
+            entry.last_swap_at = entry.last_swap_at.max(last_trade_at);
             polled.insert(address, entry);
         }
         self.polled = polled;
@@ -447,13 +530,15 @@ impl Follower {
             budget: self.budget.clone(),
             settings: self.settings.clone(),
             max_position_usd: self.max_position_usd,
+            history: self.history.clone(),
+            pace: score::PACE,
         };
         self.scoring = Some(tokio::spawn(score::daily(env)));
     }
 
-    /// The SOL price, read at most every [`SOL_PRICE_TTL`]; `None` when it
-    /// cannot be read.
-    async fn sol_usd(&mut self) -> Option<Decimal> {
+    /// A fresh SOL price, read at most every [`SOL_PRICE_TTL`]; `None` when
+    /// it cannot be read (the last one read is kept).
+    async fn fresh_sol_usd(&mut self) -> Option<Decimal> {
         if let Some((price, at)) = self.sol_usd {
             if at.elapsed() < SOL_PRICE_TTL {
                 return Some(price);
@@ -465,16 +550,14 @@ impl Follower {
                 self.sol_usd = Some((price, Instant::now()));
                 Some(price)
             }
-            _ => {
-                tracing::warn!("memecoin copy: no SOL price; wallets not polled");
-                None
-            }
+            _ => None,
         }
     }
 
     /// Poll every wallet that is due. While paused only the leaders of held
     /// positions are; while the copy strategy cannot enter, those and the
-    /// wallets on probation.
+    /// wallets on probation. Without a fresh SOL price only the leaders of
+    /// held positions are, priced at the last price read, if any.
     async fn poll_due(&mut self, now: OffsetDateTime) -> Vec<LeaderSwap> {
         if self
             .backoff
@@ -487,16 +570,17 @@ impl Follower {
         let entries = self.strategy.is_some_and(|(_, enabled)| enabled)
             && !self.handle.disabled(COPY_STRATEGY_ID);
         let throttled = self.budget.lock().map_or(true, |mut b| b.throttled(now));
-        let due: Vec<String> = self
+        let mut due: Vec<String> = self
             .polled
             .iter()
             .filter(|(address, w)| {
-                let wanted = held.contains(*address)
+                let holds = held.contains(*address);
+                let wanted = holds
                     || (!paused
                         && !w.exits_only
                         && !self.handle.copy.disabled(address)
                         && (w.probation || entries));
-                let every = cadence(tier(w.last_swap_at, now), throttled);
+                let every = cadence(holds, w.last_swap_at, throttled, now);
                 wanted && w.last_poll.is_none_or(|at| at.elapsed() >= every)
             })
             .map(|(address, _)| address.clone())
@@ -504,8 +588,13 @@ impl Follower {
         if due.is_empty() {
             return Vec::new();
         }
-        let Some(sol_usd) = self.sol_usd().await else {
-            return Vec::new();
+        let sol_usd = match self.fresh_sol_usd().await {
+            Some(price) => Some(price),
+            None => {
+                tracing::warn!("memecoin copy: no SOL price; only held positions' leaders polled");
+                due.retain(|address| held.contains(address));
+                self.sol_usd.map(|(price, _)| price)
+            }
         };
         self.poll_wallets(&due, &held, sol_usd, now).await
     }
@@ -514,7 +603,7 @@ impl Follower {
         &mut self,
         due: &[String],
         held: &HashSet<String>,
-        sol_usd: Decimal,
+        sol_usd: Option<Decimal>,
         now: OffsetDateTime,
     ) -> Vec<LeaderSwap> {
         let mut out = Vec::new();
@@ -522,34 +611,23 @@ impl Follower {
             let Some(w) = self.polled.get_mut(address) else {
                 continue;
             };
-            let polled = poll(
-                self.source.as_ref(),
-                &self.budget,
-                address,
-                w.cursor.as_deref(),
-                held.contains(address),
-                now,
-            );
-            // `poll` keeps its own deadline, so a slow provider keeps what
-            // was read.
-            let outcome = polled.await;
+            let exempt = held.contains(address);
+            let (events, error) =
+                poll(self.source.as_ref(), &self.budget, address, w, exempt, now).await;
             w.last_poll = Some(Instant::now());
-            match outcome {
-                Ok((cursor, events)) => {
-                    w.cursor = cursor;
-                    self.backoff = None;
-                    let detected_at = OffsetDateTime::now_utc();
-                    for event in &events {
-                        let swap =
-                            LeaderSwap::new(address, w.probation, event, sol_usd, detected_at);
-                        if let Some(mut swap) = swap {
-                            swap.exits_only = w.exits_only;
-                            w.last_swap_at = w.last_swap_at.max(Some(swap.leader_at));
-                            out.push(swap);
-                        }
-                    }
+            let detected_at = OffsetDateTime::now_utc();
+            for event in &events {
+                if let Some(mut swap) =
+                    LeaderSwap::new(address, w.probation, event, sol_usd, detected_at)
+                {
+                    swap.exits_only = w.exits_only;
+                    w.last_swap_at = w.last_swap_at.max(Some(swap.leader_at));
+                    out.push(swap);
                 }
-                Err(PollError::RateLimited(after)) => {
+            }
+            match error {
+                None => self.backoff = None,
+                Some(PollError::RateLimited(after)) => {
                     let step = self
                         .backoff
                         .map_or(BACKOFF_MIN, |(_, step)| (step * 2).min(BACKOFF_MAX))
@@ -561,20 +639,17 @@ impl Follower {
                     self.backoff = Some((Instant::now() + step, step));
                     break;
                 }
-                Err(PollError::Budget | PollError::Provider) => {}
+                Some(PollError::Budget | PollError::Provider) => {}
             }
         }
         out
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use async_trait::async_trait;
     use jarvis_market_data::dexscreener::Pair;
-    use jarvis_market_data::swaps::{Quote, Side};
+    use jarvis_market_data::swaps::{self as swaps, Quote};
     use jarvis_onchain::copy::GateRules;
     use jarvis_onchain::types::TokenSnapshot;
 
@@ -590,7 +665,15 @@ mod tests {
     }
 
     /// A wallet's transactions newest first: signature, slot and side.
-    type Script = Vec<(String, u64, Side)>;
+    type Script = Vec<(String, u64, swaps::Side)>;
+
+    /// `n` buys in slots `from..from + n`, newest first.
+    fn buys(from: usize, n: usize) -> Script {
+        (from..from + n)
+            .rev()
+            .map(|i| (sig(i + 1), i as u64, swaps::Side::Buy))
+            .collect()
+    }
 
     /// Answers polls from a script and counts every call.
     #[derive(Default)]
@@ -598,7 +681,36 @@ mod tests {
         txs: Mutex<BTreeMap<String, Script>>,
         calls: Mutex<Vec<String>>,
         rate_limited: Mutex<bool>,
+        /// Rate limited from this many transaction reads on.
+        tx_limit: Mutex<Option<usize>>,
+        /// Signatures the provider does not have yet.
+        missing: Mutex<HashSet<String>>,
+        no_price: Mutex<bool>,
         block_time: i64,
+    }
+
+    impl Wallets {
+        fn at(block_time: i64) -> Arc<Self> {
+            Arc::new(Self {
+                block_time,
+                ..Self::default()
+            })
+        }
+
+        fn script(&self, wallet: &str, script: Script) {
+            self.txs.lock().unwrap().insert(wallet.into(), script);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+
+        fn rate_limit() -> MarketDataError {
+            MarketDataError::RateLimited {
+                provider: jarvis_market_data::Provider::SolanaRpc(0),
+                retry_after_secs: 60,
+            }
+        }
     }
 
     #[async_trait]
@@ -617,21 +729,22 @@ mod tests {
         }
 
         async fn sell_quote(&self, _: &str, _: u64) -> Result<Option<Decimal>, MarketDataError> {
+            if *self.no_price.lock().unwrap() {
+                return Err(MarketDataError::NotFound("price"));
+            }
             Ok(Some(Decimal::from(150)))
         }
 
         async fn signatures(
             &self,
             address: &str,
+            _before: Option<&str>,
             until: Option<&str>,
             limit: usize,
         ) -> Result<Vec<SignatureInfo>, MarketDataError> {
             self.calls.lock().unwrap().push(format!("sigs {address}"));
             if *self.rate_limited.lock().unwrap() {
-                return Err(MarketDataError::RateLimited {
-                    provider: jarvis_market_data::Provider::SolanaRpc(0),
-                    retry_after_secs: 60,
-                });
+                return Err(Self::rate_limit());
             }
             let txs = self.txs.lock().unwrap();
             Ok(txs
@@ -652,12 +765,27 @@ mod tests {
             &self,
             signature: &str,
             wallet: Option<&str>,
-        ) -> Result<Option<(String, SwapEvent)>, MarketDataError> {
-            self.calls.lock().unwrap().push(format!("tx {signature}"));
+        ) -> Result<TxSwap, MarketDataError> {
+            let reads = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(format!("tx {signature}"));
+                calls.iter().filter(|c| c.starts_with("tx ")).count()
+            };
+            if self
+                .tx_limit
+                .lock()
+                .unwrap()
+                .is_some_and(|limit| reads > limit)
+            {
+                return Err(Self::rate_limit());
+            }
+            if self.missing.lock().unwrap().contains(signature) {
+                return Ok(TxSwap::Missing);
+            }
             let wallet = wallet.unwrap().to_owned();
             let txs = self.txs.lock().unwrap();
             let Some((_, slot, side)) = txs[&wallet].iter().find(|(s, _, _)| s == signature) else {
-                return Ok(None);
+                return Ok(TxSwap::NotSwap);
             };
             let event = SwapEvent {
                 signature: signature.to_owned(),
@@ -672,26 +800,29 @@ mod tests {
                 token_after: 1_000_000,
                 fee_lamports: 5_000,
             };
-            Ok(Some((wallet, event)))
+            Ok(TxSwap::Swap(wallet, event))
         }
     }
 
     fn follower(source: Arc<Wallets>, capacity: usize) -> (Follower, mpsc::Receiver<LeaderSwap>) {
         let (tx, rx) = mpsc::channel(capacity);
-        let db = Database::init();
         let settings = CopySettings {
             wallets: Vec::new(),
             max_polled_wallets: 5,
             gates: GateRules::default(),
         };
         let mut f = Follower::new(
-            db,
+            Database::init(),
             source,
             Arc::new(PaperHandle::new(true)),
             settings,
             Decimal::from(25),
             tx,
         );
+        f.budget = Arc::new(Mutex::new(Budget::new(
+            DAILY_RPC_BUDGET,
+            OffsetDateTime::now_utc(),
+        )));
         f.strategy = Some((1_000_004, true));
         (f, rx)
     }
@@ -701,42 +832,45 @@ mod tests {
             address.to_owned(),
             Polled {
                 probation,
-                exits_only: false,
-                cursor: None,
-                last_poll: None,
-                last_swap_at: None,
+                ..Polled::default()
             },
         );
     }
 
-    #[test]
-    fn tiers_and_cadence() {
-        let now = OffsetDateTime::now_utc();
-        assert_eq!(tier(None, now), Tier::Warm);
-        assert_eq!(
-            tier(Some(now - time::Duration::minutes(59)), now),
-            Tier::Hot
-        );
-        assert_eq!(tier(Some(now - time::Duration::hours(2)), now), Tier::Warm);
-        assert_eq!(
-            tier(Some(now - time::Duration::days(15)), now),
-            Tier::Dormant
-        );
-        assert_eq!(cadence(Tier::Hot, false), HOT_EVERY);
-        assert_eq!(cadence(Tier::Hot, true), WARM_EVERY);
-        assert_eq!(cadence(Tier::Warm, false), WARM_EVERY);
-        assert_eq!(cadence(Tier::Dormant, true), DORMANT_EVERY);
+    /// Make `address` due and poll.
+    async fn poll_now(f: &mut Follower, address: &str) -> Vec<LeaderSwap> {
+        f.polled.get_mut(address).unwrap().last_poll = None;
+        f.poll_due(OffsetDateTime::now_utc()).await
+    }
+
+    fn slots(swaps: &[LeaderSwap]) -> Vec<u64> {
+        swaps.iter().map(|s| s.slot).collect()
     }
 
     #[test]
-    fn the_budget_throttles_at_80_percent_and_resets_daily() {
+    fn cadence_is_fast_for_held_leaders_only() {
+        let now = OffsetDateTime::now_utc();
+        let recent = Some(now - time::Duration::minutes(5));
+        let quiet = Some(now - time::Duration::days(15));
+        assert_eq!(cadence(true, recent, false, now), HELD_EVERY);
+        assert_eq!(cadence(true, quiet, true, now), HELD_EVERY);
+        assert_eq!(cadence(false, recent, false, now), WARM_EVERY);
+        assert_eq!(cadence(false, None, false, now), WARM_EVERY);
+        assert_eq!(cadence(false, recent, true, now), THROTTLED_EVERY);
+        assert_eq!(cadence(false, quiet, false, now), DORMANT_EVERY);
+    }
+
+    #[test]
+    fn the_budget_throttles_keeps_reserves_and_resets_daily() {
         let now = OffsetDateTime::now_utc();
         let mut budget = Budget::new(10, now);
         for _ in 0..7 {
             assert!(budget.spend(now, false));
         }
         assert!(!budget.throttled(now));
-        assert!(budget.spend(now, false));
+        // Scoring keeps a reserve for polling.
+        assert!(!budget.spend_keeping(now, 3, false));
+        assert!(budget.spend_keeping(now, 2, false));
         assert!(budget.throttled(now));
         assert!(budget.spend(now, false) && budget.spend(now, false));
         assert!(!budget.spend(now, false), "spent");
@@ -745,50 +879,50 @@ mod tests {
         let tomorrow = now + time::Duration::days(1);
         assert!(!budget.throttled(tomorrow));
         assert!(budget.spend(tomorrow, false));
+        // After a start, the part of the day gone counts as spent.
+        let noon = now.replace_time(time::Time::from_hms(12, 0, 0).unwrap());
+        assert_eq!(Budget::restarted(12_000, noon).used(), 6_000);
+        // A poisoned lock lets only exempt calls through.
+        let shared: SharedBudget = Arc::new(Mutex::new(Budget::new(10, now)));
+        let poisoned = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(!spend(&shared, now, false));
+        assert!(spend(&shared, now, true));
     }
 
     #[tokio::test]
-    async fn a_throttled_budget_polls_hot_wallets_as_warm() {
-        let source = Arc::new(Wallets {
-            block_time: OffsetDateTime::now_utc().unix_timestamp(),
-            ..Wallets::default()
-        });
-        source
-            .txs
-            .lock()
-            .unwrap()
-            .insert(WALLET.into(), vec![(sig(1), 10, Side::Buy)]);
+    async fn a_throttled_budget_slows_other_wallets_never_held_leaders() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(1, 1));
+        source.script(HELD, buys(100, 1));
         let (mut f, _rx) = follower(source.clone(), 8);
         watch(&mut f, WALLET, false);
-        let now = OffsetDateTime::now_utc();
-        // Polled once: hot, so due again after 15 s.
-        assert_eq!(f.poll_due(now).await.len(), 1);
-        let w = f.polled.get_mut(WALLET).unwrap();
-        assert_eq!(tier(w.last_swap_at, now), Tier::Hot);
-        w.last_poll = Some(Instant::now() - HOT_EVERY);
-        let calls = source.calls.lock().unwrap().len();
-        f.poll_due(now).await;
-        assert!(source.calls.lock().unwrap().len() > calls, "hot: polled");
-        // At 80% of the budget a hot wallet waits as long as a warm one.
-        f.budget.lock().unwrap().used = DAILY_RPC_BUDGET * 8 / 10;
-        f.polled.get_mut(WALLET).unwrap().last_poll = Some(Instant::now() - HOT_EVERY);
-        let calls = source.calls.lock().unwrap().len();
-        f.poll_due(now).await;
-        assert_eq!(source.calls.lock().unwrap().len(), calls, "throttled");
-        f.polled.get_mut(WALLET).unwrap().last_poll = Some(Instant::now() - WARM_EVERY);
-        f.poll_due(now).await;
-        assert!(source.calls.lock().unwrap().len() > calls);
-        // Spent: only a held position's leader is polled.
-        f.budget.lock().unwrap().used = DAILY_RPC_BUDGET;
         watch(&mut f, HELD, false);
-        f.polled.get_mut(HELD).unwrap().exits_only = true;
-        source
-            .txs
-            .lock()
-            .unwrap()
-            .insert(HELD.into(), vec![(sig(2), 11, Side::Sell)]);
         f.handle.copy.set_held_leaders([HELD.to_owned()].into());
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(f.poll_due(now).await.len(), 2);
+        f.budget.lock().unwrap().used = DAILY_RPC_BUDGET * 8 / 10;
+        let ago = |d: StdDuration| Some(Instant::now() - d);
+        f.polled.get_mut(WALLET).unwrap().last_poll = ago(WARM_EVERY);
+        f.polled.get_mut(HELD).unwrap().last_poll = ago(HELD_EVERY);
+        let calls = source.calls.lock().unwrap().clone();
+        f.poll_due(now).await;
+        let new: Vec<String> = source.calls.lock().unwrap()[calls.len()..].to_vec();
+        assert_eq!(new, [format!("sigs {HELD}")], "only the held leader");
+        f.polled.get_mut(WALLET).unwrap().last_poll = ago(THROTTLED_EVERY);
+        let calls = source.calls();
+        f.poll_due(now).await;
+        assert!(source.calls() > calls);
+        // Spent: only the held leader is polled.
+        f.budget.lock().unwrap().used = DAILY_RPC_BUDGET;
+        source.script(HELD, buys(100, 2));
+        f.polled.get_mut(HELD).unwrap().exits_only = true;
         f.polled.get_mut(WALLET).unwrap().last_poll = None;
+        f.polled.get_mut(HELD).unwrap().last_poll = None;
         let swaps = f.poll_due(now).await;
         assert_eq!(swaps.len(), 1);
         assert_eq!(swaps[0].wallet, HELD);
@@ -797,162 +931,207 @@ mod tests {
 
     #[tokio::test]
     async fn polls_read_new_swaps_in_order_and_stop_on_kill_switches() {
-        let now = OffsetDateTime::now_utc();
-        let source = Arc::new(Wallets {
-            block_time: now.unix_timestamp(),
-            ..Wallets::default()
-        });
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
         // Newest first: two swaps in slot 12 and one in slot 11.
-        let txs: Vec<(String, u64, Side)> = vec![
-            (sig(3), 12, Side::Sell),
-            (sig(2), 12, Side::Buy),
-            (sig(1), 11, Side::Buy),
-        ];
-        source.txs.lock().unwrap().insert(WALLET.into(), txs);
+        source.script(
+            WALLET,
+            vec![
+                (sig(3), 12, swaps::Side::Sell),
+                (sig(2), 12, swaps::Side::Buy),
+                (sig(1), 11, swaps::Side::Buy),
+            ],
+        );
         let (mut f, _rx) = follower(source.clone(), 8);
         watch(&mut f, WALLET, true);
-        let swaps = f.poll_due(now).await;
-        let order: Vec<(u64, jarvis_onchain::copy::Side)> =
-            swaps.iter().map(|s| (s.slot, s.side)).collect();
-        use jarvis_onchain::copy::Side as S;
-        assert_eq!(order, [(11, S::Buy), (12, S::Buy), (12, S::Sell)]);
+        let swaps = poll_now(&mut f, WALLET).await;
+        let order: Vec<(u64, Side)> = swaps.iter().map(|s| (s.slot, s.side)).collect();
+        assert_eq!(order, [(11, Side::Buy), (12, Side::Buy), (12, Side::Sell)]);
         assert!(swaps.iter().all(|s| s.probation));
         // 0.5 SOL at $150 for one token.
         assert_eq!(swaps[0].price_usd, Decimal::from(75));
         assert_eq!(swaps[0].lamports, 500_000_000);
-        // The cursor moved: nothing new.
-        f.polled.get_mut(WALLET).unwrap().last_poll = None;
-        assert!(f.poll_due(now).await.is_empty());
+        assert!(poll_now(&mut f, WALLET).await.is_empty(), "cursor moved");
 
-        // A paused trader polls only held leaders; so does a disabled wallet.
-        f.polled.get_mut(WALLET).unwrap().last_poll = None;
         f.handle.pause_now();
-        let calls = source.calls.lock().unwrap().len();
-        assert!(f.poll_due(now).await.is_empty());
-        assert_eq!(source.calls.lock().unwrap().len(), calls);
+        let calls = source.calls();
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert_eq!(source.calls(), calls, "paused: not polled");
     }
 
     #[tokio::test]
     async fn a_disabled_wallet_or_strategy_is_not_polled_for_entries() {
-        let now = OffsetDateTime::now_utc();
-        let source = Arc::new(Wallets {
-            block_time: now.unix_timestamp(),
-            ..Wallets::default()
-        });
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
         let (mut f, _rx) = follower(source.clone(), 8);
         watch(&mut f, WALLET, false);
         f.handle.copy.disable_now(WALLET);
-        f.poll_due(now).await;
-        assert!(source.calls.lock().unwrap().is_empty());
+        poll_now(&mut f, WALLET).await;
+        assert_eq!(source.calls(), 0);
         f.handle.copy.clear_disabled(WALLET);
         f.handle.disable_now(COPY_STRATEGY_ID);
-        f.poll_due(now).await;
-        assert!(source.calls.lock().unwrap().is_empty());
+        poll_now(&mut f, WALLET).await;
+        assert_eq!(source.calls(), 0);
         // A probation wallet is still shadowed.
         f.polled.get_mut(WALLET).unwrap().probation = true;
-        f.poll_due(now).await;
-        assert_eq!(source.calls.lock().unwrap().len(), 1);
+        poll_now(&mut f, WALLET).await;
+        assert_eq!(source.calls(), 1);
     }
 
     #[tokio::test]
     async fn the_first_poll_skips_old_swaps_and_a_rate_limit_backs_off() {
-        let now = OffsetDateTime::now_utc();
-        let source = Arc::new(Wallets {
-            block_time: now.unix_timestamp() - 600,
-            ..Wallets::default()
-        });
-        source
-            .txs
-            .lock()
-            .unwrap()
-            .insert(WALLET.into(), vec![(sig(1), 10, Side::Buy)]);
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp() - 600);
+        source.script(WALLET, buys(1, 1));
         let (mut f, _rx) = follower(source.clone(), 8);
         watch(&mut f, WALLET, false);
         // Ten minutes old after a restart: not read, but the cursor is set.
-        assert!(f.poll_due(now).await.is_empty());
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
         assert_eq!(*source.calls.lock().unwrap(), [format!("sigs {WALLET}")]);
-        assert_eq!(f.polled[WALLET].cursor, Some(sig(1)));
+        assert_eq!(f.polled[WALLET].cursor.as_ref().unwrap().0, sig(2));
 
         *source.rate_limited.lock().unwrap() = true;
-        f.polled.get_mut(WALLET).unwrap().last_poll = None;
-        f.poll_due(now).await;
+        poll_now(&mut f, WALLET).await;
         let (until, step) = f.backoff.unwrap();
         assert_eq!(step, StdDuration::from_secs(60));
         assert!(until > Instant::now());
-        f.polled.get_mut(WALLET).unwrap().last_poll = None;
-        let calls = source.calls.lock().unwrap().len();
-        f.poll_due(now).await;
-        assert_eq!(source.calls.lock().unwrap().len(), calls, "backing off");
+        let calls = source.calls();
+        poll_now(&mut f, WALLET).await;
+        assert_eq!(source.calls(), calls, "backing off");
     }
 
     #[tokio::test]
-    async fn at_most_ten_transactions_per_poll_and_none_skipped() {
-        let now = OffsetDateTime::now_utc();
-        let source = Arc::new(Wallets {
-            block_time: now.unix_timestamp(),
-            ..Wallets::default()
-        });
-        let txs: Vec<(String, u64, Side)> = (0..15)
-            .rev()
-            .map(|n| (sig(n + 1), n as u64, Side::Buy))
-            .collect();
-        source.txs.lock().unwrap().insert(WALLET.into(), txs);
+    async fn many_new_signatures_are_read_ten_at_a_time_and_none_is_skipped() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(0, 15));
         let (mut f, _rx) = follower(source.clone(), 8);
         watch(&mut f, WALLET, false);
         // After a start: the newest ten.
-        let swaps = f.poll_due(now).await;
-        let slots: Vec<u64> = swaps.iter().map(|s| s.slot).collect();
-        assert_eq!(slots, (5..15).collect::<Vec<_>>());
-        // Later: the oldest unread ten, then the rest; none is skipped.
-        let more: Vec<(String, u64, Side)> = (15..30)
-            .rev()
-            .map(|n| (sig(n + 1), n as u64, Side::Buy))
-            .collect();
-        source
-            .txs
-            .lock()
-            .unwrap()
-            .get_mut(WALLET)
-            .unwrap()
-            .splice(0..0, more);
-        let mut slots = Vec::new();
-        for _ in 0..3 {
-            f.polled.get_mut(WALLET).unwrap().last_poll = None;
-            slots.extend(f.poll_due(now).await.iter().map(|s| s.slot));
+        assert_eq!(
+            slots(&poll_now(&mut f, WALLET).await),
+            (5..15).collect::<Vec<_>>()
+        );
+        // Then 45 new ones, more than one old-style page of 20: the oldest
+        // unread ten each poll, one signature call each.
+        let mut script = buys(15, 45);
+        script.extend(buys(0, 15));
+        source.script(WALLET, script);
+        let mut read = Vec::new();
+        for _ in 0..6 {
+            read.extend(slots(&poll_now(&mut f, WALLET).await));
         }
-        assert_eq!(slots, (15..30).collect::<Vec<_>>());
+        assert_eq!(read, (15..60).collect::<Vec<_>>());
     }
 
     #[tokio::test]
-    async fn a_full_queue_hands_the_swap_back() {
-        let source = Arc::new(Wallets::default());
-        let (f, mut rx) = follower(source, 1);
+    async fn a_transaction_the_provider_lacks_holds_the_cursor_then_is_passed() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(0, 1));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        poll_now(&mut f, WALLET).await;
+        let mut script = buys(1, 3);
+        script.extend(buys(0, 1));
+        source.script(WALLET, script);
+        // Slot 2 is not there yet: slot 1 is read, the cursor waits.
+        source.missing.lock().unwrap().insert(sig(3));
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [1]);
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        // It arrives: read, and slot 3 after it.
+        source.missing.lock().unwrap().clear();
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [2, 3]);
+        // One that never arrives is passed after three tries.
+        let mut script = buys(4, 2);
+        script.extend(buys(1, 3));
+        script.extend(buys(0, 1));
+        source.script(WALLET, script);
+        source.missing.lock().unwrap().insert(sig(5));
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert!(poll_now(&mut f, WALLET).await.is_empty());
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [5]);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_mid_poll_keeps_what_was_read_and_backs_off() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(0, 1));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        poll_now(&mut f, WALLET).await;
+        let mut script = buys(1, 5);
+        script.extend(buys(0, 1));
+        source.script(WALLET, script);
+        // Two more transaction reads, then a rate limit.
+        *source.tx_limit.lock().unwrap() = Some(3);
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [1, 2]);
+        assert!(f.backoff.is_some());
+        f.backoff = None;
+        *source.tx_limit.lock().unwrap() = None;
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_poll_cut_short_reads_nothing_twice() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(0, 4));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        *source.tx_limit.lock().unwrap() = Some(2);
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [0, 1]);
+        assert!(f.polled[WALLET].cursor.is_none(), "not all read");
+        f.backoff = None;
+        *source.tx_limit.lock().unwrap() = None;
+        assert_eq!(slots(&poll_now(&mut f, WALLET).await), [2, 3]);
+        assert_eq!(f.polled[WALLET].cursor.as_ref().unwrap().0, sig(4));
+    }
+
+    #[tokio::test]
+    async fn without_a_sol_price_only_held_leaders_are_polled() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, buys(1, 1));
+        source.script(HELD, buys(100, 1));
+        let (mut f, _rx) = follower(source.clone(), 8);
+        watch(&mut f, WALLET, false);
+        watch(&mut f, HELD, false);
+        f.handle.copy.set_held_leaders([HELD.to_owned()].into());
+        *source.no_price.lock().unwrap() = true;
+        let swaps = f.poll_due(OffsetDateTime::now_utc()).await;
+        assert_eq!(swaps.len(), 1);
+        assert_eq!(
+            (swaps[0].wallet.as_str(), swaps[0].price_usd),
+            (HELD, Decimal::ZERO)
+        );
+        // With a price read before, that one is used.
+        f.sol_usd = Some((Decimal::from(100), Instant::now() - SOL_PRICE_TTL));
+        source.script(HELD, buys(100, 2));
+        let swaps = poll_now(&mut f, HELD).await;
+        assert_eq!(swaps[0].price_usd, Decimal::from(50));
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_keeps_held_leaders_sales_only() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        let (mut f, mut rx) = follower(source, 1);
+        f.strategy = None;
+        f.handle.copy.set_held_leaders([HELD.to_owned()].into());
         let event = SwapEvent {
             signature: sig(1),
             slot: 1,
             block_time: Some(OffsetDateTime::now_utc().unix_timestamp()),
             mint: MINT.into(),
-            side: Side::Buy,
+            side: swaps::Side::Sell,
             token_amount: 1_000_000,
             token_decimals: 6,
             quote: Quote::Usdc,
             quote_amount: 2_000_000,
-            token_after: 1_000_000,
+            token_after: 0,
             fee_lamports: 0,
         };
-        let swap = LeaderSwap::new(
-            WALLET,
-            false,
-            &event,
-            Decimal::from_str("100").unwrap(),
-            OffsetDateTime::now_utc(),
-        )
-        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let sale =
+            |wallet| LeaderSwap::new(wallet, false, &event, Some(Decimal::from(100)), now).unwrap();
         // $2 at $100 a SOL is 0.02 SOL.
-        assert_eq!(swap.lamports, 20_000_000);
-        assert_eq!(swap.price_usd, Decimal::from(2));
-        let dropped = deliver(&f.tx, vec![swap.clone(), swap.clone()]);
-        assert_eq!(dropped, std::slice::from_ref(&swap));
-        assert_eq!(rx.recv().await, Some(swap));
+        assert_eq!(sale(HELD).lamports, 20_000_000);
+        assert_eq!(sale(HELD).price_usd, Decimal::from(2));
+        f.queue(vec![sale(WALLET), sale(HELD), sale(WALLET)]).await;
+        assert_eq!(f.sales_waiting, [sale(HELD)]);
+        assert_eq!(rx.recv().await, Some(sale(WALLET)));
     }
 }

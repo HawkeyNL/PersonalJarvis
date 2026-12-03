@@ -380,6 +380,19 @@ pub async fn set_owner_disabled(
     Ok(changed.len() == 1)
 }
 
+/// Remove `address` if it is a discovered candidate. `true` when removed.
+pub async fn remove_candidate(db: &Database, address: &str) -> Result<bool> {
+    let removed: Vec<serde::de::IgnoredAny> = record_rows(
+        db,
+        "DELETE $rid WHERE status = 'candidate' AND source = 'discovered' RETURN BEFORE",
+        "memecoin_copy_wallets",
+        address,
+        json!({}),
+    )
+    .await?;
+    Ok(removed.len() == 1)
+}
+
 #[derive(Deserialize)]
 struct WalletRow {
     id: String,
@@ -759,6 +772,12 @@ mod tests {
             (w.status, w.drop_reason, w.disabled_by_owner),
             (WalletStatus::Followed, None, true)
         );
+        // Only a discovered candidate is removed.
+        assert!(!remove_candidate(&db, WALLET).await?);
+        let third = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+        add_wallet(&db, third, WalletSource::Discovered, "harvest").await?;
+        assert!(remove_candidate(&db, third).await?);
+        assert!(!list_wallets(&db).await?.iter().any(|w| w.address == third));
         // A dropped wallet is no longer listed, and never added again.
         assert!(
             set_status(

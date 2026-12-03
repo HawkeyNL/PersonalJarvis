@@ -61,7 +61,9 @@ pub struct SwapEvent {
     pub quote: Quote,
     /// Raw units of `quote`, paid or received.
     pub quote_amount: u128,
-    /// Raw units of `mint` the wallet holds after the transaction.
+    /// Raw units of `mint` in the wallet's token accounts that appear in
+    /// the transaction, after it. An undercount when the wallet also holds
+    /// the mint in an account the transaction does not touch.
     pub token_after: u128,
     /// The transaction fee, priority fee included, when the wallet paid it
     /// (account key 0); otherwise 0.

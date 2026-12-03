@@ -62,30 +62,40 @@ fn whole(amount: u128, decimals: u8) -> Option<Decimal> {
 }
 
 impl LeaderSwap {
-    /// `event` of `wallet`, priced with SOL at `sol_usd`. `None` without a
+    /// `event` of `wallet`, priced with SOL at `sol_usd`. Without a SOL
+    /// price a SOL-quoted swap has price 0 and a USD-quoted one 0 lamports:
+    /// enough to follow a leader's exit, never to enter. `None` without a
     /// block time, or for amounts that cannot be priced.
     pub fn new(
         wallet: &str,
         probation: bool,
         event: &SwapEvent,
-        sol_usd: Decimal,
+        sol_usd: Option<Decimal>,
         detected_at: OffsetDateTime,
     ) -> Option<Self> {
         let leader_at = OffsetDateTime::from_unix_timestamp(event.block_time?).ok()?;
         let tokens = whole(event.token_amount, event.token_decimals)?;
-        if tokens <= Decimal::ZERO || sol_usd <= Decimal::ZERO {
+        let sol_usd = sol_usd.filter(|price| *price > Decimal::ZERO);
+        if tokens <= Decimal::ZERO {
             return None;
         }
-        let (usd, lamports) = match event.quote {
-            Quote::Sol => (
+        let (usd, lamports) = match (event.quote, sol_usd) {
+            (Quote::Sol, Some(sol_usd)) => (
                 whole(event.quote_amount, SOL_DECIMALS)?.checked_mul(sol_usd)?,
                 event.quote_amount,
             ),
-            Quote::Usdc | Quote::Usdt => {
+            (Quote::Sol, None) => (Decimal::ZERO, event.quote_amount),
+            (Quote::Usdc | Quote::Usdt, sol_usd) => {
                 let usd = whole(event.quote_amount, USDC_DECIMALS)?;
-                let sol = usd.checked_div(sol_usd)?;
-                let lamports = sol.checked_mul(Decimal::from(1_000_000_000u64))?;
-                (usd, lamports.floor().to_u128()?)
+                let lamports = match sol_usd {
+                    Some(sol_usd) => usd
+                        .checked_div(sol_usd)?
+                        .checked_mul(Decimal::from(1_000_000_000u64))?
+                        .floor()
+                        .to_u128()?,
+                    None => 0,
+                };
+                (usd, lamports)
             }
         };
         Some(Self {
@@ -233,17 +243,21 @@ mod tests {
         let at = OffsetDateTime::from_unix_timestamp(1_700_000_003).unwrap();
         // 1 SOL for 2 tokens at $150 a SOL.
         let buy = event(swaps::Side::Buy, Quote::Sol, 1_000_000_000, 5_000_000);
-        let swap = LeaderSwap::new(WALLET, false, &buy, d("150"), at).unwrap();
+        let swap = LeaderSwap::new(WALLET, false, &buy, Some(d("150")), at).unwrap();
         assert_eq!(swap.price_usd, d("75"));
         assert_eq!(swap.lamports, 1_000_000_000);
         assert_eq!(swap.held_after, 5_000_000);
         assert_eq!(swap.side, Side::Buy);
         assert_eq!(swap.detected_at - swap.leader_at, Duration::seconds(3));
-        // No block time, or no SOL price: not priced.
+        // No block time: not read. No SOL price: unpriced, size kept.
         let mut timeless = buy.clone();
         timeless.block_time = None;
-        assert!(LeaderSwap::new(WALLET, false, &timeless, d("150"), at).is_none());
-        assert!(LeaderSwap::new(WALLET, false, &buy, Decimal::ZERO, at).is_none());
+        assert!(LeaderSwap::new(WALLET, false, &timeless, Some(d("150")), at).is_none());
+        let unpriced = LeaderSwap::new(WALLET, false, &buy, None, at).unwrap();
+        assert_eq!(
+            (unpriced.price_usd, unpriced.lamports),
+            (Decimal::ZERO, 1_000_000_000)
+        );
         // Only SOL-quoted swaps are scored.
         assert!(scored_swap(&buy).is_some_and(|s| s.lamports == 1_000_000_000));
         let usdc = event(swaps::Side::Buy, Quote::Usdc, 1_000_000, 5_000_000);

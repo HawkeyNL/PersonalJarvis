@@ -1,13 +1,19 @@
 //! The daily copy-wallet scoring: add the owner's seed wallets, harvest
 //! candidates from recent winners, rescore every wallet through the gates
 //! of [`jarvis_onchain::copy`], and move wallets along candidate, probation,
-//! followed and dropped. It shares the follower's RPC budget, and uses at
-//! most [`SCORE_MAX_CALLS`] of it.
+//! followed and dropped. It shares the follower's RPC budget but keeps
+//! [`POLL_RESERVE`] of it for polling, uses at most [`SCORE_MAX_CALLS`],
+//! makes about one call a second, and stops at the first rate limit.
+//!
+//! The insider gate gets no data yet: no wallet's created mints or plain
+//! transfers in are read, so it passes every wallet
+//! ([`INSIDER_GATE_EVALUATED`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
+use jarvis_market_data::MarketDataError;
 use jarvis_onchain::copy::{
     self as onchain_copy, CopyTrade, DropReason, FollowRecord, History, Launch, Probation, Ranked,
     ShadowSignal, Side, Swap, WalletSource, WalletStatus,
@@ -18,11 +24,11 @@ use jarvis_store::Database;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
-use super::follower::{spend, SharedBudget};
+use super::follower::{SharedBudget, DAILY_RPC_BUDGET};
 use super::scored_swap;
 use super::store::{self, Outcome, Signal, Wallet, WalletStats};
 use crate::memecoin::store::{self as paper_store, Trip};
-use crate::memecoin::{bounded, fetch_pairs, is_mint, main_pair, MarketSource, TickStats};
+use crate::memecoin::{bounded, fetch_pairs, is_mint, main_pair, MarketSource, TickStats, TxSwap};
 
 /// Candidates kept at most.
 pub const MAX_CANDIDATES: usize = 50;
@@ -34,14 +40,41 @@ pub const HARVEST_TXS: usize = 100;
 pub const MIN_WINNERS: usize = 2;
 /// A winner rose this much over the last 24 hours.
 pub const MIN_RISE_BPS: i64 = 5_000;
-/// Transactions read per scored wallet, the newest first.
+/// New transactions read per scored wallet a day, the newest first; the
+/// swaps read before are kept in memory, so the history deepens daily.
 pub const SCORE_TXS: usize = 100;
-/// RPC calls a day's scoring and harvest use at most.
-pub const SCORE_MAX_CALLS: u32 = 5_000;
+/// Signature pages of 1,000 read per wallet to reach back over the window.
+const HISTORY_PAGES: usize = 3;
+/// Swaps kept per wallet.
+const MAX_CACHED_SWAPS: usize = 2_000;
+/// RPC calls a day's scoring and harvest use at most ...
+pub const SCORE_MAX_CALLS: u32 = 2_500;
+/// ... and they leave this much of the daily budget to polling.
+pub const POLL_RESERVE: u32 = DAILY_RPC_BUDGET - 4_000;
+/// One call per this, so scoring never floods the shared provider.
+pub const PACE: StdDuration = StdDuration::from_secs(1);
+/// A candidate the gates rejected is not scored again for this long, and
+/// a discovered one is then removed, so rejected ones cannot fill the
+/// candidate list.
+const REJECTED_REST: time::Duration = time::Duration::days(7);
+/// The insider gate's creator and transfer data are not read yet.
+pub const INSIDER_GATE_EVALUATED: bool = false;
 const CALL_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 /// Pages of candidate decisions read for the harvest.
 const CANDIDATE_PAGES: usize = 10;
 const CHANGED_BY: &str = "copy-score";
+
+/// Each scored wallet's swaps and its newest signature read, kept between
+/// daily runs.
+// ponytail: in memory only, so a restart reads each wallet's newest
+// transactions again; persist it if the history must survive restarts.
+pub type HistoryCache = Arc<Mutex<HashMap<String, CachedHistory>>>;
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedHistory {
+    newest: Option<String>,
+    swaps: Vec<Swap>,
+}
 
 pub(super) struct ScoreEnv {
     pub db: Database,
@@ -49,21 +82,56 @@ pub(super) struct ScoreEnv {
     pub budget: SharedBudget,
     pub settings: CopySettings,
     pub max_position_usd: Decimal,
+    pub history: HistoryCache,
+    /// [`PACE`]; zero in tests.
+    pub pace: StdDuration,
 }
 
 /// RPC calls this run may still make.
 struct Calls<'a> {
     budget: &'a SharedBudget,
     used: u32,
+    pace: Option<tokio::time::Interval>,
+    /// A rate limit was hit: no more calls this run.
+    stopped: bool,
 }
 
-impl Calls<'_> {
-    fn take(&mut self, now: OffsetDateTime) -> bool {
-        if self.used >= SCORE_MAX_CALLS || !spend(self.budget, now, false) {
+impl<'a> Calls<'a> {
+    fn new(budget: &'a SharedBudget, pace: StdDuration) -> Self {
+        Self {
+            budget,
+            used: 0,
+            pace: (!pace.is_zero()).then(|| tokio::time::interval(pace)),
+            stopped: false,
+        }
+    }
+
+    async fn take(&mut self, now: OffsetDateTime) -> bool {
+        let allowed = !self.stopped
+            && self.used < SCORE_MAX_CALLS
+            && self
+                .budget
+                .lock()
+                .is_ok_and(|mut b| b.spend_keeping(now, POLL_RESERVE, false));
+        if !allowed {
             return false;
+        }
+        if let Some(pace) = self.pace.as_mut() {
+            pace.tick().await;
         }
         self.used += 1;
         true
+    }
+
+    /// Stop the run on a rate limit.
+    fn failed(&mut self, error: &MarketDataError) {
+        if matches!(
+            error,
+            MarketDataError::RateLimited { .. } | MarketDataError::Status { status: 429, .. }
+        ) {
+            tracing::warn!("memecoin copy: scoring rate limited; stopped for today");
+            self.stopped = true;
+        }
     }
 }
 
@@ -71,10 +139,7 @@ impl Calls<'_> {
 /// skipped, and nothing changes for a wallet that could not be read.
 pub(super) async fn daily(env: ScoreEnv) {
     let now = OffsetDateTime::now_utc();
-    let mut calls = Calls {
-        budget: &env.budget,
-        used: 0,
-    };
+    let mut calls = Calls::new(&env.budget, env.pace);
     // Owner seeds skip the harvest, not the gates.
     for wallet in &env.settings.wallets {
         let add = store::add_wallet(&env.db, wallet, WalletSource::Owner, "profile");
@@ -160,22 +225,31 @@ async fn harvest(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
         let Some(pool) = main_pair(&pairs, mint).map(|p| p.pair_address.clone()) else {
             continue;
         };
-        if !calls.take(now) {
+        if !calls.take(now).await {
             break;
         }
-        let signatures = env.source.signatures(&pool, None, HARVEST_TXS);
-        let Ok(Ok(signatures)) = tokio::time::timeout(CALL_TIMEOUT, signatures).await else {
-            continue;
+        let signatures = env.source.signatures(&pool, None, None, HARVEST_TXS);
+        let signatures = match tokio::time::timeout(CALL_TIMEOUT, signatures).await {
+            Ok(Ok(signatures)) => signatures,
+            Ok(Err(error)) => {
+                calls.failed(&error);
+                continue;
+            }
+            Err(_) => continue,
         };
         for info in signatures.iter().filter(|s| s.err.is_none()) {
-            if !calls.take(now) {
+            if !calls.take(now).await {
                 break 'mints;
             }
             let swap = env.source.swap(&info.signature, None);
-            if let Ok(Ok(Some((wallet, event)))) = tokio::time::timeout(CALL_TIMEOUT, swap).await {
-                if event.mint == mint && event.side == jarvis_market_data::swaps::Side::Buy {
-                    bought.entry(wallet).or_default().insert(mint);
+            match tokio::time::timeout(CALL_TIMEOUT, swap).await {
+                Ok(Ok(TxSwap::Swap(wallet, event))) => {
+                    if event.mint == mint && event.side == jarvis_market_data::swaps::Side::Buy {
+                        bought.entry(wallet).or_default().insert(mint);
+                    }
                 }
+                Ok(Err(error)) => calls.failed(&error),
+                _ => {}
             }
         }
     }
@@ -198,36 +272,93 @@ async fn harvest(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
     }
 }
 
-/// The wallet's swaps over its newest [`SCORE_TXS`] transactions. `None`
-/// when the budget ran out, `Some(Err)` when the provider failed.
+/// The wallet's swaps in the window, oldest first: those read on earlier
+/// days and up to [`SCORE_TXS`] of its newest transactions since, found by
+/// paging its signatures back to the window start. `None` when the budget
+/// ran out or a rate limit stopped the run, `Some(Err)` when the provider
+/// failed.
 async fn history(
     env: &ScoreEnv,
     calls: &mut Calls<'_>,
     address: &str,
     now: OffsetDateTime,
 ) -> Option<Result<Vec<Swap>, ()>> {
-    if !calls.take(now) {
-        return None;
-    }
-    let signatures = env.source.signatures(address, None, SCORE_TXS);
-    let Ok(Ok(signatures)) = tokio::time::timeout(CALL_TIMEOUT, signatures).await else {
-        return Some(Err(()));
-    };
     let since = (now - onchain_copy::WINDOW).unix_timestamp();
-    let mut swaps = Vec::new();
-    for info in signatures
+    let cached = env
+        .history
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(address).cloned())
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    let mut before: Option<String> = None;
+    for _ in 0..HISTORY_PAGES {
+        if !calls.take(now).await {
+            return None;
+        }
+        let page = env.source.signatures(
+            address,
+            before.as_deref(),
+            cached.newest.as_deref(),
+            jarvis_market_data::rpc::MAX_SIGNATURES_PER_CALL,
+        );
+        let page = match tokio::time::timeout(CALL_TIMEOUT, page).await {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => {
+                calls.failed(&error);
+                return if calls.stopped { None } else { Some(Err(())) };
+            }
+            Err(_) => return Some(Err(())),
+        };
+        let full = page.len() == jarvis_market_data::rpc::MAX_SIGNATURES_PER_CALL;
+        let reached = page
+            .last()
+            .is_some_and(|s| s.block_time.is_some_and(|at| at <= since));
+        before = page.last().map(|s| s.signature.clone());
+        found.extend(page);
+        if !full || reached {
+            break;
+        }
+    }
+    let newest = found.first().map(|s| s.signature.clone()).or(cached.newest);
+    // The newest new ones, read oldest first.
+    let mut wanted: Vec<_> = found
         .iter()
         .filter(|s| s.err.is_none() && s.block_time.is_some_and(|at| at > since))
-    {
-        if !calls.take(now) {
+        .take(SCORE_TXS)
+        .collect();
+    wanted.reverse();
+    let mut swaps = cached.swaps;
+    for info in wanted {
+        if !calls.take(now).await {
             return None;
         }
         let swap = env.source.swap(&info.signature, Some(address));
         match tokio::time::timeout(CALL_TIMEOUT, swap).await {
-            Ok(Ok(Some((_, event)))) => swaps.extend(scored_swap(&event)),
-            Ok(Ok(None)) => {}
-            _ => return Some(Err(())),
+            Ok(Ok(TxSwap::Swap(_, event))) => swaps.extend(scored_swap(&event)),
+            Ok(Ok(TxSwap::NotSwap | TxSwap::Missing)) => {}
+            Ok(Err(error)) => {
+                calls.failed(&error);
+                return if calls.stopped { None } else { Some(Err(())) };
+            }
+            Err(_) => return Some(Err(())),
         }
+    }
+    let window_start = now - onchain_copy::WINDOW;
+    swaps.retain(|s| s.at > window_start);
+    // Oldest first: the sort is stable, so read order holds within a slot.
+    swaps.sort_by_key(|s| s.slot);
+    if swaps.len() > MAX_CACHED_SWAPS {
+        swaps.drain(..swaps.len() - MAX_CACHED_SWAPS);
+    }
+    if let Ok(mut cache) = env.history.lock() {
+        cache.insert(
+            address.to_owned(),
+            CachedHistory {
+                newest,
+                swaps: swaps.clone(),
+            },
+        );
     }
     Some(Ok(swaps))
 }
@@ -459,10 +590,29 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
         WalletStatus::Probation => 1,
         _ => 2,
     };
-    let mut order: Vec<&Wallet> = wallets
+    let mut order: Vec<&Wallet> = Vec::new();
+    for wallet in wallets
         .iter()
         .filter(|w| w.status != WalletStatus::Dropped && !w.disabled_by_owner)
-        .collect();
+    {
+        // A candidate the gates rejected rests; a discovered one rejected
+        // that long ago is removed and may be harvested again later.
+        let rejected_at = wallet
+            .stats
+            .scored_at
+            .filter(|_| wallet.status == WalletStatus::Candidate && wallet.stats.score.is_none());
+        match rejected_at {
+            Some(at) if now - at < REJECTED_REST => {}
+            Some(_) if wallet.source == WalletSource::Discovered => {
+                let remove = store::remove_candidate(&env.db, &wallet.address);
+                let _ = bounded("copy wallet", remove).await;
+            }
+            _ => order.push(wallet),
+        }
+    }
+    if let Ok(mut cache) = env.history.lock() {
+        cache.retain(|address, _| order.iter().any(|w| w.address == *address));
+    }
     order.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
@@ -481,8 +631,9 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             &History {
                 swaps: &swaps,
                 launches: &launches,
-                // ponytail: creators and plain transfers in are not read yet,
-                // so the insider gate sees none; read mint creators to add it.
+                // ponytail: creators and plain transfers in are not read yet
+                // (INSIDER_GATE_EVALUATED), so the insider gate passes; read
+                // mint creators to add it.
                 created: &BTreeSet::new(),
                 transfers_in: &[],
             },
@@ -572,10 +723,376 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
 mod tests {
     use std::str::FromStr;
 
+    use async_trait::async_trait;
+    use jarvis_market_data::dexscreener::Pair;
+    use jarvis_market_data::rpc::SignatureInfo;
+    use jarvis_market_data::swaps::{self as swaps, Quote, SwapEvent};
     use jarvis_onchain::copy::{GateRules, Reject};
+    use jarvis_onchain::types::TokenSnapshot;
 
+    use super::super::follower::Budget;
     use super::super::store::SkipReason;
     use super::*;
+
+    /// One scripted swap: its mint, side, slot and block time.
+    #[derive(Clone)]
+    struct Tx {
+        signature: String,
+        wallet: String,
+        mint: String,
+        side: swaps::Side,
+        slot: u64,
+        at: i64,
+        lamports: u128,
+    }
+
+    /// Answers signature lists (newest first, paged) and transactions from
+    /// a script, and pools for any mint created a month ago.
+    #[derive(Default)]
+    struct Chain {
+        /// Per address (wallet or pool), newest first.
+        txs: Mutex<HashMap<String, Vec<Tx>>>,
+        reads: Mutex<usize>,
+        rate_limited: Mutex<bool>,
+    }
+
+    impl Chain {
+        fn add(&self, address: &str, tx: Tx) {
+            let mut txs = self.txs.lock().unwrap();
+            let list = txs.entry(address.to_owned()).or_default();
+            list.push(tx);
+            list.sort_by_key(|t| std::cmp::Reverse(t.slot));
+        }
+    }
+
+    #[async_trait]
+    impl MarketSource for Chain {
+        async fn pairs(&self, mints: &[&str]) -> Result<Vec<Pair>, MarketDataError> {
+            let created = (OffsetDateTime::now_utc() - time::Duration::days(60)).unix_timestamp();
+            Ok(mints
+                .iter()
+                .map(|m| {
+                    serde_json::from_value(serde_json::json!({
+                        "chainId": "solana", "dexId": "raydium", "pairAddress": format!("pool-{m}"),
+                        "baseToken": {"address": m}, "quoteToken": {"address": "q"},
+                        "priceUsd": "1", "liquidity": {"usd": "100000"},
+                        "pairCreatedAt": created * 1000,
+                    }))
+                    .unwrap()
+                })
+                .collect())
+        }
+
+        async fn entry_snapshot(
+            &self,
+            _: &Pair,
+            _: Decimal,
+            _: OffsetDateTime,
+        ) -> Result<TokenSnapshot, MarketDataError> {
+            Err(MarketDataError::NotFound("snapshot"))
+        }
+
+        async fn signatures(
+            &self,
+            address: &str,
+            before: Option<&str>,
+            until: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<SignatureInfo>, MarketDataError> {
+            if *self.rate_limited.lock().unwrap() {
+                return Err(MarketDataError::RateLimited {
+                    provider: jarvis_market_data::Provider::SolanaRpc(0),
+                    retry_after_secs: 60,
+                });
+            }
+            let txs = self.txs.lock().unwrap();
+            let list = txs.get(address).cloned().unwrap_or_default();
+            let start = before
+                .and_then(|b| list.iter().position(|t| t.signature == b))
+                .map_or(0, |i| i + 1);
+            Ok(list[start..]
+                .iter()
+                .take_while(|t| Some(t.signature.as_str()) != until)
+                .take(limit)
+                .map(|t| SignatureInfo {
+                    signature: t.signature.clone(),
+                    block_time: Some(t.at),
+                    err: None,
+                })
+                .collect())
+        }
+
+        async fn swap(
+            &self,
+            signature: &str,
+            wallet: Option<&str>,
+        ) -> Result<TxSwap, MarketDataError> {
+            *self.reads.lock().unwrap() += 1;
+            let txs = self.txs.lock().unwrap();
+            let Some(tx) = txs.values().flatten().find(|t| t.signature == signature) else {
+                return Ok(TxSwap::Missing);
+            };
+            if wallet.is_some_and(|w| w != tx.wallet) {
+                return Ok(TxSwap::NotSwap);
+            }
+            Ok(TxSwap::Swap(
+                tx.wallet.clone(),
+                SwapEvent {
+                    signature: signature.to_owned(),
+                    slot: tx.slot,
+                    block_time: Some(tx.at),
+                    mint: tx.mint.clone(),
+                    side: tx.side,
+                    token_amount: 1_000_000,
+                    token_decimals: 6,
+                    quote: Quote::Sol,
+                    quote_amount: tx.lamports,
+                    token_after: 0,
+                    fee_lamports: 5_000,
+                },
+            ))
+        }
+    }
+
+    fn sig(n: usize) -> String {
+        format!("{}{n:08}", "B".repeat(80)).replace('0', "z")
+    }
+
+    /// `trips` round trips of `wallet`, one every 12 hours up to now, over
+    /// 12 mints, each bought for 1 SOL and sold an hour later for 1.2.
+    fn trader(chain: &Chain, wallet: &str, trips: usize, first_sig: usize) {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for k in 0..trips {
+            let buy_at = now - 3_600 - (trips - 1 - k) as i64 * 12 * 3_600;
+            let mint = format!("mint{}", k % 12);
+            for (i, (side, at, lamports)) in [
+                (swaps::Side::Buy, buy_at, 1_000_000_000),
+                (swaps::Side::Sell, buy_at + 3_600, 1_200_000_000),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = first_sig + 2 * k + i;
+                chain.add(
+                    wallet,
+                    Tx {
+                        signature: sig(n),
+                        wallet: wallet.into(),
+                        mint: mint.clone(),
+                        side,
+                        slot: n as u64,
+                        at,
+                        lamports,
+                    },
+                );
+            }
+        }
+    }
+
+    fn env(db: Database, chain: Arc<Chain>) -> ScoreEnv {
+        ScoreEnv {
+            db,
+            source: chain,
+            budget: Arc::new(Mutex::new(Budget::new(
+                DAILY_RPC_BUDGET,
+                OffsetDateTime::now_utc(),
+            ))),
+            settings: CopySettings {
+                wallets: Vec::new(),
+                max_polled_wallets: 5,
+                gates: GateRules::default(),
+            },
+            max_position_usd: Decimal::from(25),
+            history: HistoryCache::default(),
+            pace: StdDuration::ZERO,
+        }
+    }
+
+    const GOOD: &str = "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ";
+    const THIN: &str = "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy";
+    const QUIET: &str = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+
+    #[tokio::test]
+    async fn history_is_oldest_first_and_later_days_read_only_new_swaps() {
+        let chain = Arc::new(Chain::default());
+        trader(&chain, GOOD, 10, 1);
+        let env = env(Database::init(), chain.clone());
+        let now = OffsetDateTime::now_utc();
+        let mut calls = Calls::new(&env.budget, env.pace);
+        let swaps = history(&env, &mut calls, GOOD, now).await.unwrap().unwrap();
+        let slots: Vec<u64> = swaps.iter().map(|s| s.slot).collect();
+        assert_eq!(slots, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(onchain_copy::round_trips(&swaps).len(), 10);
+        assert_eq!(*chain.reads.lock().unwrap(), 20);
+        // Next day: two new swaps, only those are read.
+        trader(&chain, GOOD, 11, 1);
+        let swaps = history(&env, &mut calls, GOOD, now).await.unwrap().unwrap();
+        assert_eq!(swaps.len(), 22);
+        assert_eq!(*chain.reads.lock().unwrap(), 22);
+        // A rate limit stops the run.
+        *chain.rate_limited.lock().unwrap() = true;
+        assert!(history(&env, &mut calls, GOOD, now).await.is_none());
+        assert!(calls.stopped);
+        assert!(!calls.take(now).await);
+    }
+
+    #[tokio::test]
+    async fn scoring_keeps_a_polling_reserve() {
+        let chain = Arc::new(Chain::default());
+        let env = env(Database::init(), chain);
+        let now = OffsetDateTime::now_utc();
+        // A fresh day: the run's own cap.
+        let mut calls = Calls::new(&env.budget, env.pace);
+        let mut taken = 0;
+        while calls.take(now).await {
+            taken += 1;
+        }
+        assert_eq!(taken, SCORE_MAX_CALLS);
+        // Polling already spent 3,000: scoring stops where the reserve begins.
+        let env = super::tests::env(Database::init(), Arc::new(Chain::default()));
+        for _ in 0..3_000 {
+            env.budget.lock().unwrap().spend(now, true);
+        }
+        let mut calls = Calls::new(&env.budget, env.pace);
+        let mut taken = 0;
+        while calls.take(now).await {
+            taken += 1;
+        }
+        assert_eq!(taken, DAILY_RPC_BUDGET - POLL_RESERVE - 3_000);
+    }
+
+    async fn connect() -> std::result::Result<Database, Box<dyn std::error::Error>> {
+        use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
+        let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+        db.signin(Root {
+            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        })
+        .await?;
+        db.use_ns(format!("memecoin_score_{}", uuid::Uuid::now_v7().simple()))
+            .use_db("core")
+            .await?;
+        jarvis_store::apply_baseline_schema(&db).await?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn score_all_moves_wallets_by_their_records(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let db = connect().await?;
+        let chain = Arc::new(Chain::default());
+        // 24 profitable round trips over 12 days: passes the gates.
+        trader(&chain, GOOD, 24, 1);
+        // Three round trips: too few.
+        trader(&chain, THIN, 3, 1_000);
+        for (wallet, source) in [
+            (GOOD, WalletSource::Discovered),
+            (THIN, WalletSource::Owner),
+            (QUIET, WalletSource::Discovered),
+        ] {
+            store::add_wallet(&db, wallet, source, "test").await?;
+        }
+        let env = env(db.clone(), chain);
+        let now = OffsetDateTime::now_utc();
+        let mut calls = Calls::new(&env.budget, env.pace);
+        score_all(&env, &mut calls, now).await;
+        let wallets = store::list_wallets(&db).await?;
+        let good = wallets.iter().find(|w| w.address == GOOD).unwrap();
+        assert_eq!(good.status, WalletStatus::Probation);
+        assert_eq!(good.stats.round_trips, 24);
+        assert!(good.stats.score.is_some_and(|s| s > Decimal::ZERO));
+        let thin = wallets.iter().find(|w| w.address == THIN).unwrap();
+        assert_eq!(thin.status, WalletStatus::Candidate);
+        assert_eq!((thin.stats.round_trips, thin.stats.score), (3, None));
+        assert!(thin.stats.scored_at.is_some());
+        // Never seen trading: dropped as inactive, so no longer listed.
+        assert!(!wallets.iter().any(|w| w.address == QUIET));
+        assert_eq!(env.history.lock().unwrap()[GOOD].swaps.len(), 48);
+        // A rejected candidate rests a week before it is scored again.
+        let used = env.budget.lock().unwrap().used();
+        score_all(&env, &mut calls, now).await;
+        let thin_calls = env.budget.lock().unwrap().used() - used;
+        assert_eq!(thin_calls, 1, "only GOOD's signature list");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn the_harvest_adds_wallets_that_bought_two_winners(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const X: &str = "So11111111111111111111111111111111111111112";
+        const Y: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+        const Z: &str = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+        const A: &str = "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ";
+        const B: &str = "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy";
+        let db = connect().await?;
+        let now = OffsetDateTime::now_utc();
+        // X and Y doubled in a day, Z rose 10%; all passed the filter.
+        for (mint, then, price) in [(X, "1", "2"), (Y, "1", "2"), (Z, "1", "1.1")] {
+            for (at, price) in [
+                (now - time::Duration::minutes(24 * 60 + 30), then),
+                (now - time::Duration::minutes(1), price),
+            ] {
+                paper_store::record_observation(
+                    &db,
+                    &paper_store::Observation {
+                        mint: mint.into(),
+                        at,
+                        price_usd: d(price),
+                        liquidity_usd: d("100000"),
+                        volume_1h_usd: None,
+                        buys_1h: None,
+                        sells_1h: None,
+                    },
+                )
+                .await?;
+            }
+            paper_store::insert_candidate(
+                &db,
+                &paper_store::Candidate {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    mint: mint.into(),
+                    observed_at: now - time::Duration::minutes(1),
+                    strategy_version: 1_000_001,
+                    reason: None,
+                    price_usd: Some(d(price)),
+                    liquidity_usd: Some(d("100000")),
+                },
+            )
+            .await?;
+        }
+        // A bought X and Y, B only X; Z's buyer bought a loser.
+        let chain = Arc::new(Chain::default());
+        let at = now.unix_timestamp() - 60;
+        for (n, (buyer, mint)) in [(A, X), (A, Y), (B, X), (B, Z), (A, Z)]
+            .into_iter()
+            .enumerate()
+        {
+            chain.add(
+                &format!("pool-{mint}"),
+                Tx {
+                    signature: sig(n + 1),
+                    wallet: buyer.into(),
+                    mint: mint.into(),
+                    side: swaps::Side::Buy,
+                    slot: n as u64,
+                    at,
+                    lamports: 1_000_000_000,
+                },
+            );
+        }
+        let env = env(db.clone(), chain);
+        let mut calls = Calls::new(&env.budget, env.pace);
+        harvest(&env, &mut calls, now).await;
+        let wallets = store::list_wallets(&db).await?;
+        let added: Vec<(&str, WalletSource)> = wallets
+            .iter()
+            .map(|w| (w.address.as_str(), w.source))
+            .collect();
+        assert_eq!(added, [(A, WalletSource::Discovered)]);
+        Ok(())
+    }
 
     fn d(value: &str) -> Decimal {
         Decimal::from_str(value).unwrap()
