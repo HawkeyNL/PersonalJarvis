@@ -624,8 +624,9 @@ pub async fn list_signals(
 pub struct TripLeader {
     pub trip_id: String,
     pub wallet: String,
-    /// The leader's transaction we copied.
+    /// The leader's transaction we copied, and its slot.
     pub leader_signature: String,
+    pub slot: u64,
 }
 
 /// The leader's buy that opened each of `trip_ids`.
@@ -635,7 +636,7 @@ pub async fn trip_wallets(db: &Database, trip_ids: &[&str]) -> Result<Vec<TripLe
     }
     rows(
         db,
-        "SELECT trip_id, wallet, leader_signature FROM memecoin_copy_signals \
+        "SELECT trip_id, wallet, leader_signature, slot FROM memecoin_copy_signals \
          WHERE outcome = 'entered' AND side = 'buy' AND trip_id IN $ids LIMIT $limit",
         json!({"ids": trip_ids, "limit": MAX_SIGNALS}),
     )
@@ -857,6 +858,7 @@ mod tests {
                 trip_id: "t1".into(),
                 wallet: WALLET.into(),
                 leader_signature: "5".repeat(87),
+                slot: 300_000_000,
             }]
         );
 
