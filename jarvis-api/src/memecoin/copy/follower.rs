@@ -35,6 +35,7 @@ use tokio::time::Instant;
 
 use super::{record_queue_full, score, store, LeaderSwap, COPY_STRATEGY_ID, SIGNAL_QUEUE};
 use crate::memecoin::{bounded, store as paper_store, MarketSource, PaperHandle, TxSwap};
+use crate::realtime::Hub;
 
 /// Signatures read per poll: one call reaches back to the cursor ...
 pub const POLL_LIMIT: usize = MAX_SIGNATURES_PER_CALL;
@@ -137,6 +138,10 @@ impl Budget {
 
     pub fn used(&self) -> u32 {
         self.used
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit
     }
 }
 
@@ -385,6 +390,7 @@ pub struct Follower {
     sales_waiting: Vec<LeaderSwap>,
     /// The UTC day of the last scoring run, or of the last scores read.
     scored_on: Option<Date>,
+    events: Option<Hub>,
 }
 
 /// The daily scoring stops with the follower.
@@ -404,8 +410,10 @@ impl Follower {
         settings: CopySettings,
         max_position_usd: Decimal,
         tx: mpsc::Sender<LeaderSwap>,
+        events: Option<Hub>,
     ) -> Self {
         let now = OffsetDateTime::now_utc();
+        let budget = handle.copy.configure(settings.gates, max_position_usd, now);
         Self {
             db,
             source,
@@ -413,7 +421,7 @@ impl Follower {
             settings,
             max_position_usd,
             tx,
-            budget: Arc::new(Mutex::new(Budget::restarted(DAILY_RPC_BUDGET, now))),
+            budget,
             polled: BTreeMap::new(),
             backoff: None,
             sol_usd: None,
@@ -423,6 +431,7 @@ impl Follower {
             history: score::HistoryCache::default(),
             sales_waiting: Vec::new(),
             scored_on: None,
+            events,
         }
     }
 
@@ -553,6 +562,7 @@ impl Follower {
             max_position_usd: self.max_position_usd,
             history: self.history.clone(),
             pace: score::PACE,
+            events: self.events.clone(),
         };
         self.scoring = Some(tokio::spawn(score::daily(env)));
     }
@@ -844,6 +854,7 @@ mod tests {
             settings,
             Decimal::from(25),
             tx,
+            None,
         );
         f.budget = Arc::new(Mutex::new(Budget::new(
             DAILY_RPC_BUDGET,

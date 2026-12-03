@@ -3030,6 +3030,7 @@ pub async fn start(
             settings,
             profile.max_position_usd,
             copy_tx,
+            events.clone(),
         );
         tokio::spawn(follower.run());
         tracing::info!("memecoin paper: following copy wallets (paper only)");

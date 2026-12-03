@@ -365,7 +365,7 @@ pub async fn set_owner_disabled(
     disabled: bool,
     changed_by: &str,
 ) -> Result<bool> {
-    if !valid_changed_by(changed_by) {
+    if !valid_address(address) || !valid_changed_by(changed_by) {
         return Err(MemecoinStoreError::InvalidData);
     }
     let changed: Vec<String> = record_rows(
@@ -454,20 +454,55 @@ impl TryFrom<WalletRow> for Wallet {
     }
 }
 
+const WALLET_FIELDS: &str = "record::id(id) AS id, source, status, disabled_by_owner, \
+     drop_reason, score, round_trips, mints, active_days, losing_streak, shadow_signals, \
+     median_hold_secs, median_return_bps, median_lateness_bps, net_pnl_usd, max_drawdown_usd, \
+     profit_factor, last_trade_at, scored_at, changed_at, changed_by";
+
 /// Every wallet that is not dropped, by address, at most [`MAX_WALLETS`].
 /// Dropped wallets stay stored, so they are never added again.
 pub async fn list_wallets(db: &Database) -> Result<Vec<Wallet>> {
     let rows: Vec<WalletRow> = rows(
         db,
-        "SELECT record::id(id) AS id, source, status, disabled_by_owner, drop_reason, score, \
-         round_trips, mints, active_days, losing_streak, shadow_signals, median_hold_secs, \
-         median_return_bps, median_lateness_bps, net_pnl_usd, max_drawdown_usd, profit_factor, \
-         last_trade_at, scored_at, changed_at, changed_by FROM memecoin_copy_wallets \
-         WHERE status != 'dropped' ORDER BY id LIMIT $limit",
+        &format!(
+            "SELECT {WALLET_FIELDS} FROM memecoin_copy_wallets \
+             WHERE status != 'dropped' ORDER BY id LIMIT $limit"
+        ),
         json!({"limit": MAX_WALLETS}),
     )
     .await?;
     rows.into_iter().map(Wallet::try_from).collect()
+}
+
+/// The most recently changed dropped wallets, newest first, at most `limit`
+/// (capped at [`MAX_WALLETS`]).
+pub async fn list_dropped(db: &Database, limit: usize) -> Result<Vec<Wallet>> {
+    let rows: Vec<WalletRow> = rows(
+        db,
+        &format!(
+            "SELECT {WALLET_FIELDS} FROM memecoin_copy_wallets \
+             WHERE status = 'dropped' ORDER BY changed_at DESC, id LIMIT $limit"
+        ),
+        json!({"limit": limit.min(MAX_WALLETS)}),
+    )
+    .await?;
+    rows.into_iter().map(Wallet::try_from).collect()
+}
+
+/// The wallet at `address`, dropped or not.
+pub async fn wallet(db: &Database, address: &str) -> Result<Option<Wallet>> {
+    if !valid_address(address) {
+        return Err(MemecoinStoreError::InvalidData);
+    }
+    let rows: Vec<WalletRow> = record_rows(
+        db,
+        &format!("SELECT {WALLET_FIELDS} FROM $rid"),
+        "memecoin_copy_wallets",
+        address,
+        json!({}),
+    )
+    .await?;
+    rows.into_iter().next().map(Wallet::try_from).transpose()
 }
 
 pub async fn insert_signal(db: &Database, signal: &Signal) -> Result<()> {
@@ -795,6 +830,19 @@ mod tests {
         );
         assert_eq!(list_wallets(&db).await?.len(), 1);
         assert!(!add_wallet(&db, other, WalletSource::Discovered, "harvest").await?);
+        // Read alone, or among the dropped ones.
+        let dropped = list_dropped(&db, 10).await?;
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].address, other);
+        assert_eq!(
+            wallet(&db, other).await?.and_then(|w| w.drop_reason),
+            Some(DropReason::TooFast)
+        );
+        assert!(wallet(&db, WALLET)
+            .await?
+            .is_some_and(|w| w.disabled_by_owner));
+        assert_eq!(wallet(&db, "4".repeat(44).as_str()).await?, None);
+        assert!(wallet(&db, "bad").await.is_err());
 
         // Signals: outcome, trip and reason fit together; old ones are pruned.
         insert_signal(

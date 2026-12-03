@@ -28,7 +28,11 @@ use super::follower::{SharedBudget, DAILY_RPC_BUDGET};
 use super::scored_swap;
 use super::store::{self, Outcome, Signal, Wallet, WalletStats};
 use crate::memecoin::store::{self as paper_store, Trip};
-use crate::memecoin::{bounded, fetch_pairs, is_mint, main_pair, MarketSource, TickStats, TxSwap};
+use crate::memecoin::{
+    announce, bounded, fetch_pairs, is_mint, main_pair, MarketSource, TickStats, TxSwap,
+};
+use crate::realtime::Hub;
+use jarvis_client_core::realtime::Event;
 
 /// Candidates kept at most.
 pub const MAX_CANDIDATES: usize = 50;
@@ -87,6 +91,8 @@ pub(super) struct ScoreEnv {
     pub history: HistoryCache,
     /// [`PACE`]; zero in tests.
     pub pace: StdDuration,
+    /// Told when a wallet changes status.
+    pub events: Option<Hub>,
 }
 
 /// RPC calls this run may still make.
@@ -713,6 +719,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
         env.settings.gates,
         now,
     );
+    let mut moved = false;
     for (address, status, reason) in changes {
         tracing::info!(
             status = status.as_str(),
@@ -720,7 +727,10 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             "memecoin copy: wallet moved"
         );
         let set = store::set_status(&env.db, &address, status, reason, CHANGED_BY);
-        let _ = bounded("copy wallet", set).await;
+        moved |= matches!(bounded("copy wallet", set).await, Ok(true));
+    }
+    if moved {
+        announce(env.events.as_ref(), Event::MemeCopyWalletChanged {});
     }
 }
 
@@ -910,6 +920,7 @@ mod tests {
             max_position_usd: Decimal::from(25),
             history: HistoryCache::default(),
             pace: StdDuration::ZERO,
+            events: None,
         }
     }
 

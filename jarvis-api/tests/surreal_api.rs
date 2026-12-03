@@ -1447,7 +1447,7 @@ async fn month_statistics_break_down_agents_latency_failures_and_fallbacks(
     Ok(())
 }
 
-const MEME_ROUTES: [(&str, &str); 10] = [
+const MEME_ROUTES: [(&str, &str); 16] = [
     ("GET", "/v1/trading/meme/overview"),
     ("GET", "/v1/trading/meme/candidates?limit=5"),
     ("GET", "/v1/trading/meme/trades"),
@@ -1467,6 +1467,21 @@ const MEME_ROUTES: [(&str, &str); 10] = [
         "/v1/trading/meme/strategies/a-survivor-momentum/enable",
     ),
     ("GET", "/v1/trading/meme/decisions?limit=5"),
+    ("GET", "/v1/trading/meme/copy/wallets"),
+    ("GET", "/v1/trading/meme/copy/wallets/So11111111111111111111111111111111111111112"),
+    (
+        "POST",
+        "/v1/trading/meme/copy/wallets/So11111111111111111111111111111111111111112/disable",
+    ),
+    (
+        "POST",
+        "/v1/trading/meme/copy/wallets/So11111111111111111111111111111111111111112/enable/challenge",
+    ),
+    (
+        "POST",
+        "/v1/trading/meme/copy/wallets/So11111111111111111111111111111111111111112/enable",
+    ),
+    ("GET", "/v1/trading/meme/copy/signals?limit=5"),
 ];
 
 #[tokio::test]
@@ -1495,6 +1510,9 @@ async fn memecoin_paper_routes_refuse_missing_or_invalid_sessions() {
     }
     // Disabled by default, and an unauthenticated pause changes nothing.
     assert!(!handle.enabled() && !handle.running() && !handle.paused());
+    assert!(!handle
+        .copy
+        .disabled("So11111111111111111111111111111111111111112"));
 }
 
 #[tokio::test]
@@ -2084,6 +2102,356 @@ async fn memecoin_strategies_disable_at_once_and_enable_only_with_a_fresh_signat
         let response = call("GET", format!("/v1/trading/meme/decisions?{bad}"), None).await?;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jarvis_api::memecoin::copy::store as copy_store;
+    use jarvis_client_core::realtime::Event;
+    use jarvis_onchain::copy::{GateRules, Side, WalletSource};
+    use rust_decimal::Decimal;
+    use time::{Duration, OffsetDateTime};
+
+    let endpoint = env::var("JARVIS_SURREAL_TEST_ENDPOINT")?;
+    let user = env::var("JARVIS_SURREAL_TEST_USER")?;
+    let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
+    let db = Surreal::new::<Ws>(&endpoint).await?;
+    db.signin(Root {
+        username: &user,
+        password: &pass,
+    })
+    .await?;
+    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
+        .use_db("core")
+        .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    const WALLET: &str = "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ";
+    const UNKNOWN: &str = "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy";
+    const MINT: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+    copy_store::add_wallet(&db, WALLET, WalletSource::Owner, "profile").await?;
+    let now = OffsetDateTime::now_utc();
+    for n in 0..25_i64 {
+        let at = now - Duration::minutes(30 - n);
+        copy_store::insert_signal(
+            &db,
+            &copy_store::Signal {
+                id: format!("s{n:02}"),
+                wallet: WALLET.into(),
+                mint: MINT.into(),
+                side: Side::Buy,
+                leader_signature: "5".repeat(87),
+                slot: 300_000_000,
+                leader_at: at - Duration::seconds(5),
+                detected_at: at,
+                fill_at: Some(at + Duration::seconds(2)),
+                leader_price_usd: Decimal::new(1, 4),
+                our_price_usd: Some(Decimal::new(105, 6)),
+                lateness_bps: Some(500),
+                outcome: copy_store::Outcome::Shadow,
+                strategy_version: 1_000_004,
+            },
+        )
+        .await?;
+    }
+    let state = state(db.clone(), None).await;
+    let handle = state.memecoin.clone();
+    let mut listener = state
+        .realtime
+        .subscribe(uuid::Uuid::now_v7(), uuid::Uuid::now_v7())
+        .ok_or("no subscription")?;
+    listener.receiver.try_recv()?;
+    let mut heard = || {
+        std::iter::from_fn(|| listener.receiver.try_recv().ok())
+            .map(|envelope| envelope.event.clone())
+            .collect::<Vec<_>>()
+    };
+    let app = build_router(state);
+    let signing = SigningKey::from_bytes(&rand::random());
+    let (token, _) = enroll_login(&app, &signing).await;
+    let call = |method: &'static str, path: String, body: Option<Value>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        app.clone().oneshot(request.body(body).unwrap())
+    };
+    let me = json_body(call("GET", "/v1/auth/me".into(), None).await?).await;
+    let device: uuid::Uuid = me["device_id"].as_str().ok_or("no device")?.parse()?;
+    let base = "/v1/trading/meme/copy/wallets";
+    let w = format!("{base}/{WALLET}");
+
+    // Without a `copy` section: listed as off. The kill switch still
+    // works; enabling does not.
+    let listed = json_body(call("GET", base.into(), None).await?).await;
+    assert_eq!(listed["enabled"], false);
+    assert_eq!(listed["budget"], Value::Null);
+    assert_eq!(listed["insider_gate_evaluated"], false);
+    assert_eq!(listed["thresholds"]["min_leader_hold_secs"], 30);
+    assert_eq!(listed["wallets"][0]["address"], WALLET);
+    assert_eq!(
+        call("POST", format!("{w}/disable"), None).await?.status(),
+        StatusCode::OK
+    );
+    assert!(handle.copy.disabled(WALLET));
+    assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
+    assert_eq!(
+        call("POST", format!("{w}/enable/challenge"), None)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call(
+            "POST",
+            format!("{w}/enable"),
+            Some(json!({ "signature": "00".repeat(64) }))
+        )
+        .await?
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Back to not disabled, for the rest of the test.
+    assert!(copy_store::set_owner_disabled(&db, WALLET, false, "test").await?);
+    handle.copy.clear_disabled(WALLET);
+
+    handle.copy.configure(
+        GateRules {
+            min_leader_hold: Duration::seconds(90),
+            ..GateRules::default()
+        },
+        Decimal::from(20),
+        now,
+    );
+    let listed = json_body(call("GET", base.into(), None).await?).await;
+    assert_eq!(listed["enabled"], true);
+    assert_eq!(listed["budget"]["limit"], 12_000);
+    assert_eq!(listed["thresholds"]["min_leader_hold_secs"], 90);
+    assert_eq!(
+        listed["thresholds"]["probation"],
+        json!({"min_shadow_signals": 10, "median_return_above_bps": 0, "max_median_lateness_bps": 800})
+    );
+    assert_eq!(listed["thresholds"]["drop"]["drawdown_usd"], "40");
+    let row = &listed["wallets"][0];
+    assert_eq!(
+        (&row["source"], &row["status"], &row["disabled_by_owner"]),
+        (&json!("owner"), &json!("candidate"), &json!(false))
+    );
+
+    // The wallet with its 20 newest signals, newest first.
+    let detail = json_body(call("GET", w.clone(), None).await?).await;
+    let signals = detail["signals"].as_array().ok_or("no signals")?;
+    assert_eq!(signals.len(), 20);
+    assert_eq!(signals[0]["id"], "s24");
+    assert_eq!(signals[0]["outcome"], "shadow");
+    assert_eq!(signals[0]["lateness_bps"], 500);
+    let all = json_body(
+        call(
+            "GET",
+            "/v1/trading/meme/copy/signals?limit=200".into(),
+            None,
+        )
+        .await?,
+    )
+    .await;
+    assert_eq!(all["signals"].as_array().map(Vec::len), Some(25));
+    let some = json_body(call("GET", "/v1/trading/meme/copy/signals".into(), None).await?).await;
+    assert_eq!(some["signals"].as_array().map(Vec::len), Some(25));
+    for bad in [
+        format!("{base}/not-base58-0OIl"),
+        format!("{base}/{}", "1".repeat(45)),
+        "/v1/trading/meme/copy/signals?limit=0".into(),
+        "/v1/trading/meme/copy/signals?limit=201".into(),
+        "/v1/trading/meme/copy/signals?limit=x".into(),
+    ] {
+        assert_eq!(
+            call("GET", bad.clone(), None).await?.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        call("POST", format!("{base}/bad/disable"), None)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call("GET", format!("{base}/{UNKNOWN}"), None)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call("POST", format!("{base}/{UNKNOWN}/disable"), None)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!handle.copy.disabled(UNKNOWN));
+    assert!(heard().is_empty());
+
+    // Nothing to enable yet.
+    assert_eq!(
+        call("POST", format!("{w}/enable/challenge"), None)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // Disabling needs only the session, holds in memory at once and as the
+    // owner's flag. Owner writes take turns: it waits for one in progress.
+    let busy = handle.copy.owner_writes.lock().await;
+    let disable = tokio::spawn(call("POST", format!("{w}/disable"), None));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!disable.is_finished());
+    assert!(!handle.copy.disabled(WALLET));
+    drop(busy);
+    assert_eq!(disable.await??.status(), StatusCode::OK);
+    assert!(handle.copy.disabled(WALLET));
+    let detail = json_body(call("GET", w.clone(), None).await?).await;
+    assert_eq!(detail["disabled_by_owner"], true);
+    assert_eq!(detail["status"], "candidate");
+    assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
+
+    // Only a device that can approve may ask for a challenge.
+    let set_platform = |platform: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query("UPDATE devices SET platform = $platform WHERE record::id(id) = $id")
+                .bind(json!({"platform": platform, "id": device.to_string()}))
+                .await?
+                .check()
+        }
+    };
+    set_platform("linux").await?;
+    assert_eq!(
+        call("POST", format!("{w}/enable/challenge"), None)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    set_platform("ios").await?;
+    let enable = |signature: String| {
+        call(
+            "POST",
+            format!("{w}/enable"),
+            Some(json!({ "signature": signature })),
+        )
+    };
+    let new_challenge = || async {
+        let response = call("POST", format!("{w}/enable/challenge"), None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        json_body(response).await
+    };
+    let sign = |challenge: &Value, address: &str| {
+        let message = jarvis_client_core::meme_copy_wallet_enable_message(
+            address,
+            &hex::decode(challenge["nonce"].as_str().unwrap()).unwrap(),
+            device,
+        )
+        .unwrap();
+        hex::encode(signing.sign(&message).to_bytes())
+    };
+    // A session alone cannot enable: a challenge and a signature are needed.
+    assert_eq!(
+        enable("00".repeat(64)).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call("POST", format!("{w}/enable"), Some(json!({})))
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // A signature for another wallet fails and uses the challenge up.
+    let first = new_challenge().await;
+    assert_eq!(first["message"], "meme-copy-wallet-enable-v1");
+    assert_eq!(
+        enable(sign(&first, UNKNOWN)).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        enable(sign(&first, WALLET)).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(handle.copy.disabled(WALLET));
+    assert!(heard().is_empty());
+    // A good signature clears the owner's flag, once; the status stays.
+    let second = new_challenge().await;
+    let good = sign(&second, WALLET);
+    assert_eq!(enable(good.clone()).await?.status(), StatusCode::OK);
+    assert!(!handle.copy.disabled(WALLET));
+    assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
+    let detail = json_body(call("GET", w.clone(), None).await?).await;
+    assert_eq!(
+        (&detail["disabled_by_owner"], &detail["status"]),
+        (&json!(false), &json!("candidate"))
+    );
+    assert_eq!(enable(good).await?.status(), StatusCode::CONFLICT);
+
+    // A database that refuses the write: the disable still holds in memory.
+    db.query("DEFINE FIELD OVERWRITE disabled_by_owner ON memecoin_copy_wallets TYPE bool ASSERT $value = false")
+        .await?
+        .check()?;
+    assert_eq!(
+        call("POST", format!("{w}/disable"), None).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(handle.copy.disabled(WALLET));
+    assert!(heard().is_empty());
+
+    // Every enable attempt and disable is audited with its device.
+    let audited = |event: &'static str| {
+        let db = db.clone();
+        async move {
+            let outcomes: Vec<String> = db
+                .query("SELECT VALUE outcome FROM (SELECT outcome, ts FROM security_audit WHERE event = $event ORDER BY ts)")
+                .bind(("event", event))
+                .await?
+                .check()?
+                .take(0)?;
+            Ok::<_, surrealdb::Error>(outcomes)
+        }
+    };
+    assert_eq!(
+        audited("memecoin.copy_wallet.enable").await?,
+        [
+            "no_challenge",
+            "denied",
+            "no_challenge",
+            "enabled",
+            "no_challenge"
+        ]
+    );
+    assert_eq!(
+        audited("memecoin.copy_wallet.disable").await?,
+        ["disabled", "not_found", "disabled", "disabled_unpersisted"]
+    );
+
+    // Writes are limited per device and minute: 15 so far.
+    let mut statuses = Vec::new();
+    for _ in 0..16 {
+        statuses.push(call("POST", format!("{w}/disable"), None).await?.status());
+    }
+    assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        1
+    );
     Ok(())
 }
 

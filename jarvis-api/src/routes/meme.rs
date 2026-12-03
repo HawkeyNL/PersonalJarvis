@@ -1,7 +1,7 @@
 //! Memecoin PAPER trader for the owner. Writes only reduce activity (pause,
-//! disable a strategy), except enabling a strategy again, which needs the
-//! owner's device signature. Resuming is configuration-only. Money is
-//! returned as decimal strings.
+//! disable a strategy or a copy wallet), except enabling a strategy or a
+//! copy wallet again, which needs the owner's device signature. Resuming is
+//! configuration-only. Money is returned as decimal strings.
 
 use axum::{
     extract::{Path, Query, State},
@@ -10,6 +10,7 @@ use axum::{
 };
 use jarvis_identity as identity;
 use jarvis_onchain::config::StrategyConfig;
+use jarvis_onchain::copy as onchain_copy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +20,7 @@ use time::OffsetDateTime;
 
 use crate::audit::record_security_event;
 use crate::error::{bad_request, unauthorized};
+use crate::memecoin::copy::{score::INSIDER_GATE_EVALUATED, store as copy_store};
 use crate::memecoin::{agent, announce, store, EnableChallenge, ENABLE_CHALLENGE_TTL};
 use crate::rate_limit::allow_authenticated_device;
 use crate::{validation, AppState, Authed};
@@ -692,6 +694,406 @@ pub(crate) async fn decisions(
             "output_tokens": d.output_tokens,
         })).collect::<Vec<_>>(),
     })))
+}
+
+/// Copy signals listed by default, and at most.
+const DEFAULT_SIGNALS: usize = 50;
+const MAX_SIGNALS_LISTED: usize = 200;
+/// Signals shown with one wallet, newest first.
+const WALLET_SIGNALS: usize = 20;
+/// Copy wallet changes per device and minute (disable, challenge, enable).
+const COPY_WRITES_PER_MIN: u32 = 30;
+
+fn no_wallet() -> (StatusCode, Json<Value>) {
+    error(StatusCode::NOT_FOUND, "no such copy wallet")
+}
+
+fn copy_off() -> (StatusCode, Json<Value>) {
+    error(StatusCode::SERVICE_UNAVAILABLE, "copy is off")
+}
+
+fn wallet_address(address: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if jarvis_onchain::profile::is_mint(address) {
+        Ok(())
+    } else {
+        Err(bad_request("invalid wallet address"))
+    }
+}
+
+fn copy_throttle(state: &AppState, authed: &Authed) -> Result<(), (StatusCode, Json<Value>)> {
+    if allow_authenticated_device(state, authed.device.id, "meme-copy", COPY_WRITES_PER_MIN) {
+        Ok(())
+    } else {
+        Err(error(StatusCode::TOO_MANY_REQUESTS, "rate limited"))
+    }
+}
+
+/// Copy writes need the running follower: without a `copy` profile section
+/// nothing is copied.
+fn copy_on(state: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
+    state
+        .memecoin
+        .copy
+        .config()
+        .map(|_| ())
+        .ok_or_else(copy_off)
+}
+
+fn wallet_row(w: &copy_store::Wallet) -> Value {
+    let st = &w.stats;
+    json!({
+        "address": w.address,
+        "source": w.source.as_str(),
+        "status": w.status.as_str(),
+        "disabled_by_owner": w.disabled_by_owner,
+        "drop_reason": w.drop_reason.map(onchain_copy::DropReason::as_str),
+        "score": st.score.map(money),
+        "round_trips": st.round_trips,
+        "mints": st.mints,
+        "active_days": st.active_days,
+        "median_hold_secs": st.median_hold_secs,
+        "median_return_bps": st.median_return_bps,
+        "median_lateness_bps": st.median_lateness_bps,
+        "shadow_signals": st.shadow_signals,
+        "net_pnl_usd": st.net_pnl_usd.map(money),
+        "max_drawdown_usd": st.max_drawdown_usd.map(money),
+        "profit_factor": st.profit_factor.map(money),
+        "losing_streak": st.losing_streak,
+        "last_trade_at": st.last_trade_at.map(ts),
+        "scored_at": st.scored_at.map(ts),
+        "changed_at": ts(w.changed_at),
+        "changed_by": w.changed_by,
+    })
+}
+
+fn signal_row(s: &copy_store::Signal) -> Value {
+    let (outcome, skip_reason, trip_id) = match &s.outcome {
+        copy_store::Outcome::Entered { trip_id } => ("entered", None, Some(trip_id.as_str())),
+        copy_store::Outcome::Shadow => ("shadow", None, None),
+        copy_store::Outcome::Skipped(reason) => ("skipped", Some(reason.as_str()), None),
+    };
+    json!({
+        "id": s.id,
+        "wallet": s.wallet,
+        "mint": s.mint,
+        "side": match s.side {
+            onchain_copy::Side::Buy => "buy",
+            onchain_copy::Side::Sell => "sell",
+        },
+        "leader_at": ts(s.leader_at),
+        "detected_at": ts(s.detected_at),
+        "fill_at": s.fill_at.map(ts),
+        "leader_price_usd": money(s.leader_price_usd),
+        "our_price_usd": s.our_price_usd.map(money),
+        "lateness_bps": s.lateness_bps,
+        "outcome": outcome,
+        "skip_reason": skip_reason,
+        "trip_id": trip_id,
+        "strategy_version": s.strategy_version,
+    })
+}
+
+/// The newest `limit` signals, of `wallet` alone when given, newest first.
+async fn newest_signals(
+    state: &AppState,
+    wallet: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let since =
+        OffsetDateTime::now_utc() - time::Duration::days(copy_store::SIGNAL_RETENTION_DAYS.into());
+    let signals = bounded(copy_store::list_signals(&state.db, wallet, since, limit)).await?;
+    Ok(signals.iter().rev().map(signal_row).collect())
+}
+
+async fn find_wallet(
+    state: &AppState,
+    address: &str,
+) -> Result<copy_store::Wallet, (StatusCode, Json<Value>)> {
+    bounded(copy_store::wallet(&state.db, address))
+        .await?
+        .ok_or_else(no_wallet)
+}
+
+/// Every copy wallet (dropped ones last, newest first) with the thresholds
+/// the code applies, so apps hard-code none of them, and the day's RPC
+/// budget.
+pub(crate) async fn copy_wallets(_authed: Authed, State(state): State<AppState>) -> ApiResult {
+    let mut wallets = bounded(copy_store::list_wallets(&state.db)).await?;
+    let room = copy_store::MAX_WALLETS.saturating_sub(wallets.len());
+    if room > 0 {
+        wallets.extend(bounded(copy_store::list_dropped(&state.db, room)).await?);
+    }
+    let config = state.memecoin.copy.config();
+    let gates = config.map_or_else(onchain_copy::GateRules::default, |c| c.gates);
+    let budget = config.and_then(|c| {
+        let mut budget = c.budget.lock().ok()?;
+        let throttled = budget.throttled(OffsetDateTime::now_utc());
+        Some(json!({
+            "used": budget.used(),
+            "limit": budget.limit(),
+            "throttled": throttled,
+        }))
+    });
+    Ok(Json(json!({
+        "enabled": config.is_some(),
+        "insider_gate_evaluated": INSIDER_GATE_EVALUATED,
+        "budget": budget,
+        "thresholds": {
+            "min_leader_hold_secs": gates
+                .min_leader_hold
+                .whole_seconds()
+                .max(onchain_copy::MIN_LEADER_HOLD_SECS as i64),
+            "probation": {
+                "min_shadow_signals": onchain_copy::MIN_SHADOW_SIGNALS,
+                "median_return_above_bps": 0,
+                "max_median_lateness_bps": onchain_copy::MAX_MEDIAN_LATENESS_BPS,
+            },
+            "drop": {
+                "drawdown_usd": config.map(|c| {
+                    money(onchain_copy::DRAWDOWN_POSITIONS.saturating_mul(c.max_position_usd))
+                }),
+                "losing_streak": onchain_copy::MAX_LOSING_STREAK,
+                "rugged_mints": onchain_copy::MAX_RUGGED_MINTS,
+                "front_runs": onchain_copy::MAX_FRONT_RUNS,
+                "front_run_window_secs": onchain_copy::FRONT_RUN_WINDOW.whole_seconds(),
+                "too_fast_window_days": onchain_copy::TOO_FAST_WINDOW.whole_days(),
+                "dormant_after_days": onchain_copy::DORMANT_AFTER.whole_days(),
+                "inactive_after_days": onchain_copy::INACTIVE_AFTER.whole_days(),
+                "cluster_same_slot_buys": onchain_copy::MIN_CLUSTER_HITS,
+            },
+        },
+        "wallets": wallets.iter().map(wallet_row).collect::<Vec<_>>(),
+    })))
+}
+
+/// One copy wallet with its newest signals.
+pub(crate) async fn copy_wallet(
+    _authed: Authed,
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> ApiResult {
+    wallet_address(&address)?;
+    let wallet = find_wallet(&state, &address).await?;
+    let mut body = wallet_row(&wallet);
+    body["signals"] = newest_signals(&state, Some(&address), WALLET_SIGNALS)
+        .await?
+        .into();
+    Ok(Json(body))
+}
+
+/// Copy signals of every wallet, newest first.
+pub(crate) async fn copy_signals(
+    _authed: Authed,
+    State(state): State<AppState>,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult {
+    let limit = match query.limit {
+        None => DEFAULT_SIGNALS,
+        Some(limit) if (1..=MAX_SIGNALS_LISTED).contains(&limit) => limit,
+        Some(_) => return Err(bad_request("limit must be 1 to 200")),
+    };
+    Ok(Json(json!({
+        "signals": newest_signals(&state, None, limit).await?,
+    })))
+}
+
+/// Stop copying a wallet at once: no signature, the owner's session
+/// suffices, and copy need not be on (a kill switch is never refused). Its
+/// held positions keep exiting. Audited.
+pub(crate) async fn copy_wallet_disable(
+    authed: Authed,
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> ApiResult {
+    wallet_address(&address)?;
+    copy_throttle(&state, &authed)?;
+    let copy = &state.memecoin.copy;
+    let device = authed.device.id.to_string();
+    // One owner write at a time, so an enable cannot clear the memory
+    // between this write's database and memory updates.
+    let write = copy.owner_writes.lock().await;
+    // In memory first, so its entries stop at once, even when the database
+    // cannot be reached.
+    copy.disable_now(&address);
+    let changed = bounded(copy_store::set_owner_disabled(
+        &state.db, &address, true, &device,
+    ))
+    .await;
+    if matches!(changed, Ok(false)) {
+        copy.clear_disabled(&address);
+    }
+    drop(write);
+    let outcome = match &changed {
+        Ok(true) => "disabled",
+        Ok(false) => "not_found",
+        Err(_) => "disabled_unpersisted",
+    };
+    record_security_event(
+        &state,
+        Some(authed.device.id),
+        "memecoin.copy_wallet.disable",
+        outcome,
+        Some(&address),
+    )
+    .await;
+    if !changed? {
+        return Err(no_wallet());
+    }
+    announce(Some(&state.realtime), Event::MemeCopyWalletChanged {});
+    Ok(Json(
+        json!({ "address": address, "disabled_by_owner": true }),
+    ))
+}
+
+/// A single-use challenge for enabling a wallet the owner disabled. Only a
+/// device that can approve may ask for one.
+pub(crate) async fn copy_wallet_enable_challenge(
+    authed: Authed,
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> ApiResult {
+    wallet_address(&address)?;
+    copy_throttle(&state, &authed)?;
+    copy_on(&state)?;
+    if !identity::surreal::APPROVER_PLATFORMS.contains(&authed.device.platform.as_str()) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "this device cannot approve a copy wallet enable",
+        ));
+    }
+    if !find_wallet(&state, &address).await?.disabled_by_owner {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "copy wallet is not disabled by the owner",
+        ));
+    }
+    let mut nonce = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    let now = OffsetDateTime::now_utc();
+    let challenge = EnableChallenge {
+        strategy_id: address.clone(),
+        version: 0,
+        config_sha256: [0; 32],
+        nonce,
+        expires_at: now + ENABLE_CHALLENGE_TTL,
+    };
+    let body = json!({
+        "address": address,
+        "nonce": hex::encode(nonce),
+        "expires_at": ts(challenge.expires_at),
+        "message": jarvis_client_core::MEME_COPY_WALLET_ENABLE_MESSAGE_V1,
+    });
+    let issued = state
+        .memecoin
+        .copy
+        .enable_challenges
+        .lock()
+        .map(|mut open| open.issue(authed.device.id, challenge, now))
+        .unwrap_or(false);
+    record_security_event(
+        &state,
+        Some(authed.device.id),
+        "memecoin.copy_wallet.enable_challenge",
+        if issued { "issued" } else { "refused" },
+        Some(&address),
+    )
+    .await;
+    if !issued {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many open enable challenges",
+        ));
+    }
+    Ok(Json(body))
+}
+
+/// Clear the owner's disable of a wallet with the owner's device signature
+/// over `meme_copy_wallet_enable_message` for the device's open challenge.
+/// The gates still apply: the wallet copies again only in the status the
+/// scoring gives it. The challenge is used up by this call, whatever its
+/// outcome. Audited.
+pub(crate) async fn copy_wallet_enable(
+    authed: Authed,
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(req): Json<EnableReq>,
+) -> ApiResult {
+    wallet_address(&address)?;
+    copy_throttle(&state, &authed)?;
+    copy_on(&state)?;
+    if !validation::is_hex_of_len(&req.signature, validation::ED25519_SIGNATURE_HEX_LEN) {
+        return Err(bad_request("invalid signature"));
+    }
+    let signature = hex::decode(&req.signature).map_err(|_| bad_request("invalid signature"))?;
+    let now = OffsetDateTime::now_utc();
+    let challenge = state
+        .memecoin
+        .copy
+        .enable_challenges
+        .lock()
+        .ok()
+        .and_then(|mut open| open.take(authed.device.id, &address, now));
+    let audit = |outcome: &'static str| {
+        record_security_event(
+            &state,
+            Some(authed.device.id),
+            "memecoin.copy_wallet.enable",
+            outcome,
+            Some(&address),
+        )
+    };
+    let Some(challenge) = challenge else {
+        audit("no_challenge").await;
+        return Err(error(
+            StatusCode::CONFLICT,
+            "no open enable challenge; request a new one",
+        ));
+    };
+    let message = jarvis_client_core::meme_copy_wallet_enable_message(
+        &address,
+        &challenge.nonce,
+        authed.device.id,
+    )
+    .map_err(|_| bad_request("invalid wallet address"))?;
+    let verified = identity::verify_device_signature(
+        &state.db,
+        authed.user.id,
+        authed.device.id,
+        &message,
+        &signature,
+    )
+    .await;
+    if verified.is_err() {
+        audit("denied").await;
+        return Err(unauthorized());
+    }
+    let device = authed.device.id.to_string();
+    let copy = &state.memecoin.copy;
+    let write = copy.owner_writes.lock().await;
+    let enabled = bounded(copy_store::set_owner_disabled(
+        &state.db, &address, false, &device,
+    ))
+    .await;
+    if matches!(enabled, Ok(true)) {
+        copy.clear_disabled(&address);
+    }
+    drop(write);
+    match enabled {
+        Err(failure) => {
+            audit("store_failed").await;
+            return Err(failure);
+        }
+        Ok(false) => {
+            audit("not_found").await;
+            return Err(no_wallet());
+        }
+        Ok(true) => {}
+    }
+    audit("enabled").await;
+    announce(Some(&state.realtime), Event::MemeCopyWalletChanged {});
+    Ok(Json(
+        json!({ "address": address, "disabled_by_owner": false }),
+    ))
 }
 
 #[cfg(test)]
