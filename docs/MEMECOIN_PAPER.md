@@ -606,17 +606,20 @@ each tick, and a tick waits at most one copy run.
   the leader's price is skipped as `price_ran`. Every outcome is recorded as
   a copy signal with our price and lateness.
 - A buy on top of a position we copy only moves the base of its exit and is
-  handled at once.
+  handled at once. If the leader sold out of that buy before its turn came,
+  the copy exits after the next tick instead, and that sale is recorded as
+  the exit's signal.
 - **Leader exit:** when a sale leaves the leader at most
   (1 − `leader_exit_share_bps`) of what it held right after its last buy,
-  the copy sells at a fresh quote (`leader_exit`). The position's code stops
-  apply as for any position.
+  the copy sells at a fresh quote (`leader_exit`). A sale from a slot before
+  the buy we copied is never its exit. The position's code stops apply as
+  for any position.
 - A probation wallet's swaps are quoted the same way and recorded as
   `shadow`; they open nothing.
 - After each tick, the leader of a held copy position not known yet (after a
   restart) is checked once: its balance now against what it held after the
   buy we copied. If it sold at least the exit share meanwhile, the copy
-  exits.
+  exits. When a read fails, the check is tried again after the next tick.
 - **Removing the `copy` section** stops the follower and new copy entries;
   positions already held then exit only by their code stops.
 
