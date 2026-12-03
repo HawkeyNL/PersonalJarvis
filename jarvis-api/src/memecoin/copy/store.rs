@@ -619,24 +619,27 @@ pub async fn list_signals(
     rows.into_iter().map(Signal::try_from).collect()
 }
 
-/// The wallet whose buy opened each of `trip_ids`, as `(trip id, wallet)`.
-pub async fn trip_wallets(db: &Database, trip_ids: &[&str]) -> Result<Vec<(String, String)>> {
-    #[derive(Deserialize)]
-    struct Row {
-        trip_id: String,
-        wallet: String,
-    }
+/// The leader's buy that opened a copy trip.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TripLeader {
+    pub trip_id: String,
+    pub wallet: String,
+    /// The leader's transaction we copied.
+    pub leader_signature: String,
+}
+
+/// The leader's buy that opened each of `trip_ids`.
+pub async fn trip_wallets(db: &Database, trip_ids: &[&str]) -> Result<Vec<TripLeader>> {
     if trip_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<Row> = rows(
+    rows(
         db,
-        "SELECT trip_id, wallet FROM memecoin_copy_signals \
+        "SELECT trip_id, wallet, leader_signature FROM memecoin_copy_signals \
          WHERE outcome = 'entered' AND side = 'buy' AND trip_id IN $ids LIMIT $limit",
         json!({"ids": trip_ids, "limit": MAX_SIGNALS}),
     )
-    .await?;
-    Ok(rows.into_iter().map(|r| (r.trip_id, r.wallet)).collect())
+    .await
 }
 
 #[cfg(test)]
@@ -850,7 +853,11 @@ mod tests {
         );
         assert_eq!(
             trip_wallets(&db, &["t1", "t2"]).await?,
-            [("t1".to_owned(), WALLET.to_owned())]
+            [TripLeader {
+                trip_id: "t1".into(),
+                wallet: WALLET.into(),
+                leader_signature: "5".repeat(87),
+            }]
         );
 
         super::super::super::store::prune(&db).await?;

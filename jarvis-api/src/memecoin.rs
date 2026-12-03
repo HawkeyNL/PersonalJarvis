@@ -1010,6 +1010,7 @@ pub struct PaperTask {
     agent: Option<AgentState>,
     rug: rug::RugState,
     sweep: Sweep,
+    copy: copy::CopyState,
 }
 
 /// The trend watch sweep's state.
@@ -1434,6 +1435,7 @@ impl PaperTask {
             agent: None,
             rug: rug::RugState::default(),
             sweep: Sweep::default(),
+            copy: copy::CopyState::default(),
         }
     }
 
@@ -1494,28 +1496,7 @@ impl PaperTask {
         let started = tokio::time::Instant::now();
         let mut stats = TickStats::default();
         let mut held = bounded("held trips", store::load_held_trips(db)).await?;
-        let latest_close = bounded("latest trip", store::recent_closed_trips(db, 1)).await?;
-        let costs = bounded("costs", store::load_costs(db)).await?;
-        // Events are strictly ordered by our own clock, even if it steps back.
-        let mut last = held
-            .iter()
-            .map(|t| t.opened_at)
-            .chain(
-                latest_close
-                    .iter()
-                    .filter_map(|t| t.close.as_ref().map(|c| c.closed_at)),
-            )
-            .chain(costs.iter().map(|c| c.at))
-            .max();
-        if last.is_some_and(|last| last > OffsetDateTime::now_utc() + CLOCK_TOLERANCE) {
-            return Err("paper ledger is dated ahead of the clock");
-        }
-        let mut stamp = move || {
-            let at = OffsetDateTime::now_utc()
-                .max(last.map_or(OffsetDateTime::UNIX_EPOCH, |l| l + Duration::nanoseconds(1)));
-            last = Some(at);
-            at
-        };
+        let mut stamp = ledger_clock(db, &held).await?;
         let book = load_book(db).await;
         let strategies = bounded("strategies", store::list_strategies(db)).await;
         let needed: BTreeSet<u32> = held
@@ -1707,46 +1688,21 @@ impl PaperTask {
             );
         }
 
-        // Strategies that may enter: enabled, with an active version that
-        // fits the profile. Ordered by id, which is also their priority.
-        let enabled: Vec<(&str, u32, &StrategyConfig, &FilterRules)> = strategies
+        let Limits {
+            enabled,
+            mut open,
+            mut caps,
+            equity_usd,
+            mut open_risk_usd,
+        } = limits(p, versions, &strategies, &book, &held, &marks, now);
+        // The copy strategy enters from its leaders' buys, never from this
+        // scan; it only shares the slots.
+        let scanned: Vec<Enabled> = enabled
             .iter()
-            .flatten()
-            .filter(|s| s.enabled)
-            .filter_map(|s| match versions.get(&s.active_version) {
-                Some(Version {
-                    strategy_id: Some(owner),
-                    rules: Rules::Config { config, filter },
-                }) if *owner == s.id => Some((s.id.as_str(), s.active_version, &**config, filter)),
-                _ => None,
-            })
-            // Without the profile's opt-in a trend strategy never enters,
-            // even one the owner enabled before; its positions still exit.
-            .filter(|(_, _, config, _)| p.trend || config.family != Family::Trend)
+            .copied()
+            .filter(|(_, _, config, _)| config.family != Family::Copy)
             .collect();
-        let entries_possible = book.is_ok() && !enabled.is_empty();
-        let mut open = held.iter().filter(|t| t.close.is_none()).count();
-        let per_strategy = (p.max_open_positions / enabled.len().max(1)).max(1);
-        let owner = |version: u32| {
-            versions
-                .get(&version)
-                .and_then(|v| v.strategy_id.as_deref())
-        };
-        let mut caps = Caps::new(
-            book.iter().flat_map(|b| b.trips.iter()),
-            owner,
-            per_strategy,
-            now,
-        );
-        // Every entry is cut to risk at most the profile's share of this.
-        let equity_usd = book
-            .as_ref()
-            .ok()
-            .and_then(|book| book.ledger.pnl(&marks, &p.costs).ok())
-            .and_then(|pnl| p.stake_usd.checked_add(pnl.net_usd));
-        // And all open positions together, entries of this tick included, at
-        // most the profile's total share of it.
-        let mut open_risk_usd = open_risk_of(&held, versions, &marks, &p.costs);
+        let entries_possible = book.is_ok() && !scanned.is_empty();
 
         // A decision Claude finished is carried out first, while the tick
         // has most of its time left.
@@ -1859,7 +1815,7 @@ impl PaperTask {
             };
             let at = OffsetDateTime::now_utc();
             // The hard filter, with each strategy's tightened rules.
-            let mut verdicts: BTreeMap<u32, Option<&'static str>> = enabled
+            let mut verdicts: BTreeMap<u32, Option<&'static str>> = scanned
                 .iter()
                 .map(|(_, version, _, rules)| {
                     let reason = match &observed {
@@ -1903,7 +1859,7 @@ impl PaperTask {
                 // Best effort: a lost decision row must not stop trading.
                 let _ = bounded("candidate", store::insert_candidate(db, &candidate)).await;
             }
-            let accepting: Vec<_> = enabled
+            let accepting: Vec<_> = scanned
                 .iter()
                 .filter(|(_, version, ..)| verdicts.get(version) == Some(&None))
                 .collect();
@@ -2161,6 +2117,106 @@ impl PaperTask {
             }
         }
         Ok(stats)
+    }
+}
+
+/// A clock for ledger events: strictly after every stored event, so events
+/// stay ordered by our own clock even if it steps back. Refuses a ledger
+/// dated further ahead than [`CLOCK_TOLERANCE`].
+async fn ledger_clock(
+    db: &Database,
+    held: &[Trip],
+) -> Result<impl FnMut() -> OffsetDateTime + Send, &'static str> {
+    let latest_close = bounded("latest trip", store::recent_closed_trips(db, 1)).await?;
+    let costs = bounded("costs", store::load_costs(db)).await?;
+    let mut last = held
+        .iter()
+        .map(|t| t.opened_at)
+        .chain(
+            latest_close
+                .iter()
+                .filter_map(|t| t.close.as_ref().map(|c| c.closed_at)),
+        )
+        .chain(costs.iter().map(|c| c.at))
+        .max();
+    if last.is_some_and(|last| last > OffsetDateTime::now_utc() + CLOCK_TOLERANCE) {
+        return Err("paper ledger is dated ahead of the clock");
+    }
+    Ok(move || {
+        let at = OffsetDateTime::now_utc()
+            .max(last.map_or(OffsetDateTime::UNIX_EPOCH, |l| l + Duration::nanoseconds(1)));
+        last = Some(at);
+        at
+    })
+}
+
+/// A strategy that may enter: its id, active version, config and filter.
+type Enabled<'a> = (&'a str, u32, &'a StrategyConfig, &'a FilterRules);
+
+/// The entry limits at `marks`, shared by the tick and copy entries.
+struct Limits<'a> {
+    /// Strategies that may enter: enabled, with an active version that fits
+    /// the profile. Ordered by id, which is also their priority.
+    enabled: Vec<Enabled<'a>>,
+    /// Open positions, all strategies.
+    open: usize,
+    caps: Caps<'a>,
+    /// Every entry is cut to risk at most the profile's share of this.
+    equity_usd: Option<Decimal>,
+    /// And all open positions together, entries since included, at most the
+    /// profile's total share of it.
+    open_risk_usd: Option<Decimal>,
+}
+
+fn limits<'a>(
+    p: &PaperProfile,
+    versions: &'a HashMap<u32, Version>,
+    strategies: &'a Result<Vec<store::Strategy>, &'static str>,
+    book: &'a Result<Book, &'static str>,
+    held: &[Trip],
+    marks: &BTreeMap<String, Mark>,
+    now: OffsetDateTime,
+) -> Limits<'a> {
+    let enabled: Vec<Enabled<'a>> = strategies
+        .iter()
+        .flatten()
+        .filter(|s| s.enabled)
+        .filter_map(|s| match versions.get(&s.active_version) {
+            Some(Version {
+                strategy_id: Some(owner),
+                rules: Rules::Config { config, filter },
+            }) if *owner == s.id => Some((s.id.as_str(), s.active_version, &**config, filter)),
+            _ => None,
+        })
+        // Without the profile's opt-in a trend or copy strategy never
+        // enters, even one the owner enabled before; its positions still
+        // exit.
+        .filter(|(_, _, config, _)| p.trend || config.family != Family::Trend)
+        .filter(|(_, _, config, _)| p.copy.is_some() || config.family != Family::Copy)
+        .collect();
+    let per_strategy = (p.max_open_positions / enabled.len().max(1)).max(1);
+    let owner = |version: u32| {
+        versions
+            .get(&version)
+            .and_then(|v| v.strategy_id.as_deref())
+    };
+    let caps = Caps::new(
+        book.iter().flat_map(|b| b.trips.iter()),
+        owner,
+        per_strategy,
+        now,
+    );
+    let equity_usd = book
+        .as_ref()
+        .ok()
+        .and_then(|book| book.ledger.pnl(marks, &p.costs).ok())
+        .and_then(|pnl| p.stake_usd.checked_add(pnl.net_usd));
+    Limits {
+        enabled,
+        open: held.iter().filter(|t| t.close.is_none()).count(),
+        caps,
+        equity_usd,
+        open_risk_usd: open_risk_of(held, versions, marks, &p.costs),
     }
 }
 
@@ -2755,7 +2811,16 @@ pub async fn seed_strategies(db: &Database, base: &FilterRules) -> Result<(), &'
 /// show the `trend` family. Idempotent: once its strategy exists, nothing
 /// changes. Its version is the next free one above the A, B and C seeds'.
 pub async fn seed_trend(db: &Database, base: &FilterRules) -> Result<(), &'static str> {
-    let mut config = trend_seed();
+    seed_disabled(db, base, trend_seed()).await
+}
+
+/// Record an opt-in seed, disabled, at the next free version above the A,
+/// B and C seeds'. Idempotent: once its strategy exists, nothing changes.
+async fn seed_disabled(
+    db: &Database,
+    base: &FilterRules,
+    mut config: StrategyConfig,
+) -> Result<(), &'static str> {
     let strategies = bounded("strategies", store::list_strategies(db)).await?;
     if strategies.iter().any(|s| s.id == config.id) {
         return Ok(());
@@ -2831,7 +2896,83 @@ async fn seed_profile(db: &Database, profile: &PaperProfile) -> Result<(), Strin
             .await
             .map_err(|error| format!("the trend strategy cannot be seeded ({error})"))?;
     }
+    if profile.copy.is_some() {
+        copy::seed(db, &profile.rules)
+            .await
+            .map_err(|error| format!("the copy strategy cannot be seeded ({error})"))?;
+    }
     Ok(())
+}
+
+/// The paper task's turns: ticks, and copy swaps between them.
+struct Runner {
+    task: PaperTask,
+    db: Database,
+    market: Arc<dyn MarketSource>,
+    handle: Arc<PaperHandle>,
+}
+
+#[async_trait]
+impl copy::Turns for Runner {
+    async fn tick(&mut self) {
+        let mut dice = roll;
+        let tick = self.task.tick(&self.db, self.market.as_ref(), &mut dice);
+        let outcome = tokio::time::timeout(TICK_TIMEOUT, tick).await;
+        let error = match &outcome {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(*error),
+            Err(_) => Some("tick timed out"),
+        };
+        let changed = self.handle.note_outcome(error);
+        match (outcome, error) {
+            (Ok(Ok(stats)), _) => tracing::info!(
+                discovered = stats.discovered,
+                observed = stats.observed,
+                accepted = stats.accepted,
+                entries = stats.entries,
+                exits = stats.exits,
+                failed_attempts = stats.failed_attempts,
+                unpriced_exits = stats.unpriced_exits,
+                stuck = stats.stuck,
+                provider_errors = stats.provider_errors,
+                "memecoin paper tick"
+            ),
+            (_, Some(error)) if changed => {
+                tracing::error!(%error, "memecoin paper tick stopped")
+            }
+            _ => {}
+        }
+        if self.task.profile.copy.is_some() {
+            let after = self
+                .task
+                .copy_after_tick(&self.db, self.market.as_ref(), &mut dice);
+            match tokio::time::timeout(copy::COPY_TIMEOUT, after).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy exits stopped"),
+                Err(_) => tracing::warn!("memecoin paper: copy exits timed out"),
+            }
+        }
+    }
+
+    async fn copy(&mut self) {
+        let mut dice = roll;
+        let run = self
+            .task
+            .copy_run(&self.db, self.market.as_ref(), &mut dice);
+        match tokio::time::timeout(copy::COPY_TIMEOUT, run).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "memecoin paper: copy signals stopped"),
+            Err(_) => tracing::warn!("memecoin paper: copy signals timed out"),
+        }
+    }
+
+    fn copy_due_at(&self) -> Option<tokio::time::Instant> {
+        self.task.copy_due_at()
+    }
+
+    async fn receive(&mut self, swap: copy::LeaderSwap) {
+        self.task.copy_receive(&self.db, swap).await;
+    }
 }
 
 /// Settings for [`start`]; secrets stay inside `market`.
@@ -2877,6 +3018,24 @@ pub async fn start(
             Err(_) => tracing::warn!("memecoin paper resume failed"),
         }
     }
+    let market: Arc<dyn MarketSource> = Arc::from(market);
+    // The follower reads wallets and queues their swaps; the paper task
+    // stays the ledger's only writer.
+    let (copy_tx, mut copy_rx) = tokio::sync::mpsc::channel(copy::SIGNAL_QUEUE);
+    if let Some(settings) = profile.copy.clone() {
+        let follower = copy::follower::Follower::new(
+            db.clone(),
+            market.clone(),
+            handle.clone(),
+            settings,
+            profile.max_position_usd,
+            copy_tx,
+        );
+        tokio::spawn(follower.run());
+        tracing::info!("memecoin paper: following copy wallets (paper only)");
+    } else {
+        drop(copy_tx);
+    }
     let mut task = PaperTask::new(profile, handle.clone()).with_agent(brain, events);
     if task.agent.is_some() {
         tracing::info!("memecoin paper: Claude decides entries and exits (paper only)");
@@ -2892,37 +3051,13 @@ pub async fn start(
         let mut interval =
             tokio::time::interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            let mut dice = roll;
-            let outcome =
-                tokio::time::timeout(TICK_TIMEOUT, task.tick(&db, market.as_ref(), &mut dice))
-                    .await;
-            let error = match &outcome {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(*error),
-                Err(_) => Some("tick timed out"),
-            };
-            let changed = handle.note_outcome(error);
-            match (outcome, error) {
-                (Ok(Ok(stats)), _) => tracing::info!(
-                    discovered = stats.discovered,
-                    observed = stats.observed,
-                    accepted = stats.accepted,
-                    entries = stats.entries,
-                    exits = stats.exits,
-                    failed_attempts = stats.failed_attempts,
-                    unpriced_exits = stats.unpriced_exits,
-                    stuck = stats.stuck,
-                    provider_errors = stats.provider_errors,
-                    "memecoin paper tick"
-                ),
-                (_, Some(error)) if changed => {
-                    tracing::error!(%error, "memecoin paper tick stopped")
-                }
-                _ => {}
-            }
-        }
+        let mut runner = Runner {
+            task,
+            db,
+            market,
+            handle,
+        };
+        copy::take_turns(&mut runner, &mut interval, &mut copy_rx).await;
     });
     tracing::info!("memecoin PAPER trader running (no execution path)");
     Ok(())
