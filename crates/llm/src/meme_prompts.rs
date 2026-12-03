@@ -40,4 +40,13 @@ StrategyConfig; change only their values. To change a strategy, copy its config 
 and keep its \"id\", \"version\", \"parent\" and \"family\": it becomes a new \
 version of that strategy. To start a new strategy, only while \"new_strategies\" \
 in the input is above 0, use strategy_id \"new\" with \"id\" \"new\", \"version\" 1 \
-and \"parent\" null. \"new_versions\" is how many proposals can still be accepted.";
+and \"parent\" null. \"new_versions\" is how many proposals can still be accepted.\n\
+When the input has \"copy\", its \"wallets\" are the copied wallets by opaque ids \
+(w0, w1, ...): \"followed\" 1 is copied, 0 is on probation (shadow only). You may \
+add \"wallets\":[{\"wallet_id\":<wallet id from the input>,\"action\":\"drop\" or \
+\"pause\"}], each wallet at most once: drop ends a wallet for good, pause stops it \
+until the owner resumes it. No other wallet action exists; you can never follow, \
+promote, resume or add a wallet. The copy strategy's \"copy\" block may also set \
+\"min_leader_hold_secs\" and \"min_launch_age_secs\" to raise the copy gates, never \
+below the input's copy values of the same names. A copy strategy change may tighten \
+anything but never loosen past the owner's values.";

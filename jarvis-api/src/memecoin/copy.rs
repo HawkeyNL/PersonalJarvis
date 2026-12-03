@@ -118,6 +118,29 @@ pub async fn seed(db: &Database, base: &FilterRules) -> Result<(), &'static str>
     seed_disabled(db, base, copy_seed()).await
 }
 
+/// The profile's copy gate thresholds, raised by the copy strategy's
+/// active version (Claude's review may raise them, never lower them).
+/// Without a copy strategy, the profile's own; `Err` when the version
+/// cannot be read, so nothing is scored on looser gates.
+pub(crate) async fn gates(db: &Database, profile: GateRules) -> Result<GateRules, &'static str> {
+    let strategies = bounded("strategies", paper_store::list_strategies(db)).await?;
+    let Some(strategy) = strategies.iter().find(|s| s.id == COPY_STRATEGY_ID) else {
+        return Ok(profile);
+    };
+    let stored = paper_store::version_params(db, strategy.active_version);
+    let params = match bounded("strategy version", stored).await? {
+        Some((Some(owner), params)) if owner == strategy.id => {
+            serde_json::from_str::<StrategyConfig>(&params)
+                .ok()
+                .and_then(|config| config.copy)
+        }
+        _ => None,
+    };
+    params
+        .map(|p| p.gates(profile))
+        .ok_or("copy version unreadable")
+}
+
 /// One swap of a polled wallet, as the follower saw it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeaderSwap {

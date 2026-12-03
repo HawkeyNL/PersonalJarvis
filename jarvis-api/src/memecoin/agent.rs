@@ -10,8 +10,14 @@
 //! and every limit, and a proposal still passes [`StrategyConfig::validate`]
 //! against the profile's filter rules. Calls are budgeted from the recorded
 //! decision rows, so a restart cannot reset the budget.
+//!
+//! With a `copy` profile section the review also sees the polled copy
+//! wallets, as `w0..w9` with numbers only (the addresses stay here). It may
+//! drop or pause one, and tighten the copy strategy; it can never follow,
+//! promote, enable or add a wallet, and it loosens the copy strategy only
+//! back to the owner's values ([`within_owner_bounds`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,8 +25,10 @@ use jarvis_llm::claude_worker_protocol::{WorkerTask, MAX_TASK_PROMPT_BYTES};
 use jarvis_llm::{ChatReply, ClaudeCliProvider, LlmError};
 use jarvis_onchain::backtest::backtest;
 use jarvis_onchain::config::{ConfigError, Family, StrategyConfig};
+use jarvis_onchain::copy::{DropReason, Side, WalletStatus};
 use jarvis_onchain::filter::FilterRules;
 use jarvis_onchain::paper::CostModel;
+use jarvis_onchain::profile::CopySettings;
 use jarvis_onchain::signals::{Series, SignalId};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -30,8 +38,9 @@ use time::{Duration, OffsetDateTime};
 
 use jarvis_store::Database;
 
+use super::copy::{copy_seed, score::copy_trades, store as copy_store};
 use super::store::{self, CallRow, DecisionKind, StrategyAuthor, StrategyPerformance};
-use super::{bounded, STRATEGY_VERSION_FLOOR};
+use super::{bounded, PaperHandle, AGENT_APPLY_DEADLINE, STRATEGY_VERSION_FLOOR};
 use crate::realtime::Hub;
 
 /// At most one decision call per this interval, and at most
@@ -59,6 +68,8 @@ pub const MAX_PROPOSALS: usize = 3;
 pub const MAX_NEW_VERSIONS_PER_DAY: usize = 2;
 /// ... and the most strategies there may be.
 pub const MAX_STRATEGIES: usize = 6;
+/// Copy wallets in one review: the polled ones at most.
+pub const MAX_REVIEW_WALLETS: usize = jarvis_onchain::profile::MAX_POLLED_WALLETS;
 /// Longest reply text read at all.
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_RATIONALE_CHARS: usize = 300;
@@ -690,6 +701,35 @@ pub struct ReviewStrategy {
     pub results: Results,
 }
 
+/// A polled copy wallet as the review sees it. Only [`WalletFacts`] is
+/// sent; the address stays in Core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewWallet {
+    pub address: String,
+    pub facts: WalletFacts,
+}
+
+/// A copy wallet's numbers over the scoring window. Leader numbers are its
+/// own round trips; `copy_*` are our paper copies of it, against the stake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WalletFacts {
+    /// 1 when followed (copied), 0 on probation (shadow only).
+    pub followed: u8,
+    /// Its buys we saw, whatever we did with them.
+    pub signals: usize,
+    pub shadow_signals: u64,
+    pub round_trips: u64,
+    pub active_days: u64,
+    pub median_hold_secs: Option<i64>,
+    pub median_return_bps: Option<i64>,
+    pub median_lateness_bps: Option<i64>,
+    pub copy_net_bps: Option<i64>,
+    pub copy_drawdown_bps: Option<i64>,
+    pub losing_streak: u64,
+    /// Mints our copies of it left by a rug exit.
+    pub rug_exposures: usize,
+}
+
 #[derive(Serialize)]
 struct ReviewInput {
     /// Strategies that may still be created.
@@ -697,6 +737,18 @@ struct ReviewInput {
     /// Proposals that may still be accepted today.
     new_versions: usize,
     strategies: BTreeMap<String, ReviewStrategyInput>,
+    /// Only with a `copy` profile section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy: Option<CopyInput>,
+}
+
+#[derive(Serialize)]
+struct CopyInput {
+    /// The profile's gate thresholds: a copy version may raise them, never
+    /// go below.
+    min_leader_hold_secs: i64,
+    min_launch_age_secs: i64,
+    wallets: BTreeMap<String, WalletFacts>,
 }
 
 #[derive(Serialize)]
@@ -707,13 +759,24 @@ struct ReviewStrategyInput {
     results: Results,
 }
 
-/// The numbers-only review input; `s{i}` is `strategies[i]`. `None` when it
-/// would not fit the worker's input size.
+/// The numbers-only review input; `s{i}` is `strategies[i]` and `w{i}` is
+/// `wallets[i]`, the copy part only when `copy` is on. `None` when it would
+/// not fit the worker's input size.
 pub fn review_input(
     strategies: &[ReviewStrategy],
     new_strategies: usize,
     new_versions: usize,
+    copy: Option<(&CopySettings, &[ReviewWallet])>,
 ) -> Option<Value> {
+    let copy = copy.map(|(settings, wallets)| CopyInput {
+        min_leader_hold_secs: settings.gates.min_leader_hold.whole_seconds(),
+        min_launch_age_secs: settings.gates.min_launch_age.whole_seconds(),
+        wallets: wallets
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (format!("w{i}"), w.facts))
+            .collect(),
+    });
     let input = ReviewInput {
         new_strategies,
         new_versions,
@@ -736,6 +799,7 @@ pub fn review_input(
                 )
             })
             .collect(),
+        copy,
     };
     let input = serde_json::to_value(&input).ok()?;
     (input.to_string().len() <= MAX_TASK_PROMPT_BYTES).then_some(input)
@@ -745,6 +809,33 @@ pub fn review_input(
 #[serde(deny_unknown_fields)]
 struct RawReview {
     proposals: Vec<RawProposal>,
+    #[serde(default)]
+    wallets: Vec<RawWalletAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWalletAction {
+    wallet_id: String,
+    action: String,
+}
+
+/// What the review may do to a copy wallet. Nothing else exists: no
+/// follow, promote, enable or add.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletAction {
+    /// Dropped for good (`claude_review`).
+    Drop,
+    /// Disabled until the owner's signed enable.
+    Pause,
+}
+
+/// A parsed review reply.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Review {
+    pub proposals: Vec<Proposal>,
+    /// `w{i}` of the input and what to do with it.
+    pub wallets: Vec<(usize, WalletAction)>,
 }
 
 #[derive(Deserialize)]
@@ -773,9 +864,11 @@ pub struct Proposal {
     pub rationale: Option<String>,
 }
 
-/// Parse and validate a review reply as a whole. Each proposal is checked
-/// again against the stored strategies before it is recorded.
-pub fn parse_review(text: &str, strategies: usize) -> Result<Vec<Proposal>, &'static str> {
+/// Parse and validate a review reply as a whole: any invalid part, a
+/// wallet action other than drop or pause included, drops all of it. Each
+/// proposal is checked again against the stored strategies before it is
+/// recorded.
+pub fn parse_review(text: &str, strategies: usize, wallets: usize) -> Result<Review, &'static str> {
     if text.len() > MAX_REPLY_BYTES {
         return Err("reply_too_large");
     }
@@ -784,7 +877,25 @@ pub fn parse_review(text: &str, strategies: usize) -> Result<Vec<Proposal>, &'st
         return Err("too_many_proposals");
     }
     let mut seen = BTreeSet::new();
-    raw.proposals
+    let wallets = raw
+        .wallets
+        .into_iter()
+        .map(|w| {
+            let action = match w.action.as_str() {
+                "drop" => WalletAction::Drop,
+                "pause" => WalletAction::Pause,
+                _ => return Err("forbidden_wallet_action"),
+            };
+            let i = index(&w.wallet_id, 'w', wallets).ok_or("unknown_id")?;
+            if !seen.insert(i) {
+                return Err("duplicate_id");
+            }
+            Ok((i, action))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = BTreeSet::new();
+    let proposals = raw
+        .proposals
         .into_iter()
         .map(|p| {
             let target = if p.strategy_id == "new" {
@@ -811,7 +922,35 @@ pub fn parse_review(text: &str, strategies: usize) -> Result<Vec<Proposal>, &'st
                 rationale: display_text(p.rationale, MAX_REVIEW_RATIONALE_CHARS)?,
             })
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Review { proposals, wallets })
+}
+
+/// A copy strategy version may tighten anything, but loosen only back to
+/// the owner's values, never past them: the profile's gate thresholds, and
+/// the copy seed's filters (the hard filters). Its per-signal limits stay
+/// within the code bounds, whose loose ends are the seed's. `filter` is
+/// what [`StrategyConfig::validate`] returned for `config`.
+pub fn within_owner_bounds(
+    config: &StrategyConfig,
+    filter: &FilterRules,
+    rules: &FilterRules,
+    copy: Option<&CopySettings>,
+) -> Result<(), &'static str> {
+    let copy = copy.ok_or("copy_off")?;
+    let params = config.copy.ok_or("out_of_bounds")?;
+    let below = |secs: Option<u64>, floor: Duration| {
+        secs.and_then(|s| i64::try_from(s).ok())
+            .is_some_and(|s| s < floor.whole_seconds())
+    };
+    if below(params.min_leader_hold_secs, copy.gates.min_leader_hold)
+        || below(params.min_launch_age_secs, copy.gates.min_launch_age)
+    {
+        return Err("loosening");
+    }
+    let seed = copy_seed().validate(rules).map_err(|_| "out_of_bounds")?;
+    seed.tighten(filter.clone()).map_err(|_| "loosening")?;
+    Ok(())
 }
 
 /// The per-field differences between two configs, the identity fields
@@ -841,6 +980,11 @@ pub struct ReviewEnv {
     pub max_position_usd: Decimal,
     pub settings: AgentSettings,
     pub events: Option<Hub>,
+    /// The profile's `copy` section: without it no copy wallet or copy
+    /// strategy is reviewed.
+    pub copy: Option<CopySettings>,
+    /// For a wallet's in-memory kill switch.
+    pub handle: Arc<PaperHandle>,
 }
 
 /// Room left for proposals.
@@ -850,20 +994,24 @@ struct Room {
     next_version: u32,
 }
 
-/// One review: read the strategies, ask Claude, record each proposal that
-/// passes every check as a new version (author `claude`) that becomes its
+/// One review: read the strategies and copy wallets, ask Claude, carry
+/// out each wallet drop or pause, and record each proposal that passes
+/// every check as a new version (author `claude`) that becomes its
 /// strategy's active version. An owner-disabled strategy stays disabled.
+/// Applying stops at [`AGENT_APPLY_DEADLINE`]; what is left is recorded as
+/// `apply_deadline`.
 pub async fn run_review(env: ReviewEnv) {
     let call_id = call_id(true);
     let mut record = CallRecord::new(call_id.clone(), None);
-    let Ok((strategies, mut room)) = review_state(&env).await else {
+    let Ok((strategies, wallets, mut room)) = review_state(&env).await else {
         return;
     };
-    let input = (room.versions > 0)
-        .then(|| review_input(&strategies, room.strategies, room.versions))
+    let copy = env.copy.as_ref().map(|c| (c, wallets.as_slice()));
+    let input = (room.versions > 0 || !wallets.is_empty())
+        .then(|| review_input(&strategies, room.strategies, room.versions, copy))
         .flatten();
     let Some(input) = input else {
-        let reason = if room.versions == 0 {
+        let reason = if room.versions == 0 && wallets.is_empty() {
             "no_room"
         } else {
             tracing::warn!("memecoin strategy review input too large; skipped");
@@ -880,20 +1028,44 @@ pub async fn run_review(env: ReviewEnv) {
         Err(error) => return record.failed(&env.db, &error, env.events.as_ref()).await,
     };
     let mut record = CallRecord::new(call_id, Some(&reply));
-    let proposals = match parse_review(&reply.text, strategies.len()) {
-        Ok(proposals) if proposals.is_empty() => {
+    let review = match parse_review(&reply.text, strategies.len(), wallets.len()) {
+        Ok(review) if review == Review::default() => {
             let row = record.row(DecisionKind::Hold, None, None, None, Some("no_change"));
             return record.write(&env.db, row, env.events.as_ref()).await;
         }
-        Ok(proposals) => proposals,
+        Ok(review) => review,
         Err(reason) => {
+            tracing::warn!(reason, "memecoin strategy review reply dropped");
             let row = record.row(DecisionKind::InvalidOutput, None, None, None, Some(reason));
             return record.write(&env.db, row, env.events.as_ref()).await;
         }
     };
+    let deadline = tokio::time::Instant::now() + AGENT_APPLY_DEADLINE;
+    let mut moved = false;
+    // Wallets first: they only ever stop copying.
+    for (i, action) in review.wallets {
+        let outcome = apply_wallet(&env, &wallets[i].address, action, deadline).await;
+        moved |= outcome.is_ok();
+        let reason = outcome.unwrap_or_else(|reason| reason);
+        let row = record.row(DecisionKind::Propose, None, None, None, Some(reason));
+        record.write(&env.db, row, env.events.as_ref()).await;
+    }
+    if moved {
+        super::announce(
+            env.events.as_ref(),
+            jarvis_client_core::realtime::Event::MemeCopyWalletChanged {},
+        );
+    }
+    if review.proposals.is_empty() {
+        return;
+    }
     let series = backtest_series(&env.db, OffsetDateTime::now_utc()).await;
-    for proposal in proposals {
-        let outcome = apply_proposal(&env, &strategies, &mut room, &series, &proposal).await;
+    for proposal in review.proposals {
+        let outcome = if tokio::time::Instant::now() >= deadline {
+            Err("apply_deadline")
+        } else {
+            apply_proposal(&env, &strategies, &mut room, &series, &proposal).await
+        };
         let (version, reason) = match outcome {
             Ok(version) => (Some(version), "accepted"),
             Err(reason) => (None, reason),
@@ -903,8 +1075,112 @@ pub async fn run_review(env: ReviewEnv) {
     }
 }
 
-/// The strategies with a typed active version, and the room left.
-async fn review_state(env: &ReviewEnv) -> Result<(Vec<ReviewStrategy>, Room), &'static str> {
+/// Drop or pause one wallet: either stops its entries at once, as the
+/// owner's disable does, and its held positions still exit with it. Under
+/// the owner's write lock, so an owner enable cannot interleave.
+async fn apply_wallet(
+    env: &ReviewEnv,
+    address: &str,
+    action: WalletAction,
+    deadline: tokio::time::Instant,
+) -> Result<&'static str, &'static str> {
+    let copy = &env.handle.copy;
+    let write = tokio::time::timeout_at(deadline, copy.owner_writes.lock())
+        .await
+        .map_err(|_| "apply_deadline")?;
+    copy.disable_now(address);
+    let (changed, done) = match action {
+        WalletAction::Drop => {
+            let reason = Some(DropReason::ClaudeReview);
+            let status =
+                copy_store::set_status(&env.db, address, WalletStatus::Dropped, reason, CLAUDE);
+            (bounded("copy wallet", status).await, "wallet_dropped")
+        }
+        WalletAction::Pause => {
+            let pause = copy_store::set_owner_disabled(&env.db, address, true, CLAUDE);
+            (bounded("copy wallet", pause).await, "wallet_paused")
+        }
+    };
+    // A failed write keeps the in-memory stop: fail closed.
+    if matches!(changed, Ok(false)) {
+        copy.clear_disabled(address);
+    }
+    drop(write);
+    match changed {
+        Ok(true) => Ok(done),
+        Ok(false) => Err("not_found"),
+        Err(_) => Err("store_failed"),
+    }
+}
+
+/// The polled copy wallets (followed first, best scored first, as the
+/// follower picks them) with their numbers; none while copy is off.
+async fn review_wallets(env: &ReviewEnv) -> Result<Vec<ReviewWallet>, &'static str> {
+    if env.copy.is_none() {
+        return Ok(Vec::new());
+    }
+    let db = &env.db;
+    let mut wallets: Vec<copy_store::Wallet> =
+        bounded("copy wallets", copy_store::list_wallets(db))
+            .await?
+            .into_iter()
+            .filter(|w| {
+                matches!(w.status, WalletStatus::Followed | WalletStatus::Probation)
+                    && !w.disabled_by_owner
+            })
+            .collect();
+    wallets.sort_by(|a, b| {
+        (b.status == WalletStatus::Followed)
+            .cmp(&(a.status == WalletStatus::Followed))
+            .then(b.stats.score.cmp(&a.stats.score))
+            .then(a.address.cmp(&b.address))
+    });
+    wallets.truncate(MAX_REVIEW_WALLETS);
+    if wallets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trips = bounded("trips", store::load_trips(db)).await?;
+    let trips: HashMap<&str, &store::Trip> = trips.iter().map(|t| (t.id.as_str(), t)).collect();
+    let since = OffsetDateTime::now_utc() - jarvis_onchain::copy::WINDOW;
+    let mut reviewed = Vec::with_capacity(wallets.len());
+    for wallet in wallets {
+        let signals =
+            copy_store::list_signals(db, Some(&wallet.address), since, copy_store::MAX_SIGNALS);
+        let signals = bounded("copy signals", signals).await?;
+        let rugged: BTreeSet<String> = copy_trades(&signals, &trips)
+            .into_iter()
+            .filter(|c| c.rug_exit)
+            .map(|c| c.mint)
+            .collect();
+        let st = &wallet.stats;
+        let stake = |usd: Option<Decimal>| usd.map(|usd| bps_of(usd, env.stake_usd));
+        let facts = WalletFacts {
+            followed: u8::from(wallet.status == WalletStatus::Followed),
+            signals: signals.iter().filter(|s| s.side == Side::Buy).count(),
+            shadow_signals: st.shadow_signals,
+            round_trips: st.round_trips,
+            active_days: st.active_days,
+            median_hold_secs: st.median_hold_secs,
+            median_return_bps: st.median_return_bps,
+            median_lateness_bps: st.median_lateness_bps,
+            copy_net_bps: stake(st.net_pnl_usd),
+            copy_drawdown_bps: stake(st.max_drawdown_usd),
+            losing_streak: st.losing_streak,
+            rug_exposures: rugged.len(),
+        };
+        reviewed.push(ReviewWallet {
+            address: wallet.address,
+            facts,
+        });
+    }
+    Ok(reviewed)
+}
+
+/// The strategies with a typed active version (a copy strategy only while
+/// copy is on), the copy wallets, and the room left.
+async fn review_state(
+    env: &ReviewEnv,
+) -> Result<(Vec<ReviewStrategy>, Vec<ReviewWallet>, Room), &'static str> {
     let db = &env.db;
     let stored = bounded("strategies", store::list_strategies(db)).await?;
     let mut strategies = Vec::with_capacity(stored.len());
@@ -919,7 +1195,9 @@ async fn review_state(env: &ReviewEnv) -> Result<(Vec<ReviewStrategy>, Room), &'
             }
             _ => None,
         };
-        let Some(config) = config.filter(|c| c.id == strategy.id) else {
+        let Some(config) = config
+            .filter(|c| c.id == strategy.id && (c.family != Family::Copy || env.copy.is_some()))
+        else {
             continue;
         };
         let performance =
@@ -943,7 +1221,7 @@ async fn review_state(env: &ReviewEnv) -> Result<(Vec<ReviewStrategy>, Room), &'
             .checked_add(1)
             .ok_or("versions_exhausted")?,
     };
-    Ok((strategies, room))
+    Ok((strategies, review_wallets(env).await?, room))
 }
 
 /// Check and record one proposal; the new version, or why it was refused.
@@ -996,10 +1274,13 @@ async fn apply_proposal(
             None
         }
     };
-    match config.validate(&env.rules) {
-        Ok(_) => {}
+    let filter = match config.validate(&env.rules) {
+        Ok(filter) => filter,
         Err(ConfigError::Loosening(_)) => return Err("loosening"),
         Err(_) => return Err("out_of_bounds"),
+    };
+    if config.family == Family::Copy {
+        within_owner_bounds(&config, &filter, &env.rules, env.copy.as_ref())?;
     }
     if room.versions == 0 {
         return Err("version_cap");
@@ -1136,7 +1417,7 @@ fn backtest_summary(
 pub(crate) mod tests {
     use std::str::FromStr;
 
-    use jarvis_onchain::config::seeds;
+    use jarvis_onchain::config::{seeds, CopyParams};
 
     use super::*;
 
@@ -1210,6 +1491,27 @@ pub(crate) mod tests {
             "between",
             "c",
             "trend",
+            // Copy: the copy strategy's block and the wallets.
+            "copy",
+            "max_chase_bps",
+            "max_signal_age_secs",
+            "decision_delay_ms",
+            "leader_exit_share_bps",
+            "min_leader_buy_lamports",
+            "min_leader_hold_secs",
+            "min_launch_age_secs",
+            "wallets",
+            "followed",
+            "shadow_signals",
+            "round_trips",
+            "active_days",
+            "median_hold_secs",
+            "median_return_bps",
+            "median_lateness_bps",
+            "copy_net_bps",
+            "copy_drawdown_bps",
+            "losing_streak",
+            "rug_exposures",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1227,7 +1529,7 @@ pub(crate) mod tests {
     }
 
     fn opaque(word: &str) -> bool {
-        ['c', 'p', 's']
+        ['c', 'p', 's', 'w']
             .into_iter()
             .any(|prefix| index(word, prefix, usize::MAX).is_some())
     }
@@ -1673,7 +1975,7 @@ pub(crate) mod tests {
     #[test]
     fn review_input_is_numbers_only() {
         let strategies = review_strategies();
-        let input = review_input(&strategies, 3, 2).unwrap();
+        let input = review_input(&strategies, 3, 2, None).unwrap();
         assert_numbers_only(&input);
         assert_eq!(input["strategies"]["s1"]["config"]["id"], "s1");
         assert_eq!(input["strategies"]["s1"]["enabled"], 0);
@@ -1686,7 +1988,7 @@ pub(crate) mod tests {
     #[test]
     fn review_replies_are_validated_whole() {
         let strategies = review_strategies();
-        let input = review_input(&strategies, 3, 2).unwrap();
+        let input = review_input(&strategies, 3, 2, None).unwrap();
         let config = |s: &str| input["strategies"][s]["config"].clone();
         let mut new = config("s0");
         new["id"] = "new".into();
@@ -1695,11 +1997,11 @@ pub(crate) mod tests {
             {"strategy_id": "s0", "config": config("s0"), "rationale": "Tighter stop.\u{0}"},
             {"strategy_id": "new", "config": new},
         ]));
-        let proposals = parse_review(&ok, 3).unwrap();
+        let proposals = parse_review(&ok, 3, 0).unwrap().proposals;
         assert_eq!(proposals[0].target, Target::Existing(0));
         assert_eq!(proposals[0].rationale.as_deref(), Some("Tighter stop."));
         assert_eq!(proposals[1].target, Target::New);
-        assert!(parse_review(&reply(json!([])), 3).unwrap().is_empty());
+        assert_eq!(parse_review(&reply(json!([])), 3, 0), Ok(Review::default()));
 
         let mut new_copy = new.clone();
         new_copy["family"] = "copy".into();
@@ -1753,7 +2055,7 @@ pub(crate) mod tests {
             ),
         ];
         for (text, reason) in cases {
-            assert_eq!(parse_review(&text, 3).map(|_| ()), Err(reason), "{text}");
+            assert_eq!(parse_review(&text, 3, 0).map(|_| ()), Err(reason), "{text}");
         }
     }
 
@@ -1789,19 +2091,241 @@ pub(crate) mod tests {
             enabled: false,
             results: facts("x").results,
         });
-        let input = review_input(&strategies, 3, 2).unwrap();
+        let input = review_input(&strategies, 3, 2, None).unwrap();
         assert_numbers_only(&input);
         assert_eq!(input["strategies"]["s3"]["config"]["family"], "trend");
         let config = input["strategies"]["s3"]["config"].clone();
         let reply = |proposals: Value| json!({"proposals": proposals}).to_string();
-        let changed = parse_review(&reply(json!([{"strategy_id": "s3", "config": config}])), 4);
-        assert_eq!(changed.unwrap()[0].target, Target::Existing(3));
+        let changed = parse_review(
+            &reply(json!([{"strategy_id": "s3", "config": config}])),
+            4,
+            0,
+        );
+        assert_eq!(changed.unwrap().proposals[0].target, Target::Existing(3));
         // ... but a review never brings one in.
         let mut new = config;
         new["id"] = "new".into();
         assert_eq!(
-            parse_review(&reply(json!([{"strategy_id": "new", "config": new}])), 4),
+            parse_review(&reply(json!([{"strategy_id": "new", "config": new}])), 4, 0),
             Err("family_not_allowed")
+        );
+    }
+
+    const WALLETS: [&str; 2] = [
+        "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+        "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+    ];
+
+    fn copy_settings() -> CopySettings {
+        CopySettings {
+            wallets: WALLETS.map(str::to_owned).to_vec(),
+            max_polled_wallets: 5,
+            gates: jarvis_onchain::copy::GateRules {
+                min_leader_hold: Duration::seconds(90),
+                min_launch_age: Duration::seconds(300),
+            },
+        }
+    }
+
+    fn review_wallets() -> Vec<ReviewWallet> {
+        WALLETS
+            .iter()
+            .enumerate()
+            .map(|(i, address)| ReviewWallet {
+                address: (*address).into(),
+                facts: WalletFacts {
+                    followed: u8::from(i == 0),
+                    signals: 14,
+                    shadow_signals: 11,
+                    round_trips: 32,
+                    active_days: 9,
+                    median_hold_secs: Some(1_800),
+                    median_return_bps: Some(420),
+                    median_lateness_bps: Some(-35),
+                    copy_net_bps: (i == 0).then_some(-210),
+                    copy_drawdown_bps: (i == 0).then_some(380),
+                    losing_streak: 3,
+                    rug_exposures: 1,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copy_wallets_reach_claude_as_opaque_ids_with_numbers_only() {
+        let mut strategies = review_strategies();
+        let mut seed = copy_seed();
+        seed.version = STRATEGY_VERSION_FLOOR + 4;
+        strategies.push(ReviewStrategy {
+            id: seed.id.clone(),
+            config: seed,
+            enabled: false,
+            results: facts("x").results,
+        });
+        let wallets = review_wallets();
+        let settings = copy_settings();
+        let input = review_input(&strategies, 3, 2, Some((&settings, &wallets))).unwrap();
+        assert_numbers_only(&input);
+        let text = input.to_string();
+        for address in WALLETS {
+            assert!(!text.contains(address), "{text}");
+        }
+        assert!(!text.contains("copy-leaders"));
+        let copy = &input["copy"];
+        assert_eq!(copy["min_leader_hold_secs"], 90);
+        assert_eq!(copy["min_launch_age_secs"], 300);
+        let ids: Vec<&String> = copy["wallets"].as_object().unwrap().keys().collect();
+        assert_eq!(ids, ["w0", "w1"]);
+        assert_eq!(copy["wallets"]["w0"]["followed"], 1);
+        assert_eq!(copy["wallets"]["w0"]["copy_net_bps"], -210);
+        assert_eq!(copy["wallets"]["w1"]["copy_net_bps"], Value::Null);
+        assert_eq!(copy["wallets"]["w1"]["rug_exposures"], 1);
+        // Copy off: nothing about copy is sent.
+        let input = review_input(&review_strategies(), 3, 2, None).unwrap();
+        assert!(input.get("copy").is_none());
+    }
+
+    #[test]
+    fn wallet_actions_are_drop_or_pause_and_anything_else_drops_the_reply() {
+        let reply = |wallets: Value| json!({"proposals": [], "wallets": wallets}).to_string();
+        let review = parse_review(
+            &reply(json!([
+                {"wallet_id": "w1", "action": "drop"},
+                {"wallet_id": "w0", "action": "pause"},
+            ])),
+            3,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            review.wallets,
+            [(1, WalletAction::Drop), (0, WalletAction::Pause)]
+        );
+        assert!(review.proposals.is_empty());
+        // Claude can never follow, promote, resume or add a wallet.
+        for action in [
+            "follow", "promote", "enable", "resume", "unpause", "add", "DROP", "",
+        ] {
+            assert_eq!(
+                parse_review(&reply(json!([{"wallet_id": "w0", "action": action}])), 3, 2),
+                Err("forbidden_wallet_action"),
+                "{action}"
+            );
+        }
+        // A forbidden action drops the whole reply, valid parts included.
+        let mixed = reply(json!([
+            {"wallet_id": "w0", "action": "drop"},
+            {"wallet_id": WALLETS[0], "action": "follow"},
+        ]));
+        assert_eq!(parse_review(&mixed, 3, 2), Err("forbidden_wallet_action"));
+        let cases = [
+            (
+                reply(json!([{"wallet_id": "w2", "action": "drop"}])),
+                "unknown_id",
+            ),
+            (
+                reply(json!([{"wallet_id": WALLETS[0], "action": "drop"}])),
+                "unknown_id",
+            ),
+            (
+                reply(json!([{"wallet_id": "w01", "action": "drop"}])),
+                "unknown_id",
+            ),
+            (
+                reply(
+                    json!([{"wallet_id": "w0", "action": "drop"}, {"wallet_id": "w0", "action": "pause"}]),
+                ),
+                "duplicate_id",
+            ),
+            (
+                reply(json!([{"wallet_id": "w0", "action": "drop", "address": WALLETS[0]}])),
+                "malformed_reply",
+            ),
+            (reply(json!([{"wallet_id": "w0"}])), "malformed_reply"),
+            (reply(json!({"w0": "drop"})), "malformed_reply"),
+            (
+                json!({"proposals": [], "follow": ["w0"]}).to_string(),
+                "malformed_reply",
+            ),
+            (
+                "{\"proposals\": [], \"wallets\": [".into(),
+                "malformed_reply",
+            ),
+        ];
+        for (text, reason) in cases {
+            assert_eq!(parse_review(&text, 3, 2).map(|_| ()), Err(reason), "{text}");
+        }
+        // Without copy wallets in the input there is nothing to act on.
+        assert_eq!(
+            parse_review(&reply(json!([{"wallet_id": "w0", "action": "drop"}])), 3, 0),
+            Err("unknown_id")
+        );
+    }
+
+    #[test]
+    fn copy_versions_tighten_freely_but_loosen_only_back_to_the_owner() {
+        let rules = crate::memecoin::profile::tests::fixture().rules;
+        let settings = copy_settings();
+        let check = |change: fn(&mut StrategyConfig)| {
+            let mut config = copy_seed();
+            config.version = STRATEGY_VERSION_FLOOR + 9;
+            change(&mut config);
+            let filter = match config.validate(&rules) {
+                Ok(filter) => filter,
+                Err(ConfigError::Loosening(_)) => return Err("loosening"),
+                Err(_) => return Err("out_of_bounds"),
+            };
+            within_owner_bounds(&config, &filter, &rules, Some(&settings))
+        };
+        fn copy(c: &mut StrategyConfig) -> &mut CopyParams {
+            c.copy.as_mut().unwrap()
+        }
+        // The per-signal limits' loose ends are the seed's.
+        assert_eq!(copy_seed().copy, Some(CopyParams::default()));
+        // Tighten: gates raised, filters and limits stricter.
+        assert_eq!(check(|_| {}), Ok(()));
+        assert_eq!(
+            check(|c| {
+                copy(c).min_leader_hold_secs = Some(600);
+                copy(c).min_launch_age_secs = Some(3_600);
+                copy(c).max_chase_bps = 500;
+                c.filters.min_liquidity_usd = Some(Decimal::from(80_000));
+            }),
+            Ok(())
+        );
+        // Loosen back to the owner's values: the profile's gates, the seed's
+        // filters and limits.
+        assert_eq!(
+            check(|c| {
+                copy(c).min_leader_hold_secs = Some(90);
+                copy(c).min_launch_age_secs = Some(300);
+                copy(c).max_chase_bps = CopyParams::default().max_chase_bps;
+            }),
+            Ok(())
+        );
+        // Loosen past them: refused, even where the code bounds allow it.
+        let past: [fn(&mut StrategyConfig); 4] = [
+            |c| copy(c).min_leader_hold_secs = Some(89),
+            |c| copy(c).min_launch_age_secs = Some(299),
+            |c| c.filters.min_liquidity_usd = Some(Decimal::from(30_000)),
+            // Back to the profile's own $20k filter.
+            |c| c.filters.min_liquidity_usd = None,
+        ];
+        for change in past {
+            assert_eq!(check(change), Err("loosening"));
+        }
+        // The code floors still apply.
+        assert_eq!(
+            check(|c| copy(c).min_leader_hold_secs = Some(29)),
+            Err("out_of_bounds")
+        );
+        assert_eq!(check(|c| copy(c).max_chase_bps += 1), Err("out_of_bounds"));
+        // No copy section: no copy change at all.
+        let seed = copy_seed();
+        let filter = seed.validate(&rules).unwrap();
+        assert_eq!(
+            within_owner_bounds(&seed, &filter, &rules, None),
+            Err("copy_off")
         );
     }
 

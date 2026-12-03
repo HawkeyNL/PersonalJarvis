@@ -399,7 +399,7 @@ async fn launches(env: &ScoreEnv, swaps: &[Swap]) -> BTreeMap<String, Launch> {
 }
 
 /// Our closed paper copies of the wallet, oldest first.
-fn copy_trades(signals: &[Signal], trips: &HashMap<&str, &Trip>) -> Vec<CopyTrade> {
+pub(crate) fn copy_trades(signals: &[Signal], trips: &HashMap<&str, &Trip>) -> Vec<CopyTrade> {
     let mut copies: Vec<CopyTrade> = signals
         .iter()
         .filter(|s| s.side == Side::Buy)
@@ -589,6 +589,9 @@ fn decide(
 /// followed first, then probation, then candidates by score, while the
 /// budget lasts. Then apply [`decide`].
 async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
+    let Ok(gates) = super::gates(&env.db, env.settings.gates).await else {
+        return;
+    };
     let Ok(wallets) = bounded("copy wallets", store::list_wallets(&env.db)).await else {
         return;
     };
@@ -648,7 +651,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
                 created: &BTreeSet::new(),
                 transfers_in: &[],
             },
-            env.settings.gates,
+            gates,
             now,
         );
         let since = now - onchain_copy::WINDOW;
@@ -716,7 +719,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
         unscored_polled,
         env.settings.max_polled_wallets,
         env.max_position_usd,
-        env.settings.gates,
+        gates,
         now,
     );
     let mut moved = false;
