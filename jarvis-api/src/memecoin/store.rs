@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 
 use jarvis_onchain::backtest::{performance, Performance};
 use jarvis_onchain::config::{Family, StrategyConfig};
+use jarvis_onchain::signals;
 use jarvis_store::Database;
 
 use super::STRATEGY_VERSION_FLOOR;
@@ -371,6 +372,7 @@ pub enum StrategyFamily {
     B,
     C,
     Copy,
+    Trend,
 }
 
 impl From<Family> for StrategyFamily {
@@ -380,6 +382,7 @@ impl From<Family> for StrategyFamily {
             Family::B => Self::B,
             Family::C => Self::C,
             Family::Copy => Self::Copy,
+            Family::Trend => Self::Trend,
         }
     }
 }
@@ -391,6 +394,7 @@ impl StrategyFamily {
             Self::B => "b",
             Self::C => "c",
             Self::Copy => "copy",
+            Self::Trend => "trend",
         }
     }
 
@@ -400,6 +404,7 @@ impl StrategyFamily {
             "b" => Ok(Self::B),
             "c" => Ok(Self::C),
             "copy" => Ok(Self::Copy),
+            "trend" => Ok(Self::Trend),
             _ => Err(MemecoinStoreError::InvalidData),
         }
     }
@@ -1449,14 +1454,35 @@ pub async fn claude_versions_since(db: &Database, since: OffsetDateTime) -> Resu
     Ok(versions.len())
 }
 
-/// Price and liquidity of a mint at one moment.
+/// Price, liquidity and the last hour's activity of a mint at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
     pub mint: String,
     pub at: OffsetDateTime,
     pub price_usd: Decimal,
     pub liquidity_usd: Decimal,
+    /// `None` when unknown, and for every row recorded before schema 0026.
+    pub volume_1h_usd: Option<Decimal>,
+    pub buys_1h: Option<u32>,
+    pub sells_1h: Option<u32>,
 }
+
+impl Observation {
+    /// The point signals read.
+    pub fn point(&self) -> signals::Observation {
+        signals::Observation {
+            at: self.at,
+            price_usd: self.price_usd,
+            liquidity_usd: self.liquidity_usd,
+            volume_1h_usd: self.volume_1h_usd,
+            buys_1h: self.buys_1h,
+            sells_1h: self.sells_1h,
+        }
+    }
+}
+
+/// Most buys or sells one observation may record, as the schema allows.
+const MAX_TXNS_1H: u32 = 100_000_000;
 
 /// The record key of the observation kept for `mint` on its UTC day.
 fn daily_key(mint: &str, at: OffsetDateTime) -> String {
@@ -1470,6 +1496,11 @@ pub async fn record_observation(db: &Database, observation: &Observation) -> Res
     if !valid_address(&observation.mint)
         || observation.price_usd < Decimal::ZERO
         || observation.liquidity_usd < Decimal::ZERO
+        || observation.volume_1h_usd.is_some_and(|v| v < Decimal::ZERO)
+        || [observation.buys_1h, observation.sells_1h]
+            .into_iter()
+            .flatten()
+            .any(|n| n > MAX_TXNS_1H)
     {
         return Err(MemecoinStoreError::InvalidData);
     }
@@ -1490,7 +1521,8 @@ pub async fn record_observation(db: &Database, observation: &Observation) -> Res
     record_rows::<serde::de::IgnoredAny>(
         db,
         "CREATE $rid SET id = $id, mint = $mint, at = <datetime>$at, price_usd = $price_usd, \
-         liquidity_usd = $liquidity_usd, daily = $daily RETURN NONE",
+         liquidity_usd = $liquidity_usd, volume_1h_usd = $volume_1h_usd, buys_1h = $buys_1h, \
+         sells_1h = $sells_1h, daily = $daily RETURN NONE",
         "memecoin_observations",
         &key,
         json!({
@@ -1499,6 +1531,9 @@ pub async fn record_observation(db: &Database, observation: &Observation) -> Res
             "at": rfc3339(observation.at)?,
             "price_usd": observation.price_usd.to_string(),
             "liquidity_usd": observation.liquidity_usd.to_string(),
+            "volume_1h_usd": observation.volume_1h_usd.map(|v| v.to_string()),
+            "buys_1h": observation.buys_1h,
+            "sells_1h": observation.sells_1h,
             "daily": daily,
         }),
     )
@@ -1512,6 +1547,12 @@ struct ObservationRow {
     at: OffsetDateTime,
     price_usd: String,
     liquidity_usd: String,
+    #[serde(default)]
+    volume_1h_usd: Option<String>,
+    #[serde(default)]
+    buys_1h: Option<u32>,
+    #[serde(default)]
+    sells_1h: Option<u32>,
 }
 
 /// The observations of `mint` up to `now` that signals read, oldest first:
@@ -1525,7 +1566,8 @@ pub async fn load_series(
 ) -> Result<Vec<Observation>> {
     let rows: Vec<ObservationRow> = rows(
         db,
-        "SELECT at, price_usd, liquidity_usd FROM memecoin_observations \
+        "SELECT at, price_usd, liquidity_usd, volume_1h_usd, buys_1h, sells_1h \
+         FROM memecoin_observations \
          WHERE mint = $mint AND at <= <datetime>$now AND (daily = true OR at >= <datetime>$since) \
          ORDER BY at DESC LIMIT $limit",
         json!({
@@ -1544,6 +1586,9 @@ pub async fn load_series(
                 at: row.at,
                 price_usd: decimal(&row.price_usd)?,
                 liquidity_usd: decimal(&row.liquidity_usd)?,
+                volume_1h_usd: optional_decimal(row.volume_1h_usd.as_deref())?,
+                buys_1h: row.buys_1h,
+                sells_1h: row.sells_1h,
             })
         })
         .collect()
@@ -1907,6 +1952,7 @@ mod tests {
             StrategyFamily::B => 1,
             StrategyFamily::C => 2,
             StrategyFamily::Copy => unreachable!("no copy seed"),
+            StrategyFamily::Trend => unreachable!("not a seed of seeds()"),
         };
         let mut config = jarvis_onchain::config::seeds()[index].clone();
         config.id = id.into();
@@ -2227,6 +2273,9 @@ mod tests {
             at,
             price_usd: d(price),
             liquidity_usd: d("50000"),
+            volume_1h_usd: None,
+            buys_1h: None,
+            sells_1h: None,
         };
         for (at, price) in [
             (five_days_ago.with_hms(10, 0, 0)?.assume_utc(), "1"),
@@ -2306,17 +2355,39 @@ mod tests {
             (at(10, 11, 30)?, "6"),
             (at(10, 12, 30)?, "7"), // after now
         ];
+        // Only the newest point has the last hour's activity, as rows from
+        // before schema 0026 have none.
+        let point = |at, price: &str| Observation {
+            mint: MINT.into(),
+            at,
+            price_usd: d(price),
+            liquidity_usd: d("50000"),
+            volume_1h_usd: (price == "6").then(|| d("1234.5")),
+            buys_1h: (price == "6").then_some(30),
+            sells_1h: (price == "6").then_some(0),
+        };
         for (at, price) in points {
-            record_observation(
-                &db,
-                &Observation {
-                    mint: MINT.into(),
-                    at,
-                    price_usd: d(price),
-                    liquidity_usd: d("50000"),
-                },
-            )
-            .await?;
+            record_observation(&db, &point(at, price)).await?;
+        }
+        let series = load_series(&db, MINT, now, MAX_SERIES_POINTS).await?;
+        let activity = |o: &Observation| (o.volume_1h_usd, o.buys_1h, o.sells_1h);
+        assert_eq!(activity(&series[4]), (Some(d("1234.5")), Some(30), Some(0)));
+        assert_eq!(activity(&series[3]), (None, None, None));
+        // Activity that cannot be true is refused.
+        for bad in [
+            Observation {
+                volume_1h_usd: Some(d("-1")),
+                ..point(now, "6")
+            },
+            Observation {
+                buys_1h: Some(MAX_TXNS_1H + 1),
+                ..point(now, "6")
+            },
+        ] {
+            assert!(matches!(
+                record_observation(&db, &bad).await,
+                Err(MemecoinStoreError::InvalidData)
+            ));
         }
         let prices = |series: Vec<Observation>| {
             series

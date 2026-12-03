@@ -34,6 +34,9 @@ pub enum Family {
     /// [`crate::copy`]). Needs a [`CopyParams`] block; entry conditions are
     /// optional confirmations.
     Copy,
+    /// Hourly volume and buying picking up on a token that holds its price
+    /// and liquidity. Only seeded when the owner's profile opts in.
+    Trend,
 }
 
 /// Per-family bounds, narrower than the code bounds.
@@ -41,6 +44,8 @@ struct FamilyBounds {
     signals: &'static [SignalId],
     /// Fewest entry conditions; the most is [`bounds::ENTRY_CONDITIONS`].
     min_entry: usize,
+    /// Each group needs at least one entry condition.
+    required: &'static [&'static [SignalId]],
     max_hold: (Duration, Duration),
     entries_per_day: (u32, u32),
 }
@@ -51,6 +56,7 @@ impl Family {
         match self {
             Family::A => FamilyBounds {
                 min_entry: bounds::ENTRY_CONDITIONS.0,
+                required: &[],
                 signals: &[
                     Return15m,
                     Return1h,
@@ -66,6 +72,7 @@ impl Family {
             },
             Family::B => FamilyBounds {
                 min_entry: bounds::ENTRY_CONDITIONS.0,
+                required: &[],
                 signals: &[
                     Return1h,
                     Return6h,
@@ -82,6 +89,7 @@ impl Family {
             },
             Family::C => FamilyBounds {
                 min_entry: bounds::ENTRY_CONDITIONS.0,
+                required: &[],
                 signals: &[
                     Return24h,
                     PriceVsSma20d,
@@ -95,6 +103,7 @@ impl Family {
             },
             Family::Copy => FamilyBounds {
                 min_entry: 0,
+                required: &[],
                 signals: &[
                     Return15m,
                     Return1h,
@@ -105,6 +114,38 @@ impl Family {
                 ],
                 max_hold: (Duration::minutes(5), Duration::hours(24)),
                 entries_per_day: (1, 10),
+            },
+            // Activity alone is the cheapest thing to fake: it must come
+            // with price and liquidity holding up.
+            Family::Trend => FamilyBounds {
+                min_entry: bounds::ENTRY_CONDITIONS.0,
+                required: &[
+                    &SignalId::ACTIVITY,
+                    &[
+                        Return15m,
+                        Return1h,
+                        PriceVsSma30m,
+                        BreakoutHigh1h,
+                        DrawdownFromHigh,
+                    ],
+                    &[LiquidityChange1h, LiquidityDrawdownFromPeak],
+                ],
+                signals: &[
+                    Return15m,
+                    Return1h,
+                    PriceVsSma30m,
+                    BreakoutHigh1h,
+                    DrawdownFromHigh,
+                    LiquidityChange1h,
+                    LiquidityDrawdownFromPeak,
+                    PoolAgeMinutes,
+                    VolumeAccel1h,
+                    BuyRatio1h,
+                    TxnsAccel1h,
+                    VolumeToLiquidity1h,
+                ],
+                max_hold: (Duration::minutes(15), Duration::hours(24)),
+                entries_per_day: (1, 6),
             },
         }
     }
@@ -289,6 +330,8 @@ pub enum ConfigError {
     SignalNotAllowed { signal: SignalId, family: Family },
     #[error("entry condition {index} is malformed or outside its signal's range")]
     InvalidCondition { index: usize },
+    #[error("family {family:?} needs an entry condition on each of its required signal groups")]
+    MissingSignal { family: Family },
     #[error(transparent)]
     Loosening(#[from] Loosening),
 }
@@ -328,6 +371,12 @@ impl StrategyConfig {
             if !c.is_valid() {
                 return Err(ConfigError::InvalidCondition { index });
             }
+        }
+        let covered = |group: &&[SignalId]| self.entry.iter().any(|c| group.contains(&c.signal));
+        if !family.required.iter().all(covered) {
+            return Err(ConfigError::MissingSignal {
+                family: self.family,
+            });
         }
         within(
             "position_share_bps",
@@ -668,6 +717,48 @@ pub fn seeds() -> [StrategyConfig; 3] {
             copy: None,
         },
     ]
+}
+
+/// Version-1 seed config for the trend family. Recorded only when the
+/// owner's profile opts in, and never enabled by seeding.
+pub fn trend_seed() -> StrategyConfig {
+    use SignalId::*;
+    let cond = |signal, op, a, b| Condition { signal, op, a, b };
+    let hour = 3_600;
+    StrategyConfig {
+        id: "t-volume-trend".to_owned(),
+        version: 1,
+        parent: None,
+        family: Family::Trend,
+        entry: vec![
+            cond(PoolAgeMinutes, Op::Between, 60, Some(72 * 60)),
+            // Last hour's volume at least 1.5x its 6-hour hourly average ...
+            cond(VolumeAccel1h, Op::Gt, 5_000, None),
+            // ... and at least 20% of the pool, mostly but not only buys.
+            cond(VolumeToLiquidity1h, Op::Gt, 2_000, None),
+            cond(BuyRatio1h, Op::Between, 5_500, Some(8_500)),
+            // Price follows without having run away yet.
+            cond(Return1h, Op::Between, 500, Some(5_000)),
+            cond(LiquidityChange1h, Op::Gt, 0, None),
+            cond(LiquidityDrawdownFromPeak, Op::Lt, 2_000, None),
+        ],
+        position_share_bps: 10_000,
+        max_liquidity_share_bps: 100,
+        take_profit_bps: 10_000,
+        stop_loss_bps: 2_000,
+        trailing_stop_bps: Some(2_500),
+        liquidity_drop_exit_bps: 3_000,
+        max_hold_secs: 6 * hour,
+        entry_slippage_bps: 150,
+        exit_slippage_bps: 800,
+        max_entries_per_day: 4,
+        token_cooldown_secs: 6 * hour,
+        filters: FilterOverrides {
+            min_liquidity_usd: Some(Decimal::from(50_000)),
+            ..FilterOverrides::default()
+        },
+        copy: None,
+    }
 }
 
 #[cfg(test)]
@@ -1090,6 +1181,82 @@ mod tests {
                 cut <= size && risk <= equity / Decimal::TEN,
                 "{c:?} {size} {equity}"
             );
+        }
+    }
+
+    #[test]
+    fn trend_needs_activity_price_and_liquidity_conditions() {
+        use SignalId::*;
+        let seed = trend_seed();
+        let tight = seed.validate(&rules()).expect("trend seed validates");
+        assert_eq!(rules().tighten(tight.clone()), Ok(tight));
+        let json = serde_json::to_string(&seed).unwrap();
+        assert!(json.contains(r#""family":"trend""#), "{json}");
+        assert_eq!(serde_json::from_str::<StrategyConfig>(&json).unwrap(), seed);
+
+        let without = |signals: &[SignalId]| {
+            let mut c = trend_seed();
+            c.entry.retain(|e| !signals.contains(&e.signal));
+            c.validate(&rules()).map(|_| ())
+        };
+        let missing = Err(ConfigError::MissingSignal {
+            family: Family::Trend,
+        });
+        // Activity alone, or without liquidity or price, is refused.
+        assert_eq!(without(&[Return1h]), missing);
+        assert_eq!(
+            without(&[LiquidityChange1h, LiquidityDrawdownFromPeak]),
+            missing
+        );
+        assert_eq!(
+            without(&[VolumeAccel1h, VolumeToLiquidity1h, BuyRatio1h]),
+            missing
+        );
+        // One of each group is enough.
+        assert_eq!(
+            without(&[VolumeAccel1h, BuyRatio1h, LiquidityChange1h]),
+            Ok(())
+        );
+        // Bounds as for the other families.
+        let mut c = trend_seed();
+        c.max_hold_secs = 2 * 86_400;
+        assert_eq!(
+            c.validate(&rules()),
+            Err(ConfigError::OutOfBounds(OutOfBounds {
+                field: "max_hold_secs"
+            }))
+        );
+        let mut c = trend_seed();
+        c.entry[3].b = Some(10_001);
+        assert_eq!(
+            c.validate(&rules()),
+            Err(ConfigError::InvalidCondition { index: 3 })
+        );
+        let mut c = trend_seed();
+        c.filters.min_liquidity_usd = Some(d("1"));
+        assert!(matches!(
+            c.validate(&rules()),
+            Err(ConfigError::Loosening(_))
+        ));
+
+        // No other family may use the activity signals.
+        for seed in seeds() {
+            for signal in [VolumeAccel1h, BuyRatio1h, TxnsAccel1h, VolumeToLiquidity1h] {
+                let mut c = seed.clone();
+                c.entry[0] = Condition {
+                    signal,
+                    op: Op::Gt,
+                    a: 0,
+                    b: None,
+                };
+                assert_eq!(
+                    c.validate(&rules()),
+                    Err(ConfigError::SignalNotAllowed {
+                        signal,
+                        family: seed.family,
+                    })
+                );
+            }
         }
     }
 }

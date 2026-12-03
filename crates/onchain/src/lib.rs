@@ -26,7 +26,7 @@
 //! 6. [`goals`]: how far the owner's goal (e.g. 2x) is, and what to do there.
 //!
 //! Typed strategy versions live in [`config`]: entry conditions on code-defined
-//! [`signals`] from our own observed price and liquidity series, bounded
+//! [`signals`] from our own observed price, liquidity and activity series, bounded
 //! sizes and exits. [`backtest`] replays a config over recorded series with
 //! the paper fills and ledger.
 //!

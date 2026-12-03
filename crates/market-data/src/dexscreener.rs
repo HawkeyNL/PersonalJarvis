@@ -179,7 +179,17 @@ pub struct Boosts {
 pub struct TokenPairs {
     pub pairs: Vec<Pair>,
     /// Pools in the reply that failed to decode and were left out.
-    pub dropped: usize,
+    pub dropped: Vec<DroppedPool>,
+}
+
+/// A pool left out of [`TokenPairs`], with what could still be read of it,
+/// so a caller can tell whether a mint lost its deepest pool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedPool {
+    /// The base token, when it is a valid address.
+    pub mint: Option<String>,
+    /// Pool liquidity, when it is a number in range.
+    pub liquidity_usd: Option<Decimal>,
 }
 
 #[derive(Deserialize)]
@@ -226,10 +236,14 @@ impl DexScreenerClient {
         }
         let url = self.url(&format!("/tokens/v1/solana/{}", mints.join(",")))?;
         let pools: Vec<serde_json::Value> = self.http.json(self.http.get(url)).await?;
-        let mut dropped = 0;
+        let mut dropped = Vec::new();
         let pairs = pools
-            .into_iter()
-            .filter_map(|pool| serde_json::from_value(pool).map_err(|_| dropped += 1).ok())
+            .iter()
+            .filter_map(|pool| {
+                Pair::deserialize(pool)
+                    .map_err(|_| dropped.push(dropped_pool(pool)))
+                    .ok()
+            })
             .collect();
         Ok(TokenPairs {
             pairs: solana_only(pairs),
@@ -245,6 +259,19 @@ impl DexScreenerClient {
         Ok(solana_only(reply.pairs.unwrap_or_default())
             .into_iter()
             .find(|p| p.pair_address == pair_address))
+    }
+}
+
+fn dropped_pool(pool: &serde_json::Value) -> DroppedPool {
+    DroppedPool {
+        mint: pool
+            .pointer("/baseToken/address")
+            .and_then(serde_json::Value::as_str)
+            .filter(|mint| validate_address(mint).is_ok())
+            .map(str::to_owned),
+        liquidity_usd: pool
+            .pointer("/liquidity/usd")
+            .and_then(|usd_value| usd(usd_value).ok().flatten()),
     }
 }
 
@@ -284,7 +311,7 @@ mod tests {
             .tokens(&[MINT])
             .await
             .unwrap();
-        assert_eq!(reply.dropped, 0);
+        assert!(reply.dropped.is_empty());
         let pairs = reply.pairs;
         assert_eq!(pairs.len(), 2);
         let main = &pairs[0];
@@ -505,6 +532,7 @@ mod tests {
         // A second pool of the first mint with a junk count.
         let mut junk = pool(99, &mints[0]);
         junk["txns"]["h1"]["buys"] = serde_json::json!(-1);
+        junk["liquidity"] = serde_json::json!({ "usd": 5_000 });
         pools.insert(1, junk);
         let (base, _) = serve(ok_json(&serde_json::Value::from(pools).to_string())).await;
         let batch: Vec<&str> = mints.iter().map(String::as_str).collect();
@@ -512,7 +540,14 @@ mod tests {
             .tokens(&batch)
             .await
             .unwrap();
-        assert_eq!(reply.dropped, 1);
+        // What is left of the junk pool still names its mint and depth.
+        assert_eq!(
+            reply.dropped,
+            [DroppedPool {
+                mint: Some(mints[0].clone()),
+                liquidity_usd: Some(Decimal::from(5_000)),
+            }]
+        );
         let got: Vec<&str> = reply
             .pairs
             .iter()
@@ -564,7 +599,8 @@ mod tests {
                 .tokens(&[MINT])
                 .await
                 .unwrap();
-            assert_eq!((reply.pairs.len(), reply.dropped), (0, 1), "{body}");
+            assert_eq!((reply.pairs.len(), reply.dropped.len()), (0, 1), "{body}");
+            assert_eq!(reply.dropped[0].mint, None, "{body}");
         }
     }
 

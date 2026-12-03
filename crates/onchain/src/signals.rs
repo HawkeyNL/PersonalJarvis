@@ -1,10 +1,11 @@
 //! Entry signals computed from our own observation series.
 //!
-//! A [`SignalId`] names one feature that code computes from price and
-//! liquidity we observed ourselves. Strategy configs can only pick from this
-//! enum and compare a value against bounds; there are no expressions or
-//! formulas. Buy and sell counts are deliberately absent: they are the
-//! cheapest numbers to fake.
+//! A [`SignalId`] names one feature that code computes from price,
+//! liquidity and hourly activity we observed ourselves. Strategy configs can
+//! only pick from this enum and compare a value against bounds; there are no
+//! expressions or formulas. Buy and sell counts are the cheapest numbers to
+//! fake, so only the trend family may use the activity signals, and only
+//! next to price and liquidity conditions (see [`crate::config`]).
 //!
 //! Every signal at time `now` only reads observations at or before `now`, so
 //! a backtest cannot look ahead. A windowed signal needs an observation at or
@@ -27,6 +28,11 @@ pub struct Observation {
     pub at: OffsetDateTime,
     pub price_usd: Decimal,
     pub liquidity_usd: Decimal,
+    /// The pool's traded volume, buys and sells over the hour before `at`,
+    /// as reported then. `None` when unknown.
+    pub volume_1h_usd: Option<Decimal>,
+    pub buys_1h: Option<u32>,
+    pub sells_1h: Option<u32>,
 }
 
 /// Our observations of one token, oldest first.
@@ -66,10 +72,21 @@ pub enum SignalId {
     LiquidityDrawdownFromPeak,
     /// Minutes since the pool was created.
     PoolAgeMinutes,
+    /// The last hour's volume against the average hourly volume of the last
+    /// 6 hours, bps. Each 1-hour bucket back from now must hold an
+    /// observation with a volume.
+    VolumeAccel1h,
+    /// Share of the last hour's transactions that were buys, bps.
+    BuyRatio1h,
+    /// The last hour's transaction count against its 6-hour hourly
+    /// average, bps, like [`SignalId::VolumeAccel1h`].
+    TxnsAccel1h,
+    /// The last hour's volume as a share of pool liquidity, bps.
+    VolumeToLiquidity1h,
 }
 
 impl SignalId {
-    pub const ALL: [SignalId; 15] = {
+    pub const ALL: [SignalId; 19] = {
         use SignalId::*;
         [
             Return15m,
@@ -87,15 +104,28 @@ impl SignalId {
             LiquidityChange2h,
             LiquidityDrawdownFromPeak,
             PoolAgeMinutes,
+            VolumeAccel1h,
+            BuyRatio1h,
+            TxnsAccel1h,
+            VolumeToLiquidity1h,
         ]
     };
+
+    /// The last hour's activity: only the trend family reads these.
+    pub const ACTIVITY: [SignalId; 4] = [
+        SignalId::VolumeAccel1h,
+        SignalId::BuyRatio1h,
+        SignalId::TxnsAccel1h,
+        SignalId::VolumeToLiquidity1h,
+    ];
 
     /// The range a condition bound on this signal may use.
     pub fn range(self) -> (i64, i64) {
         use SignalId::*;
         match self {
             RangeWidth2h => (0, 1_000_000),
-            DrawdownFromHigh | LiquidityDrawdownFromPeak => (0, 10_000),
+            DrawdownFromHigh | LiquidityDrawdownFromPeak | BuyRatio1h => (0, 10_000),
+            VolumeToLiquidity1h => (0, 1_000_000),
             PoolAgeMinutes => (0, 525_600),
             _ => (-10_000, 1_000_000),
         }
@@ -121,7 +151,10 @@ pub fn compute(id: SignalId, series: &Series, now: OffsetDateTime) -> Option<i64
                 .try_fold(Decimal::ZERO, |acc, p| acc.checked_add(p.price_usd))?;
             bps(current.price_usd, sum / Decimal::from(window.len()))
         }
-        PriceVsSma20d => bps(current.price_usd, daily_close_average(points, 20)?),
+        PriceVsSma20d => bps(
+            current.price_usd,
+            bucket_average(points, Duration::days(1), 20, |p| Some(p.price_usd))?,
+        ),
         BreakoutHigh1h => breakout(points, Duration::hours(1)),
         BreakoutHigh2h => breakout(points, Duration::hours(2)),
         BreakoutHigh10d => breakout(points, Duration::days(10)),
@@ -139,7 +172,35 @@ pub fn compute(id: SignalId, series: &Series, now: OffsetDateTime) -> Option<i64
             let age = current.at - series.pool_created_at;
             (age >= Duration::ZERO).then(|| age.whole_minutes())
         }
+        VolumeAccel1h => accel(points, |p| p.volume_1h_usd),
+        BuyRatio1h => {
+            let buys = Decimal::from(current.buys_1h?);
+            ratio(buys, txns(current)?)
+        }
+        TxnsAccel1h => accel(points, txns),
+        VolumeToLiquidity1h => ratio(current.volume_1h_usd?, current.liquidity_usd),
     }
+}
+
+/// Buys plus sells of the hour before the observation.
+fn txns(p: &Observation) -> Option<Decimal> {
+    Some(Decimal::from(
+        u64::from(p.buys_1h?) + u64::from(p.sells_1h?),
+    ))
+}
+
+/// The current hourly value against its average over the last 6 hours.
+fn accel(points: &[Observation], field: impl Fn(&Observation) -> Option<Decimal>) -> Option<i64> {
+    let average = bucket_average(points, Duration::hours(1), 6, &field)?;
+    bps(field(points.last()?)?, average)
+}
+
+/// `value / base` in bps, rounded toward zero; `None` like [`bps`].
+fn ratio(value: Decimal, base: Decimal) -> Option<i64> {
+    if base <= Decimal::ZERO {
+        return None;
+    }
+    value.checked_mul(BPS)?.checked_div(base)?.trunc().to_i64()
 }
 
 /// `(value - base) / base` in bps, rounded toward zero. `None` for a base of
@@ -194,21 +255,27 @@ fn drawdown(points: &[Observation], field: impl Fn(&Observation) -> Decimal) -> 
     bps(field(points.last()?), high).map(|v| -v)
 }
 
-/// Average of the last observation in each of `days` consecutive 24-hour
-/// buckets ending now. `None` if any bucket is empty.
-fn daily_close_average(points: &[Observation], days: i64) -> Option<Decimal> {
+/// Average of `field` at the last observation in each of `count`
+/// consecutive buckets of length `bucket` ending now. `None` if any bucket
+/// is empty or its last observation has no value.
+fn bucket_average(
+    points: &[Observation],
+    bucket: Duration,
+    count: i32,
+    field: impl Fn(&Observation) -> Option<Decimal>,
+) -> Option<Decimal> {
     let now = points.last()?.at;
     let mut sum = Decimal::ZERO;
-    for day in 0..days {
-        let end = now.checked_sub(Duration::days(day))?;
-        let start = end.checked_sub(Duration::days(1))?;
+    for i in 0..count {
+        let end = now.checked_sub(bucket.checked_mul(i)?)?;
+        let start = end.checked_sub(bucket)?;
         let close = points[..points.partition_point(|p| p.at <= end)].last()?;
         if close.at <= start {
             return None;
         }
-        sum = sum.checked_add(close.price_usd)?;
+        sum = sum.checked_add(field(close)?)?;
     }
-    Some(sum / Decimal::from(days))
+    Some(sum / Decimal::from(count))
 }
 
 #[cfg(test)]
@@ -229,6 +296,9 @@ pub(crate) mod tests {
                     at: t0() + Duration::minutes(step * i as i64),
                     price_usd: d(p),
                     liquidity_usd: d(l),
+                    volume_1h_usd: None,
+                    buys_1h: None,
+                    sells_1h: None,
                 })
                 .collect(),
         }
@@ -260,7 +330,11 @@ pub(crate) mod tests {
                 | LiquidityChange1h
                 | LiquidityChange2h
                 | LiquidityDrawdownFromPeak
-                | PoolAgeMinutes => {}
+                | PoolAgeMinutes
+                | VolumeAccel1h
+                | BuyRatio1h
+                | TxnsAccel1h
+                | VolumeToLiquidity1h => {}
             }
         }
     }
@@ -315,6 +389,67 @@ pub(crate) mod tests {
         let mut gap = s.clone();
         gap.points.remove(10);
         assert_eq!(compute(PriceVsSma20d, &gap, at(20 * 24 * 60)), None);
+    }
+
+    /// Hourly points over 6 hours: flat activity, then a busy last hour.
+    fn busy_last_hour() -> Series {
+        let mut s = series(60, &["1"; 7], &["2000"; 7]);
+        for (i, p) in s.points.iter_mut().enumerate() {
+            let busy = i == 6;
+            p.volume_1h_usd = Some(d(if busy { "400" } else { "100" }));
+            p.buys_1h = Some(if busy { 30 } else { 10 });
+            p.sells_1h = Some(10);
+        }
+        s
+    }
+
+    #[test]
+    fn activity_signals_on_a_fixed_series() {
+        let s = busy_last_hour();
+        let now = at(360);
+        let v = |id| compute(id, &s, now);
+        // Hourly volume average (400 + 5 x 100) / 6 = 150.
+        assert_eq!(v(VolumeAccel1h), Some(16_666));
+        // Transactions 40 against (40 + 5 x 20) / 6.
+        assert_eq!(v(TxnsAccel1h), Some(7_142));
+        assert_eq!(v(BuyRatio1h), Some(7_500));
+        assert_eq!(v(VolumeToLiquidity1h), Some(2_000));
+
+        // No look-ahead: an hour earlier everything was flat.
+        assert_eq!(compute(VolumeAccel1h, &s, at(300)), Some(0));
+        assert_eq!(compute(BuyRatio1h, &s, at(300)), Some(5_000));
+        // Less than 5 hours back leaves the oldest bucket empty.
+        assert_eq!(compute(VolumeAccel1h, &s, at(240)), None);
+        assert_eq!(compute(BuyRatio1h, &s, at(240)), Some(5_000));
+
+        // A gap, or a bucket without a value, gives no average.
+        let mut gap = s.clone();
+        gap.points.remove(3);
+        assert_eq!(compute(VolumeAccel1h, &gap, now), None);
+        let mut unknown = s.clone();
+        unknown.points[2].sells_1h = None;
+        assert_eq!(compute(TxnsAccel1h, &unknown, now), None);
+        assert_eq!(compute(VolumeAccel1h, &unknown, now), Some(16_666));
+
+        // Nothing traded: no ratio and no acceleration, never zero or max.
+        let mut quiet = s.clone();
+        for p in &mut quiet.points {
+            p.volume_1h_usd = Some(Decimal::ZERO);
+            p.buys_1h = Some(0);
+            p.sells_1h = Some(0);
+        }
+        for id in [VolumeAccel1h, TxnsAccel1h, BuyRatio1h] {
+            assert_eq!(compute(id, &quiet, now), None, "{id:?}");
+        }
+        assert_eq!(compute(VolumeToLiquidity1h, &quiet, now), Some(0));
+        quiet.points[6].liquidity_usd = Decimal::ZERO;
+        assert_eq!(compute(VolumeToLiquidity1h, &quiet, now), None);
+
+        // Observations without activity, as recorded before it was stored.
+        let old = series(60, &["1"; 7], &["2000"; 7]);
+        for id in [VolumeAccel1h, TxnsAccel1h, BuyRatio1h, VolumeToLiquidity1h] {
+            assert_eq!(compute(id, &old, now), None, "{id:?}");
+        }
     }
 
     #[test]

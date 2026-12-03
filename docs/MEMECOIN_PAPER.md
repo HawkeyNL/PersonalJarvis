@@ -123,6 +123,8 @@ ships no values.
   signal. Fields, all optional: `max_calls_per_hour` (1–4, default 4) and
   `max_calls_per_day` (1–48, default 48), which can only lower the code caps,
   and `new_strategies_enabled` (default `true`).
+- `trend` (optional, default `false`): opt in to the trend strategy (below).
+  Absent or `false`: it is never seeded and the watch sweep does not run.
 
 While the profile has a `strategy`, everything except `watchlist`,
 `discovery` and `goal_multiple` is recorded with its version. Changing any of
@@ -164,6 +166,21 @@ order:
   attempt for that mint this tick; its trip and any failed-attempt cost carry
   that strategy's version. With `agent` set it does not enter: the mint
   becomes an eligible candidate for Claude's next decision instead.
+
+**Trend strategy.** With `"trend": true` Core also seeds `t-volume-trend`
+(family `trend`) **disabled**, at the next free version above the A, B and C
+seeds; only the owner's signed enable starts it. Without the flag nothing of
+the family is written, so apps that predate it never see it. Its entry
+conditions must include at least one activity signal (`volume_accel1h`,
+`buy_ratio1h`, `txns_accel1h`, `volume_to_liquidity1h`), one price signal and
+one liquidity signal: activity alone never enters, and no other family may
+use the activity signals. They are computed from our own recorded
+observations, which carry the main pool's DexScreener volume, buys and sells
+of the last hour (numbers only; boosts and text are never read). The
+accelerations compare the last hour with the average of six 1-hour buckets
+back from now, each of which must hold an observation. Without the profile
+flag a trend strategy never enters, even one the owner enabled before; its
+open positions still exit.
 
 A **disabled** strategy makes no new entries; its open positions still exit.
 Every position exits by the rules of the version that opened it: liquidity
@@ -248,7 +265,8 @@ whatever Claude does or whether it answers at all.
 
 - **Input: numbers only.** Candidates are `c0`…`c9` (at most 10, newest
   first) with their strategy, liquidity, sell impact and every signal value
-  (pool age is `pool_age_minutes`); open positions are `p0`…`p9` with net
+  (pool age is `pool_age_minutes`; the last hour's activity signals only for
+  a trend strategy's candidates); open positions are `p0`…`p9` with net
   P&L, peak P&L and hold time; strategies are `s0`… with their open
   positions, limits and paper results relative to the stake; plus the free
   slots and free stake as shares. No mint, token name, strategy name or other
@@ -304,8 +322,8 @@ model reviews the strategies: their active configs, with the strategy id
 replaced by `s0`…, enabled as 0 or 1, and their paper results, again numbers
 and enum names only. It may return at most 3 proposals: a changed config for
 an existing strategy, or a config for a new one (`strategy_id` `"new"`).
-A new strategy of the `copy` family drops the whole reply
-(`family_not_allowed`): only the owner's profile brings in copy trading.
+A new strategy of the `copy` or `trend` family drops the whole reply
+(`family_not_allowed`): only the owner's profile brings one in.
 Each one is checked before it is recorded:
 
 - `StrategyConfig::validate` against the profile's filter rules: anything
@@ -361,7 +379,17 @@ filter and the strategies, and simulate entries; finally report from the
 stored ledger. The price and liquidity of every held, watchlist and observed
 mint are recorded each tick for the signals. Discovered mints are only seen
 when they are observed as candidates, so their series are sparser than the
-watchlist's. A
+watchlist's, unless the profile opts in to `trend`: then every 5 minutes,
+last in the tick, a watch sweep fetches the due discovered mints that were
+not held, watched or observed this tick nor answered in the last 15
+minutes, least recently answered first. It makes at most 67 calls of 30
+mints, through the same pacing, within 20 s or what the tick has left
+after 12 s for writing its observations. It records a point for each mint
+deep enough for the profile's minimum liquidity. While a trend strategy can
+enter, the 3 swept mints with the highest positive `volume_accel1h` go in
+front of the observe queue from the next tick on.
+A DexScreener pool that fails to decode is logged with its mint, louder when
+it was deeper than the mint's main pool. A
 write failure stops the tick before anything is simulated on it.
 
 - An exit that fails or cannot be priced is retried on later ticks; after 10

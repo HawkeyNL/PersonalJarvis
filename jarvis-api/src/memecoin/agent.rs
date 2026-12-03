@@ -799,9 +799,10 @@ pub fn parse_review(text: &str, strategies: usize) -> Result<Vec<Proposal>, &'st
             if p.config.id != p.strategy_id {
                 return Err("id_mismatch");
             }
-            // Copy strategies follow wallets: only the owner's profile
-            // brings one in, never a review.
-            if target == Target::New && p.config.family == Family::Copy {
+            // Copy strategies follow wallets, and the trend strategy is
+            // seeded for a profile that opts in and started by the owner:
+            // only the owner's profile brings one in, never a review.
+            if target == Target::New && matches!(p.config.family, Family::Copy | Family::Trend) {
                 return Err("family_not_allowed");
             }
             Ok(Proposal {
@@ -1078,14 +1079,7 @@ async fn backtest_series(db: &Database, now: OffsetDateTime) -> BTreeMap<String,
         let Ok(points) = bounded("series", stored).await else {
             continue;
         };
-        let points: Vec<_> = points
-            .into_iter()
-            .map(|o| jarvis_onchain::signals::Observation {
-                at: o.at,
-                price_usd: o.price_usd,
-                liquidity_usd: o.liquidity_usd,
-            })
-            .collect();
+        let points: Vec<_> = points.iter().map(store::Observation::point).collect();
         let usable = points.len() >= 2
             && points.windows(2).all(|w| w[0].at < w[1].at)
             && points
@@ -1215,6 +1209,7 @@ pub(crate) mod tests {
             "lt",
             "between",
             "c",
+            "trend",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1760,6 +1755,54 @@ pub(crate) mod tests {
         for (text, reason) in cases {
             assert_eq!(parse_review(&text, 3).map(|_| ()), Err(reason), "{text}");
         }
+    }
+
+    #[test]
+    fn trend_signals_reach_claude_as_numbers_only_and_reviews_never_add_trend() {
+        // Every signal of a candidate goes in under its own name, the
+        // activity ones included, and nothing else does.
+        let mut candidate = eligible(MINTS[0], "t-volume-trend");
+        for (i, signal) in SignalId::ALL.into_iter().enumerate() {
+            candidate.signals.insert(signal, 100 * i as i64 - 700);
+        }
+        let call =
+            decision_call(vec![candidate], vec![], &[facts("t-volume-trend")], 0, 0).unwrap();
+        assert_numbers_only(&call.input);
+        let signals = &call.input["candidates"]["c0"]["signals"];
+        assert_eq!(signals.as_object().unwrap().len(), SignalId::ALL.len());
+        for (name, value) in [
+            ("volume_accel1h", 800),
+            ("buy_ratio1h", 900),
+            ("txns_accel1h", 1_000),
+            ("volume_to_liquidity1h", 1_100),
+        ] {
+            assert_eq!(signals[name], value, "{name}");
+        }
+
+        // A trend strategy is reviewed like any other ...
+        let mut strategies = review_strategies();
+        let mut trend = jarvis_onchain::config::trend_seed();
+        trend.version = STRATEGY_VERSION_FLOOR + 4;
+        strategies.push(ReviewStrategy {
+            id: trend.id.clone(),
+            config: trend,
+            enabled: false,
+            results: facts("x").results,
+        });
+        let input = review_input(&strategies, 3, 2).unwrap();
+        assert_numbers_only(&input);
+        assert_eq!(input["strategies"]["s3"]["config"]["family"], "trend");
+        let config = input["strategies"]["s3"]["config"].clone();
+        let reply = |proposals: Value| json!({"proposals": proposals}).to_string();
+        let changed = parse_review(&reply(json!([{"strategy_id": "s3", "config": config}])), 4);
+        assert_eq!(changed.unwrap()[0].target, Target::Existing(3));
+        // ... but a review never brings one in.
+        let mut new = config;
+        new["id"] = "new".into();
+        assert_eq!(
+            parse_review(&reply(json!([{"strategy_id": "new", "config": new}])), 4),
+            Err("family_not_allowed")
+        );
     }
 
     #[test]
