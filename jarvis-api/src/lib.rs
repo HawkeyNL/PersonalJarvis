@@ -240,6 +240,30 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/trading/meme/decisions", get(routes::meme::decisions))
         .route(
+            "/v1/trading/meme/copy/wallets",
+            get(routes::meme::copy_wallets),
+        )
+        .route(
+            "/v1/trading/meme/copy/wallets/{address}",
+            get(routes::meme::copy_wallet),
+        )
+        .route(
+            "/v1/trading/meme/copy/wallets/{address}/disable",
+            post(routes::meme::copy_wallet_disable),
+        )
+        .route(
+            "/v1/trading/meme/copy/wallets/{address}/enable/challenge",
+            post(routes::meme::copy_wallet_enable_challenge),
+        )
+        .route(
+            "/v1/trading/meme/copy/wallets/{address}/enable",
+            post(routes::meme::copy_wallet_enable).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/trading/meme/copy/signals",
+            get(routes::meme::copy_signals),
+        )
+        .route(
             "/v1/roadmaps",
             get(routes::roadmaps::list)
                 .post(routes::roadmaps::create)

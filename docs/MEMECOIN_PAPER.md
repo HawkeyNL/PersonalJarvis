@@ -372,6 +372,21 @@ reason it was refused.
   `memecoin.strategy.enable_challenge` and `memecoin.strategy.enable`.
 - Every strategy change shows in its version list with Core's per-field diff
   to the parent, the rationale and the backtest.
+- **Copy wallets** have the same pair of switches. A wallet **disable** is
+  immediate and needs only the session: its copy entries stop at once (also
+  without the database; a `503` then means it holds only until the next
+  restart, so retry), and its held positions keep exiting. Audited as
+  `memecoin.copy_wallet.disable`. **Enable** clears only the owner's flag and
+  needs a device signature from a device that can approve: ask for a
+  challenge, then sign `meme_copy_wallet_enable_message`
+  (`jarvis-client-core`, domain `jarvis-meme-copy-wallet-enable-v1`) over the
+  wallet's address, the challenge nonce and the device id. Challenges work as
+  for strategies (5 minutes, one per device, used up by the next enable
+  call). Enabling does not promote the wallet: it keeps the status it had,
+  and the gates and drop rules apply to it again from the next daily
+  scoring on (disabled wallets are not scored meanwhile). After a `503` on
+  disable, retry the disable before asking for an enable challenge. Audited as `memecoin.copy_wallet.enable_challenge`
+  and `memecoin.copy_wallet.enable`.
 
 ## What a tick does
 
@@ -654,13 +669,54 @@ each tick, and a tick waits at most one copy run.
 - `GET /v1/trading/meme/decisions?limit=1..100` (default 50): the strategy
   agent's decision rows, newest first. Rationales are display only.
 
-Strategy writes are limited to 30 per device and minute. Core sends the
+- `GET /v1/trading/meme/copy/wallets`: every copy wallet, dropped ones last
+  (most recently changed first), each with `address`, `source`, `status`,
+  `disabled_by_owner`, `drop_reason`, `score`, `round_trips`, `mints`,
+  `active_days`, `median_hold_secs`, `median_return_bps`,
+  `median_lateness_bps`, `shadow_signals`, `net_pnl_usd`,
+  `max_drawdown_usd`, `profit_factor`, `losing_streak`, `last_trade_at`,
+  `scored_at`, `changed_at` and `changed_by`. Top level: `enabled` (the
+  profile has a `copy` section and the follower runs), `budget` (`used`,
+  `limit` and `throttled` for the UTC day; `null` while copy is off or the
+  budget cannot be read),
+  `insider_gate_evaluated` (`false` for now) and `thresholds`, so apps
+  hard-code none of them: the effective `min_leader_hold_secs`,
+  `probation` (`min_shadow_signals`, `median_return_above_bps`,
+  `max_median_lateness_bps`) and `drop` (`drawdown_usd`, which is `null`
+  while copy is off, `losing_streak`, `rugged_mints`, `front_runs` within
+  `front_run_window_secs`, `too_fast_window_days`, `dormant_after_days`,
+  `inactive_after_days`, `cluster_same_slot_buys`; each drops the wallet
+  once reached).
+- `GET /v1/trading/meme/copy/wallets/{address}`: the same row plus its 20
+  newest `signals`; `400` for an address that is not base58, `404` for an
+  unknown one.
+- `GET /v1/trading/meme/copy/signals?limit=1..200` (default 50): copy
+  signals, newest first, each with `id`, `wallet`, `mint`, `side`,
+  `leader_at`, `detected_at`, `fill_at`, `leader_price_usd`,
+  `our_price_usd`, `lateness_bps`, `outcome` (`entered`, `shadow` or
+  `skipped`), `skip_reason`, `trip_id` and `strategy_version`.
+- `POST /v1/trading/meme/copy/wallets/{address}/disable`: disable at once.
+- `POST /v1/trading/meme/copy/wallets/{address}/enable/challenge`: `address`,
+  `nonce` (hex), `expires_at` and `message` (`meme-copy-wallet-enable-v1`);
+  `409` when the owner has not disabled the wallet, `403` from a device that
+  cannot approve.
+- `POST /v1/trading/meme/copy/wallets/{address}/enable` with
+  `{"signature": hex}`: `401` for a bad signature, `409` without an open
+  challenge.
+
+The copy writes answer `503` while copy is off (no `copy` section) or the
+database cannot be reached.
+
+Strategy writes are limited to 30 per device and minute, and copy wallet
+writes separately to 30 per device and minute. Core sends the
 realtime event `trading.meme.strategy_changed` (`strategy_id`, `version`,
 `enabled`) after an owner disable or enable and after a review records a
 version, and `trading.meme.decision` (`id`) for each decision row the
-strategy agent stored, except the `call_started` marker. Both are hints to
-reload the routes above, may repeat a state the app already has, and carry no
-market data or rationale.
+strategy agent stored, except the `call_started` marker, and
+`trading.meme.copy_wallet_changed` (no fields) after the daily scoring moves
+a wallet and after an owner disable or enable. All are hints to reload the
+routes above, may repeat a state the app already has, and carry no market
+data, address or rationale.
 
 ## Resuming
 

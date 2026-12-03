@@ -78,8 +78,10 @@ Public events:
 - `assistant.failed` with a fixed safe reason code
 - `voice.owner_changed`, `voice.started`, `voice.stopped`, `voice.failed`
 - `trading.meme.strategy_changed` with `strategy_id`, `version` and `enabled`,
-  and `trading.meme.decision` with the decision row's `id`; see
-  `MEMECOIN_PAPER.md`
+  `trading.meme.decision` with the decision row's `id`, and
+  `trading.meme.copy_wallet_changed` with an empty payload (a copy wallet
+  changed status or was disabled or enabled; reload
+  `GET /v1/trading/meme/copy/wallets`); see `MEMECOIN_PAPER.md`
 - `roadmap.changed` with the roadmap `id` and its new `revision`, after every
   committed roadmap write; see `ROADMAPS.md`
 - `jobs.run_finished` with the `job_id`, `run_id` and the run's `status`,

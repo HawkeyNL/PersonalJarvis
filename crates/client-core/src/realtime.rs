@@ -169,6 +169,11 @@ pub enum Event {
     /// `GET /v1/trading/meme/decisions`.
     #[serde(rename = "trading.meme.decision")]
     MemeDecision { id: String },
+    /// A paper copy wallet changed status, or the owner disabled or enabled
+    /// one; reload `GET /v1/trading/meme/copy/wallets`. Carries nothing, so
+    /// no address reaches the socket.
+    #[serde(rename = "trading.meme.copy_wallet_changed")]
+    MemeCopyWalletChanged {},
     /// A roadmap write committed `revision`; reload `GET /v1/roadmaps/{id}`.
     #[serde(rename = "roadmap.changed")]
     RoadmapChanged { id: String, revision: u64 },
@@ -371,6 +376,11 @@ mod tests {
         assert_eq!(wire["type"], "trading.meme.decision");
         assert_eq!(wire["payload"], serde_json::json!({"id": "d1"}));
         assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), decision);
+        let wallet = Event::MemeCopyWalletChanged {};
+        let wire = serde_json::to_value(&wallet).unwrap();
+        assert_eq!(wire["type"], "trading.meme.copy_wallet_changed");
+        assert_eq!(wire["payload"], serde_json::json!({}));
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), wallet);
     }
 
     #[test]

@@ -104,6 +104,7 @@ impl Inner {
             Event::VoiceFailed { .. } => "voice.failed",
             Event::MemeStrategyChanged { .. } => "trading.meme.strategy_changed",
             Event::MemeDecision { .. } => "trading.meme.decision",
+            Event::MemeCopyWalletChanged {} => "trading.meme.copy_wallet_changed",
             Event::RoadmapChanged { .. } => "roadmap.changed",
             Event::JobRunFinished { .. } => "jobs.run_finished",
             Event::CryptoUpdated { .. } => "trading.crypto.updated",

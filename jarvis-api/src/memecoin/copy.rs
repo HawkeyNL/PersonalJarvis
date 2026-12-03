@@ -17,13 +17,13 @@ pub mod score;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration as StdDuration;
 
 use jarvis_market_data::dexscreener::Pair;
 use jarvis_market_data::swaps::{self as swaps, Quote, SwapEvent};
 use jarvis_onchain::config::{CopyParams, Family, FilterOverrides, StrategyConfig};
-use jarvis_onchain::copy::{self as onchain_copy, Side};
+use jarvis_onchain::copy::{self as onchain_copy, GateRules, Side};
 use jarvis_onchain::filter::{self, FilterRules, Verdict};
 use jarvis_onchain::paper::{self, Fill, Mark};
 use jarvis_store::Database;
@@ -241,6 +241,13 @@ fn leader_out(held_after: u128, base: u128, share_bps: u32) -> bool {
     held_after.saturating_mul(10_000) <= base.saturating_mul(keep)
 }
 
+/// What the API shows of the running follower.
+pub struct CopyConfig {
+    pub gates: GateRules,
+    pub max_position_usd: Decimal,
+    pub budget: follower::SharedBudget,
+}
+
 /// Shared between the paper task, the follower and the API.
 #[derive(Default)]
 pub struct CopyHandle {
@@ -250,9 +257,39 @@ pub struct CopyHandle {
     /// Leaders of the held copy positions: polled even while paused or
     /// disabled, so their exits follow.
     held: Mutex<HashSet<String>>,
+    /// Set when the follower starts, that is when the profile has a `copy`
+    /// section.
+    config: OnceLock<CopyConfig>,
+    /// Open challenges to enable a wallet again. `strategy_id` holds the
+    /// wallet's address; `version` and `config_sha256` are unused (zero).
+    pub enable_challenges: Mutex<super::EnableChallenges>,
 }
 
 impl CopyHandle {
+    /// Record the follower's settings and return the daily RPC budget it
+    /// shares with the API. A later call keeps the first settings.
+    pub fn configure(
+        &self,
+        gates: GateRules,
+        max_position_usd: Decimal,
+        now: OffsetDateTime,
+    ) -> follower::SharedBudget {
+        let config = self.config.get_or_init(|| CopyConfig {
+            gates,
+            max_position_usd,
+            budget: Arc::new(Mutex::new(follower::Budget::restarted(
+                follower::DAILY_RPC_BUDGET,
+                now,
+            ))),
+        });
+        config.budget.clone()
+    }
+
+    /// `None` while copy is off.
+    pub fn config(&self) -> Option<&CopyConfig> {
+        self.config.get()
+    }
+
     /// Stop copying `wallet` at once (the owner disabled it). Its held
     /// positions still exit.
     pub fn disable_now(&self, wallet: &str) {

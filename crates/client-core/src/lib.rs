@@ -23,6 +23,9 @@ pub const UNLOCK_CODE_DOMAIN: &[u8] = b"jarvis-unlock-code-v1\0";
 pub const MEME_STRATEGY_ENABLE_DOMAIN: &[u8] = b"jarvis-meme-strategy-enable-v1\0";
 /// `message` value of the enable challenge for [`meme_strategy_enable_message`].
 pub const MEME_STRATEGY_ENABLE_MESSAGE_V1: &str = "meme-strategy-enable-v1";
+pub const MEME_COPY_WALLET_ENABLE_DOMAIN: &[u8] = b"jarvis-meme-copy-wallet-enable-v1\0";
+/// `message` value of the enable challenge for [`meme_copy_wallet_enable_message`].
+pub const MEME_COPY_WALLET_ENABLE_MESSAGE_V1: &str = "meme-copy-wallet-enable-v1";
 /// `approval_message` value in `GET /v1/agent/pending` for [`agent_approval_message`].
 pub const AGENT_APPROVAL_MESSAGE_V1: &str = "agent-approval-v1";
 /// Largest stored action JSON (UTF-8 bytes) that `GET /v1/agent/pending` lists
@@ -65,6 +68,8 @@ pub enum ProtocolError {
     PairingFingerprintMismatch,
     #[error("invalid strategy enable approval")]
     InvalidStrategyEnable,
+    #[error("invalid copy wallet enable approval")]
+    InvalidCopyWalletEnable,
 }
 
 /// The pairing fingerprint of a raw 32-byte Ed25519 public key: lowercase hex
@@ -206,6 +211,32 @@ pub fn meme_strategy_enable_message(
     message.extend_from_slice(strategy_id.as_bytes());
     message.extend_from_slice(&version.to_be_bytes());
     message.extend_from_slice(config_sha256);
+    message.extend_from_slice(nonce);
+    message.extend_from_slice(device_id.as_bytes());
+    Ok(message)
+}
+
+/// Canonical, domain-separated v1 bytes the owner's device signs to enable
+/// one paper copy wallet again (clear the owner's disable). Bound to the
+/// wallet, the challenge nonce and the signing device. `address` is a
+/// base58 Solana address of 32 to 44 characters and is length-prefixed;
+/// every other field has a fixed width.
+pub fn meme_copy_wallet_enable_message(
+    address: &str,
+    nonce: &[u8],
+    device_id: Uuid,
+) -> Result<Vec<u8>, ProtocolError> {
+    let valid_address = (32..=44).contains(&address.len())
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !b"0OIl".contains(&b));
+    if !valid_address || nonce.len() != 32 {
+        return Err(ProtocolError::InvalidCopyWalletEnable);
+    }
+    let mut message = Vec::with_capacity(MEME_COPY_WALLET_ENABLE_DOMAIN.len() + 93);
+    message.extend_from_slice(MEME_COPY_WALLET_ENABLE_DOMAIN);
+    message.push(address.len() as u8);
+    message.extend_from_slice(address.as_bytes());
     message.extend_from_slice(nonce);
     message.extend_from_slice(device_id.as_bytes());
     Ok(message)
@@ -495,6 +526,38 @@ mod tests {
             assert_eq!(
                 meme_strategy_enable_message(id, 1, sha, nonce, device),
                 Err(ProtocolError::InvalidStrategyEnable)
+            );
+        }
+    }
+
+    /// Fixed copy-wallet-enable vector for the Swift and Kotlin clients.
+    #[test]
+    fn meme_copy_wallet_enable_v1_matches_golden_bytes() {
+        let device = Uuid::parse_str("ffeeddcc-bbaa-9988-7766-554433221100").unwrap();
+        let nonce: Vec<u8> = (0_u8..32).collect();
+        let address = "So11111111111111111111111111111111111111112";
+        let message = meme_copy_wallet_enable_message(address, &nonce, device);
+        assert_eq!(
+            hex::encode(message.unwrap()),
+            concat!(
+                "6a61727669732d6d656d652d636f70792d77616c6c65742d656e61626c652d763100",
+                "2b",
+                "536f3131313131313131313131313131313131313131313131313131313131313131313131313131313132",
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "ffeeddccbbaa99887766554433221100"
+            )
+        );
+        let long = "1".repeat(45);
+        for (address, nonce) in [
+            ("", &nonce[..]),
+            ("So1111111111111111111111111111111111111111O", &nonce[..]),
+            ("So111111111111111111111111111", &nonce[..]),
+            (long.as_str(), &nonce[..]),
+            (address, &nonce[..31]),
+        ] {
+            assert_eq!(
+                meme_copy_wallet_enable_message(address, nonce, device),
+                Err(ProtocolError::InvalidCopyWalletEnable)
             );
         }
     }
