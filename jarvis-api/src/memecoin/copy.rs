@@ -263,6 +263,9 @@ pub struct CopyHandle {
     /// Open challenges to enable a wallet again. `strategy_id` holds the
     /// wallet's address; `version` and `config_sha256` are unused (zero).
     pub enable_challenges: Mutex<super::EnableChallenges>,
+    /// Held across an owner disable's or enable's database and memory
+    /// updates, so the two never interleave.
+    pub owner_writes: tokio::sync::Mutex<()>,
 }
 
 impl CopyHandle {

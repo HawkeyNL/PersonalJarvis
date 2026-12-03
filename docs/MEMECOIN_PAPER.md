@@ -373,7 +373,7 @@ reason it was refused.
 - Every strategy change shows in its version list with Core's per-field diff
   to the parent, the rationale and the backtest.
 - **Copy wallets** have the same pair of switches. A wallet **disable** is
-  immediate and needs only the session: its copy entries stop at once (also
+  immediate, needs only the session and works also while copy is off: its copy entries stop at once (also
   without the database; a `503` then means it holds only until the next
   restart, so retry), and its held positions keep exiting. Audited as
   `memecoin.copy_wallet.disable`. **Enable** clears only the owner's flag and
@@ -707,8 +707,10 @@ each tick, and a tick waits at most one copy run.
   `{"signature": hex}`: `401` for a bad signature, `409` without an open
   challenge.
 
-The copy writes answer `503` while copy is off (no `copy` section) or the
-database cannot be reached.
+The enable challenge and the enable answer `503` while copy is off (no
+`copy` section); every copy write answers `503` when the database cannot be
+reached. A disable is never refused for copy being off. An owner disable and
+enable never interleave.
 
 Strategy writes are limited to 30 per device and minute, and copy wallet
 writes separately to 30 per device and minute. Core sends the

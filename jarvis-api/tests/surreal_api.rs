@@ -2190,7 +2190,8 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     let base = "/v1/trading/meme/copy/wallets";
     let w = format!("{base}/{WALLET}");
 
-    // Without a `copy` section: listed as off, and no writes.
+    // Without a `copy` section: listed as off. The kill switch still
+    // works; enabling does not.
     let listed = json_body(call("GET", base.into(), None).await?).await;
     assert_eq!(listed["enabled"], false);
     assert_eq!(listed["budget"], Value::Null);
@@ -2199,9 +2200,29 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     assert_eq!(listed["wallets"][0]["address"], WALLET);
     assert_eq!(
         call("POST", format!("{w}/disable"), None).await?.status(),
+        StatusCode::OK
+    );
+    assert!(handle.copy.disabled(WALLET));
+    assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
+    assert_eq!(
+        call("POST", format!("{w}/enable/challenge"), None)
+            .await?
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert!(!handle.copy.disabled(WALLET));
+    assert_eq!(
+        call(
+            "POST",
+            format!("{w}/enable"),
+            Some(json!({ "signature": "00".repeat(64) }))
+        )
+        .await?
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Back to not disabled, for the rest of the test.
+    assert!(copy_store::set_owner_disabled(&db, WALLET, false, "test").await?);
+    handle.copy.clear_disabled(WALLET);
 
     handle.copy.configure(
         GateRules {
@@ -2287,11 +2308,14 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
         StatusCode::CONFLICT
     );
     // Disabling needs only the session, holds in memory at once and as the
-    // owner's flag.
-    assert_eq!(
-        call("POST", format!("{w}/disable"), None).await?.status(),
-        StatusCode::OK
-    );
+    // owner's flag. Owner writes take turns: it waits for one in progress.
+    let busy = handle.copy.owner_writes.lock().await;
+    let disable = tokio::spawn(call("POST", format!("{w}/disable"), None));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!disable.is_finished());
+    assert!(!handle.copy.disabled(WALLET));
+    drop(busy);
+    assert_eq!(disable.await??.status(), StatusCode::OK);
     assert!(handle.copy.disabled(WALLET));
     let detail = json_body(call("GET", w.clone(), None).await?).await;
     assert_eq!(detail["disabled_by_owner"], true);
@@ -2412,12 +2436,12 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     );
     assert_eq!(
         audited("memecoin.copy_wallet.disable").await?,
-        ["not_found", "disabled", "disabled_unpersisted"]
+        ["disabled", "not_found", "disabled", "disabled_unpersisted"]
     );
 
-    // Writes are limited per device and minute: 13 so far.
+    // Writes are limited per device and minute: 15 so far.
     let mut statuses = Vec::new();
-    for _ in 0..18 {
+    for _ in 0..16 {
         statuses.push(call("POST", format!("{w}/disable"), None).await?.status());
     }
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));

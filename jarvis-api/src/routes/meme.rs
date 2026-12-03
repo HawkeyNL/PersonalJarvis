@@ -898,7 +898,8 @@ pub(crate) async fn copy_signals(
 }
 
 /// Stop copying a wallet at once: no signature, the owner's session
-/// suffices. Its held positions keep exiting. Audited.
+/// suffices, and copy need not be on (a kill switch is never refused). Its
+/// held positions keep exiting. Audited.
 pub(crate) async fn copy_wallet_disable(
     authed: Authed,
     State(state): State<AppState>,
@@ -906,15 +907,22 @@ pub(crate) async fn copy_wallet_disable(
 ) -> ApiResult {
     wallet_address(&address)?;
     copy_throttle(&state, &authed)?;
-    copy_on(&state)?;
+    let copy = &state.memecoin.copy;
+    let device = authed.device.id.to_string();
+    // One owner write at a time, so an enable cannot clear the memory
+    // between this write's database and memory updates.
+    let write = copy.owner_writes.lock().await;
     // In memory first, so its entries stop at once, even when the database
     // cannot be reached.
-    state.memecoin.copy.disable_now(&address);
-    let device = authed.device.id.to_string();
+    copy.disable_now(&address);
     let changed = bounded(copy_store::set_owner_disabled(
         &state.db, &address, true, &device,
     ))
     .await;
+    if matches!(changed, Ok(false)) {
+        copy.clear_disabled(&address);
+    }
+    drop(write);
     let outcome = match &changed {
         Ok(true) => "disabled",
         Ok(false) => "not_found",
@@ -929,7 +937,6 @@ pub(crate) async fn copy_wallet_disable(
     )
     .await;
     if !changed? {
-        state.memecoin.copy.clear_disabled(&address);
         return Err(no_wallet());
     }
     announce(Some(&state.realtime), Event::MemeCopyWalletChanged {});
@@ -1061,10 +1068,16 @@ pub(crate) async fn copy_wallet_enable(
         return Err(unauthorized());
     }
     let device = authed.device.id.to_string();
+    let copy = &state.memecoin.copy;
+    let write = copy.owner_writes.lock().await;
     let enabled = bounded(copy_store::set_owner_disabled(
         &state.db, &address, false, &device,
     ))
     .await;
+    if matches!(enabled, Ok(true)) {
+        copy.clear_disabled(&address);
+    }
+    drop(write);
     match enabled {
         Err(failure) => {
             audit("store_failed").await;
@@ -1076,7 +1089,6 @@ pub(crate) async fn copy_wallet_enable(
         }
         Ok(true) => {}
     }
-    state.memecoin.copy.clear_disabled(&address);
     audit("enabled").await;
     announce(Some(&state.realtime), Event::MemeCopyWalletChanged {});
     Ok(Json(
