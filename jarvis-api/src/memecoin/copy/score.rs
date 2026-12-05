@@ -630,7 +630,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
         match rejected_at {
             Some(at) if now - at < REJECTED_REST => {}
             Some(_) if wallet.source == WalletSource::Discovered => {
-                let remove = store::remove_candidate(&env.db, &wallet.address);
+                let remove = store::remove_candidate(&env.db, &wallet.address, wallet.seen());
                 let _ = bounded("copy wallet", remove).await;
             }
             _ => order.push(wallet),

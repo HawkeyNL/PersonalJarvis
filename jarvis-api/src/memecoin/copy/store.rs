@@ -496,14 +496,18 @@ pub async fn owner_enable(db: &Database, address: &str, changed_by: &str) -> Res
     Ok(changed.len() == 1)
 }
 
-/// Remove `address` if it is a discovered candidate. `true` when removed.
-pub async fn remove_candidate(db: &Database, address: &str) -> Result<bool> {
+/// Remove `address` if it is a discovered candidate, only while it is as
+/// `seen` (so never once the owner disabled it). `true` when removed.
+pub async fn remove_candidate(db: &Database, address: &str, seen: Seen) -> Result<bool> {
     let removed: Vec<serde::de::IgnoredAny> = record_rows(
         db,
-        "DELETE $rid WHERE status = 'candidate' AND source = 'discovered' RETURN BEFORE",
+        &format!(
+            "DELETE $rid{SEEN_GUARD} AND status = 'candidate' AND source = 'discovered' \
+             RETURN BEFORE"
+        ),
         "memecoin_copy_wallets",
         address,
-        json!({}),
+        guarded(json!({}), Some(seen))?,
     )
     .await?;
     Ok(removed.len() == 1)
@@ -990,10 +994,21 @@ mod tests {
         };
         assert!(!set_status_seen(&db, WALLET, WalletStatus::Candidate, None, "score", seen).await?);
         // Only a discovered candidate is removed.
-        assert!(!remove_candidate(&db, WALLET).await?);
+        assert!(!remove_candidate(&db, WALLET, disabled.seen()).await?);
         let third = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
         add_wallet(&db, third, WalletSource::Discovered, "harvest").await?;
-        assert!(remove_candidate(&db, third).await?);
+        // Not once the owner disabled it after the scoring read it: the
+        // row and its flag stay.
+        let seen = wallet(&db, third).await?.unwrap().seen();
+        set_owner_disabled(&db, third, true, "owner").await?;
+        assert!(!remove_candidate(&db, third, seen).await?);
+        let t = wallet(&db, third).await?.unwrap();
+        assert!(t.disabled_by_owner);
+        assert!(!remove_candidate(&db, third, t.seen()).await?);
+        assert!(wallet(&db, third).await?.unwrap().disabled_by_owner);
+        set_owner_disabled(&db, third, false, "owner").await?;
+        let seen = wallet(&db, third).await?.unwrap().seen();
+        assert!(remove_candidate(&db, third, seen).await?);
         assert!(!list_wallets(&db).await?.iter().any(|w| w.address == third));
         // A dropped wallet is no longer listed, and never added again.
         assert!(
