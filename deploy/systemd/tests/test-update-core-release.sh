@@ -30,7 +30,7 @@ chmod 0755 "$v019_updater"
 
 cleanup() {
     rm -rf -- "$fixture_dir" /opt/jarvis
-    rm -f -- /etc/jarvis/updater.env
+    rm -f -- /etc/jarvis/updater.env /etc/jarvis/core.env
     rm -rf -- /usr/local/sbin/jarvis
     rm -f -- /usr/local/sbin/jarvis-private-update \
         /usr/local/sbin/jarvis-models /usr/local/sbin/jarvis-credentials \
@@ -239,6 +239,11 @@ EOF
             cp "$repo_dir/deploy/systemd/$unit" "$root/jarvis-core-$tag/systemd-$unit"
             chmod 0644 "$root/jarvis-core-$tag/systemd-$unit"
         done
+        if [[ ${JARVIS_FIXTURE_NO_SURREAL_ENV:-false} == true ]]; then
+            # A release from before the password moved to surreal.env.
+            sed -i '\|^EnvironmentFile=-/etc/jarvis/secrets/surreal.env$|d' \
+                "$root/jarvis-core-$tag/systemd-jarvis-core.service"
+        fi
     fi
     if [[ $laya_runtime == true ]]; then
         cp "$repo_dir/deploy/systemd/laya-offline.py" "$root/jarvis-core-$tag/laya-offline.py"
@@ -1284,4 +1289,33 @@ run_updater
 if grep -Fq 'jarvis env' "$fixture_dir/systemctl.log"; then
     echo "an undeclared candidate ran jarvis env merge" >&2; exit 1
 fi
+
+# Rollback guard: a target whose Core unit does not load surreal.env is
+# refused while core.env has no password (it lives only in surreal.env), and
+# allowed while core.env still holds it. The value is never printed.
+JARVIS_FIXTURE_NO_SURREAL_ENV=true seed_active_release v15.0.0 "$same_migrations"
+if grep -Fq 'surreal.env' /opt/jarvis/releases/v15.0.0/systemd-jarvis-core.service; then
+    echo "fixture release still loads surreal.env" >&2; exit 1
+fi
+rm -f -- /etc/jarvis/core.env
+prepare_candidate v15.0.1 "$same_migrations"
+run_updater
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v15.0.1 ]]
+for contents in '' 'JARVIS_A=1\n' 'JARVIS_SURREAL_PASSWORD=\n' 'JARVIS_SURREAL_PASSWORD=""\n' \
+    '# JARVIS_SURREAL_PASSWORD=fixture-s3cr3t\n'; do
+    printf '%b' "$contents" >/etc/jarvis/core.env
+    if run_updater --rollback-version v15.0.0 2> "$fixture_dir/surreal.err"; then
+        echo "rollback ignored a password kept only in surreal.env: $contents" >&2; exit 1
+    fi
+    grep -Fq 'does not load /etc/jarvis/secrets/surreal.env' "$fixture_dir/surreal.err"
+    grep -Fq 'docs/JARVIS_ADMIN_CLI.md' "$fixture_dir/surreal.err"
+    [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v15.0.1 ]]
+done
+printf 'JARVIS_A=1\nJARVIS_SURREAL_PASSWORD=fixture-s3cr3t\n' > /etc/jarvis/core.env
+run_updater --rollback-version v15.0.0 > "$fixture_dir/surreal.out" 2> "$fixture_dir/surreal.err"
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v15.0.0 ]]
+if grep -Fq 'fixture-s3cr3t' "$fixture_dir/surreal.out" "$fixture_dir/surreal.err"; then
+    echo "updater printed the database password" >&2; exit 1
+fi
+rm -f -- /etc/jarvis/core.env
 echo "Home Node updater fixture tests passed"

@@ -254,21 +254,23 @@ Never put a comment on the same line as a value. systemd keeps
 `JARVIS_X=false # note` as the value `false # note`, while bash strips it, so
 the services would disagree. Put the comment on its own line above the
 setting. For the same reason merge and tidy refuse a file with text after a
-closing quote, a quote inside an unquoted value, a backtick or `$(`; the
-error names the line.
+closing quote, a quote inside an unquoted value, a backtick or `$(`, and a
+comment that ends in a backslash (systemd before v254 continues it onto the
+next line); the error names the line.
 
 Every write first saves `/etc/jarvis/core.env.bak-<UTC time>` (`root:root
 0600`; the newest five are kept). If core.env changed while the command ran,
 nothing is written. To restore a backup:
 
 ```bash
-sudo install -o root -g jarvis -m 0640 /etc/jarvis/core.env.bak-<time> /etc/jarvis/.core.env.restore
-sudo mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env
+sudo flock -n /run/jarvis-admin-config.lock sh -c "install -o root -g jarvis -m 0640 /etc/jarvis/core.env.bak-<time> /etc/jarvis/.core.env.restore &&
+  mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env || { rm -f /etc/jarvis/.core.env.restore; exit 1; }"
 sudo systemctl restart jarvis-core
 ```
 
 A release rollback (`sudo jarvis update --rollback`) needs no core.env undo:
-merge only adds comments.
+merge only adds comments. The rollback also runs merge, with the target
+release's template when it ships one; that is harmless for the same reason.
 
 ## Models and credentials
 
@@ -420,12 +422,13 @@ both services.
 Rollback after step 2, and **before rolling back to a release older than the
 one that loads `surreal.env`** (its units do not read that file, so Core would
 start without a password): put the line back in `core.env`, then restart both
-services.
+services. The updater refuses that rollback while `core.env` has no
+non-empty `JARVIS_SURREAL_PASSWORD=` line.
 
 ```bash
 sudo flock -n /run/jarvis-admin-config.lock sh -c "cp -p /etc/jarvis/core.env /etc/jarvis/.core.env.restore &&
   grep '^JARVIS_SURREAL_PASSWORD=' /etc/jarvis/secrets/surreal.env >> /etc/jarvis/.core.env.restore &&
-  mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env"
+  mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env || { rm -f /etc/jarvis/.core.env.restore; exit 1; }"
 sudo stat -c '%U:%G:%a' /etc/jarvis/core.env  # must print root:jarvis:640
 sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
 ```

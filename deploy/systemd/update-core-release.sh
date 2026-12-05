@@ -1022,6 +1022,14 @@ activate_managed_release() {
         fi
         unit_manager="$previous/manage-systemd-units"
     fi
+    # A Core unit that does not load surreal.env would start Core without a
+    # database password once the owner moved it out of core.env. Only the
+    # presence of a non-empty line is checked; the value is never read out.
+    if ! grep -qsxF 'EnvironmentFile=-/etc/jarvis/secrets/surreal.env' "$release/systemd-jarvis-core.service" && \
+        ! grep -Eq "^JARVIS_SURREAL_PASSWORD=([^\"'[:space:]]|\"[^\"]|'[^'])" /etc/jarvis/core.env 2>/dev/null; then
+        echo 'jarvis updater: this release does not load /etc/jarvis/secrets/surreal.env; put JARVIS_SURREAL_PASSWORD back in core.env first (see "Database password file" in docs/JARVIS_ADMIN_CLI.md)' >&2
+        return 1
+    fi
     capture_laya_runtime_state
     capture_claude_runtime_state
     backup=$(mktemp -d /run/jarvis-systemd-rollback.XXXXXXXX)
