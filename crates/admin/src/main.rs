@@ -38,6 +38,7 @@ mod account_activation;
 mod admin_helpers;
 mod agent_tree;
 mod ai_accounts;
+mod core_env;
 mod credential_setup;
 mod laya;
 mod local_devices;
