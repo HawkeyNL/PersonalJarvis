@@ -129,13 +129,16 @@ pub(crate) fn read(path: &Path, owner: u32) -> Result<CoreEnv> {
     })
 }
 
+/// Whether a line ends in an escaping (odd) run of backslashes.
+fn odd_backslashes(line: &[u8]) -> bool {
+    line.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 1
+}
+
 /// For each physical line, whether systemd's EnvironmentFile parser starts a
 /// new assignment there (not inside a multi-line quoted value or a backslash
 /// continuation). `None` when the file ends inside such a value or text
 /// follows a closing quote.
 pub(crate) fn assignment_starts(bytes: &[u8]) -> Option<Vec<bool>> {
-    let odd_backslashes =
-        |line: &[u8]| line.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 1;
     // `Some(b'\\')` is a continued unquoted value, otherwise the open quote.
     let mut open: Option<u8> = None;
     let mut starts = Vec::new();
@@ -278,6 +281,10 @@ fn env_key(name: &str, upper_only: bool) -> bool {
 fn classify(line: &str) -> Result<Kind, &'static str> {
     if line.trim().is_empty() {
         return Ok(Kind::Blank);
+    }
+    if line.starts_with(['#', ';']) && odd_backslashes(line.as_bytes()) {
+        // systemd before v254 continues such a comment onto the next line.
+        return Err("a comment ending in a backslash");
     }
     if line.starts_with(JARVIS_PREFIX) {
         return Ok(Kind::Jarvis);
@@ -1033,6 +1040,10 @@ mod tests {
             "JARVIS_A=s3cr3t\\\nit's\n",
             "JARVIS_A=\"$(s3cr3t)\"\n",
             "JARVIS_A=`s3cr3t`\n",
+            // systemd before v254 continues a comment ending in a backslash.
+            "# s3cr3t \\\nJARVIS_A=s3cr3t\n",
+            "; s3cr3t \\\\\\\nJARVIS_A=s3cr3t\n",
+            "#: s3cr3t \\\n",
         ] {
             let (_directory, layout) = fixture(bad);
             let error = format!("{:#}", merge(&layout, &template()).unwrap_err());
@@ -1059,6 +1070,7 @@ mod tests {
         assert!(backups(&layout).is_empty());
 
         assert!(units(b"JARVIS_A=\"a b\" \t\nJARVIS_B='x\ny'\n").is_ok());
+        assert!(units(b"# an even run \\\\\nJARVIS_A=1\n").is_ok());
     }
 
     #[test]

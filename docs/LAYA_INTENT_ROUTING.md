@@ -141,7 +141,9 @@ sudo jarvis laya enable             # turn it back on without downloading
   `JARVIS_LAYA_MODE=off|shadow|primary` at the start of a line: any other
   spelling systemd would also accept (surrounding whitespace, quotes,
   escapes, a continued or multi-line value) or a duplicate makes the command
-  refuse, so the CLI never disagrees with what Core receives. No other
+  refuse, so the CLI never disagrees with what Core receives. Like
+  `jarvis env merge`, it also refuses a file with text after a closing quote
+  on any line, such as `JARVIS_X="a" # note`. No other
   configuration value is read out or printed.
 
 Mutations hold the administration configuration lock and the Core updater

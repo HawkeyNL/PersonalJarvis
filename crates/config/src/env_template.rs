@@ -80,6 +80,10 @@ pub fn parse(text: &str) -> Result<Template, String> {
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
         let fail = |what: &str| Err(format!("template line {number}: {what}"));
+        if (line.len() - line.trim_end_matches('\\').len()) % 2 == 1 {
+            // systemd before v254 continues such a comment onto the next line.
+            return fail("an odd number of trailing backslashes continues the line");
+        }
         if line.is_empty() {
             if !notes.is_empty() && !template.sections.is_empty() {
                 return fail("explanation is not directly above an entry");
@@ -172,6 +176,7 @@ mod tests {
         );
         assert_eq!(template.items[1].section, "#: ── B ──");
         assert!(matches!(template.items[2].entry, Entry::Retired { .. }));
+        assert!(parse("#: ── A ──\n#: a path \\\\\n# JARVIS_X=1\n").is_ok());
     }
 
     #[test]
@@ -187,6 +192,8 @@ mod tests {
             "#: ── A ──\n#: secret JARVIS_P -> /etc/jarvis/core.env\n",
             "#: ── A ──\n# JARVIS_X=1\r\n",
             "#: ── A ──\n# plain owner comment\n",
+            "#: ── A ──\n#: why \\\n# JARVIS_X=1\n",
+            "#: ── A ──\n# JARVIS_X=a\\\\\\\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

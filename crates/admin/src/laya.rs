@@ -1558,6 +1558,8 @@ mod tests {
             "A='open\nJARVIS_LAYA_MODE=off\n",
             "A='never closed\n",
             "X=1 # JARVIS_LAYA_MODE=off\n",
+            // systemd keeps the text after a closing quote in the value.
+            "JARVIS_X=\"a\" # note\n",
         ] {
             assert!(mode_in(contents.as_bytes()).is_err(), "{contents:?}");
         }
