@@ -927,10 +927,11 @@ pub fn parse_review(text: &str, strategies: usize, wallets: usize) -> Result<Rev
 }
 
 /// A copy strategy version may tighten anything, but loosen only back to
-/// the owner's values, never past them: the profile's gate thresholds, and
-/// the copy seed's filters (the hard filters). Its per-signal limits stay
-/// within the code bounds, whose loose ends are the seed's. `filter` is
-/// what [`StrategyConfig::validate`] returned for `config`.
+/// the owner's values, never past them (`loosening`): the profile's gate
+/// thresholds, and for every other limit the copy seed's value (the hard
+/// filters included). `take_profit_bps` and the optional entry
+/// confirmations have no looser side and stay free within the code bounds.
+/// `filter` is what [`StrategyConfig::validate`] returned for `config`.
 pub fn within_owner_bounds(
     config: &StrategyConfig,
     filter: &FilterRules,
@@ -939,16 +940,39 @@ pub fn within_owner_bounds(
 ) -> Result<(), &'static str> {
     let copy = copy.ok_or("copy_off")?;
     let params = config.copy.ok_or("out_of_bounds")?;
+    let seed = copy_seed();
+    let owner = seed.copy.ok_or("out_of_bounds")?;
     let below = |secs: Option<u64>, floor: Duration| {
         secs.and_then(|s| i64::try_from(s).ok())
             .is_some_and(|s| s < floor.whole_seconds())
     };
-    if below(params.min_leader_hold_secs, copy.gates.min_leader_hold)
+    let trailing_looser = match (config.trailing_stop_bps, seed.trailing_stop_bps) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(trail), Some(owner)) => trail > owner,
+    };
+    let looser = below(params.min_leader_hold_secs, copy.gates.min_leader_hold)
         || below(params.min_launch_age_secs, copy.gates.min_launch_age)
-    {
+        || params.max_chase_bps > owner.max_chase_bps
+        || params.max_signal_age_secs > owner.max_signal_age_secs
+        || params.decision_delay_ms < owner.decision_delay_ms
+        || params.leader_exit_share_bps > owner.leader_exit_share_bps
+        || params.min_leader_buy_lamports < owner.min_leader_buy_lamports
+        || config.position_share_bps > seed.position_share_bps
+        || config.max_liquidity_share_bps > seed.max_liquidity_share_bps
+        || config.stop_loss_bps > seed.stop_loss_bps
+        || trailing_looser
+        || config.liquidity_drop_exit_bps > seed.liquidity_drop_exit_bps
+        || config.max_hold_secs > seed.max_hold_secs
+        // Slippage is a cost we assume: less of it is the looser side.
+        || config.entry_slippage_bps < seed.entry_slippage_bps
+        || config.exit_slippage_bps < seed.exit_slippage_bps
+        || config.max_entries_per_day > seed.max_entries_per_day
+        || config.token_cooldown_secs < seed.token_cooldown_secs;
+    if looser {
         return Err("loosening");
     }
-    let seed = copy_seed().validate(rules).map_err(|_| "out_of_bounds")?;
+    let seed = seed.validate(rules).map_err(|_| "out_of_bounds")?;
     seed.tighten(filter.clone()).map_err(|_| "loosening")?;
     Ok(())
 }
@@ -998,8 +1022,9 @@ struct Room {
 /// out each wallet drop or pause, and record each proposal that passes
 /// every check as a new version (author `claude`) that becomes its
 /// strategy's active version. An owner-disabled strategy stays disabled.
-/// Applying stops at [`AGENT_APPLY_DEADLINE`]; what is left is recorded as
-/// `apply_deadline`.
+/// The wallet changes and the proposals each stop at
+/// [`AGENT_APPLY_DEADLINE`] (the backtest series load in between has the
+/// same bound); what is left is recorded as `apply_deadline`.
 pub async fn run_review(env: ReviewEnv) {
     let call_id = call_id(true);
     let mut record = CallRecord::new(call_id.clone(), None);
@@ -1044,9 +1069,21 @@ pub async fn run_review(env: ReviewEnv) {
     let mut moved = false;
     // Wallets first: they only ever stop copying.
     for (i, action) in review.wallets {
-        let outcome = apply_wallet(&env, &wallets[i].address, action, deadline).await;
+        let address = &wallets[i].address;
+        let outcome = if tokio::time::Instant::now() >= deadline {
+            Err("apply_deadline")
+        } else {
+            apply_wallet(&env, address, action, deadline).await
+        };
         moved |= outcome.is_ok();
         let reason = outcome.unwrap_or_else(|reason| reason);
+        // Which wallet it hit is kept in Core's security audit only, never
+        // in the decision rows or any later input.
+        let event = match action {
+            WalletAction::Drop => "memecoin.copy_wallet.claude_drop",
+            WalletAction::Pause => "memecoin.copy_wallet.claude_pause",
+        };
+        crate::audit::record_security_event_db(&env.db, None, event, reason, Some(address)).await;
         let row = record.row(DecisionKind::Propose, None, None, None, Some(reason));
         record.write(&env.db, row, env.events.as_ref()).await;
     }
@@ -1059,7 +1096,13 @@ pub async fn run_review(env: ReviewEnv) {
     if review.proposals.is_empty() {
         return;
     }
-    let series = backtest_series(&env.db, OffsetDateTime::now_utc()).await;
+    // The series load has its own bound, so a slow one cannot use up the
+    // proposals' time; without it a proposal is recorded unbacktested.
+    let series = backtest_series(&env.db, OffsetDateTime::now_utc());
+    let series = tokio::time::timeout(AGENT_APPLY_DEADLINE, series)
+        .await
+        .unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + AGENT_APPLY_DEADLINE;
     for proposal in review.proposals {
         let outcome = if tokio::time::Instant::now() >= deadline {
             Err("apply_deadline")
@@ -2304,15 +2347,45 @@ pub(crate) mod tests {
             Ok(())
         );
         // Loosen past them: refused, even where the code bounds allow it.
-        let past: [fn(&mut StrategyConfig); 4] = [
+        let past: &[fn(&mut StrategyConfig)] = &[
             |c| copy(c).min_leader_hold_secs = Some(89),
             |c| copy(c).min_launch_age_secs = Some(299),
             |c| c.filters.min_liquidity_usd = Some(Decimal::from(30_000)),
             // Back to the profile's own $20k filter.
             |c| c.filters.min_liquidity_usd = None,
+            // Every other limit past the seed's, within the code bounds.
+            |c| c.max_entries_per_day += 1,
+            |c| c.max_hold_secs += 1,
+            |c| c.max_liquidity_share_bps += 1,
+            |c| c.stop_loss_bps += 1,
+            |c| c.liquidity_drop_exit_bps += 1,
+            |c| c.entry_slippage_bps -= 1,
+            |c| c.exit_slippage_bps -= 1,
+            |c| c.token_cooldown_secs -= 1,
+            |c| c.trailing_stop_bps = c.trailing_stop_bps.map(|t| t + 1),
+            |c| c.trailing_stop_bps = None,
         ];
-        for change in past {
-            assert_eq!(check(change), Err("loosening"));
+        for (i, change) in past.iter().enumerate() {
+            assert_eq!(check(*change), Err("loosening"), "case {i}");
+        }
+        // The same limits tighter than the seed's are fine, and the take
+        // profit has no looser side.
+        let tighter: &[fn(&mut StrategyConfig)] = &[
+            |c| c.max_entries_per_day -= 1,
+            |c| c.max_hold_secs -= 1,
+            |c| c.max_liquidity_share_bps -= 1,
+            |c| c.stop_loss_bps -= 1,
+            |c| c.liquidity_drop_exit_bps -= 1,
+            |c| c.entry_slippage_bps += 1,
+            |c| c.exit_slippage_bps += 1,
+            |c| c.token_cooldown_secs += 1,
+            |c| c.trailing_stop_bps = c.trailing_stop_bps.map(|t| t - 1),
+            |c| c.position_share_bps -= 1,
+            |c| c.take_profit_bps += 1_000,
+            |c| c.take_profit_bps -= 1_000,
+        ];
+        for (i, change) in tighter.iter().enumerate() {
+            assert_eq!(check(*change), Ok(()), "case {i}");
         }
         // The code floors still apply.
         assert_eq!(

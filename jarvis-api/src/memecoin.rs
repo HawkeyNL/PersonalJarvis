@@ -5062,13 +5062,48 @@ mod tests {
             ]
         );
 
-        // Neither is offered again, so neither can be resumed by a review.
+        // Which wallets were hit is in Core's security audit only.
+        let audited: Vec<serde_json::Value> = db
+            .query("SELECT event, outcome, detail, ts FROM security_audit ORDER BY ts")
+            .await?
+            .check()?
+            .take(0)?;
+        let audited: Vec<(&str, &str, &str)> = audited
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["event"].as_str()?,
+                    row["outcome"].as_str()?,
+                    row["detail"].as_str()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (
+                    "memecoin.copy_wallet.claude_drop",
+                    "wallet_dropped",
+                    WALLETS[0]
+                ),
+                (
+                    "memecoin.copy_wallet.claude_pause",
+                    "wallet_paused",
+                    WALLETS[1]
+                ),
+            ]
+        );
+
+        // Neither is offered again, so neither can be resumed by a review,
+        // and nothing of the audit reaches a later input.
         reply(serde_json::json!([]));
         agent::run_review(env()).await;
-        assert_eq!(
-            brain.inputs()[2].1["copy"]["wallets"],
-            serde_json::json!({})
-        );
+        let input = brain.inputs()[2].1.clone();
+        assert_eq!(input["copy"]["wallets"], serde_json::json!({}));
+        agent::tests::assert_numbers_only(&input);
+        for address in WALLETS {
+            assert!(!input.to_string().contains(address));
+        }
 
         // Copy off: no wallet and no copy strategy is sent.
         reply(serde_json::json!([]));

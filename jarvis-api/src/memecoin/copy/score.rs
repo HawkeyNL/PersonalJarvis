@@ -594,8 +594,15 @@ fn decide(
 /// followed first, then probation, then candidates by score, while the
 /// budget lasts. Then apply [`decide`].
 async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
-    let Ok(gates) = super::gates(&env.db, env.settings.gates).await else {
-        return;
+    let gates = match super::gates(&env.db, env.settings.gates).await {
+        Ok(gates) => gates,
+        Err(reason) => {
+            tracing::warn!(
+                reason,
+                "memecoin copy: copy version unreadable; scoring skipped"
+            );
+            return;
+        }
     };
     let Ok(wallets) = bounded("copy wallets", store::list_wallets(&env.db)).await else {
         return;

@@ -57,8 +57,18 @@ pub(crate) async fn record_security_event(
     outcome: &str,
     detail: Option<&str>,
 ) {
-    let write = state
-        .db
+    record_security_event_db(&state.db, device_id, event, outcome, detail).await;
+}
+
+/// [`record_security_event`] for a task without the app state.
+pub(crate) async fn record_security_event_db(
+    db: &jarvis_store::Database,
+    device_id: Option<Uuid>,
+    event: &str,
+    outcome: &str,
+    detail: Option<&str>,
+) {
+    let write = db
         .query(
             "CREATE security_audit SET id = $id, ts = time::now(), device_id = $device_id, \
          event = $event, outcome = $outcome, detail = $detail RETURN NONE",

@@ -350,9 +350,10 @@ Claude can never enable a strategy. A new strategy is named
 false. Each proposal is recorded as a `propose` row with `accepted` or the
 reason it was refused.
 
-Applying a reply (wallet changes first, then proposals) stops after 20 s,
-the same limit as a decision's entries; whatever is left is recorded as
-`apply_deadline`.
+Applying a reply is bounded like a decision's entries: the wallet changes
+come first and get 20 s, the backtest series load gets 20 s (without it a
+proposal is recorded `unbacktested`), and then the proposals get 20 s of
+their own. Whatever is left is recorded as `apply_deadline`.
 
 **Copy in the review.** Only with a `copy` profile section; without one no
 copy wallet and no copy strategy is sent. The input then also holds:
@@ -373,18 +374,25 @@ actions. Any other action, such as follow, promote, resume or add, drops the
 whole reply (`forbidden_wallet_action`), as do an unknown or repeated id and
 any unknown field. Both actions stop the wallet's entries at once; its held
 positions still exit with it. Each is recorded as a `propose` row
-(`wallet_dropped`, `wallet_paused`, or why it failed). A dropped or paused
-wallet is never offered again, so a review cannot bring it back.
+(`wallet_dropped`, `wallet_paused`, or why it failed). Which wallet it hit
+is kept only in Core's security audit
+(`memecoin.copy_wallet.claude_drop` or `claude_pause`, with the address),
+never in a decision row or any later input. A dropped or paused wallet is
+never offered again, so a review cannot bring it back.
 
 Claude may change the copy strategy like any other, within the code bounds,
 and its `copy` block may also set `min_leader_hold_secs` and
 `min_launch_age_secs` (up to a day), which raise the profile's gate
 thresholds for the scoring. A copy version may always tighten, but loosen
 only back to the owner's values, never past them (`loosening`): the
-profile's gate thresholds, and the seed's filters (pool at least an hour
-old, $50k liquidity). The seed's per-signal limits are already the loose
-ends of their code bounds. The code floors (a 30 s hold, a 60 s launch age)
-still apply.
+profile's gate thresholds, and for every other limit the `copy-leaders`
+seed's value. That covers the per-signal limits, the sizes, the stops
+(dropping the trailing stop counts as loosening), the maximum hold, the
+assumed slippage (lower is looser), the daily entries, the cooldown and the
+filters (pool at least an hour old, $50k liquidity). The take profit and
+the optional entry confirmations have no looser side and stay free within
+the code bounds. The code floors (a 30 s hold, a 60 s launch age) still
+apply.
 
 ## Owner controls
 
