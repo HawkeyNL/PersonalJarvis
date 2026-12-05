@@ -133,11 +133,10 @@ printf 'payload\n' | gpg --batch --quiet --homedir "$fixture/keys-weak" --trust-
     --encrypt --recipient "$weak" --output "$fixture/weak-default.gpg"
 gpg --batch --homedir "$fixture/keys-weak" --status-fd 1 --list-packets -- "$fixture/weak-default.gpg" 2>/dev/null \
     | awk '/^\[GNUPG:\] DECRYPTION_INFO [0-9]+ 7( |$)/ { aes128 = 1 } /^:compressed packet:/ { zip = 1 } END { exit !(aes128 && zip) }'
-(
-    recipients=("$weak") gnupg_home="$fixture/pin-weak"
-    prepare_keyring "$gnupg_home" "$fixture/weak.asc"
-    printf 'payload\n' | encrypt_to 2>/dev/null > "$fixture/weak-pinned.gpg"
-)
+recipients=("$weak") gnupg_home="$fixture/pin-weak"
+prepare_keyring "$gnupg_home" "$fixture/weak.asc"
+printf 'payload\n' | encrypt_to 2>/dev/null > "$fixture/weak-pinned.gpg"
+recipients=("$owner") gnupg_home="$fixture/run/gnupg"
 pinned_packets "$fixture/keys-weak" "$fixture/weak-pinned.gpg"
 [[ $(gpg --batch --quiet --homedir "$fixture/keys-weak" -d "$fixture/weak-pinned.gpg" 2>/dev/null) == payload ]]
 
