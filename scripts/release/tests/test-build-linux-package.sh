@@ -43,12 +43,13 @@ write_candidate() {
         chmod 0644 "$release/systemd-$unit"
     done
     install -m 0644 "$repo_dir/deploy/systemd/pricing-registry.json" "$release/pricing-registry.json"
+    install -m 0644 "$repo_dir/deploy/systemd/core.env.template" "$release/core.env.template"
     jq -n --arg tag "$tag" --arg revision "$revision" \
-        '{tag:$tag,revision:$revision,schema_sha256:("b" * 64),schema_migration:{version:1,target:10,from_sha256:[range(9) | "a" * 64]},components:{core:"0.1.0",cli:"0.1.1",core_admin:"0.1.1"},tooling:{private_agents:1,admin_helpers:1,systemd_units:1,local_devices:1,model_policy_directory:1,model_catalog:1,laya_runtime:1,subscription_workers:1,codex_chat_worker:1,ibkr_broker:1,page_reader:1,codex_runtime:1,backup_timer:1,housekeeping_timer:1,persona_validate:1}}' \
+        '{tag:$tag,revision:$revision,schema_sha256:("b" * 64),schema_migration:{version:1,target:10,from_sha256:[range(9) | "a" * 64]},components:{core:"0.1.0",cli:"0.1.1",core_admin:"0.1.1"},tooling:{private_agents:1,admin_helpers:1,systemd_units:1,local_devices:1,model_policy_directory:1,model_catalog:1,laya_runtime:1,subscription_workers:1,codex_chat_worker:1,ibkr_broker:1,page_reader:1,codex_runtime:1,backup_timer:1,housekeeping_timer:1,persona_validate:1,core_env_template:1}}' \
         > "$release/release.json"
     (
         cd "$release"
-        sha256sum jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping jarvis-model-policy-storage jarvis-claude-worker jarvis-codex-chat-worker jarvis-codex-runtime jarvis-ibkr-broker jarvis-page-reader pricing-registry.json \
+        sha256sum jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping jarvis-model-policy-storage jarvis-claude-worker jarvis-codex-chat-worker jarvis-codex-runtime jarvis-ibkr-broker jarvis-page-reader pricing-registry.json core.env.template \
             com.hawkeynl.jarvis.devices.policy \
             schema-backup laya-offline.py provision-laya \
             manage-systemd-units verify-home-node install-home-node-core ui.sh \
@@ -65,7 +66,7 @@ archive="$fixture/jarvis-core-$tag-linux-x86_64.tar.gz"
 # Consume the complete listing before assertions: grep -q on a pipe can close
 # early and make a healthy tar fail with SIGPIPE/write error under pipefail.
 tar -tzf "$archive" > "$fixture/archive-members.txt"
-for member in jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping jarvis-model-policy-storage jarvis-claude-worker jarvis-codex-chat-worker jarvis-codex-runtime jarvis-ibkr-broker jarvis-page-reader pricing-registry.json laya-offline.py provision-laya \
+for member in jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping jarvis-model-policy-storage jarvis-claude-worker jarvis-codex-chat-worker jarvis-codex-runtime jarvis-ibkr-broker jarvis-page-reader pricing-registry.json core.env.template laya-offline.py provision-laya \
     systemd-jarvis-ibkr-broker.service systemd-jarvis-page-reader.service \
     systemd-jarvis-model-catalog.service systemd-jarvis-model-catalog.timer \
     systemd-jarvis-codex-chat.service systemd-jarvis-codex-chat.socket \
@@ -104,6 +105,8 @@ jq -e '.tooling.ibkr_broker == 1' "$extracted/jarvis-core-$tag/release.json" >/d
 jq -e '.tooling.page_reader == 1' "$extracted/jarvis-core-$tag/release.json" >/dev/null
 jq -e '.tooling.backup_timer == 1' "$extracted/jarvis-core-$tag/release.json" >/dev/null
 jq -e '.tooling.housekeeping_timer == 1' "$extracted/jarvis-core-$tag/release.json" >/dev/null
+jq -e '.tooling.core_env_template == 1' "$extracted/jarvis-core-$tag/release.json" >/dev/null
+cmp "$repo_dir/deploy/systemd/core.env.template" "$extracted/jarvis-core-$tag/core.env.template"
 cmp "$fixture/candidate/jarvis-core-$tag/jarvis-housekeeping" \
     "$extracted/jarvis-core-$tag/jarvis-housekeeping"
 components="$fixture/jarvis-core-$tag-components.json"
