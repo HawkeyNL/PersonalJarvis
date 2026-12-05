@@ -38,6 +38,7 @@ mod account_activation;
 mod admin_helpers;
 mod agent_tree;
 mod ai_accounts;
+mod core_env;
 mod credential_setup;
 mod laya;
 mod local_devices;
@@ -137,6 +138,11 @@ enum Commands {
     Laya {
         #[command(subcommand)]
         command: laya::LayaCommand,
+    },
+    /// Core settings file: add new settings (merge) or tidy the layout.
+    Env {
+        #[command(subcommand)]
+        command: core_env::EnvCommand,
     },
     /// Memecoin PAPER trader setup; see docs/MEMECOIN_PAPER.md.
     Memecoin {
@@ -613,6 +619,7 @@ fn run() -> Result<()> {
             command: ServicesCommand::Status,
         } => services(&presentation),
         Commands::Laya { command } => laya::run(command, cli.json),
+        Commands::Env { command } => core_env::run(command, cli.json),
         Commands::Memecoin { command } => {
             if cli.json {
                 bail!("--json is not supported for memecoin setup");

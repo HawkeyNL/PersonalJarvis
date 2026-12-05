@@ -10,8 +10,8 @@
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File},
-    io::{self, Read, Write},
-    os::unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     admin_helpers::{trusted_admin_helper_command, AdminHelper},
     ai_accounts::validate_system_executable,
+    core_env::{self, assignment_starts, write_atomic, CoreEnv},
     mutation_lock, trusted_command, CONFIG_LOCK,
 };
 
@@ -699,100 +700,18 @@ fn tree_bytes(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Core's protected configuration: a root-owned 0640 regular file.
-struct CoreEnv {
-    bytes: Vec<u8>,
-    gid: u32,
-}
-
 fn read_env(layout: &Layout) -> Result<CoreEnv> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&layout.core_env)
-        .context("open protected Core configuration")?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.uid() == layout.owner
-            && metadata.mode() & 0o777 == 0o640
-            && metadata.len() <= 64 * 1024,
-        "protected Core configuration has unsafe ownership, permissions or size"
-    );
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(CoreEnv {
-        bytes,
-        gid: metadata.gid(),
-    })
+    core_env::read(&layout.core_env, layout.owner)
 }
 
 const MODE_KEY: &[u8] = b"JARVIS_LAYA_MODE=";
-
-/// For each physical line, whether systemd's EnvironmentFile parser starts a
-/// new assignment there (not inside a multi-line quoted value or a backslash
-/// continuation). `None` when the file ends inside such a value.
-fn assignment_starts(bytes: &[u8]) -> Option<Vec<bool>> {
-    let odd_backslashes =
-        |line: &[u8]| line.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 1;
-    // `Some(b'\\')` is a continued unquoted value, otherwise the open quote.
-    let mut open: Option<u8> = None;
-    let mut starts = Vec::new();
-    for line in bytes.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        starts.push(open.is_none());
-        let rest = match open {
-            Some(b'\\') => {
-                open = odd_backslashes(line).then_some(b'\\');
-                continue;
-            }
-            Some(quote) => {
-                open = Some(quote);
-                line
-            }
-            None => {
-                let trimmed = line.trim_ascii_start();
-                let Some(index) = trimmed.iter().position(|byte| *byte == b'=') else {
-                    continue;
-                };
-                if trimmed.starts_with(b"#") || trimmed.starts_with(b";") {
-                    continue;
-                }
-                let value = trimmed[index + 1..].trim_ascii_start();
-                match value.first() {
-                    Some(quote @ (b'\'' | b'"')) => {
-                        open = Some(*quote);
-                        &value[1..]
-                    }
-                    _ => {
-                        open = odd_backslashes(value).then_some(b'\\');
-                        continue;
-                    }
-                }
-            }
-        };
-        let quote = open.unwrap_or_default();
-        let mut escaped = false;
-        for byte in rest {
-            if escaped {
-                escaped = false;
-            } else if quote == b'"' && *byte == b'\\' {
-                escaped = true;
-            } else if *byte == quote {
-                open = None;
-                break;
-            }
-        }
-    }
-    open.is_none().then_some(starts)
-}
 
 /// Reads the mode the way Core receives it. Any other spelling systemd might
 /// accept (whitespace, quotes, escapes, continuation) is refused so the CLI
 /// state can never diverge from Core's.
 fn mode_in(bytes: &[u8]) -> Result<LayaMode> {
     let starts = assignment_starts(bytes)
-        .context("protected Core configuration ends inside a quoted or continued value")?;
+        .context("protected Core configuration ends inside a quoted or continued value, or has text after a closing quote")?;
     let mut value = None;
     for (line, starts) in bytes.split(|byte| *byte == b'\n').zip(starts) {
         let trimmed = line.trim_ascii_start();
@@ -888,27 +807,6 @@ fn set_mode(layout: &Layout, host: &dyn Host, mode: LayaMode) -> Result<bool> {
         }));
     }
     Ok(true)
-}
-
-/// Same-directory temporary file, fsync, rename and directory fsync.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<()> {
-    let parent = path.parent().context("path has no parent")?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".laya.")
-        .tempfile_in(parent)
-        .with_context(|| format!("create temporary file beside {}", path.display()))?;
-    if let Some((uid, gid)) = owner {
-        fchown(file.as_file(), Some(uid), Some(gid))?;
-    }
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("replace {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
 }
 
 fn status(layout: &Layout, host: &dyn Host) -> Result<LayaStatus> {
