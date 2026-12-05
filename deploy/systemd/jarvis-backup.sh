@@ -100,11 +100,17 @@ prepare_keyring() {
     fi
 }
 
+# The cipher is pinned to AES-256 instead of negotiated from the recipient key
+# preferences, which may rank a weaker cipher first; when a key does not list
+# AES-256 at all, gpg warns that its preferences are overridden and still uses
+# AES-256. A recipient set that
+# advertises AEAD gets AES-256 in OCB mode. No compression: the data members
+# are zstd streams already and the manifest is small.
 encrypt_to() {
     local args=() fpr
     for fpr in "${recipients[@]}"; do args+=(--recipient "$fpr"); done
     gpg --batch --quiet --homedir "$gnupg_home" --trust-model always --no-auto-key-retrieve \
-        --encrypt "${args[@]}" --output -
+        --cipher-algo AES256 --compress-algo none --encrypt "${args[@]}" --output -
 }
 
 # Pass when the restored count lies within the live counts taken immediately
@@ -346,6 +352,7 @@ init_local() {
     gpg --batch --homedir "$gnupg_home" --armor --export "$fpr" > "$run_dir/recipients.asc"
     prepare_keyring "$run_dir/check" "$run_dir/recipients.asc"
     gpgconf --homedir "$run_dir/check" --kill all >/dev/null 2>&1 || true
+    gpgconf --homedir "$run_dir/check" --remove-socketdir >/dev/null 2>&1 || true
     install -d -m 0700 "$config_dir" "$dest"
     safe_dir "$config_dir"
     safe_dir "$dest"
@@ -563,7 +570,10 @@ restore_test() {
 
 cleanup() {
     [[ -z ${verify_container:-} ]] || docker rm -f "$verify_container" >/dev/null 2>&1 || true
-    [[ -z ${gnupg_home:-} ]] || gpgconf --homedir "$gnupg_home" --kill all >/dev/null 2>&1 || true
+    if [[ -n ${gnupg_home:-} ]]; then
+        gpgconf --homedir "$gnupg_home" --kill all >/dev/null 2>&1 || true
+        gpgconf --homedir "$gnupg_home" --remove-socketdir >/dev/null 2>&1 || true
+    fi
     [[ -z ${run_dir:-} ]] || rm -rf -- "$run_dir"
     [[ -z ${staging_dir:-} ]] || rm -rf -- "$staging_dir"
 }

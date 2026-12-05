@@ -15,6 +15,7 @@ canary="canary-root-password-${fixture##*.}"
 cleanup() {
     "$real_docker" rm -f "$name" >/dev/null 2>&1 || true
     gpgconf --homedir "$fixture/keys" --kill all >/dev/null 2>&1 || true
+    gpgconf --homedir "$fixture/keys" --remove-socketdir >/dev/null 2>&1 || true
     rm -rf -- "$fixture"
 }
 trap cleanup EXIT

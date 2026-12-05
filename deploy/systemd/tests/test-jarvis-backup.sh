@@ -12,6 +12,7 @@ fixture=$(mktemp -d)
 cleanup_fixture() {
     for home in "$fixture"/keys-* "$fixture"/pin-* "$fixture/run/gnupg" "$fixture/local/pub"; do
         gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+        gpgconf --homedir "$home" --remove-socketdir >/dev/null 2>&1 || true
     done
     rm -rf -- "$fixture"
 }
@@ -57,10 +58,11 @@ printf 'other=1\n' > "$fixture/marker"
 expect_fail single_value "$fixture/marker" namespace '[A-Za-z][A-Za-z0-9_]{0,63}'
 
 # --- Throwaway owner keys -----------------------------------------------------
+# Extra arguments go to gpg, for example a preference list.
 new_key() {
     local home="$fixture/keys-$1"
     install -d -m 0700 "$home"
-    gpg --batch --quiet --homedir "$home" --passphrase '' \
+    gpg --batch --quiet --homedir "$home" --passphrase '' "${@:2}" \
         --quick-gen-key "Backup $1 <$1@example.invalid>" default default never 2>/dev/null
     gpg --batch --homedir "$home" --armor --export > "$fixture/$1.asc"
     gpg --batch --homedir "$home" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }'
@@ -114,6 +116,31 @@ jq -e --arg sha "$(sha256sum < "$fixture/run/export.surql" | cut -d' ' -f1)" \
     '.format_version == 1 and .export_sha256 == $sha and .tables == [{table: "marker", live_before: 1, live_after: 1, restored: 1}]' \
     <<< "$manifest" >/dev/null
 expect_fail gpg --batch --homedir "$fixture/keys-other" -d "$fixture/open/manifest.json.gpg"
+
+# --- Pinned cipher ------------------------------------------------------------------
+# Decrypting file $2 with keyring $1 reports AES-256 (algorithm 9) with
+# integrity protection (MDC, or an AEAD mode), and the packets hold no
+# compressed layer.
+pinned_packets() {
+    local listing
+    listing=$(gpg --batch --homedir "$1" --status-fd 1 --list-packets -- "$2" 2>/dev/null)
+    grep -Eq '^\[GNUPG:\] DECRYPTION_INFO (2 9( |$)|0 9 [1-9])' <<< "$listing" && [[ $listing != *':compressed packet:'* ]]
+}
+[[ $(declare -f encrypt_to) == *'--cipher-algo AES256 --compress-algo none'* ]]
+for name in "${members[@]}"; do pinned_packets "$fixture/keys-owner" "$fixture/open/$name"; done
+# A key that prefers AES-128 with ZLIB gets those without the pin (the
+# control) and AES-256 without compression through encrypt_to.
+weak=$(new_key weak --default-preference-list 'AES128 SHA256 ZLIB')
+printf 'payload\n' | gpg --batch --quiet --homedir "$fixture/keys-weak" --trust-model always \
+    --encrypt --recipient "$weak" --output "$fixture/weak-default.gpg"
+gpg --batch --homedir "$fixture/keys-weak" --status-fd 1 --list-packets -- "$fixture/weak-default.gpg" 2>/dev/null \
+    | awk '/^\[GNUPG:\] DECRYPTION_INFO [0-9]+ 7( |$)/ { aes128 = 1 } /^:compressed packet:/ { zip = 1 } END { exit !(aes128 && zip) }'
+recipients=("$weak") gnupg_home="$fixture/pin-weak"
+prepare_keyring "$gnupg_home" "$fixture/weak.asc"
+printf 'payload\n' | encrypt_to 2>/dev/null > "$fixture/weak-pinned.gpg"
+recipients=("$owner") gnupg_home="$fixture/run/gnupg"
+pinned_packets "$fixture/keys-weak" "$fixture/weak-pinned.gpg"
+[[ $(gpg --batch --quiet --homedir "$fixture/keys-weak" -d "$fixture/weak-pinned.gpg" 2>/dev/null) == payload ]]
 
 # Truncated, byte-flipped and reshaped archives are rejected.
 cp -a "$archive" "$fixture/good.tar"
@@ -396,11 +423,32 @@ jq -c --arg h "$(sha256sum < "$local_root/open/surrealdb.surql.zst.gpg" | cut -d
     '.members["surrealdb.surql.zst.gpg"].sha256 = $h' "$local_root/restored/manifest.json" \
     | encrypt_to > "$local_root/open/manifest.json.gpg"
 repack 'export does not match the manifest'
-# A manifest that decompresses past the cap is refused before it lands.
+# Encryption as releases before the cipher pin did it: gpg compression and the
+# cipher from the key preferences.
+legacy_encrypt() {
+    gpg --batch --quiet --homedir "$gnupg_home" --trust-model always --encrypt --recipient "${recipients[0]}" --output -
+}
+# A small manifest that decompresses past the cap (a decompression bomb) is
+# refused before it lands.
 rm -r "$local_root/open"
 cp -a "$local_root/open.good" "$local_root/open"
-head -c $((2 * 1024 * 1024)) /dev/zero | encrypt_to > "$local_root/open/manifest.json.gpg"
+head -c $((2 * 1024 * 1024)) /dev/zero | legacy_encrypt > "$local_root/open/manifest.json.gpg"
+(( $(stat -c %s "$local_root/open/manifest.json.gpg") < 64 * 1024 ))
 repack 'cannot decrypt the manifest'
+# Archives from those releases still verify and restore.
+rm -r "$local_root/open"
+cp -a "$local_root/open.good" "$local_root/open"
+zstd -q -c < "$local_root/restored/export.surql" | legacy_encrypt > "$local_root/open/surrealdb.surql.zst.gpg"
+zstd -q -c < "$local_root/restored/etc-jarvis.tar" | legacy_encrypt > "$local_root/open/etc-jarvis.tar.zst.gpg"
+jq -c --arg s "$(sha256sum < "$local_root/open/surrealdb.surql.zst.gpg" | cut -d' ' -f1)" \
+    --arg e "$(sha256sum < "$local_root/open/etc-jarvis.tar.zst.gpg" | cut -d' ' -f1)" \
+    '.members["surrealdb.surql.zst.gpg"].sha256 = $s | .members["etc-jarvis.tar.zst.gpg"].sha256 = $e' \
+    "$local_root/restored/manifest.json" | legacy_encrypt > "$local_root/open/manifest.json.gpg"
+tar -C "$local_root/open" --owner=0 --group=0 --numeric-owner -cf "$local_archive" "${members[@]}"
+(cd "$local_root/dest" && sha256sum -- "${local_archive##*/}") > "$local_archive.sha256"
+( restore_to "$local_archive" "$local_root/restored-legacy" ) < "$local_root/key.asc" 2>/dev/null
+cmp "$local_root/restored-legacy/export.surql" "$fixture/run/export.surql"
+cmp "$local_root/restored-legacy/etc-jarvis.tar" "$local_root/restored/etc-jarvis.tar"
 # An owner name crafted to shift the listing fields into bash arithmetic
 # (which would run the command substitution) is refused and runs nothing.
 mkdir "$local_root/inj"
