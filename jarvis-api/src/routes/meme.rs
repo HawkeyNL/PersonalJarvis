@@ -1015,9 +1015,10 @@ pub(crate) async fn copy_wallet_enable_challenge(
 
 /// Clear the owner's disable of a wallet with the owner's device signature
 /// over `meme_copy_wallet_enable_message` for the device's open challenge.
-/// The gates still apply: the wallet copies again only in the status the
-/// scoring gives it. The challenge is used up by this call, whatever its
-/// outcome. Audited.
+/// A followed or probation wallet starts probation over (shadow only, its
+/// shadow count reset), so it copies again only once it passes probation
+/// anew; any other status stays. The challenge is used up by this call,
+/// whatever its outcome. Audited.
 pub(crate) async fn copy_wallet_enable(
     authed: Authed,
     State(state): State<AppState>,
@@ -1076,11 +1077,11 @@ pub(crate) async fn copy_wallet_enable(
     let device = authed.device.id.to_string();
     let copy = &state.memecoin.copy;
     let write = copy.owner_writes.lock().await;
-    let enabled = bounded(copy_store::set_owner_disabled(
-        &state.db, &address, false, &device,
-    ))
-    .await;
+    let enabled = bounded(copy_store::owner_enable(&state.db, &address, &device)).await;
     if matches!(enabled, Ok(true)) {
+        // Shadowed before it can trade again, until the follower has read
+        // its new status.
+        copy.reprobation(&address);
         copy.clear_disabled(&address);
     }
     drop(write);

@@ -289,6 +289,10 @@ pub struct CopyHandle {
     /// Held across an owner disable's or enable's database and memory
     /// updates, so the two never interleave.
     pub owner_writes: tokio::sync::Mutex<()>,
+    /// Wallets the owner enabled again (back on probation) that the
+    /// follower has not read since: their swaps are shadowed whatever
+    /// status the follower last read.
+    reprobation: Mutex<HashSet<String>>,
 }
 
 impl CopyHandle {
@@ -336,6 +340,37 @@ impl CopyHandle {
         self.disabled
             .lock()
             .map_or(true, |set| set.contains(wallet))
+    }
+
+    /// The owner enabled `wallet` again, after its database write: shadow
+    /// it until the follower has read the wallets anew.
+    pub fn reprobation(&self, wallet: &str) {
+        if let Ok(mut set) = self.reprobation.lock() {
+            set.insert(wallet.to_owned());
+        }
+    }
+
+    /// A poisoned lock counts as on probation.
+    pub fn on_reprobation(&self, wallet: &str) -> bool {
+        self.reprobation
+            .lock()
+            .map_or(true, |set| set.contains(wallet))
+    }
+
+    /// Taken before the follower reads the wallets ...
+    pub(super) fn reprobation_pending(&self) -> HashSet<String> {
+        self.reprobation
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default()
+    }
+
+    /// ... and cleared once that read succeeded: those enables were written
+    /// before it, so it saw them. A later enable stays.
+    pub(super) fn reprobation_read(&self, read: &HashSet<String>) {
+        if let Ok(mut set) = self.reprobation.lock() {
+            set.retain(|wallet| !read.contains(wallet));
+        }
     }
 
     pub fn held_leaders(&self) -> HashSet<String> {
@@ -1207,6 +1242,18 @@ async fn on_buy(
     buy: &LeaderSwap,
     sold_by: Option<&LeaderSwap>,
 ) -> Result<(), &'static str> {
+    // A wallet the owner just enabled again is on probation, whatever the
+    // follower read when it polled this buy.
+    let reprobation;
+    let buy = if !buy.probation && env.handle.copy.on_reprobation(&buy.wallet) {
+        reprobation = LeaderSwap {
+            probation: true,
+            ..buy.clone()
+        };
+        &reprobation
+    } else {
+        buy
+    };
     // Forget leaders of positions closed since (by a code stop).
     let open: HashSet<&str> = env
         .held

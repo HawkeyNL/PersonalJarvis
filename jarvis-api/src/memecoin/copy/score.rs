@@ -428,13 +428,15 @@ pub(crate) fn copy_trades(signals: &[Signal], trips: &HashMap<&str, &Trip>) -> V
     copies
 }
 
-/// Each shadow buy closed by a later shadow sale of the same mint, as the
-/// return copying it would have made and its lateness.
-fn shadow_signals(signals: &[Signal]) -> Vec<ShadowSignal> {
-    let shadows: Vec<&Signal> = signals
-        .iter()
-        .filter(|s| s.outcome == Outcome::Shadow)
-        .collect();
+/// A shadow signal seen at or after `since`, if given.
+fn shadow_since(signal: &Signal, since: Option<OffsetDateTime>) -> bool {
+    signal.outcome == Outcome::Shadow && since.is_none_or(|at| signal.detected_at >= at)
+}
+
+/// Each shadow buy seen since `since` closed by a later shadow sale of the
+/// same mint, as the return copying it would have made and its lateness.
+fn shadow_signals(signals: &[Signal], since: Option<OffsetDateTime>) -> Vec<ShadowSignal> {
+    let shadows: Vec<&Signal> = signals.iter().filter(|s| shadow_since(s, since)).collect();
     shadows
         .iter()
         .enumerate()
@@ -490,6 +492,9 @@ fn copy_results(copies: &[CopyTrade]) -> (Decimal, Decimal, u64) {
 struct Scored {
     address: String,
     status: WalletStatus,
+    /// When the wallet last changed, as read: its status moves only while
+    /// it is still unchanged.
+    changed_at: OffsetDateTime,
     score: Result<Decimal, onchain_copy::Reject>,
     copies: Vec<CopyTrade>,
     leader_trips: Vec<onchain_copy::RoundTrip>,
@@ -661,7 +666,10 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             continue;
         };
         let copies = copy_trades(&signals, &trips);
-        let shadows = shadow_signals(&signals);
+        // Probation counts the shadows since it began (the wallet's last
+        // change), so a wallet the owner enabled again starts over.
+        let since = (wallet.status == WalletStatus::Probation).then_some(wallet.changed_at);
+        let shadows = shadow_signals(&signals, since);
         let (net, drawdown, streak) = copy_results(&copies);
         let lateness = signals
             .iter()
@@ -682,7 +690,7 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             losing_streak: streak,
             shadow_signals: signals
                 .iter()
-                .filter(|s| s.side == Side::Buy && s.outcome == Outcome::Shadow)
+                .filter(|s| s.side == Side::Buy && shadow_since(s, since))
                 .count() as u64,
             median_hold_secs: st.median_hold_secs,
             median_return_bps: st.median_return_bps,
@@ -693,12 +701,16 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
             last_trade_at: last_swap_at,
             scored_at: Some(now),
         };
-        let upsert =
-            store::upsert_wallet(&env.db, &wallet.address, wallet.source, &stats, CHANGED_BY);
-        let _ = bounded("copy wallet", upsert).await;
+        // An owner's disable or enable, or Claude's drop or pause, since the
+        // wallets were read wins: such a wallet is left alone this run.
+        let record = store::record_stats(&env.db, &wallet.address, &stats, wallet.seen());
+        if !matches!(bounded("copy wallet", record).await, Ok(true)) {
+            continue;
+        }
         scored.push(Scored {
             address: wallet.address.clone(),
             status: wallet.status,
+            changed_at: wallet.changed_at,
             score: evaluation.verdict,
             copies,
             leader_trips: onchain_copy::round_trips(&swaps),
@@ -724,13 +736,25 @@ async fn score_all(env: &ScoreEnv, calls: &mut Calls<'_>, now: OffsetDateTime) {
     );
     let mut moved = false;
     for (address, status, reason) in changes {
+        let Some(seen) = scored
+            .iter()
+            .find(|s| s.address == address)
+            .map(|s| store::Seen {
+                status: s.status,
+                changed_at: s.changed_at,
+            })
+        else {
+            continue;
+        };
+        let set = store::set_status_seen(&env.db, &address, status, reason, CHANGED_BY, seen);
+        let set = matches!(bounded("copy wallet", set).await, Ok(true));
         tracing::info!(
             status = status.as_str(),
             reason = reason.map(DropReason::as_str),
+            applied = set,
             "memecoin copy: wallet moved"
         );
-        let set = store::set_status(&env.db, &address, status, reason, CHANGED_BY);
-        moved |= matches!(bounded("copy wallet", set).await, Ok(true));
+        moved |= set;
     }
     if moved {
         announce(env.events.as_ref(), Event::MemeCopyWalletChanged {});
@@ -1038,6 +1062,63 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn probation_is_passed_only_on_shadows_since_it_began(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const MINT: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+        let db = connect().await?;
+        let chain = Arc::new(Chain::default());
+        trader(&chain, GOOD, 24, 1);
+        store::add_wallet(&db, GOOD, WalletSource::Discovered, "test").await?;
+        store::set_status(&db, GOOD, WalletStatus::Probation, None, "test").await?;
+        // Ten profitable shadow copies, all from the day before its
+        // probation (re)started.
+        let day_ago = OffsetDateTime::now_utc() - time::Duration::days(1);
+        for n in 0..10_i64 {
+            for (side, price, offset) in [(Side::Buy, "1.00", 0), (Side::Sell, "1.10", 30)] {
+                let at = day_ago + time::Duration::minutes(n) + time::Duration::seconds(offset);
+                let signal = Signal {
+                    id: format!("s{n:02}{offset}"),
+                    wallet: GOOD.into(),
+                    mint: MINT.into(),
+                    side,
+                    leader_signature: "5".repeat(87),
+                    slot: 300_000_000,
+                    leader_at: at - time::Duration::seconds(5),
+                    detected_at: at,
+                    fill_at: Some(at + time::Duration::seconds(2)),
+                    leader_price_usd: d(price),
+                    our_price_usd: Some(d(price)),
+                    lateness_bps: Some(100),
+                    outcome: Outcome::Shadow,
+                    strategy_version: 1_000_004,
+                };
+                store::insert_signal(&db, &signal).await?;
+            }
+        }
+        let env = env(db.clone(), chain);
+        let now = OffsetDateTime::now_utc();
+        let mut calls = Calls::new(&env.budget, env.pace);
+        score_all(&env, &mut calls, now).await;
+        let good = store::wallet(&db, GOOD).await?.ok_or("missing")?;
+        assert_eq!(
+            (good.status, good.stats.shadow_signals),
+            (WalletStatus::Probation, 0)
+        );
+        // The same shadows inside its probation do pass it.
+        db.query("UPDATE memecoin_copy_wallets SET changed_at = changed_at - 2d")
+            .await?
+            .check()?;
+        score_all(&env, &mut calls, now).await;
+        let good = store::wallet(&db, GOOD).await?.ok_or("missing")?;
+        assert_eq!(
+            (good.status, good.stats.shadow_signals),
+            (WalletStatus::Followed, 10)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
     async fn the_harvest_adds_wallets_that_bought_two_winners(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         const X: &str = "So11111111111111111111111111111111111111112";
@@ -1122,6 +1203,7 @@ mod tests {
             address: address.into(),
             status,
             score: score.map(Decimal::from).ok_or(Reject::SampleTooSmall),
+            changed_at: OffsetDateTime::now_utc(),
             copies: Vec::new(),
             leader_trips: Vec::new(),
             shadows: Vec::new(),
@@ -1264,7 +1346,29 @@ mod tests {
             // Still open: not counted.
             row(Side::Buy, Outcome::Shadow, Some("2"), Some(50)),
         ];
-        assert_eq!(shadow_signals(&signals), [shadow(1_000, 400)]);
+        assert_eq!(shadow_signals(&signals, None), [shadow(1_000, 400)]);
+    }
+
+    #[test]
+    fn probation_counts_only_the_shadows_since_it_began() {
+        let mut signals = vec![
+            row(Side::Buy, Outcome::Shadow, Some("1.00"), Some(400)),
+            row(Side::Sell, Outcome::Shadow, Some("1.10"), Some(100)),
+            row(Side::Buy, Outcome::Shadow, Some("1.00"), Some(300)),
+            row(Side::Sell, Outcome::Shadow, Some("0.90"), Some(100)),
+        ];
+        let started = signals[2].detected_at;
+        for old in &mut signals[..2] {
+            old.detected_at = started - time::Duration::days(3);
+        }
+        assert_eq!(shadow_signals(&signals, None).len(), 2);
+        assert_eq!(
+            shadow_signals(&signals, Some(started)),
+            [shadow(-1_000, 300)]
+        );
+        // An enable just now: nothing counts yet.
+        let now = started + time::Duration::seconds(1);
+        assert!(shadow_signals(&signals, Some(now)).is_empty());
     }
 
     #[test]
