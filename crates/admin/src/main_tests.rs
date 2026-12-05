@@ -1261,6 +1261,32 @@ fn laya_cli_accepts_only_fixed_modes_and_no_paths() {
 }
 
 #[test]
+fn env_cli_offers_merge_and_tidy_only() {
+    for args in [
+        &["jarvis", "env", "merge"][..],
+        &[
+            "jarvis",
+            "env",
+            "merge",
+            "--template",
+            "/opt/jarvis/releases/v1.2.3/core.env.template",
+        ],
+        &["jarvis", "env", "tidy"],
+        &["jarvis", "env", "tidy", "--check"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+    }
+    for args in [
+        &["jarvis", "env"][..],
+        &["jarvis", "env", "set", "JARVIS_A=1"],
+        &["jarvis", "env", "merge", "--yes"],
+        &["jarvis", "env", "tidy", "--yes"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
 fn persona_cli_accepts_only_hashes_and_no_paths() {
     let hash = "0123456789abcdef".repeat(4);
     for args in [
