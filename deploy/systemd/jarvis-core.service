@@ -10,6 +10,9 @@ User=jarvis
 Group=jarvis
 WorkingDirectory=/opt/jarvis/current
 EnvironmentFile=/etc/jarvis/core.env
+# The database password. Loaded after core.env, so it wins; older installs
+# keep the password in core.env and have no such file.
+EnvironmentFile=-/etc/jarvis/secrets/surreal.env
 # Provider credentials are independent, root-managed files.  A missing file is
 # normal on a fresh/offline Home Node; no secret appears in this unit or argv.
 EnvironmentFile=-/etc/jarvis/secrets/anthropic.env
