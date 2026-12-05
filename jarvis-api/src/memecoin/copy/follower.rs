@@ -485,6 +485,8 @@ impl Follower {
     /// follow. Cursors are kept.
     async fn refresh(&mut self, now: OffsetDateTime) {
         self.refreshed_at = Some(Instant::now());
+        // Owner enables written before this read are seen by it.
+        let reprobation = self.handle.copy.reprobation_pending();
         let Ok(wallets) = bounded("copy wallets", store::list_wallets(&self.db)).await else {
             return;
         };
@@ -540,6 +542,7 @@ impl Follower {
             polled.insert(address, entry);
         }
         self.polled = polled;
+        self.handle.copy.reprobation_read(&reprobation);
     }
 
     /// Start the daily scoring when no wallet was scored today. One run a
@@ -647,9 +650,10 @@ impl Follower {
                 poll(self.source.as_ref(), &self.budget, address, w, exempt, now).await;
             w.last_poll = Some(Instant::now());
             let detected_at = OffsetDateTime::now_utc();
+            let probation = w.probation || self.handle.copy.on_reprobation(address);
             for event in &events {
                 if let Some(mut swap) =
-                    LeaderSwap::new(address, w.probation, event, sol_usd, detected_at)
+                    LeaderSwap::new(address, probation, event, sol_usd, detected_at)
                 {
                     swap.exits_only = w.exits_only;
                     w.last_swap_at = w.last_swap_at.max(Some(swap.leader_at));
@@ -993,6 +997,29 @@ mod tests {
         let calls = source.calls();
         assert!(poll_now(&mut f, WALLET).await.is_empty());
         assert_eq!(source.calls(), calls, "paused: not polled");
+    }
+
+    #[tokio::test]
+    async fn a_wallet_enabled_again_is_shadowed_until_the_follower_reads_it() {
+        let source = Wallets::at(OffsetDateTime::now_utc().unix_timestamp());
+        source.script(WALLET, vec![(sig(1), 11, swaps::Side::Buy)]);
+        let (mut f, _rx) = follower(source.clone(), 8);
+        // Followed when last read; the owner then disabled and enabled it.
+        watch(&mut f, WALLET, false);
+        f.handle.copy.reprobation(WALLET);
+        let swaps = poll_now(&mut f, WALLET).await;
+        assert_eq!(swaps.len(), 1);
+        assert!(swaps[0].probation);
+        // A read that fails changes nothing.
+        f.refresh(OffsetDateTime::now_utc()).await;
+        assert!(f.handle.copy.on_reprobation(WALLET));
+        // Only enables written before a read are cleared by it.
+        let copy = &f.handle.copy;
+        let before = copy.reprobation_pending();
+        copy.reprobation(HELD);
+        copy.reprobation_read(&before);
+        assert!(!copy.on_reprobation(WALLET));
+        assert!(copy.on_reprobation(HELD));
     }
 
     #[tokio::test]

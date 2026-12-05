@@ -382,9 +382,14 @@ reason it was refused.
   (`jarvis-client-core`, domain `jarvis-meme-copy-wallet-enable-v1`) over the
   wallet's address, the challenge nonce and the device id. Challenges work as
   for strategies (5 minutes, one per device, used up by the next enable
-  call). Enabling does not promote the wallet: it keeps the status it had,
-  and the gates and drop rules apply to it again from the next daily
-  scoring on (disabled wallets are not scored meanwhile). After a `503` on
+  call). Enabling never promotes the wallet: a followed or probation wallet
+  goes back to probation, shadow only, with its shadow count reset, so it
+  is copied again only after it passes probation anew; a candidate or
+  dropped wallet keeps its status. Until the follower has read the wallet
+  again (at most a minute), its swaps are shadowed whatever status the
+  follower read before. The gates and drop rules apply to it
+  again from the next daily scoring on (disabled wallets are not scored
+  meanwhile). After a `503` on
   disable, retry the disable before asking for an enable challenge. Audited as `memecoin.copy_wallet.enable_challenge`
   and `memecoin.copy_wallet.enable`.
 
@@ -545,7 +550,7 @@ wallets and records what copying them would have done.
 
 **Wallets** move from candidate to probation to followed, or are dropped
 (the reason is stored). An owner's disable sticks until the owner enables
-the wallet again.
+the wallet again; a followed wallet then starts probation over.
 - Owner seed wallets are added as candidates.
 - Once a day, at most 50 candidates are harvested: wallets that bought at
   least 2 of the day's winners. A winner is a mint that passed the filter and
@@ -562,7 +567,12 @@ the wallet again.
   and a discovered one is then removed. Free polling slots go to the best
   passing candidates, on probation. A probation wallet whose shadow copies
   work (at least 10, median return above zero, median lateness at most
-  800 bps) is followed.
+  800 bps) is followed. Only shadows since its probation began count (its
+  `changed_at`), so an owner's enable starts the count over.
+- The scoring reads the wallets once and is slow. It writes a wallet's
+  numbers and status only while the wallet is still as it read it (same
+  status and `changed_at`, not disabled), so an owner's disable or enable
+  made during a run is never undone; such a wallet waits for the next run.
 - Drop rules apply to probation and followed wallets: drawdown, losing
   streak, rug exposure, front-running copiers, too-fast holds, inactivity and
   clusters.
