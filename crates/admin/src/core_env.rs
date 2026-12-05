@@ -66,7 +66,7 @@ pub(crate) fn run(command: EnvCommand, json: bool) -> Result<()> {
     };
     match command {
         EnvCommand::Merge { template } => {
-            let template = load_template(&template)?;
+            let template = load_template(&template, layout.owner)?;
             let _config = mutation_lock(CONFIG_LOCK)?;
             println!("{}", merge(&layout, &template)?);
         }
@@ -74,7 +74,7 @@ pub(crate) fn run(command: EnvCommand, json: bool) -> Result<()> {
             check: true,
             template,
         } => {
-            let (report, complete) = check(&layout, &load_template(&template)?);
+            let (report, complete) = check(&layout, &load_template(&template, layout.owner)?);
             print!("{report}");
             ensure!(complete, "core.env needs attention");
         }
@@ -86,7 +86,7 @@ pub(crate) fn run(command: EnvCommand, json: bool) -> Result<()> {
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
                 "jarvis env tidy needs a terminal; --check is the read-only report"
             );
-            let template = load_template(&template)?;
+            let template = load_template(&template, layout.owner)?;
             let _config = mutation_lock(CONFIG_LOCK)?;
             let _updater = mutation_lock(UPDATER_LOCK)?;
             let message = tidy(&layout, &template, |diff| {
@@ -131,7 +131,8 @@ pub(crate) fn read(path: &Path, owner: u32) -> Result<CoreEnv> {
 
 /// For each physical line, whether systemd's EnvironmentFile parser starts a
 /// new assignment there (not inside a multi-line quoted value or a backslash
-/// continuation). `None` when the file ends inside such a value.
+/// continuation). `None` when the file ends inside such a value or text
+/// follows a closing quote.
 pub(crate) fn assignment_starts(bytes: &[u8]) -> Option<Vec<bool>> {
     let odd_backslashes =
         |line: &[u8]| line.iter().rev().take_while(|byte| **byte == b'\\').count() % 2 == 1;
@@ -173,12 +174,18 @@ pub(crate) fn assignment_starts(bytes: &[u8]) -> Option<Vec<bool>> {
         };
         let quote = open.unwrap_or_default();
         let mut escaped = false;
-        for byte in rest {
+        for (index, byte) in rest.iter().enumerate() {
             if escaped {
                 escaped = false;
             } else if quote == b'"' && *byte == b'\\' {
                 escaped = true;
             } else if *byte == quote {
+                // systemd keeps reading the value after a closing quote: a
+                // second quote or a trailing `\` continues it on the next
+                // line. Only trailing blanks keep the split unambiguous.
+                if !rest[index + 1..].iter().all(|b| matches!(b, b' ' | b'\t')) {
+                    return None;
+                }
                 open = None;
                 break;
             }
@@ -213,7 +220,9 @@ pub(crate) fn write_atomic(
     Ok(())
 }
 
-fn load_template(path: &Path) -> Result<Template> {
+/// The release's template: a regular file of `owner`, not group or world
+/// writable.
+fn load_template(path: &Path, owner: u32) -> Result<Template> {
     let mut file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -221,8 +230,11 @@ fn load_template(path: &Path) -> Result<Template> {
         .with_context(|| format!("open template {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() <= MAX_BYTES,
-        "the template is not a regular file of at most 64 KiB"
+        metadata.is_file()
+            && metadata.uid() == owner
+            && metadata.mode() & 0o022 == 0
+            && metadata.len() <= MAX_BYTES,
+        "the template has unsafe ownership, permissions or size"
     );
     let mut text = String::new();
     file.read_to_string(&mut text)
@@ -288,6 +300,19 @@ fn classify(line: &str) -> Result<Kind, &'static str> {
     }
 }
 
+/// Scripts such as jarvis-models.sh `source` core.env with bash. Refuses what
+/// bash would split into lines differently from systemd, so an insertion
+/// between units never lands inside a value for either reader.
+fn shell_safe(value: &str, unquoted: bool) -> Result<(), &'static str> {
+    if value.contains("$(") || value.contains('`') {
+        return Err("a backtick or `$(` in a value");
+    }
+    if unquoted && value.contains(['\'', '"']) {
+        return Err("a quote inside an unquoted value");
+    }
+    Ok(())
+}
+
 /// Splits core.env into units, refusing what the installer's `^KEY=` checks
 /// and systemd could read differently.
 fn units(bytes: &[u8]) -> Result<Vec<Unit>> {
@@ -296,8 +321,9 @@ fn units(bytes: &[u8]) -> Result<Vec<Unit>> {
         let line = text[..index].matches('\n').count() + 1;
         bail!("core.env line {line} has a carriage return (CRLF); convert the file to LF by hand");
     }
-    let starts =
-        assignment_starts(bytes).context("core.env ends inside a quoted or continued value")?;
+    let starts = assignment_starts(bytes).context(
+        "core.env ends inside a quoted or continued value, or has text after a closing quote",
+    )?;
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -305,24 +331,29 @@ fn units(bytes: &[u8]) -> Result<Vec<Unit>> {
     let mut units: Vec<Unit> = Vec::new();
     let mut active = HashSet::new();
     let mut end = 0;
+    let mut unquoted = false;
     for (index, (line, start)) in body.split('\n').zip(starts).enumerate() {
+        let number = index + 1;
         end = (end + line.len() + 1).min(text.len());
         if !start {
             let Some(unit) = units.last_mut() else {
                 bail!("core.env starts inside a value");
             };
+            shell_safe(line, unquoted).map_err(|why| anyhow!("core.env line {number}: {why}"))?;
             unit.text.push('\n');
             unit.text.push_str(line);
             unit.end = end;
             continue;
         }
-        let number = index + 1;
         let kind = classify(line).map_err(|why| anyhow!("core.env line {number}: {why}"))?;
         if let Kind::Assignment(key) = &kind {
             ensure!(
                 active.insert(key.clone()),
                 "core.env line {number}: duplicate {key}"
             );
+            let value = &line[key.len() + 1..];
+            unquoted = !value.starts_with(['\'', '"']);
+            shell_safe(value, unquoted).map_err(|why| anyhow!("core.env line {number}: {why}"))?;
         }
         units.push(Unit {
             text: line.to_string(),
@@ -584,22 +615,48 @@ fn tidied(old: &[u8], template: &Template) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-/// One display line per unit with every value replaced by `****`.
-fn masked(units: &[Unit]) -> Vec<String> {
+/// Every `#:` line this template writes.
+fn template_lines(template: &Template) -> HashSet<&str> {
+    template
+        .preamble
+        .iter()
+        .chain(&template.sections)
+        .chain(
+            template
+                .items
+                .iter()
+                .flat_map(|item| item.notes.iter().chain([&item.line])),
+        )
+        .map(String::as_str)
+        .chain([OTHER, OWNER_NOTES])
+        .collect()
+}
+
+/// Each unit's text with what it shows: values become `****`, comments and
+/// `#:` lines the template does not write are masked whole, since a comment
+/// can hold an old value.
+fn masked<'a>(units: &'a [Unit], ours: &HashSet<&str>) -> Vec<(&'a str, String)> {
     units
         .iter()
-        .map(|unit| match &unit.kind {
-            Kind::Assignment(_) | Kind::CommentedKey(_) => {
-                let key = unit.text.split_once('=').map_or("", |(key, _)| key);
-                format!("{key}=****")
-            }
-            _ => unit.text.clone(),
+        .map(|unit| {
+            let shown = match &unit.kind {
+                Kind::Blank => String::new(),
+                Kind::Assignment(_) | Kind::CommentedKey(_) => {
+                    let key = unit.text.split_once('=').map_or("", |(key, _)| key);
+                    format!("{key}=****")
+                }
+                Kind::Jarvis if ours.contains(unit.text.as_str()) => unit.text.clone(),
+                Kind::Jarvis => format!("{JARVIS_PREFIX} ****"),
+                Kind::Comment => format!("{} ****", &unit.text[..1]),
+            };
+            (unit.text.as_str(), shown)
         })
         .collect()
 }
 
-/// A unified diff with three lines of context.
-fn diff(old: &[String], new: &[String]) -> String {
+/// A unified diff with three lines of context: compares the real text,
+/// prints only the masked text.
+fn diff(old: &[(&str, String)], new: &[(&str, String)]) -> String {
     let (n, m) = (old.len(), new.len());
     let mut ops: Vec<(char, &str)> = Vec::with_capacity(n + m);
     // ponytail: quadratic LCS, capped; above the cap the diff is old then new.
@@ -608,7 +665,7 @@ fn diff(old: &[String], new: &[String]) -> String {
         let mut lcs = vec![0u32; (n + 1) * (m + 1)];
         for i in (0..n).rev() {
             for j in (0..m).rev() {
-                lcs[at(i, j)] = if old[i] == new[j] {
+                lcs[at(i, j)] = if old[i].0 == new[j].0 {
                     lcs[at(i + 1, j + 1)] + 1
                 } else {
                     lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
@@ -617,21 +674,21 @@ fn diff(old: &[String], new: &[String]) -> String {
         }
         let (mut i, mut j) = (0, 0);
         while i < n || j < m {
-            if i < n && j < m && old[i] == new[j] {
-                ops.push((' ', &old[i]));
+            if i < n && j < m && old[i].0 == new[j].0 {
+                ops.push((' ', &old[i].1));
                 i += 1;
                 j += 1;
             } else if i < n && (j == m || lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
-                ops.push(('-', &old[i]));
+                ops.push(('-', &old[i].1));
                 i += 1;
             } else {
-                ops.push(('+', &new[j]));
+                ops.push(('+', &new[j].1));
                 j += 1;
             }
         }
     } else {
-        ops.extend(old.iter().map(|line| ('-', line.as_str())));
-        ops.extend(new.iter().map(|line| ('+', line.as_str())));
+        ops.extend(old.iter().map(|(_, shown)| ('-', shown.as_str())));
+        ops.extend(new.iter().map(|(_, shown)| ('+', shown.as_str())));
     }
     let mut shown = vec![false; ops.len()];
     for (index, (op, _)) in ops.iter().enumerate() {
@@ -665,10 +722,9 @@ fn tidy(
     if new == original.bytes {
         return Ok("core.env: already tidy".to_string());
     }
-    confirm(&diff(
-        &masked(&units(&original.bytes)?),
-        &masked(&units(&new)?),
-    ))?;
+    let (before, after) = (units(&original.bytes)?, units(&new)?);
+    let ours = template_lines(template);
+    confirm(&diff(&masked(&before, &ours), &masked(&after, &ours)))?;
     let backup = commit(layout, &original, &new)?;
     Ok(format!(
         "core.env: tidied; the previous version is {}",
@@ -732,10 +788,31 @@ fn check(layout: &Layout, template: &Template) -> (String, bool) {
 }
 
 /// Backup, then re-read: if core.env changed since it was read (the owner
-/// was editing), nothing is written. Returns the backup path.
+/// was editing), the backup is removed and nothing is written. Returns the
+/// backup path.
 fn commit(layout: &Layout, original: &CoreEnv, new: &[u8]) -> Result<PathBuf> {
-    let backup = backup(layout, &original.bytes)?;
-    let current = read(&layout.core_env, layout.owner)?;
+    ensure!(
+        new.len() as u64 <= MAX_BYTES,
+        "core.env would grow past 64 KiB; nothing written"
+    );
+    let directory = layout
+        .core_env
+        .parent()
+        .context("core.env has no directory")?;
+    let metadata = fs::symlink_metadata(directory)?;
+    ensure!(
+        metadata.is_dir() && metadata.uid() == layout.owner && metadata.mode() & 0o022 == 0,
+        "the directory of core.env is writable by others; nothing written"
+    );
+    let backup = backup(layout, directory, &original.bytes)?;
+    let current = read(&layout.core_env, layout.owner);
+    if !current
+        .as_ref()
+        .is_ok_and(|current| current.bytes == original.bytes)
+    {
+        let _ = fs::remove_file(&backup);
+    }
+    let current = current?;
     ensure!(
         current.bytes == original.bytes,
         "core.env changed while it was being updated; nothing written"
@@ -747,18 +824,17 @@ fn commit(layout: &Layout, original: &CoreEnv, new: &[u8]) -> Result<PathBuf> {
         &layout.core_env,
         new,
         0o640,
-        Some((layout.owner, original.gid)),
+        Some((layout.owner, current.gid)),
     )?;
+    // The write is done; a failed cleanup must not read as a failed write.
+    if let Err(error) = prune(directory, &backup) {
+        eprintln!("jarvis: warning: {error:#}");
+    }
     Ok(backup)
 }
 
-/// `core.env.bak-<UTC timestamp>` beside core.env, owner-only; the newest
-/// five are kept.
-fn backup(layout: &Layout, bytes: &[u8]) -> Result<PathBuf> {
-    let directory = layout
-        .core_env
-        .parent()
-        .context("core.env has no directory")?;
+/// `core.env.bak-<UTC timestamp>` beside core.env, owner-only.
+fn backup(layout: &Layout, directory: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let path = directory.join(format!("{BACKUP_PREFIX}{}", utc_stamp(SystemTime::now())));
     let mut file = File::options()
         .write(true)
@@ -772,17 +848,28 @@ fn backup(layout: &Layout, bytes: &[u8]) -> Result<PathBuf> {
     file.write_all(bytes)?;
     file.sync_all()?;
     File::open(directory)?.sync_all()?;
-    let mut backups: Vec<String> = fs::read_dir(directory)?
+    Ok(path)
+}
+
+/// Keeps `newest` and the backups before it, KEEP_BACKUPS in all. Names
+/// that sort after it (a clock that was ahead) are left alone, so the one
+/// just written is never removed.
+fn prune(directory: &Path, newest: &Path) -> Result<()> {
+    let newest = newest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("backup has no name")?;
+    let mut older: Vec<String> = fs::read_dir(directory)?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| is_backup(name))
+        .filter(|name| is_backup(name) && name.as_str() < newest)
         .filter(|name| fs::symlink_metadata(directory.join(name)).is_ok_and(|meta| meta.is_file()))
         .collect();
-    backups.sort();
-    for name in backups.iter().rev().skip(KEEP_BACKUPS) {
+    older.sort();
+    for name in older.iter().rev().skip(KEEP_BACKUPS - 1) {
         fs::remove_file(directory.join(name))
             .with_context(|| format!("remove old backup {name}"))?;
     }
-    Ok(path)
+    Ok(())
 }
 
 fn is_backup(name: &str) -> bool {
@@ -843,6 +930,8 @@ mod tests {
 
     fn fixture(contents: &str) -> (tempfile::TempDir, Layout) {
         let directory = tempfile::tempdir().unwrap();
+        // Like /etc/jarvis: only the owner may write.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750)).unwrap();
         let layout = Layout {
             core_env: directory.path().join("core.env"),
             // SAFETY: geteuid and getegid have no preconditions.
@@ -935,6 +1024,15 @@ mod tests {
             "s3cr3t\n",
             "JARVIS_A=\"s3cr3t\n",
             "JARVIS_A=s3cr3t\nJARVIS_A=s3cr3t2\n",
+            // systemd keeps reading after a closing quote.
+            "JARVIS_A=\"s3cr3t\"\\\n",
+            "JARVIS_A=\"s3cr3t\"'\n'\n",
+            "JARVIS_A=\"s3cr3t\" more\n",
+            // bash, which sources the file, would split these differently.
+            "JARVIS_A=it's s3cr3t\n",
+            "JARVIS_A=s3cr3t\\\nit's\n",
+            "JARVIS_A=\"$(s3cr3t)\"\n",
+            "JARVIS_A=`s3cr3t`\n",
         ] {
             let (_directory, layout) = fixture(bad);
             let error = format!("{:#}", merge(&layout, &template()).unwrap_err());
@@ -959,6 +1057,36 @@ mod tests {
         symlink(&real, &layout.core_env).unwrap();
         assert!(merge(&layout, &template()).is_err());
         assert!(backups(&layout).is_empty());
+
+        assert!(units(b"JARVIS_A=\"a b\" \t\nJARVIS_B='x\ny'\n").is_ok());
+    }
+
+    #[test]
+    fn refuses_a_result_over_64_kib_and_an_open_directory() {
+        let big = format!("JARVIS_A=1\n# {}\n", "n".repeat(64 * 1024 - 20));
+        let (directory, layout) = fixture(&big);
+        let error = merge(&layout, &template()).unwrap_err();
+        assert!(format!("{error:#}").contains("64 KiB"));
+        assert_eq!(env(&layout), big);
+
+        write_env(&layout, "JARVIS_A=1\n");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o772)).unwrap();
+        let error = merge(&layout, &template()).unwrap_err();
+        assert!(format!("{error:#}").contains("writable by others"));
+        assert!(backups(&layout).is_empty());
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_template_others_can_write() {
+        let (directory, layout) = fixture("");
+        let path = directory.path().join("core.env.template");
+        fs::write(&path, TEMPLATE).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_template(&path, layout.owner).is_ok());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(load_template(&path, layout.owner).is_err());
+        assert!(load_template(&path, layout.owner + 1).is_err());
     }
 
     #[test]
@@ -969,6 +1097,7 @@ mod tests {
         let error = commit(&layout, &original, b"JARVIS_A=3\n").unwrap_err();
         assert!(format!("{error:#}").contains("nothing written"));
         assert_eq!(env(&layout), "JARVIS_A=2\n");
+        assert!(backups(&layout).is_empty(), "the unused backup is removed");
     }
 
     #[test]
@@ -989,6 +1118,25 @@ mod tests {
         assert!(kept.contains(&"core.env.bak-notes".to_string()));
         assert!(!kept.contains(&"core.env.bak-20000102T000000Z".to_string()));
         assert!(kept.contains(&"core.env.bak-20000103T000000Z".to_string()));
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_never_prunes_the_new_backup() {
+        let (_directory, layout) = fixture("JARVIS_A=1\n");
+        let directory = layout.core_env.parent().unwrap();
+        for day in 1..=6 {
+            fs::write(
+                directory.join(format!("core.env.bak-2999010{day}T000000Z")),
+                "",
+            )
+            .unwrap();
+        }
+        merge(&layout, &template()).unwrap();
+        let kept = backups(&layout);
+        assert_eq!(kept.len(), 7, "{kept:?}");
+        assert!(kept
+            .iter()
+            .any(|name| !name.starts_with("core.env.bak-2999")));
     }
 
     const UNTIDY: &str = "RUST_LOG=s3cr3t1\n# about a\nJARVIS_A=s3cr3t2\n# JARVIS_A=1\n\n\
@@ -1027,7 +1175,8 @@ mod tests {
         .unwrap();
         assert!(!shown.contains("s3cr3t"), "{shown}");
         assert!(shown.contains("JARVIS_A=****") && shown.contains("+# JARVIS_B=****"));
-        assert!(shown.contains("# loose note"));
+        assert!(shown.contains("+#: ── Core ──") && shown.contains("# ****"));
+        assert!(!shown.contains("loose note") && !shown.contains("about a"));
         assert_eq!(
             env(&layout).as_bytes(),
             tidied(UNTIDY.as_bytes(), &template()).unwrap()
@@ -1036,6 +1185,29 @@ mod tests {
         assert_eq!(
             tidy(&layout, &template(), |_| bail!("not asked")).unwrap(),
             "core.env: already tidy"
+        );
+    }
+
+    #[test]
+    fn the_diff_masks_comments_and_foreign_jarvis_lines() {
+        let text = "#: ── Core ──\n#:JARVIS_A=s3cr3t1\n# export JARVIS_A=s3cr3t2\n\
+                    #JARVIS_B = s3cr3t3\n; pw s3cr3t4\n# JARVIS_B=s3cr3t5\n";
+        let units = units(text.as_bytes()).unwrap();
+        let template = template();
+        let shown: Vec<String> = masked(&units, &template_lines(&template))
+            .into_iter()
+            .map(|(_, shown)| shown)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "#: ── Core ──",
+                "#: ****",
+                "# ****",
+                "# ****",
+                "; ****",
+                "# JARVIS_B=****"
+            ]
         );
     }
 

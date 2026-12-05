@@ -711,7 +711,7 @@ const MODE_KEY: &[u8] = b"JARVIS_LAYA_MODE=";
 /// state can never diverge from Core's.
 fn mode_in(bytes: &[u8]) -> Result<LayaMode> {
     let starts = assignment_starts(bytes)
-        .context("protected Core configuration ends inside a quoted or continued value")?;
+        .context("protected Core configuration ends inside a quoted or continued value, or has text after a closing quote")?;
     let mut value = None;
     for (line, starts) in bytes.split(|byte| *byte == b'\n').zip(starts) {
         let trimmed = line.trim_ascii_start();
