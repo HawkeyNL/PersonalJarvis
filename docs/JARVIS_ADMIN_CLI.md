@@ -216,6 +216,55 @@ The migration atomically installs only the CLI and updater bundled in the
 active verified release and writes `/etc/jarvis/updater.env` as `root:root
 0600`. Thereafter normal updates need no repository environment variable.
 
+### Core settings file (core.env)
+
+Each release ships `core.env.template`: every setting Core reads, in
+sections, with its built-in default as a commented line (`# JARVIS_KEY=value`)
+and secrets only as pointers to `/etc/jarvis/secrets/*.env`. Every feature
+switch is off by default. Lines that start with `#:` belong to Jarvis; every
+other line belongs to the owner.
+
+When the candidate declares `tooling.core_env_template`, the updater runs the
+candidate's `jarvis env merge` after installing the systemd units and before it
+restarts Core. Merge adds only the settings `/etc/jarvis/core.env` lacks, as
+commented, off lines with their explanation, and never changes, uncomments or
+removes a line. A key counts as present when it is set, commented or has a
+secret pointer. If merge refuses (for example CRLF line endings, an `export`
+prefix, leading whitespace, a duplicate key or a wrong mode), the updater
+prints a warning, leaves core.env untouched and continues the update. Fix the
+file, then run `sudo jarvis env merge`. The release that first ships merge is
+installed by an updater without it, so run merge or tidy once by hand after
+that install.
+
+```bash
+sudo jarvis env tidy --check  # read-only: missing, retired and unknown keys
+sudo jarvis env tidy          # masked diff, then Apply? [y/N]
+sudo jarvis env merge         # add missing settings now
+```
+
+`tidy` rewrites the file once in template order: your comments stay with their
+setting, keys Core does not read go to "Other", and loose comments go to
+"Owner notes". Its diff masks every value. Output names keys only, never
+values.
+
+Never put a comment on the same line as a value. systemd keeps
+`JARVIS_X=false # note` as the value `false # note`, while bash strips it, so
+the services would disagree. Put the comment on its own line above the
+setting.
+
+Every write first saves `/etc/jarvis/core.env.bak-<UTC time>` (`root:root
+0600`; the newest five are kept). If core.env changed while the command ran,
+nothing is written. To restore a backup:
+
+```bash
+sudo install -o root -g jarvis -m 0640 /etc/jarvis/core.env.bak-<time> /etc/jarvis/.core.env.restore
+sudo mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env
+sudo systemctl restart jarvis-core
+```
+
+A release rollback (`sudo jarvis update --rollback`) needs no core.env undo:
+merge only adds comments.
+
 ## Models and credentials
 
 TypeSafe Jev can act as the optional first-pass task classifier for ordinary
