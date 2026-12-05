@@ -232,7 +232,9 @@ removes a line. A key counts as present when it is set, commented or has a
 secret pointer. If merge refuses (for example CRLF line endings, an `export`
 prefix, leading whitespace, a duplicate key or a wrong mode), the updater
 prints a warning, leaves core.env untouched and continues the update. Fix the
-file, then run `sudo jarvis env merge`. The release that first ships merge is
+file, then run `sudo jarvis env merge`. The timer-driven `jarvis-updater.service`
+keeps `/etc/jarvis` read-only, so there merge always warns; a manual
+`sudo jarvis update` merges. The release that first ships merge is
 installed by an updater without it, so run merge or tidy once by hand after
 that install.
 

@@ -922,7 +922,7 @@ restore_release_transaction() {
 merge_core_env() {
     local release=$1 output
     jq -e '.tooling.core_env_template == 1' "$release/release.json" >/dev/null 2>&1 || return 0
-    if output=$("$release/jarvis" env merge --template "$release/core.env.template" </dev/null 2>&1); then
+    if output=$(timeout 60 "$release/jarvis" env merge --template "$release/core.env.template" </dev/null 2>&1); then
         printf 'jarvis updater: %s\n' "$output"
     else
         printf 'jarvis updater: WARNING core.env not merged: %s; run sudo jarvis env merge after fixing\n' \
