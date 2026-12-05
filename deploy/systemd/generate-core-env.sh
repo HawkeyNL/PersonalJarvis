@@ -5,6 +5,9 @@
 set -euo pipefail
 
 readonly env_file=/etc/jarvis/core.env
+readonly secret_dir=/etc/jarvis/secrets
+# The database password is a secret: it never enters core.env.
+readonly surreal_env=$secret_dir/surreal.env
 bootstrap_cidr=
 password_file=
 namespace=jarvis
@@ -36,6 +39,9 @@ done
 [[ $password_file == /run/* && -f $password_file && ! -L $password_file ]] || fail "password file must be a regular file below /run"
 [[ $(stat -c '%U:%G:%a' "$password_file") == root:root:600 ]] || fail "password file must be root:root mode 0600"
 [[ ! -e $env_file ]] || fail "$env_file already exists; refusing to rotate credentials or bootstrap state"
+[[ ! -e $surreal_env && ! -L $surreal_env ]] || fail "$surreal_env already exists; refusing to rotate credentials"
+[[ -d $secret_dir && ! -L $secret_dir && $(stat -c '%U:%G:%a' "$secret_dir") == root:jarvis:750 ]] ||
+    fail "$secret_dir must be a root:jarvis mode 0750 directory (run prepare-home-node.sh first)"
 command -v openssl >/dev/null 2>&1 || fail "openssl is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required for CIDR validation"
 
@@ -51,9 +57,11 @@ db_password=$(<"$password_file")
 [[ ${#db_password} -ge 32 && $db_password != *$'\n'* ]] || fail "scoped database password is malformed"
 bootstrap_secret=$(openssl rand -hex 32)
 bootstrap_hash=$(printf %s "$bootstrap_secret" | sha256sum | awk '{print $1}')
-tmp=$(mktemp /etc/jarvis/.core.env.XXXXXX)
-trap 'rm -f -- "$tmp"' EXIT
 umask 077
+secret_tmp=$(mktemp "$secret_dir/.surreal.env.XXXXXX")
+tmp=$(mktemp /etc/jarvis/.core.env.XXXXXX)
+trap 'rm -f -- "$tmp" "$secret_tmp"' EXIT
+printf 'JARVIS_SURREAL_PASSWORD=%s\n' "$db_password" > "$secret_tmp"
 cat > "$tmp" <<EOF
 JARVIS_ENVIRONMENT=production
 JARVIS_LOG_JSON=true
@@ -62,7 +70,6 @@ JARVIS_SURREAL_ENDPOINT=127.0.0.1:8000
 JARVIS_SURREAL_NAMESPACE=$namespace
 JARVIS_SURREAL_DATABASE=$database
 JARVIS_SURREAL_USERNAME=$username
-JARVIS_SURREAL_PASSWORD=$db_password
 JARVIS_AGENT_ENABLED=false
 JARVIS_AGENT_CLAUDE_CODE_ENABLED=false
 JARVIS_AGENT_WORKSPACE_ROOT=
@@ -94,12 +101,14 @@ JARVIS_LLM_MONTHLY_SOFT_BUDGET_EUR=40
 JARVIS_LLM_MONTHLY_BUDGET_EUR=50
 JARVIS_LLM_REQUEST_HARD_CAP_EUR=5
 EOF
-chown root:jarvis "$tmp"
-chmod 0640 "$tmp"
+chown root:jarvis "$tmp" "$secret_tmp"
+chmod 0640 "$tmp" "$secret_tmp"
+# The secret first: core.env is the marker that setup has completed.
+mv -f -- "$secret_tmp" "$surreal_env"
 mv -f -- "$tmp" "$env_file"
 rm -f -- "$password_file"
 trap - EXIT
 
 # The raw secret is deliberately written once to the operator's terminal only.
 printf '\nFIRST-OWNER BOOTSTRAP SECRET (show/store once; never paste into logs):\n%s\n\n' "$bootstrap_secret" >/dev/tty
-echo "Core configuration: created $env_file with a verifier only; Caddy reaches the API only through /run/jarvis-core/api.sock."
+echo "Core configuration: created $env_file with a verifier only and the database password in $surreal_env; Caddy reaches the API only through /run/jarvis-core/api.sock."

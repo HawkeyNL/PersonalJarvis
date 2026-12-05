@@ -293,10 +293,29 @@ grep -qx 'JARVIS_AGENT_CLAUDE_CODE_ENABLED=false' /etc/jarvis/core.env || {
     exit 1
 }
 
-for required in JARVIS_SURREAL_ENDPOINT JARVIS_SURREAL_NAMESPACE JARVIS_SURREAL_DATABASE JARVIS_SURREAL_USERNAME JARVIS_SURREAL_PASSWORD; do
+for required in JARVIS_SURREAL_ENDPOINT JARVIS_SURREAL_NAMESPACE JARVIS_SURREAL_DATABASE JARVIS_SURREAL_USERNAME; do
     value=$(sed -n "s/^${required}=//p" /etc/jarvis/core.env | tail -n 1)
     [[ -n ${value:-} ]] || { echo "$required must be set" >&2; exit 1; }
 done
+# The database password lives in secrets/surreal.env (new installs) or, on
+# older installs, in core.env. Core loads surreal.env after core.env, so it
+# wins when both are set.
+surreal_env=/etc/jarvis/secrets/surreal.env
+password_files=(/etc/jarvis/core.env)
+if [[ -e $surreal_env || -L $surreal_env ]]; then
+    [[ -f $surreal_env && ! -L $surreal_env && $(stat -c '%U:%G:%a' "$surreal_env") == root:jarvis:640 ]] || {
+        echo "$surreal_env must be a regular root:jarvis mode 0640 file" >&2
+        exit 1
+    }
+    password_files+=("$surreal_env")
+fi
+# The last assignment in load order is what Core receives.
+value=$(sed -n 's/^JARVIS_SURREAL_PASSWORD=//p' "${password_files[@]}" | tail -n 1)
+[[ -n ${value:-} ]] || {
+    echo "JARVIS_SURREAL_PASSWORD must be set in $surreal_env or /etc/jarvis/core.env" >&2
+    exit 1
+}
+unset value
 
 # Production Core serves its API only on this socket, for the local Caddy.
 api_socket=$(sed -n 's/^JARVIS_API_UNIX_SOCKET=//p' /etc/jarvis/core.env | tail -n 1)

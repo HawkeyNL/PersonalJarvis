@@ -127,4 +127,24 @@ for provider in anthropic openai deepseek xai zai ollama-cloud huggingface jev m
     grep -Fq "EnvironmentFile=-/etc/jarvis/secrets/$provider.env" "$unit"
 done
 
+# The database password is a secret file loaded right after core.env (so it
+# wins) by both services that read Core's configuration. New installs never
+# write it into core.env; the installer accepts either file.
+for service in "$unit" "$broker"; do
+    [[ $(grep -E '^EnvironmentFile=' "$service" | head -n 2) == \
+        $'EnvironmentFile=/etc/jarvis/core.env\nEnvironmentFile=-/etc/jarvis/secrets/surreal.env' ]] || {
+        echo "$service must load secrets/surreal.env right after core.env" >&2
+        exit 1
+    }
+done
+if grep -Eq '^JARVIS_SURREAL_PASSWORD=' "$generator"; then
+    echo "generate-core-env.sh writes the database password into core.env" >&2
+    exit 1
+fi
+grep -Fq "printf 'JARVIS_SURREAL_PASSWORD=%s\n' \"\$db_password\" > \"\$secret_tmp\"" "$generator"
+grep -Fq 'readonly surreal_env=$secret_dir/surreal.env' "$generator"
+installer="$repo_dir/deploy/systemd/install-home-node-core.sh"
+grep -Fq 'surreal_env=/etc/jarvis/secrets/surreal.env' "$installer"
+grep -Fq "sed -n 's/^JARVIS_SURREAL_PASSWORD=//p' \"\${password_files[@]}\" | tail -n 1" "$installer"
+
 echo "Model/credential boundary checks passed"

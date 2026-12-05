@@ -335,6 +335,36 @@ only. Set, test and remove remain explicit trusted commands so secret input is
 handled through `/dev/tty`; no credential value is stored in TUI state or
 captured child output.
 
+### Database password file
+
+New installs keep Core's database password in
+`/etc/jarvis/secrets/surreal.env` (`root:jarvis 0640`), not in `core.env`.
+`jarvis-core.service` and `jarvis-config-broker.service` load it right after
+`core.env`, so it wins when both are set. Older installs keep working with
+the password in `core.env`. To move it once, after installing a release that
+loads `surreal.env` (no command prints the value):
+
+```bash
+# 1. Copy the line into the secret file and check that Core still starts.
+sudo install -o root -g jarvis -m 0640 /dev/null /etc/jarvis/secrets/surreal.env.new
+sudo sh -c "grep '^JARVIS_SURREAL_PASSWORD=' /etc/jarvis/core.env > /etc/jarvis/secrets/surreal.env.new"
+sudo grep -c '^JARVIS_SURREAL_PASSWORD=.' /etc/jarvis/secrets/surreal.env.new  # must print 1
+sudo mv /etc/jarvis/secrets/surreal.env.new /etc/jarvis/secrets/surreal.env
+sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
+
+# 2. Remove it from core.env, keeping a root-only copy until Core is healthy.
+sudo install -o root -g root -m 0600 /etc/jarvis/core.env /etc/jarvis/core.env.before-surreal-move
+sudo sed -i '/^JARVIS_SURREAL_PASSWORD=/d' /etc/jarvis/core.env
+sudo stat -c '%U:%G:%a' /etc/jarvis/core.env  # must print root:jarvis:640
+sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
+sudo rm /etc/jarvis/core.env.before-surreal-move
+```
+
+Rollback after step 1: `sudo rm /etc/jarvis/secrets/surreal.env`, then restart
+both services. Rollback after step 2: `sudo install -o root -g jarvis -m 0640
+/etc/jarvis/core.env.before-surreal-move /etc/jarvis/core.env`, then restart
+both services.
+
 ## Memecoin paper trader
 
 ```bash

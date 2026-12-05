@@ -8,6 +8,8 @@ Type=exec
 User=root
 Group=jarvis
 EnvironmentFile=/etc/jarvis/core.env
+# Core's configuration needs the database password (see jarvis-core.service).
+EnvironmentFile=-/etc/jarvis/secrets/surreal.env
 RuntimeDirectory=jarvis-config-broker
 RuntimeDirectoryMode=0750
 # Replay markers live outside Core's writable /var/lib/jarvis tree, so Core
