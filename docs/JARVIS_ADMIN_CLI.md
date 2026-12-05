@@ -244,13 +244,16 @@ sudo jarvis env merge         # add missing settings now
 
 `tidy` rewrites the file once in template order: your comments stay with their
 setting, keys Core does not read go to "Other", and loose comments go to
-"Owner notes". Its diff masks every value. Output names keys only, never
-values.
+"Owner notes". `#:` lines belong to Jarvis and are rewritten from the
+template. Its diff masks every value and every comment. Output names keys
+only, never values.
 
 Never put a comment on the same line as a value. systemd keeps
 `JARVIS_X=false # note` as the value `false # note`, while bash strips it, so
 the services would disagree. Put the comment on its own line above the
-setting.
+setting. For the same reason merge and tidy refuse a file with text after a
+closing quote, a quote inside an unquoted value, a backtick or `$(`; the
+error names the line.
 
 Every write first saves `/etc/jarvis/core.env.bak-<UTC time>` (`root:root
 0600`; the newest five are kept). If core.env changed while the command ran,
