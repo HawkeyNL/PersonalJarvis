@@ -385,7 +385,9 @@ reason it was refused.
   call). Enabling never promotes the wallet: a followed or probation wallet
   goes back to probation, shadow only, with its shadow count reset, so it
   is copied again only after it passes probation anew; a candidate or
-  dropped wallet keeps its status. The gates and drop rules apply to it
+  dropped wallet keeps its status. Until the follower has read the wallet
+  again (at most a minute), its swaps are shadowed whatever status the
+  follower read before. The gates and drop rules apply to it
   again from the next daily scoring on (disabled wallets are not scored
   meanwhile). After a `503` on
   disable, retry the disable before asking for an enable challenge. Audited as `memecoin.copy_wallet.enable_challenge`
@@ -567,6 +569,10 @@ the wallet again; a followed wallet then starts probation over.
   work (at least 10, median return above zero, median lateness at most
   800 bps) is followed. Only shadows since its probation began count (its
   `changed_at`), so an owner's enable starts the count over.
+- The scoring reads the wallets once and is slow. It writes a wallet's
+  numbers and status only while the wallet is still as it read it (same
+  status and `changed_at`, not disabled), so an owner's disable or enable
+  made during a run is never undone; such a wallet waits for the next run.
 - Drop rules apply to probation and followed wallets: drawdown, losing
   streak, rug exposure, front-running copiers, too-fast holds, inactivity and
   clusters.

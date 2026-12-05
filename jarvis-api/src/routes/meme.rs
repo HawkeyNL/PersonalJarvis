@@ -1073,6 +1073,9 @@ pub(crate) async fn copy_wallet_enable(
     let write = copy.owner_writes.lock().await;
     let enabled = bounded(copy_store::owner_enable(&state.db, &address, &device)).await;
     if matches!(enabled, Ok(true)) {
+        // Shadowed before it can trade again, until the follower has read
+        // its new status.
+        copy.reprobation(&address);
         copy.clear_disabled(&address);
     }
     drop(write);

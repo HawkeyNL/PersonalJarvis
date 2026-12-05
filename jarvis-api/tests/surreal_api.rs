@@ -2399,6 +2399,8 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     let good = sign(&second, WALLET);
     assert_eq!(enable(good.clone()).await?.status(), StatusCode::OK);
     assert!(!handle.copy.disabled(WALLET));
+    // Shadowed until the follower reads its new status.
+    assert!(handle.copy.on_reprobation(WALLET));
     assert_eq!(heard(), [Event::MemeCopyWalletChanged {}]);
     let detail = json_body(call("GET", w.clone(), None).await?).await;
     assert_eq!(

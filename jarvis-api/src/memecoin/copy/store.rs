@@ -269,9 +269,76 @@ pub async fn add_wallet(
     Ok(true)
 }
 
+/// A wallet as a slow reader (the daily scoring) saw it. A write guarded by
+/// it applies only while the wallet is unchanged since: same status, same
+/// `changed_at`, not disabled. So an owner disable or enable, or Claude's
+/// drop or pause, made meanwhile is never undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub status: WalletStatus,
+    pub changed_at: OffsetDateTime,
+}
+
+impl Wallet {
+    pub fn seen(&self) -> Seen {
+        Seen {
+            status: self.status,
+            changed_at: self.changed_at,
+        }
+    }
+}
+
+const SEEN_GUARD: &str = " WHERE status = $seen_status AND changed_at = <datetime>$seen_at \
+     AND disabled_by_owner = false";
+
+/// Adds the [`Seen`] guard's parameters to `params`.
+fn guarded(mut params: serde_json::Value, seen: Option<Seen>) -> Result<serde_json::Value> {
+    if let Some(seen) = seen {
+        params["seen_status"] = seen.status.as_str().into();
+        params["seen_at"] = rfc3339(seen.changed_at)?.into();
+    }
+    Ok(params)
+}
+
+const STATS_SET: &str = "score = $score, round_trips = $round_trips, mints = $mints, \
+     active_days = $active_days, losing_streak = $losing_streak, \
+     shadow_signals = $shadow_signals, median_hold_secs = $median_hold_secs, \
+     median_return_bps = $median_return_bps, median_lateness_bps = $median_lateness_bps, \
+     net_pnl_usd = $net_pnl_usd, max_drawdown_usd = $max_drawdown_usd, \
+     profit_factor = $profit_factor";
+
+/// `stats` as the parameters of [`STATS_SET`] and the two datetimes,
+/// clamped to the schema bounds, and the datetimes' SET clause.
+fn stats_params(stats: &WalletStats) -> Result<(serde_json::Value, String)> {
+    let count = |value: u64| value.min(MAX_COUNT);
+    let params = json!({
+        "score": stats.score.map(|v| bounded_decimal(v, false)),
+        "round_trips": count(stats.round_trips),
+        "mints": count(stats.mints),
+        "active_days": stats.active_days.min(MAX_ACTIVE_DAYS),
+        "losing_streak": count(stats.losing_streak),
+        "shadow_signals": count(stats.shadow_signals),
+        "median_hold_secs": stats.median_hold_secs.map(|v| v.clamp(0, MAX_HOLD_SECS)),
+        "median_return_bps": stats.median_return_bps.map(bps),
+        "median_lateness_bps": stats.median_lateness_bps.map(bps),
+        "net_pnl_usd": stats.net_pnl_usd.map(|v| bounded_decimal(v, false)),
+        "max_drawdown_usd": stats.max_drawdown_usd.map(|v| bounded_decimal(v, true)),
+        "profit_factor": stats.profit_factor.map(|v| bounded_decimal(v, true)),
+        "last_trade_at": stats.last_trade_at.map(rfc3339).transpose()?,
+        "scored_at": stats.scored_at.map(rfc3339).transpose()?,
+    });
+    let times = format!(
+        "last_trade_at = {}, scored_at = {}",
+        datetime_or_none(stats.last_trade_at, "last_trade_at"),
+        datetime_or_none(stats.scored_at, "scored_at"),
+    );
+    Ok((params, times))
+}
+
 /// Record `stats` for `address`, adding it as a candidate from `source` when
 /// it is not listed. Numbers are clamped to the schema bounds. Its status,
-/// source and owner flag are left as they are.
+/// source and owner flag are left as they are. Unguarded: the scoring uses
+/// [`record_stats`].
 pub async fn upsert_wallet(
     db: &Database,
     address: &str,
@@ -282,7 +349,10 @@ pub async fn upsert_wallet(
     if !valid_address(address) || !valid_changed_by(changed_by) {
         return Err(MemecoinStoreError::InvalidData);
     }
-    let count = |value: u64| value.min(MAX_COUNT);
+    let (mut params, times) = stats_params(stats)?;
+    params["id"] = address.into();
+    params["source"] = source.as_str().into();
+    params["changed_by"] = changed_by.into();
     record_rows::<serde::de::IgnoredAny>(
         db,
         &format!(
@@ -290,43 +360,38 @@ pub async fn upsert_wallet(
          source = IF source = NONE THEN $source ELSE source END, \
          status = IF status = NONE THEN 'candidate' ELSE status END, \
          disabled_by_owner = IF disabled_by_owner = NONE THEN false ELSE disabled_by_owner END, \
-         score = $score, round_trips = $round_trips, mints = $mints, \
-         active_days = $active_days, losing_streak = $losing_streak, \
-         shadow_signals = $shadow_signals, median_hold_secs = $median_hold_secs, \
-         median_return_bps = $median_return_bps, median_lateness_bps = $median_lateness_bps, \
-         net_pnl_usd = $net_pnl_usd, max_drawdown_usd = $max_drawdown_usd, \
-         profit_factor = $profit_factor, \
-         last_trade_at = {last_trade_at}, scored_at = {scored_at}, \
+         {STATS_SET}, {times}, \
          changed_at = IF changed_at = NONE THEN time::now() ELSE changed_at END, \
          changed_by = IF changed_by = NONE THEN $changed_by ELSE changed_by END \
-         RETURN NONE",
-            last_trade_at = datetime_or_none(stats.last_trade_at, "last_trade_at"),
-            scored_at = datetime_or_none(stats.scored_at, "scored_at"),
+         RETURN NONE"
         ),
         "memecoin_copy_wallets",
         address,
-        json!({
-            "id": address,
-            "source": source.as_str(),
-            "changed_by": changed_by,
-            "score": stats.score.map(|v| bounded_decimal(v, false)),
-            "round_trips": count(stats.round_trips),
-            "mints": count(stats.mints),
-            "active_days": stats.active_days.min(MAX_ACTIVE_DAYS),
-            "losing_streak": count(stats.losing_streak),
-            "shadow_signals": count(stats.shadow_signals),
-            "median_hold_secs": stats.median_hold_secs.map(|v| v.clamp(0, MAX_HOLD_SECS)),
-            "median_return_bps": stats.median_return_bps.map(bps),
-            "median_lateness_bps": stats.median_lateness_bps.map(bps),
-            "net_pnl_usd": stats.net_pnl_usd.map(|v| bounded_decimal(v, false)),
-            "max_drawdown_usd": stats.max_drawdown_usd.map(|v| bounded_decimal(v, true)),
-            "profit_factor": stats.profit_factor.map(|v| bounded_decimal(v, true)),
-            "last_trade_at": stats.last_trade_at.map(rfc3339).transpose()?,
-            "scored_at": stats.scored_at.map(rfc3339).transpose()?,
-        }),
+        params,
     )
     .await?;
     Ok(())
+}
+
+/// Record the scoring's `stats` for a listed wallet, only while it is as
+/// `seen`. `false` when it changed meanwhile (or is gone): nothing is
+/// written.
+pub async fn record_stats(
+    db: &Database,
+    address: &str,
+    stats: &WalletStats,
+    seen: Seen,
+) -> Result<bool> {
+    let (params, times) = stats_params(stats)?;
+    let changed: Vec<String> = record_rows(
+        db,
+        &format!("UPDATE $rid SET {STATS_SET}, {times}{SEEN_GUARD} RETURN VALUE record::id(id)"),
+        "memecoin_copy_wallets",
+        address,
+        guarded(params, Some(seen))?,
+    )
+    .await?;
+    Ok(changed.len() == 1)
 }
 
 /// Move `address` to `status`; a drop needs its reason and nothing else may
@@ -338,20 +403,48 @@ pub async fn set_status(
     reason: Option<DropReason>,
     changed_by: &str,
 ) -> Result<bool> {
+    move_wallet(db, address, status, reason, changed_by, None).await
+}
+
+/// [`set_status`] for the scoring: only while the wallet is as `seen`.
+/// `false` when it changed meanwhile (or is gone).
+pub async fn set_status_seen(
+    db: &Database,
+    address: &str,
+    status: WalletStatus,
+    reason: Option<DropReason>,
+    changed_by: &str,
+    seen: Seen,
+) -> Result<bool> {
+    move_wallet(db, address, status, reason, changed_by, Some(seen)).await
+}
+
+async fn move_wallet(
+    db: &Database,
+    address: &str,
+    status: WalletStatus,
+    reason: Option<DropReason>,
+    changed_by: &str,
+    seen: Option<Seen>,
+) -> Result<bool> {
     if !valid_changed_by(changed_by) || (status == WalletStatus::Dropped) != reason.is_some() {
         return Err(MemecoinStoreError::InvalidData);
     }
+    let guard = if seen.is_some() { SEEN_GUARD } else { "" };
+    let params = json!({
+        "status": status.as_str(),
+        "reason": reason.map(DropReason::as_str),
+        "changed_by": changed_by,
+    });
     let changed: Vec<String> = record_rows(
         db,
-        "UPDATE $rid SET status = $status, drop_reason = $reason, changed_at = time::now(), \
-         changed_by = $changed_by RETURN VALUE record::id(id)",
+        &format!(
+            "UPDATE $rid SET status = $status, drop_reason = $reason, changed_at = time::now(), \
+             changed_by = $changed_by{guard} RETURN VALUE record::id(id)"
+        ),
         "memecoin_copy_wallets",
         address,
-        json!({
-            "status": status.as_str(),
-            "reason": reason.map(DropReason::as_str),
-            "changed_by": changed_by,
-        }),
+        guarded(params, seen)?,
     )
     .await?;
     Ok(changed.len() == 1)
@@ -864,8 +957,38 @@ mod tests {
             (o2.status, o2.stats.shadow_signals),
             (WalletStatus::Candidate, o.stats.shadow_signals)
         );
+        // The scoring's writes apply only while the wallet is as it read
+        // it: an owner's enable (or disable, or Claude's drop) meanwhile
+        // wins, and nothing is written.
         set_status(&db, WALLET, WalletStatus::Followed, None, "score").await?;
+        let seen = wallet(&db, WALLET).await?.unwrap().seen();
+        let scored = WalletStats {
+            shadow_signals: 30,
+            ..WalletStats::default()
+        };
+        assert!(record_stats(&db, WALLET, &scored, seen).await?);
         set_owner_disabled(&db, WALLET, true, "owner").await?;
+        assert!(owner_enable(&db, WALLET, "device-1").await?);
+        assert!(!record_stats(&db, WALLET, &scored, seen).await?);
+        assert!(!set_status_seen(&db, WALLET, WalletStatus::Followed, None, "score", seen).await?);
+        let w = wallet(&db, WALLET).await?.unwrap();
+        assert_eq!(
+            (w.status, w.stats.shadow_signals),
+            (WalletStatus::Probation, 0)
+        );
+        // Unchanged since: both apply.
+        let seen = w.seen();
+        assert!(record_stats(&db, WALLET, &scored, seen).await?);
+        assert!(set_status_seen(&db, WALLET, WalletStatus::Followed, None, "score", seen).await?);
+        // A disabled wallet is never moved by the scoring.
+        let seen = wallet(&db, WALLET).await?.unwrap().seen();
+        set_owner_disabled(&db, WALLET, true, "owner").await?;
+        let disabled = wallet(&db, WALLET).await?.unwrap();
+        let seen = Seen {
+            changed_at: disabled.changed_at,
+            ..seen
+        };
+        assert!(!set_status_seen(&db, WALLET, WalletStatus::Candidate, None, "score", seen).await?);
         // Only a discovered candidate is removed.
         assert!(!remove_candidate(&db, WALLET).await?);
         let third = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
@@ -885,6 +1008,14 @@ mod tests {
         );
         assert_eq!(list_wallets(&db).await?.len(), 1);
         assert!(!add_wallet(&db, other, WalletSource::Discovered, "harvest").await?);
+        // The owner's enable never brings a dropped wallet back.
+        set_owner_disabled(&db, other, true, "owner").await?;
+        assert!(owner_enable(&db, other, "device-1").await?);
+        let o = wallet(&db, other).await?.unwrap();
+        assert_eq!(
+            (o.status, o.drop_reason, o.disabled_by_owner),
+            (WalletStatus::Dropped, Some(DropReason::TooFast), false)
+        );
         // Read alone, or among the dropped ones.
         let dropped = list_dropped(&db, 10).await?;
         assert_eq!(dropped.len(), 1);
