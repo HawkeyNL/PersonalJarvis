@@ -100,11 +100,17 @@ prepare_keyring() {
     fi
 }
 
+# The cipher is pinned to AES-256 instead of negotiated from the recipient key
+# preferences, which may rank a weaker cipher first; when a key does not list
+# AES-256 at all, gpg warns that its preferences are overridden and still uses
+# AES-256. A recipient set that
+# advertises AEAD gets AES-256 in OCB mode. No compression: the data members
+# are zstd streams already and the manifest is small.
 encrypt_to() {
     local args=() fpr
     for fpr in "${recipients[@]}"; do args+=(--recipient "$fpr"); done
     gpg --batch --quiet --homedir "$gnupg_home" --trust-model always --no-auto-key-retrieve \
-        --encrypt "${args[@]}" --output -
+        --cipher-algo AES256 --compress-algo none --encrypt "${args[@]}" --output -
 }
 
 # Pass when the restored count lies within the live counts taken immediately
