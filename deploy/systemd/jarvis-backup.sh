@@ -352,6 +352,7 @@ init_local() {
     gpg --batch --homedir "$gnupg_home" --armor --export "$fpr" > "$run_dir/recipients.asc"
     prepare_keyring "$run_dir/check" "$run_dir/recipients.asc"
     gpgconf --homedir "$run_dir/check" --kill all >/dev/null 2>&1 || true
+    gpgconf --homedir "$run_dir/check" --remove-socketdir >/dev/null 2>&1 || true
     install -d -m 0700 "$config_dir" "$dest"
     safe_dir "$config_dir"
     safe_dir "$dest"
@@ -569,7 +570,10 @@ restore_test() {
 
 cleanup() {
     [[ -z ${verify_container:-} ]] || docker rm -f "$verify_container" >/dev/null 2>&1 || true
-    [[ -z ${gnupg_home:-} ]] || gpgconf --homedir "$gnupg_home" --kill all >/dev/null 2>&1 || true
+    if [[ -n ${gnupg_home:-} ]]; then
+        gpgconf --homedir "$gnupg_home" --kill all >/dev/null 2>&1 || true
+        gpgconf --homedir "$gnupg_home" --remove-socketdir >/dev/null 2>&1 || true
+    fi
     [[ -z ${run_dir:-} ]] || rm -rf -- "$run_dir"
     [[ -z ${staging_dir:-} ]] || rm -rf -- "$staging_dir"
 }

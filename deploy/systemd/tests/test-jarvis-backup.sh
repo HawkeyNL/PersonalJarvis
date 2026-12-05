@@ -12,6 +12,7 @@ fixture=$(mktemp -d)
 cleanup_fixture() {
     for home in "$fixture"/keys-* "$fixture"/pin-* "$fixture/run/gnupg" "$fixture/local/pub"; do
         gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+        gpgconf --homedir "$home" --remove-socketdir >/dev/null 2>&1 || true
     done
     rm -rf -- "$fixture"
 }
@@ -117,12 +118,13 @@ jq -e --arg sha "$(sha256sum < "$fixture/run/export.surql" | cut -d' ' -f1)" \
 expect_fail gpg --batch --homedir "$fixture/keys-other" -d "$fixture/open/manifest.json.gpg"
 
 # --- Pinned cipher ------------------------------------------------------------------
-# Decrypting file $2 with keyring $1 reports AES-256 (algorithm 9), and the
-# packets hold no compressed layer.
+# Decrypting file $2 with keyring $1 reports AES-256 (algorithm 9) with
+# integrity protection (MDC, or an AEAD mode), and the packets hold no
+# compressed layer.
 pinned_packets() {
     local listing
     listing=$(gpg --batch --homedir "$1" --status-fd 1 --list-packets -- "$2" 2>/dev/null)
-    grep -Eq '^\[GNUPG:\] DECRYPTION_INFO [0-9]+ 9( |$)' <<< "$listing" && [[ $listing != *':compressed packet:'* ]]
+    grep -Eq '^\[GNUPG:\] DECRYPTION_INFO (2 9( |$)|0 9 [1-9])' <<< "$listing" && [[ $listing != *':compressed packet:'* ]]
 }
 [[ $(declare -f encrypt_to) == *'--cipher-algo AES256 --compress-algo none'* ]]
 for name in "${members[@]}"; do pinned_packets "$fixture/keys-owner" "$fixture/open/$name"; done
@@ -421,16 +423,19 @@ jq -c --arg h "$(sha256sum < "$local_root/open/surrealdb.surql.zst.gpg" | cut -d
     '.members["surrealdb.surql.zst.gpg"].sha256 = $h' "$local_root/restored/manifest.json" \
     | encrypt_to > "$local_root/open/manifest.json.gpg"
 repack 'export does not match the manifest'
-# A manifest that decompresses past the cap is refused before it lands.
-rm -r "$local_root/open"
-cp -a "$local_root/open.good" "$local_root/open"
-head -c $((2 * 1024 * 1024)) /dev/zero | encrypt_to > "$local_root/open/manifest.json.gpg"
-repack 'cannot decrypt the manifest'
-# Archives from releases before the cipher pin (gpg compression, cipher from
-# the key preferences) still verify and restore.
+# Encryption as releases before the cipher pin did it: gpg compression and the
+# cipher from the key preferences.
 legacy_encrypt() {
     gpg --batch --quiet --homedir "$gnupg_home" --trust-model always --encrypt --recipient "${recipients[0]}" --output -
 }
+# A small manifest that decompresses past the cap (a decompression bomb) is
+# refused before it lands.
+rm -r "$local_root/open"
+cp -a "$local_root/open.good" "$local_root/open"
+head -c $((2 * 1024 * 1024)) /dev/zero | legacy_encrypt > "$local_root/open/manifest.json.gpg"
+(( $(stat -c %s "$local_root/open/manifest.json.gpg") < 64 * 1024 ))
+repack 'cannot decrypt the manifest'
+# Archives from those releases still verify and restore.
 rm -r "$local_root/open"
 cp -a "$local_root/open.good" "$local_root/open"
 zstd -q -c < "$local_root/restored/export.surql" | legacy_encrypt > "$local_root/open/surrealdb.surql.zst.gpg"

@@ -29,8 +29,8 @@ The symmetric cipher is fixed at AES-256 for every member, whatever cipher
 order the recipient keys prefer. If a key does not list AES-256 at all, gpg
 logs a "forcing symmetric cipher" warning and still uses AES-256. When every
 recipient key advertises AEAD support, gpg uses AES-256 in OCB mode, which
-needs GnuPG 2.3 or later to decrypt; keys made with the default settings of
-GnuPG 2.4 do not advertise it. Members are not compressed by gpg, because the
+needs GnuPG 2.3 or later to decrypt. Keys made with GnuPG 2.3.x advertise
+AEAD; keys made with the default settings of GnuPG 2.4 do not. Members are not compressed by gpg, because the
 data members are zstd streams already. Decryption needs no extra options:
 archives from older releases, which were compressed and used the cipher the
 keys preferred, verify and restore as before.
