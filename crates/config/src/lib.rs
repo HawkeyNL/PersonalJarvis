@@ -10,6 +10,7 @@
 
 #[cfg(unix)]
 pub mod activation;
+pub mod env_template;
 
 use std::{
     fmt,
@@ -713,6 +714,39 @@ fn default_speech_whisper_language() -> String {
 }
 
 impl AppConfig {
+    /// The field names serde reads, in declaration order. Each is a
+    /// `JARVIS_<NAME>` setting once upper-cased. AppConfig has no `flatten`,
+    /// so this list is complete.
+    pub fn field_names() -> &'static [&'static str] {
+        use serde::de::{Error, Visitor};
+
+        struct Capture<'a>(&'a mut &'static [&'static str]);
+        impl<'de> serde::Deserializer<'de> for Capture<'_> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+                Err(Error::custom("field names only"))
+            }
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                *self.0 = fields;
+                Err(Error::custom("field names only"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        let mut fields: &'static [&'static str] = &[];
+        let _ = Self::deserialize(Capture(&mut fields));
+        fields
+    }
+
     /// Load configuration from `jarvis.toml` (optional) and `JARVIS_` env vars.
     ///
     /// Environment variables take precedence over the file.
@@ -1037,6 +1071,14 @@ mod tests {
         assert_eq!(custom.path, "/tmp/fixture-policy.json");
     }
     use super::*;
+
+    #[test]
+    fn field_names_lists_every_setting() {
+        let names = super::AppConfig::field_names();
+        assert_eq!(names.first(), Some(&"bind_addr"));
+        assert_eq!(names.last(), Some(&"crypto_evm_rpc_polygon_url"));
+        assert!(names.contains(&"surreal_password"));
+    }
 
     #[test]
     fn debug_redacts_the_database_password() {
