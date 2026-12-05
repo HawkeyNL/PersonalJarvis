@@ -118,7 +118,8 @@ const TIME_STOP_ONLY: ExitRules = ExitRules {
 const AGENT_ENTRY_OBSERVE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// ... and all of a decision's entries together: those left when this has
 /// passed are skipped (`apply_deadline`), so applying a decision leaves the
-/// tick most of [`TICK_TIMEOUT`].
+/// tick most of [`TICK_TIMEOUT`]. The daily review's wallet changes and
+/// proposals are bounded by it the same way.
 const AGENT_APPLY_DEADLINE: StdDuration = StdDuration::from_secs(20);
 /// Time the rug checks may spend in a tick, each budget counted from when
 /// its checks start: the held positions (a sell quote each, the creator's
@@ -2276,7 +2277,7 @@ struct AgentEnv<'t, 'a> {
     db: &'t Database,
     source: &'t dyn MarketSource,
     profile: &'t PaperProfile,
-    handle: &'t PaperHandle,
+    handle: &'t Arc<PaperHandle>,
     versions: &'t HashMap<u32, Version>,
     enabled: &'t [(&'a str, u32, &'a StrategyConfig, &'a FilterRules)],
     caps: &'t mut Caps<'a>,
@@ -2370,6 +2371,8 @@ async fn agent_schedule(
             max_position_usd: p.max_position_usd,
             settings: agent.settings,
             events: agent.events.clone(),
+            copy: p.copy.clone(),
+            handle: env.handle.clone(),
         };
         agent.in_flight = Some(InFlight::Review(tokio::spawn(agent::run_review(review))));
         return Ok(());
@@ -4759,6 +4762,8 @@ mod tests {
             max_position_usd: profile.max_position_usd,
             settings: agent::AgentSettings::new(None, None, false).unwrap(),
             events: Some(hub.clone()),
+            copy: None,
+            handle: Arc::new(PaperHandle::new(true)),
         };
         let review = |proposals: serde_json::Value| {
             brain.reply(Ok(serde_json::json!({"proposals": proposals}).to_string()))
@@ -4912,6 +4917,204 @@ mod tests {
             ("invalid_output", Some("unknown_id"))
         );
         assert_eq!(store::max_version(&db).await?, Some(b_v));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn the_review_drops_and_pauses_copy_wallets_and_never_follows(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use copy::store as copy_store;
+        use jarvis_onchain::copy::{DropReason, WalletSource, WalletStatus};
+        const WALLETS: [&str; 3] = [
+            "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+            "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+            "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T",
+        ];
+        let db = connect("memecoin_copy_review").await?;
+        let mut json = fixture_json();
+        json["copy"] = serde_json::json!({"min_leader_hold_secs": 90});
+        let profile = PaperProfile::parse(&json.to_string())?;
+        seed_strategies(&db, &profile.rules).await?;
+        copy::seed(&db, &profile.rules).await?;
+        let statuses = [
+            WalletStatus::Followed,
+            WalletStatus::Probation,
+            WalletStatus::Candidate,
+        ];
+        for (address, status) in WALLETS.into_iter().zip(statuses) {
+            copy_store::add_wallet(&db, address, WalletSource::Discovered, "test").await?;
+            copy_store::set_status(&db, address, status, None, "test").await?;
+        }
+        let brain = ScriptedBrain::new();
+        let handle = Arc::new(PaperHandle::new(true));
+        let env = || agent::ReviewEnv {
+            db: db.clone(),
+            brain: brain.clone(),
+            rules: profile.rules.clone(),
+            costs: profile.costs.clone(),
+            stake_usd: profile.stake_usd,
+            max_position_usd: profile.max_position_usd,
+            settings: agent::AgentSettings::new(None, None, false).unwrap(),
+            events: None,
+            copy: profile.copy.clone(),
+            handle: handle.clone(),
+        };
+        let reply = |wallets: serde_json::Value| {
+            brain.reply(Ok(
+                serde_json::json!({"proposals": [], "wallets": wallets}).to_string()
+            ))
+        };
+        let wallet = |address: &'static str| {
+            let db = db.clone();
+            async move {
+                copy_store::wallet(&db, address)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or("missing")
+            }
+        };
+        let latest = || async {
+            store::recent_decisions(&db, 1)
+                .await
+                .map(|mut r| r.remove(0))
+        };
+
+        // A reply that tries to follow a wallet is dropped whole.
+        reply(serde_json::json!([
+            {"wallet_id": "w0", "action": "drop"},
+            {"wallet_id": "w1", "action": "follow"},
+        ]));
+        agent::run_review(env()).await;
+        let input = brain.inputs()[0].1.clone();
+        agent::tests::assert_numbers_only(&input);
+        for address in WALLETS {
+            assert!(!input.to_string().contains(address));
+        }
+        // The polled wallets only, followed first; the copy strategy too.
+        let offered = &input["copy"]["wallets"];
+        assert_eq!(offered.as_object().map(|w| w.len()), Some(2));
+        assert_eq!(
+            (
+                offered["w0"]["followed"].clone(),
+                offered["w1"]["followed"].clone()
+            ),
+            (1.into(), 0.into())
+        );
+        assert_eq!(input["copy"]["min_leader_hold_secs"], 90);
+        assert!(input["strategies"]
+            .as_object()
+            .ok_or("no strategies")?
+            .values()
+            .any(|s| s["config"]["family"] == "copy"));
+        let row = latest().await?;
+        assert_eq!(
+            (row.kind.as_str(), row.reason_code.as_deref()),
+            ("invalid_output", Some("forbidden_wallet_action"))
+        );
+        assert_eq!(wallet(WALLETS[0]).await?.status, WalletStatus::Followed);
+        assert!(!handle.copy.disabled(WALLETS[0]));
+
+        // Drop the followed wallet, pause the probation one.
+        reply(serde_json::json!([
+            {"wallet_id": "w0", "action": "drop"},
+            {"wallet_id": "w1", "action": "pause"},
+        ]));
+        agent::run_review(env()).await;
+        let dropped = wallet(WALLETS[0]).await?;
+        assert_eq!(
+            (
+                dropped.status,
+                dropped.drop_reason,
+                dropped.changed_by.as_str()
+            ),
+            (
+                WalletStatus::Dropped,
+                Some(DropReason::ClaudeReview),
+                "claude"
+            )
+        );
+        let paused = wallet(WALLETS[1]).await?;
+        assert_eq!(
+            (
+                paused.status,
+                paused.disabled_by_owner,
+                paused.changed_by.as_str()
+            ),
+            (WalletStatus::Probation, true, "claude")
+        );
+        // Both stop at once; the candidate was never offered.
+        assert!(handle.copy.disabled(WALLETS[0]) && handle.copy.disabled(WALLETS[1]));
+        assert!(!handle.copy.disabled(WALLETS[2]));
+        assert_eq!(wallet(WALLETS[2]).await?.status, WalletStatus::Candidate);
+        let rows = store::recent_decisions(&db, 2).await?;
+        let reasons: Vec<_> = rows
+            .iter()
+            .rev()
+            .map(|r| (r.kind.as_str(), r.reason_code.as_deref()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("propose", Some("wallet_dropped")),
+                ("propose", Some("wallet_paused"))
+            ]
+        );
+
+        // Which wallets were hit is in Core's security audit only.
+        let audited: Vec<serde_json::Value> = db
+            .query("SELECT event, outcome, detail, ts FROM security_audit ORDER BY ts")
+            .await?
+            .check()?
+            .take(0)?;
+        let audited: Vec<(&str, &str, &str)> = audited
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["event"].as_str()?,
+                    row["outcome"].as_str()?,
+                    row["detail"].as_str()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (
+                    "memecoin.copy_wallet.claude_drop",
+                    "wallet_dropped",
+                    WALLETS[0]
+                ),
+                (
+                    "memecoin.copy_wallet.claude_pause",
+                    "wallet_paused",
+                    WALLETS[1]
+                ),
+            ]
+        );
+
+        // Neither is offered again, so neither can be resumed by a review,
+        // and nothing of the audit reaches a later input.
+        reply(serde_json::json!([]));
+        agent::run_review(env()).await;
+        let input = brain.inputs()[2].1.clone();
+        assert_eq!(input["copy"]["wallets"], serde_json::json!({}));
+        agent::tests::assert_numbers_only(&input);
+        for address in WALLETS {
+            assert!(!input.to_string().contains(address));
+        }
+
+        // Copy off: no wallet and no copy strategy is sent.
+        reply(serde_json::json!([]));
+        agent::run_review(agent::ReviewEnv {
+            copy: None,
+            ..env()
+        })
+        .await;
+        let input = brain.inputs()[3].1.clone();
+        assert!(input.get("copy").is_none());
+        assert!(!input.to_string().contains("\"copy\""));
         Ok(())
     }
 }

@@ -824,7 +824,13 @@ pub(crate) async fn copy_wallets(_authed: Authed, State(state): State<AppState>)
         wallets.extend(bounded(copy_store::list_dropped(&state.db, room)).await?);
     }
     let config = state.memecoin.copy.config();
-    let gates = config.map_or_else(onchain_copy::GateRules::default, |c| c.gates);
+    let mut gates = config.map_or_else(onchain_copy::GateRules::default, |c| c.gates);
+    if config.is_some() {
+        // As raised by Claude's review; the profile's if that cannot be read.
+        gates = crate::memecoin::copy::gates(&state.db, gates)
+            .await
+            .unwrap_or(gates);
+    }
     let budget = config.and_then(|c| {
         let mut budget = c.budget.lock().ok()?;
         let throttled = budget.throttled(OffsetDateTime::now_utc());

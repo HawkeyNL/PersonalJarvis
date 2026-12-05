@@ -350,6 +350,50 @@ Claude can never enable a strategy. A new strategy is named
 false. Each proposal is recorded as a `propose` row with `accepted` or the
 reason it was refused.
 
+Applying a reply is bounded like a decision's entries: the wallet changes
+come first and get 20 s, the backtest series load gets 20 s (without it a
+proposal is recorded `unbacktested`), and then the proposals get 20 s of
+their own. Whatever is left is recorded as `apply_deadline`.
+
+**Copy in the review.** Only with a `copy` profile section; without one no
+copy wallet and no copy strategy is sent. The input then also holds:
+- the profile's gate thresholds (`min_leader_hold_secs`,
+  `min_launch_age_secs`);
+- the polled wallets (followed and probation, not disabled; at most 10,
+  followed first) as `w0`…`w9`, with numbers only: followed as 0 or 1, buy
+  signals and shadow signals seen, round trips, active days, median hold,
+  the leader's median return, our median lateness, our copies' net result
+  and drawdown in bps of the stake, losing streak, and the number of mints
+  our copies left by a rug exit. Addresses, mints and token names stay in
+  Core.
+
+Claude may add `"wallets": [{"wallet_id": "w0", "action": "drop"}]`, with
+`drop` (dropped for good, reason `claude_review`) or `pause` (disabled with
+`changed_by` `claude`, until the owner's signed enable) as the only
+actions. Any other action, such as follow, promote, resume or add, drops the
+whole reply (`forbidden_wallet_action`), as do an unknown or repeated id and
+any unknown field. Both actions stop the wallet's entries at once; its held
+positions still exit with it. Each is recorded as a `propose` row
+(`wallet_dropped`, `wallet_paused`, or why it failed). Which wallet it hit
+is kept only in Core's security audit
+(`memecoin.copy_wallet.claude_drop` or `claude_pause`, with the address),
+never in a decision row or any later input. A dropped or paused wallet is
+never offered again, so a review cannot bring it back.
+
+Claude may change the copy strategy like any other, within the code bounds,
+and its `copy` block may also set `min_leader_hold_secs` and
+`min_launch_age_secs` (up to a day), which raise the profile's gate
+thresholds for the scoring. A copy version may always tighten, but loosen
+only back to the owner's values, never past them (`loosening`): the
+profile's gate thresholds, and for every other limit the `copy-leaders`
+seed's value. That covers the per-signal limits, the sizes, the stops
+(dropping the trailing stop counts as loosening), the maximum hold, the
+assumed slippage (lower is looser), the daily entries, the cooldown and the
+filters (pool at least an hour old, $50k liquidity). The take profit and
+the optional entry confirmations have no looser side and stay free within
+the code bounds. The code floors (a 30 s hold, a 60 s launch age) still
+apply.
+
 ## Owner controls
 
 - **Disable** is immediate and needs only the owner's session: entries of
@@ -576,6 +620,12 @@ the wallet again; a followed wallet then starts probation over.
 - Drop rules apply to probation and followed wallets: drawdown, losing
   streak, rug exposure, front-running copiers, too-fast holds, inactivity and
   clusters.
+- The hold and launch-age thresholds are the profile's, raised by the copy
+  strategy's active version when Claude's review raised them. When that
+  version cannot be read, the day's rescoring is skipped.
+- Claude's daily review may drop or pause a polled wallet (see
+  [Strategy review](#strategy-review)); it can never follow, promote, enable
+  or add one.
 
 **Polling.** The followed and probation wallets the owner has not disabled
 are polled (followed first, at most `max_polled_wallets`), plus the leaders
@@ -693,7 +743,8 @@ each tick, and a tick waits at most one copy run.
   `limit` and `throttled` for the UTC day; `null` while copy is off or the
   budget cannot be read),
   `insider_gate_evaluated` (`false` for now) and `thresholds`, so apps
-  hard-code none of them: the effective `min_leader_hold_secs`,
+  hard-code none of them: the effective `min_leader_hold_secs` (the
+  profile's, raised by the copy strategy's active version),
   `probation` (`min_shadow_signals`, `median_return_above_bps`,
   `max_median_lateness_bps`) and `drop` (`drawdown_usd`, which is `null`
   while copy is off, `losing_streak`, `rugged_mints`, `front_runs` within

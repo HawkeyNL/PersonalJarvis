@@ -15,6 +15,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use time::Duration;
 
+use crate::copy::GateRules;
 use crate::filter::{FilterRules, Loosening};
 use crate::paper::CostModel;
 use crate::signals::{self, Series, SignalId};
@@ -252,9 +253,9 @@ pub struct StrategyConfig {
 }
 
 /// When a copy strategy follows a leader's swap. Each bound's loose end is
-/// the default, so a proposed config can only tighten these. Every field is
-/// required in JSON: a proposal that leaves one out is refused rather than
-/// silently reset to the loose default.
+/// the default, so a proposed config can only tighten these. Every field
+/// but the two gate raises is required in JSON: a proposal that leaves one
+/// out is refused rather than silently reset to the loose default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopyParams {
@@ -268,6 +269,13 @@ pub struct CopyParams {
     pub leader_exit_share_bps: u32,
     /// Skip a leader buy smaller than this.
     pub min_leader_buy_lamports: u64,
+    /// Raise the profile's copy gate thresholds (see [`Self::gates`]).
+    /// Absent: the profile's own; never serialized when absent, so configs
+    /// without them keep their recorded JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_leader_hold_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_launch_age_secs: Option<u64>,
 }
 
 impl Default for CopyParams {
@@ -278,6 +286,8 @@ impl Default for CopyParams {
             decision_delay_ms: copy_bounds::DECISION_DELAY_MS.0,
             leader_exit_share_bps: copy_bounds::LEADER_EXIT_SHARE_BPS.1,
             min_leader_buy_lamports: copy_bounds::MIN_LEADER_BUY_LAMPORTS.0,
+            min_leader_hold_secs: None,
+            min_launch_age_secs: None,
         }
     }
 }
@@ -291,6 +301,9 @@ pub mod copy_bounds {
     pub const LEADER_EXIT_SHARE_BPS: (u32, u32) = (1_000, 5_000);
     /// 0.2 SOL to 100 SOL.
     pub const MIN_LEADER_BUY_LAMPORTS: (u64, u64) = (200_000_000, 100_000_000_000);
+    /// The gate raises: from the code floors to a day.
+    pub const MIN_LEADER_HOLD_SECS: (u64, u64) = (crate::copy::MIN_LEADER_HOLD_SECS, 86_400);
+    pub const MIN_LAUNCH_AGE_SECS: (u64, u64) = (crate::copy::MIN_LAUNCH_AGE_SECS, 86_400);
 }
 
 impl CopyParams {
@@ -316,7 +329,27 @@ impl CopyParams {
             "min_leader_buy_lamports",
             self.min_leader_buy_lamports,
             MIN_LEADER_BUY_LAMPORTS,
-        )
+        )?;
+        if let Some(secs) = self.min_leader_hold_secs {
+            within("min_leader_hold_secs", secs, MIN_LEADER_HOLD_SECS)?;
+        }
+        if let Some(secs) = self.min_launch_age_secs {
+            within("min_launch_age_secs", secs, MIN_LAUNCH_AGE_SECS)?;
+        }
+        Ok(())
+    }
+
+    /// The profile's gate thresholds, raised by this config's: it can only
+    /// make them stricter.
+    pub fn gates(&self, profile: GateRules) -> GateRules {
+        let raise = |floor: Duration, secs: Option<u64>| {
+            secs.and_then(|s| i64::try_from(s).ok())
+                .map_or(floor, |s| floor.max(Duration::seconds(s)))
+        };
+        GateRules {
+            min_leader_hold: raise(profile.min_leader_hold, self.min_leader_hold_secs),
+            min_launch_age: raise(profile.min_launch_age, self.min_launch_age_secs),
+        }
     }
 }
 
@@ -934,6 +967,61 @@ mod tests {
             serde_json::from_str::<StrategyConfig>(&json).unwrap(),
             copy_config()
         );
+    }
+
+    #[test]
+    fn copy_gate_raises_are_optional_bounded_and_only_raise() {
+        let oob = |field| Err(ConfigError::OutOfBounds(OutOfBounds { field }));
+        // Absent from the JSON of a config without them, and optional in it.
+        let json = serde_json::to_value(CopyParams::default()).unwrap();
+        assert!(json.get("min_leader_hold_secs").is_none());
+        let mut raised = copy_config();
+        let params = raised.copy.as_mut().unwrap();
+        params.min_leader_hold_secs = Some(120);
+        params.min_launch_age_secs = Some(600);
+        let json = serde_json::to_string(&raised).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StrategyConfig>(&json).unwrap(),
+            raised
+        );
+        assert!(raised.validate(&rules()).is_ok());
+        // Never below the code floors, never above a day.
+        type Mutation = fn(&mut CopyParams);
+        let out: &[(Mutation, &str)] = &[
+            (
+                |p| p.min_leader_hold_secs = Some(29),
+                "min_leader_hold_secs",
+            ),
+            (
+                |p| p.min_leader_hold_secs = Some(86_401),
+                "min_leader_hold_secs",
+            ),
+            (|p| p.min_launch_age_secs = Some(59), "min_launch_age_secs"),
+            (
+                |p| p.min_launch_age_secs = Some(86_401),
+                "min_launch_age_secs",
+            ),
+        ];
+        for (mutate, field) in out {
+            let mut c = copy_config();
+            mutate(c.copy.as_mut().unwrap());
+            assert_eq!(c.validate(&rules()).map(|_| ()), oob(field));
+        }
+        // They raise the profile's thresholds and never lower them.
+        let profile = GateRules {
+            min_leader_hold: Duration::seconds(90),
+            min_launch_age: Duration::seconds(300),
+        };
+        let gates = raised.copy.unwrap().gates(profile);
+        assert_eq!(gates.min_leader_hold, Duration::seconds(120));
+        assert_eq!(gates.min_launch_age, Duration::seconds(600));
+        let lower = CopyParams {
+            min_leader_hold_secs: Some(60),
+            min_launch_age_secs: Some(60),
+            ..CopyParams::default()
+        };
+        assert_eq!(lower.gates(profile), profile);
+        assert_eq!(CopyParams::default().gates(profile), profile);
     }
 
     #[test]
