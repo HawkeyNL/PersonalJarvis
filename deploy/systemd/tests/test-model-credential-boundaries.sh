@@ -146,5 +146,7 @@ grep -Fq 'readonly surreal_env=$secret_dir/surreal.env' "$generator"
 installer="$repo_dir/deploy/systemd/install-home-node-core.sh"
 grep -Fq 'surreal_env=/etc/jarvis/secrets/surreal.env' "$installer"
 grep -Fq "sed -n 's/^JARVIS_SURREAL_PASSWORD=//p' \"\${password_files[@]}\" | tail -n 1" "$installer"
+# A password only in surreal.env requires units that load it.
+grep -Fq 'grep -Fxq "EnvironmentFile=-$surreal_env" "$unit_source$unit"' "$installer"
 
 echo "Model/credential boundary checks passed"

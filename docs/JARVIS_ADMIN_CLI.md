@@ -354,16 +354,27 @@ sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
 
 # 2. Remove it from core.env, keeping a root-only copy until Core is healthy.
 sudo install -o root -g root -m 0600 /etc/jarvis/core.env /etc/jarvis/core.env.before-surreal-move
-sudo sed -i '/^JARVIS_SURREAL_PASSWORD=/d' /etc/jarvis/core.env
+sudo flock -n /run/jarvis-admin-config.lock sed -i '/^JARVIS_SURREAL_PASSWORD=/d' /etc/jarvis/core.env
 sudo stat -c '%U:%G:%a' /etc/jarvis/core.env  # must print root:jarvis:640
 sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
 sudo rm /etc/jarvis/core.env.before-surreal-move
 ```
 
 Rollback after step 1: `sudo rm /etc/jarvis/secrets/surreal.env`, then restart
-both services. Rollback after step 2: `sudo install -o root -g jarvis -m 0640
-/etc/jarvis/core.env.before-surreal-move /etc/jarvis/core.env`, then restart
 both services.
+
+Rollback after step 2, and **before rolling back to a release older than the
+one that loads `surreal.env`** (its units do not read that file, so Core would
+start without a password): put the line back in `core.env`, then restart both
+services.
+
+```bash
+sudo flock -n /run/jarvis-admin-config.lock sh -c "cp -p /etc/jarvis/core.env /etc/jarvis/.core.env.restore &&
+  grep '^JARVIS_SURREAL_PASSWORD=' /etc/jarvis/secrets/surreal.env >> /etc/jarvis/.core.env.restore &&
+  mv -f /etc/jarvis/.core.env.restore /etc/jarvis/core.env"
+sudo stat -c '%U:%G:%a' /etc/jarvis/core.env  # must print root:jarvis:640
+sudo systemctl restart jarvis-config-broker jarvis-core && sudo jarvis health
+```
 
 ## Memecoin paper trader
 

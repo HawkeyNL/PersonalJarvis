@@ -39,7 +39,8 @@ done
 [[ $password_file == /run/* && -f $password_file && ! -L $password_file ]] || fail "password file must be a regular file below /run"
 [[ $(stat -c '%U:%G:%a' "$password_file") == root:root:600 ]] || fail "password file must be root:root mode 0600"
 [[ ! -e $env_file ]] || fail "$env_file already exists; refusing to rotate credentials or bootstrap state"
-[[ ! -e $surreal_env && ! -L $surreal_env ]] || fail "$surreal_env already exists; refusing to rotate credentials"
+[[ ! -e $surreal_env && ! -L $surreal_env ]] ||
+    fail "$surreal_env already exists without $env_file; refusing to rotate credentials (after an interrupted run, remove it and retry with the same password file)"
 [[ -d $secret_dir && ! -L $secret_dir && $(stat -c '%U:%G:%a' "$secret_dir") == root:jarvis:750 ]] ||
     fail "$secret_dir must be a root:jarvis mode 0750 directory (run prepare-home-node.sh first)"
 command -v openssl >/dev/null 2>&1 || fail "openssl is required"
@@ -58,9 +59,10 @@ db_password=$(<"$password_file")
 bootstrap_secret=$(openssl rand -hex 32)
 bootstrap_hash=$(printf %s "$bootstrap_secret" | sha256sum | awk '{print $1}')
 umask 077
+tmp= secret_tmp=
+trap 'rm -f -- ${tmp:+"$tmp"} ${secret_tmp:+"$secret_tmp"}' EXIT
 secret_tmp=$(mktemp "$secret_dir/.surreal.env.XXXXXX")
 tmp=$(mktemp /etc/jarvis/.core.env.XXXXXX)
-trap 'rm -f -- "$tmp" "$secret_tmp"' EXIT
 printf 'JARVIS_SURREAL_PASSWORD=%s\n' "$db_password" > "$secret_tmp"
 cat > "$tmp" <<EOF
 JARVIS_ENVIRONMENT=production

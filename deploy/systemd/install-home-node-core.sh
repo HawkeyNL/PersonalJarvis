@@ -316,6 +316,18 @@ value=$(sed -n 's/^JARVIS_SURREAL_PASSWORD=//p' "${password_files[@]}" | tail -n
     exit 1
 }
 unset value
+# A password only in surreal.env needs units that load it; an older release's
+# units would start Core without one.
+if ! grep -Eq '^JARVIS_SURREAL_PASSWORD=.' /etc/jarvis/core.env; then
+    unit_source=$repo_dir/deploy/systemd/
+    [[ $release_has_managed_systemd == true ]] && unit_source=$release_dir/systemd-
+    for unit in jarvis-core.service jarvis-config-broker.service; do
+        grep -Fxq "EnvironmentFile=-$surreal_env" "$unit_source$unit" || {
+            echo "this release's $unit does not load $surreal_env; keep JARVIS_SURREAL_PASSWORD in /etc/jarvis/core.env for it" >&2
+            exit 1
+        }
+    done
+fi
 
 # Production Core serves its API only on this socket, for the local Caddy.
 api_socket=$(sed -n 's/^JARVIS_API_UNIX_SOCKET=//p' /etc/jarvis/core.env | tail -n 1)
