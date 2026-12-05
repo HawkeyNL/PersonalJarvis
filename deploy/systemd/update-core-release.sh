@@ -915,6 +915,21 @@ restore_release_transaction() {
         http://127.0.0.1:8080/readyz >/dev/null || return 1
 }
 
+# Adds the settings the candidate knows and core.env lacks, as commented, off
+# lines, with the candidate's own binary and template. It never changes an
+# existing line, so a refusal only warns: core.env stays untouched and the
+# verified release still activates.
+merge_core_env() {
+    local release=$1 output
+    jq -e '.tooling.core_env_template == 1' "$release/release.json" >/dev/null 2>&1 || return 0
+    if output=$(timeout 60 "$release/jarvis" env merge --template "$release/core.env.template" </dev/null 2>&1); then
+        printf 'jarvis updater: %s\n' "$output"
+    else
+        printf 'jarvis updater: WARNING core.env not merged: %s; run sudo jarvis env merge after fixing\n' \
+            "${output#jarvis: }" >&2
+    fi
+}
+
 activate_managed_release() {
     local release=$1 previous=$2 backup temporary_link=/opt/jarvis/.current.new
     local unit_manager="$release/manage-systemd-units"
@@ -1023,6 +1038,7 @@ activate_managed_release() {
         # backup, the only copy of the previous units, for manual recovery.
         fail "managed unit installation failed; see the unit manager messages above; recovery files retained at $backup"
     fi
+    merge_core_env "$release"
     rm -f -- "$temporary_link"
     ln -s "$release" "$temporary_link"
     mv -Tf "$temporary_link" "$current_link"

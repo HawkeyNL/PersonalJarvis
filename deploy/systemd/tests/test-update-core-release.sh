@@ -166,6 +166,7 @@ write_release() {
     local subscription_workers=${10:-false}
     # An environment toggle keeps the positional call sites unchanged.
     local backup_timer=${JARVIS_FIXTURE_BACKUP_TIMER:-false}
+    local core_env_template=${JARVIS_FIXTURE_CORE_ENV:-false}
     mkdir -p "$root/jarvis-core-$tag"
     chmod 0755 "$root/jarvis-core-$tag"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$root/jarvis-core-$tag/jarvis-api"
@@ -176,7 +177,23 @@ write_release() {
     chmod 0755 "$root/jarvis-core-$tag/jarvis-codex-broker"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$root/jarvis-core-$tag/jarvis-agent-bundle"
     chmod 0755 "$root/jarvis-core-$tag/jarvis-agent-bundle"
-    printf '#!/usr/bin/env bash\nprintf "Jarvis admin %s\\n"\n' "$tag" > "$root/jarvis-core-$tag/jarvis"
+    {
+        printf '#!/usr/bin/env bash\n'
+        # `jarvis env merge` is logged beside systemctl calls so the test can
+        # check its order; a marker file makes it refuse.
+        cat <<'EOF'
+if [[ ${1:-} == env ]]; then
+    printf 'jarvis %s\n' "$*" >> "$JARVIS_UPDATER_FIXTURE/systemctl.log"
+    if [[ -e $JARVIS_UPDATER_FIXTURE/core-env-refused ]]; then
+        echo 'jarvis: core.env line 2 has a carriage return (CRLF); convert the file to LF by hand' >&2
+        exit 1
+    fi
+    echo 'core.env: added 1 settings (commented, off): JARVIS_MEMORY_ENABLED'
+    exit 0
+fi
+EOF
+        printf 'printf "Jarvis admin %s\\n"\n' "$tag"
+    } > "$root/jarvis-core-$tag/jarvis"
     chmod 0755 "$root/jarvis-core-$tag/jarvis"
     printf '#!/usr/bin/env bash\n[[ ${1:-} == --component-version ]] && { printf "%%s\\n" "%s"; exit 0; }\nexit 0\n' \
         "$app_version" > "$root/jarvis-core-$tag/jarvis-core-admin"
@@ -248,6 +265,10 @@ write_release() {
             chmod 0644 "$root/jarvis-core-$tag/systemd-$unit"
         done
     fi
+    if [[ $core_env_template == true ]]; then
+        cp "$repo_dir/deploy/systemd/core.env.template" "$root/jarvis-core-$tag/core.env.template"
+        chmod 0644 "$root/jarvis-core-$tag/core.env.template"
+    fi
     jq -n \
         --arg tag "$tag" \
         --arg schema_sha256 "$schema_sha256" \
@@ -259,7 +280,8 @@ write_release() {
         --argjson laya_runtime "$laya_runtime" \
         --argjson subscription_workers "$subscription_workers" \
         --argjson backup_timer "$backup_timer" \
-        '{tag: $tag, revision: "0123456789abcdef0123456789abcdef01234567", schema_sha256: $schema_sha256, components: {core: $core_version, cli: $cli_version, core_admin: $app_version}, tooling: ({private_agents: 1} + if $admin_helpers then {admin_helpers: 1} else {} end + if $systemd_units then {systemd_units: 1} else {} end + if $laya_runtime then {laya_runtime: 1} else {} end + if $subscription_workers then {subscription_workers: 1} else {} end + if $backup_timer then {backup_timer: 1} else {} end)}' \
+        --argjson core_env_template "$core_env_template" \
+        '{tag: $tag, revision: "0123456789abcdef0123456789abcdef01234567", schema_sha256: $schema_sha256, components: {core: $core_version, cli: $cli_version, core_admin: $app_version}, tooling: ({private_agents: 1} + if $admin_helpers then {admin_helpers: 1} else {} end + if $systemd_units then {systemd_units: 1} else {} end + if $laya_runtime then {laya_runtime: 1} else {} end + if $subscription_workers then {subscription_workers: 1} else {} end + if $backup_timer then {backup_timer: 1} else {} end + if $core_env_template then {core_env_template: 1} else {} end)}' \
         > "$root/jarvis-core-$tag/release.json"
     chmod 0644 "$root/jarvis-core-$tag/release.json"
     local -a checksummed=(
@@ -288,6 +310,9 @@ write_release() {
     fi
     if [[ $backup_timer == true ]]; then
         checksummed+=(jarvis-backup systemd-jarvis-backup.service systemd-jarvis-backup.timer)
+    fi
+    if [[ $core_env_template == true ]]; then
+        checksummed+=(core.env.template)
     fi
     (
         cd "$root/jarvis-core-$tag"
@@ -1228,4 +1253,35 @@ if grep -Eq '^is-enabled( --[a-z-]+)* jarvis-backup[.]service' "$fixture_dir/sys
     echo "updater asked whether the static backup service is enabled" >&2; exit 1
 fi
 unset JARVIS_BACKUP_STATE_FIXTURE
+
+# A candidate that declares core_env_template merges core.env with its own
+# binary and template after the unit install and before Core stops. A refused
+# merge only warns; an undeclared candidate never merges.
+seed_active_release v14.0.0 "$same_migrations"
+: > "$fixture_dir/systemctl.log"
+JARVIS_FIXTURE_CORE_ENV=true prepare_candidate v14.0.1 "$same_migrations"
+run_updater > "$fixture_dir/core-env.out"
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v14.0.1 ]]
+merge_line=$(grep -nFx 'jarvis env merge --template /opt/jarvis/releases/v14.0.1/core.env.template' \
+    "$fixture_dir/systemctl.log" | cut -d: -f1)
+stop_line=$(grep -nFx 'stop jarvis-core.service' "$fixture_dir/systemctl.log" | head -n 1 | cut -d: -f1)
+[[ -n $merge_line && -n $stop_line && $merge_line -lt $stop_line ]]
+grep -Fxq 'jarvis updater: core.env: added 1 settings (commented, off): JARVIS_MEMORY_ENABLED' \
+    "$fixture_dir/core-env.out"
+: > "$fixture_dir/systemctl.log"
+touch "$fixture_dir/core-env-refused"
+JARVIS_FIXTURE_CORE_ENV=true prepare_candidate v14.0.2 "$same_migrations"
+run_updater 2> "$fixture_dir/core-env.err"
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v14.0.2 ]]
+grep -Fxq 'jarvis updater: WARNING core.env not merged: core.env line 2 has a carriage return (CRLF); convert the file to LF by hand; run sudo jarvis env merge after fixing' \
+    "$fixture_dir/core-env.err"
+grep -Fxq 'stop jarvis-core.service' "$fixture_dir/systemctl.log"
+rm -f -- "$fixture_dir/core-env-refused"
+: > "$fixture_dir/systemctl.log"
+prepare_candidate v14.0.3 "$same_migrations"
+run_updater
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v14.0.3 ]]
+if grep -Fq 'jarvis env' "$fixture_dir/systemctl.log"; then
+    echo "an undeclared candidate ran jarvis env merge" >&2; exit 1
+fi
 echo "Home Node updater fixture tests passed"
