@@ -143,7 +143,7 @@ kib_used() {
 }
 
 preflight() {
-    local from=$1 to=$2 id running size needed available
+    local from=$1 to=$2 id running size backup_fs
     check_images "$from" "$to"
     [[ $(configured_image) == "$from" ]] || fail "the configured database image is not $from; this release does not convert from it"
     [[ $(image_line_changes "$from" "$to") == 2 ]] || fail 'surrealdb.env cannot be rewritten by changing only its image line'
@@ -167,10 +167,13 @@ preflight() {
     # log) and, on failure, a restore copy.
     size=$(kib_used "$database")
     [[ $size =~ ^[0-9]+$ ]] || fail 'could not measure the database size'
-    if [[ $(stat -c %d -- "$database") == "$(stat -c %d -- "$backups")" ]]; then
+    # schema-backup creates the backup directory on first use.
+    backup_fs=$backups
+    while [[ ! -d $backup_fs ]]; do backup_fs=${backup_fs%/*}; [[ -n $backup_fs ]] || backup_fs=/; done
+    if [[ $(stat -c %d -- "$database") == "$(stat -c %d -- "$backup_fs")" ]]; then
         need_space "$root" $(( (5 * size + 32768) * 11 / 10 + 131072 ))
     else
-        need_space "$backups" $(( 3 * size * 11 / 10 + 131072 ))
+        need_space "$backup_fs" $(( 3 * size * 11 / 10 + 131072 ))
         need_space "$root" $(( (2 * size + 32768) * 11 / 10 + 131072 ))
     fi
     log "preflight passed: $from to $to"
