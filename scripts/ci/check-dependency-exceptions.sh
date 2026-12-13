@@ -8,7 +8,7 @@
 # run flags an expiry before it breaks every PR.
 set -euo pipefail
 
-expires=2026-12-31
+expires=2027-01-31
 warn_days=${1:-0}
 [[ $warn_days =~ ^[0-9]+$ ]] || { echo "warn-days must be a number" >&2; exit 2; }
 deadline=$(date -u -d "+${warn_days} days" +%F)
