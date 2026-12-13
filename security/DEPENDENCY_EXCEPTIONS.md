@@ -45,8 +45,9 @@ exceptions now expire with RUSTSEC-2026-0381 on 2026-12-31.
 
 Extended once on 2026-12-13, by owner decision, to 2027-01-31: the owner
 decided to upgrade to SurrealDB 4.1 now with a verified local backup, and that
-upgrade (client and server together, with a data conversion) removes all three
-exceptions. The guards are unchanged. No further extension without a new
+upgrade (client and server together, with a data conversion) removes the two
+surrealdb exceptions and is expected to remove RUSTSEC-2026-0381 too; the
+upgrade PR must confirm that with `cargo tree`. The guards are unchanged. No further extension without a new
 owner decision.
 
 These exceptions cover the Core client only. The SurrealDB 2.6.5 server is
