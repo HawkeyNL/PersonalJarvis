@@ -311,7 +311,7 @@ convert() {
         [[ $(diff "$convert_work/out/export.surql" "$convert_work/out/import.surql" | grep -c '^[<>]') == 2 ]] || \
         fail 'normalising the export changed more than the checkpoint field definition'
     rm -f -- "$convert_work/out/export.surql"
-    [[ $fault != bad-export ]] || printf 'THIS IS NOT SURREALQL;\n' >> "$convert_work/out/import.surql"
+    [[ $fault != bad-export ]] || printf 'DEFINE TABLE ;\n' >> "$convert_work/out/import.surql"
 
     run_container "jarvis-engine-to-$suffix" "$to" "$convert_target:/data" "$convert_work/out:/in:ro" surrealkv:/data/jarvis.db
     # SurrealDB 4 does not create them on first use; names are validated.
