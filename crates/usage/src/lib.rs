@@ -640,6 +640,8 @@ pub enum BudgetError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSnapshot {
+    pub monthly_hard_cents: u64,
+    pub monthly_soft_cents: u64,
     pub actual_cents: u64,
     pub reserved_cents: u64,
     pub remaining_hard_cents: u64,
@@ -652,8 +654,9 @@ struct Hold {
     expires_at: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BudgetState {
+    limits: BudgetLimits,
     actual_cents: u64,
     reservations: BTreeMap<String, Hold>,
 }
@@ -667,18 +670,18 @@ impl BudgetState {
 /// Process-local accounting gate.  It is deliberately atomic under one mutex
 /// so concurrent requests cannot reserve the same remaining budget.  Every
 /// hold carries an expiry so a lost caller can never pin budget forever;
-/// durable reservation rows restore holds after a restart.
+/// durable reservation rows restore holds after a restart.  The limits live
+/// under the same mutex so a live budget change can never be observed torn.
 #[derive(Debug)]
 pub struct BudgetBook {
-    limits: BudgetLimits,
     state: Mutex<BudgetState>,
 }
 
 impl BudgetBook {
     pub fn new(limits: BudgetLimits, actual_cents: u64) -> Self {
         Self {
-            limits,
             state: Mutex::new(BudgetState {
+                limits,
                 actual_cents,
                 reservations: BTreeMap::new(),
             }),
@@ -692,10 +695,10 @@ impl BudgetBook {
         expires_at: Instant,
     ) -> Result<(), BudgetError> {
         let id = id.into();
-        if projected_cents > self.limits.per_request_hard_cents {
+        let mut state = self.state.lock().expect("budget mutex poisoned");
+        if projected_cents > state.limits.per_request_hard_cents {
             return Err(BudgetError::RequestCap);
         }
-        let mut state = self.state.lock().expect("budget mutex poisoned");
         if state.reservations.contains_key(&id) {
             return Err(BudgetError::DuplicateReservation);
         }
@@ -703,7 +706,7 @@ impl BudgetBook {
             .actual_cents
             .saturating_add(state.reserved_cents())
             .saturating_add(projected_cents)
-            > self.limits.monthly_hard_cents
+            > state.limits.monthly_hard_cents
         {
             return Err(BudgetError::MonthlyHardCap);
         }
@@ -741,7 +744,7 @@ impl BudgetBook {
             .actual_cents
             .saturating_add(state.reserved_cents())
             .saturating_add(actual_cents)
-            > self.limits.monthly_hard_cents
+            > state.limits.monthly_hard_cents
         {
             // Preserve a reservation at the larger amount so a caller cannot
             // bypass the cap by settling an unexpectedly costly task.
@@ -782,18 +785,26 @@ impl BudgetBook {
             .actual_cents = actual_cents;
     }
 
+    /// Replace the monthly soft and hard limits in place.  The per-request
+    /// cap is a separate knob and stays as configured.  Existing holds are
+    /// kept: lowering below current spend refuses the next reservation.
+    pub fn set_monthly_limits(&self, soft_cents: u64, hard_cents: u64) {
+        let mut state = self.state.lock().expect("budget mutex poisoned");
+        state.limits.monthly_soft_cents = soft_cents;
+        state.limits.monthly_hard_cents = hard_cents;
+    }
+
     pub fn snapshot(&self) -> BudgetSnapshot {
         let state = self.state.lock().expect("budget mutex poisoned");
         let reserved_cents = state.reserved_cents();
+        let committed = state.actual_cents.saturating_add(reserved_cents);
         BudgetSnapshot {
+            monthly_hard_cents: state.limits.monthly_hard_cents,
+            monthly_soft_cents: state.limits.monthly_soft_cents,
             actual_cents: state.actual_cents,
             reserved_cents,
-            remaining_hard_cents: self
-                .limits
-                .monthly_hard_cents
-                .saturating_sub(state.actual_cents.saturating_add(reserved_cents)),
-            above_soft_limit: state.actual_cents.saturating_add(reserved_cents)
-                >= self.limits.monthly_soft_cents,
+            remaining_hard_cents: state.limits.monthly_hard_cents.saturating_sub(committed),
+            above_soft_limit: committed >= state.limits.monthly_soft_cents,
         }
     }
 }
@@ -943,6 +954,40 @@ mod tests {
         assert!(book.cancel("a"));
         book.reserve("b", 300, later).unwrap();
         assert_eq!(book.snapshot().remaining_hard_cents, 500);
+    }
+
+    #[test]
+    fn monthly_limits_change_live_without_touching_the_request_cap() {
+        let book = BudgetBook::new(
+            BudgetLimits {
+                monthly_soft_cents: 800,
+                monthly_hard_cents: 1_000,
+                per_request_hard_cents: 700,
+            },
+            900,
+        );
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        book.set_monthly_limits(500, 800);
+        assert_eq!(
+            book.reserve("lowered", 1, later),
+            Err(BudgetError::MonthlyHardCap)
+        );
+        let snapshot = book.snapshot();
+        assert_eq!(snapshot.remaining_hard_cents, 0);
+        assert!(snapshot.above_soft_limit);
+        assert_eq!(
+            (snapshot.monthly_soft_cents, snapshot.monthly_hard_cents),
+            (500, 800)
+        );
+        book.set_monthly_limits(1_500, 2_000);
+        book.reserve("raised", 500, later).unwrap();
+        assert_eq!(
+            book.reserve("over-request-cap", 701, later),
+            Err(BudgetError::RequestCap)
+        );
+        let snapshot = book.snapshot();
+        assert_eq!(snapshot.remaining_hard_cents, 600);
+        assert!(!snapshot.above_soft_limit);
     }
 
     #[test]

@@ -198,7 +198,9 @@ pub struct AppState {
     /// it never enables direct host execution.
     pub codex_broker_socket: Option<Arc<str>>,
     /// Hard monthly spend cap in EUR-cents across metered API backends (ADR-027).
-    pub budget_cents: u64,
+    /// Shared with the router's availability gate so a change applies to the
+    /// next request without a restart.
+    pub budget_cents: Arc<AtomicU64>,
     /// Metered spend so far this month, in EUR-cents. Mirrors the DB (refreshed
     /// after each call) so the router's sync budget gate can read it cheaply.
     pub spent_cents: Arc<AtomicU64>,

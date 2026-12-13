@@ -281,7 +281,9 @@ async fn main() -> anyhow::Result<()> {
     // Cost guardrail (ADR-027): a hard monthly EUR cap on metered API backends.
     // Seed the in-memory spend counter from this month's DB total so the gate is
     // correct across restarts; the router refuses paid calls once it's reached.
-    let budget_cents = (config.llm_monthly_budget_eur * 100.0).round().max(0.0) as u64;
+    let budget_cents = Arc::new(AtomicU64::new(
+        (config.llm_monthly_budget_eur * 100.0).round().max(0.0) as u64,
+    ));
     let spent_eur = jarvis_usage::month_total_eur(&db).await.unwrap_or(0.0);
     let spent_cents = Arc::new(AtomicU64::new((spent_eur * 100.0).round().max(0.0) as u64));
     let budget_book = jarvis_usage::BudgetBook::new(
@@ -289,7 +291,7 @@ async fn main() -> anyhow::Result<()> {
             monthly_soft_cents: (config.llm_monthly_soft_budget_eur * 100.0)
                 .round()
                 .max(0.0) as u64,
-            monthly_hard_cents: budget_cents,
+            monthly_hard_cents: budget_cents.load(std::sync::atomic::Ordering::Relaxed),
             per_request_hard_cents: (config.llm_request_hard_cap_eur * 100.0).round().max(0.0)
                 as u64,
         },
@@ -408,7 +410,7 @@ async fn main() -> anyhow::Result<()> {
     let availability = Arc::new(BrainAvailability {
         registry: registry.clone(),
         spent_cents: spent_cents.clone(),
-        budget_cents,
+        budget_cents: budget_cents.clone(),
         pricing: pricing_registry.clone(),
     });
     let catalog = jarvis_api::router_catalog(&registry);
@@ -579,7 +581,7 @@ async fn main() -> anyhow::Result<()> {
     });
     notifier.seed_budget(
         spent_cents.load(std::sync::atomic::Ordering::Relaxed),
-        budget_cents,
+        budget_cents.load(std::sync::atomic::Ordering::Relaxed),
     );
 
     // Chat photos live beside Core's other state. A directory that fails its

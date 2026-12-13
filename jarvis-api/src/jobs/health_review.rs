@@ -456,7 +456,9 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
         memecoin_running: state.memecoin.running(),
         memecoin_failing: state.memecoin.last_error().is_some(),
         spent_cents: state.spent_cents.load(std::sync::atomic::Ordering::Relaxed),
-        budget_cents: state.budget_cents,
+        budget_cents: state
+            .budget_cents
+            .load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 

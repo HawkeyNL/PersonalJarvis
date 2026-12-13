@@ -77,7 +77,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         privileged_broker_socket: None,
         model_control: Arc::new(jarvis_api::model_control::ModelControl::new(None)),
         codex_broker_socket: None,
-        budget_cents: 5000,
+        budget_cents: Arc::new(std::sync::atomic::AtomicU64::new(5000)),
         spent_cents: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         budget_gate: Arc::new(jarvis_api::budget_gate::BudgetGate::new(
             jarvis_usage::BudgetBook::new(
