@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use jarvis_client_core::model_control::{MonthlyBudget, MAX_MONTHLY_BUDGET_CENTS};
 use jarvis_llm as llm;
 use jarvis_registry as registry;
 use jarvis_selfdev as selfdev;
@@ -226,6 +227,24 @@ pub(crate) async fn system_privileged_config(
             )
             .await;
         }
+        jarvis_privileged::Operation::BudgetMonthlySet {
+            expected_budget_sha256,
+            ..
+        } => {
+            // `message()` above validated the amounts.
+            let Some(budget) = request.operation.monthly_budget() else {
+                return Err(bad_request("invalid privileged approval"));
+            };
+            return set_budget(
+                &state,
+                authed.device.id,
+                socket,
+                &request,
+                budget,
+                expected_budget_sha256,
+            )
+            .await;
+        }
     };
     let (expected, hash) = state
         .model_control
@@ -404,6 +423,139 @@ fn routing_activation_error() -> (StatusCode, Json<Value>) {
             json!({"error":"model routing could not be verified; paid APIs are off until the owner verifies routing and restarts Core"}),
         ),
     )
+}
+
+/// Signed replacement of `budget.json`. All budget writes run here under the
+/// model mutation lock, so no in-memory compare-and-swap is needed. The new
+/// limits go live only when the file read back holds exactly the signed values.
+async fn set_budget(
+    state: &AppState,
+    device_id: Uuid,
+    socket: &str,
+    request: &jarvis_privileged::SignedRequest,
+    signed: MonthlyBudget,
+    expected_sha256: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let current = state.model_control.read_budget().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"monthly budget is unreadable; owner must repair it as root"})),
+        )
+    })?;
+    if current.sha256 != expected_sha256 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"monthly budget changed; refresh before approving"})),
+        ));
+    }
+    let before = state.budget_gate.snapshot();
+    let forwarded = forward_to_broker(socket, request).await.is_ok();
+    let readback = state.model_control.read_budget();
+    let (event, detail, outcome) = match budget_activation(
+        signed,
+        forwarded,
+        expected_sha256,
+        readback,
+    ) {
+        BudgetActivation::Activate => {
+            set_live_budget(state, signed);
+            let detail = format!(
+                "budget.monthly_set hard {}->{} soft {}->{} cents",
+                before.monthly_hard_cents,
+                signed.monthly_hard_cents,
+                before.monthly_soft_cents,
+                signed.monthly_soft_cents,
+            );
+            tracing::info!(%detail, "monthly budget changed");
+            (
+                "forwarded",
+                detail,
+                Ok(Json(json!({"status":"active","restart_required":false}))),
+            )
+        }
+        BudgetActivation::KeepLive => (
+            "denied",
+            request.operation.action().to_owned(),
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"privileged operation denied"})),
+            )),
+        ),
+        BudgetActivation::FailClosed => {
+            set_live_budget(
+                state,
+                MonthlyBudget {
+                    monthly_hard_cents: 0,
+                    monthly_soft_cents: 0,
+                },
+            );
+            tracing::warn!("monthly budget change unverified; paid APIs are off");
+            (
+                "denied",
+                "budget.monthly_set unverified; budget set to 0".to_owned(),
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(
+                        json!({"error":"monthly budget could not be verified; paid APIs are off until the owner sets the budget again"}),
+                    ),
+                )),
+            )
+        }
+    };
+    record_security_event(
+        state,
+        Some(device_id),
+        "privileged_config",
+        event,
+        Some(&detail),
+    )
+    .await;
+    outcome
+}
+
+/// What a signed budget change leaves live.
+#[derive(Debug, PartialEq, Eq)]
+enum BudgetActivation {
+    /// The file holds exactly the signed values: apply them.
+    Activate,
+    /// The broker refused and the file is provably unchanged.
+    KeepLive,
+    /// Anything else: an unverified write must not leave paid APIs on.
+    FailClosed,
+}
+
+fn budget_activation(
+    signed: MonthlyBudget,
+    forwarded: bool,
+    expected_sha256: &str,
+    readback: Result<crate::model_control::BudgetFile, &'static str>,
+) -> BudgetActivation {
+    match readback {
+        Ok(crate::model_control::BudgetFile {
+            budget: Ok(Some(stored)),
+            ..
+        }) if forwarded && stored == signed => BudgetActivation::Activate,
+        Ok(file) if !forwarded && file.sha256 == expected_sha256 => BudgetActivation::KeepLive,
+        _ => BudgetActivation::FailClosed,
+    }
+}
+
+/// Move the live limits: the book (soft and hard under one lock), then the
+/// router's hard-cap mirror.
+// ponytail: the 90% push is remembered once per month in memory, so after a
+// raise in a month that already alerted there is no second push; persist the
+// marker per budget if that ever matters.
+fn set_live_budget(state: &AppState, budget: MonthlyBudget) {
+    state
+        .budget_gate
+        .set_monthly_limits(budget.monthly_soft_cents, budget.monthly_hard_cents);
+    state
+        .budget_cents
+        .store(budget.monthly_hard_cents, Ordering::Relaxed);
+    state.notifier.seed_budget(
+        state.spent_cents.load(Ordering::Relaxed),
+        budget.monthly_hard_cents,
+    );
 }
 
 fn model_activation_error() -> (StatusCode, Json<Value>) {
@@ -660,6 +812,22 @@ pub(crate) async fn system_model_policy(
     let routing = state.model_routing.snapshot();
     let (routing_unavailable_reason, routing_sha256) =
         crate::model_control::routing_status(&routing, state.model_control.read_routing());
+    let live = state.budget_gate.snapshot();
+    let live_budget = MonthlyBudget {
+        monthly_hard_cents: live.monthly_hard_cents,
+        monthly_soft_cents: live.monthly_soft_cents,
+    };
+    let (budget_source, budget_unavailable_reason, budget_sha256) =
+        crate::model_control::budget_status(
+            live_budget,
+            state.model_control.env_budget(),
+            state.model_control.read_budget(),
+        );
+    let budget_mutation = if state.privileged_broker_socket.is_some() && budget_sha256.is_some() {
+        "device-signed-budget-v1"
+    } else {
+        "unavailable"
+    };
     Json(json!({
         "version": policy.version,
         "models": crate::model_control::priced_models(&policy, &state.pricing_registry),
@@ -675,6 +843,12 @@ pub(crate) async fn system_model_policy(
         } else {
             "unavailable"
         },
+        "budget": live_budget,
+        "budget_source": budget_source,
+        "budget_sha256": budget_sha256,
+        "budget_unavailable_reason": budget_unavailable_reason,
+        "budget_mutation": budget_mutation,
+        "budget_max_cents": MAX_MONTHLY_BUDGET_CENTS,
         "user_id": authed.user.id,
         "device_id": authed.device.id,
         "server_time": time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -999,6 +1173,61 @@ mod tests {
         .unwrap();
         assert_eq!(live.snapshot().unavailable_reason, None);
         assert!(!live.snapshot().paid_api_off());
+    }
+
+    #[test]
+    fn budget_activates_only_an_exact_readback_and_keeps_live_only_when_unchanged() {
+        use crate::model_control::{routing_sha256, BudgetFile};
+        let signed = MonthlyBudget {
+            monthly_hard_cents: 12_000,
+            monthly_soft_cents: 10_000,
+        };
+        let empty = routing_sha256(b"");
+        let written = || {
+            Ok(BudgetFile::from_bytes(Some(
+                br#"{"monthly_hard_cents":12000,"monthly_soft_cents":10000}"#,
+            )))
+        };
+        let other = || {
+            Ok(BudgetFile::from_bytes(Some(
+                br#"{"monthly_hard_cents":50000,"monthly_soft_cents":10000}"#,
+            )))
+        };
+        let unchanged = || Ok(BudgetFile::from_bytes(None));
+        use BudgetActivation::{Activate, FailClosed, KeepLive};
+        assert_eq!(budget_activation(signed, true, &empty, written()), Activate);
+        // Applied but a different, unchanged, invalid or unreadable file.
+        assert_eq!(budget_activation(signed, true, &empty, other()), FailClosed);
+        assert_eq!(
+            budget_activation(signed, true, &empty, unchanged()),
+            FailClosed
+        );
+        assert_eq!(
+            budget_activation(
+                signed,
+                true,
+                &empty,
+                Ok(BudgetFile::from_bytes(Some(b"{}")))
+            ),
+            FailClosed
+        );
+        assert_eq!(
+            budget_activation(signed, true, &empty, Err("budget_unsafe")),
+            FailClosed
+        );
+        // Refused: the live values stay only when the file is provably unchanged.
+        assert_eq!(
+            budget_activation(signed, false, &empty, unchanged()),
+            KeepLive
+        );
+        assert_eq!(
+            budget_activation(signed, false, &empty, written()),
+            FailClosed
+        );
+        assert_eq!(
+            budget_activation(signed, false, &empty, Err("budget_unreadable")),
+            FailClosed
+        );
     }
 
     #[test]

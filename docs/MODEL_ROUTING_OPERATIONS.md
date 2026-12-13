@@ -120,10 +120,12 @@ the verified unit manager; failed activation restores the backed-up unit set.
 
 The Home Node contains a minimal local root broker for app model toggles. It is
 a Unix-socket service only: no HTTP listener, shell, arbitrary path,
-environment or command operation. It has two allowlisted operations:
+environment or command operation. It has three allowlisted operations:
 `model.set_enabled` changes the enabled bit of an already discovered exact
-provider/model pair, and `model.routing_set` replaces the owner routing
-document (see [Owner routing](#owner-routing-routingjson)). A Bearer session
+provider/model pair, `model.routing_set` replaces the owner routing
+document (see [Owner routing](#owner-routing-routingjson)), and
+`budget.monthly_set` replaces the monthly budget (see
+[Monthly budget](#monthly-budget-budgetjson)). A Bearer session
 is never sufficient. The owner device signs a domain-separated canonical
 payload containing action, payload hash, request ID, nonce, owner/device IDs,
 issue/expiry times and the current policy SHA-256. The broker independently
@@ -523,11 +525,81 @@ so a restart cannot silently turn a reservation into permanent spend state.
 Long-running multi-agent jobs remain owner-approved work: do not treat the
 generic chat endpoint as an unrestricted background spend executor.
 
+## Monthly budget (`budget.json`)
+
+The monthly hard and soft budget can be changed from the app. The change is
+stored in `/etc/jarvis/model-policy/budget.json` (`root:jarvis 0640`, next to
+`policy.json`, same directory lock). The path is always derived from the
+policy path; there is no setting for it. The content is integer EUR cents:
+
+```json
+{"monthly_hard_cents": 12000, "monthly_soft_cents": 10000}
+```
+
+- **No file:** `JARVIS_LLM_MONTHLY_BUDGET_EUR` and
+  `JARVIS_LLM_MONTHLY_SOFT_BUDGET_EUR` from core.env apply
+  (`budget_source: "core_env"`).
+- **Valid file:** it wins over core.env (`budget_source: "file"`).
+- **Invalid, unsafe (symlink, not root-owned, group/world-writable) or
+  oversized file:** Core fails closed to a budget of 0/0, so paid APIs are
+  off. Its hash is still published, so a signed app change can repair it.
+- To go back to core.env, remove the file as root and restart Core.
+- The per-request cap (`JARVIS_LLM_REQUEST_HARD_CAP_EUR`) stays in core.env.
+
+Rules: `soft <= hard <= 50000` cents (EUR 500, the constant
+`MAX_MONTHLY_BUDGET_CENTS` in `jarvis-client-core`). Zero is allowed and is a
+real hard stop. Core, the root broker and the apps all enforce the ceiling;
+raising it needs a release. A core.env value above it still applies until the
+owner changes the budget in the app, which can then only lower it to at most
+EUR 500.
+
+A change applies to the next request without a restart. Lowering the hard
+budget below this month's spend refuses metered backends from the next
+request; requests already admitted finish and are still recorded. Raising it
+re-enables them.
+
+**Rollback:** a release older than this feature ignores `budget.json` and
+silently returns to the core.env budget, which may be higher. Keep the
+core.env values conservative.
+
+`GET /v1/system/models` reports `budget` (live `monthly_hard_cents` and
+`monthly_soft_cents`), `budget_source`, `budget_sha256` (whenever the file can
+be read safely), `budget_unavailable_reason` (`budget_invalid`,
+`budget_unsafe`, `budget_unreadable`, `budget_too_large` or
+`budget_reload_required` when the live budget differs from what the disk
+implies), `budget_mutation` (`device-signed-budget-v1` or `unavailable`) and
+`budget_max_cents`.
+
+### Signed app change (`budget.monthly_set`)
+
+Same `jarvis-privileged-config-v1` message as the routing change, with action
+`budget.monthly_set`, the SHA-256 of the canonical payload, and as state hash
+the `budget_sha256` from `GET /v1/system/models` (SHA-256 of the exact file
+bytes, or of empty bytes when the file is absent). The canonical payload is
+compact JSON in this field order: `action`, `monthly_hard_cents`,
+`monthly_soft_cents`, `expected_budget_sha256`. Amounts are JSON integers.
+Fixed vector (in `crates/client-core/src/model_control.rs`):
+
+```text
+{"action":"budget_monthly_set","monthly_hard_cents":12000,"monthly_soft_cents":10000,"expected_budget_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+SHA-256: 414ab78a2b9811eda7d2c203d758c3c03957e607d8c0ae7e41e9c9b7330e7c5a
+```
+
+The broker checks signature, device, expiry and replay marker, takes the
+directory lock, compares the state hash, validates the amounts and writes the
+file atomically. Core forwards the request, reads the file back and applies
+the new limits only when it holds exactly the signed values. A broker refusal
+with the file unchanged keeps the live budget (403). Anything else (a lost
+reply, a different read-back) sets the budget to 0/0 and returns 503; a new
+signed change repairs it. Every change is recorded in `security_audit` with
+the old and new values.
+
 ## Security notes
 
 Provider output is untrusted. Model routing changes no `jarvis-policy`, signed
 approval, OpenSandbox, protected persona, agent-bundle or Codex boundary.
 Provider keys must never be passed into an agent, sandbox, shell command,
 browser context, worktree or prompt.  The public release/update path does not
-write `/etc/jarvis/secrets`, `/etc/jarvis/model-policy.json` or
-`/etc/jarvis/model-policy/routing.json`.
+write `/etc/jarvis/secrets`, `/etc/jarvis/model-policy.json`,
+`/etc/jarvis/model-policy/routing.json` or
+`/etc/jarvis/model-policy/budget.json`.

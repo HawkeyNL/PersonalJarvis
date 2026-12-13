@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use jarvis_api::broker_replay::{ReplayError, ReplayMarkers};
+use jarvis_client_core::model_control::MonthlyBudget;
 use jarvis_config::AppConfig;
 use jarvis_identity as identity;
 use jarvis_llm::{ModelAccessPolicy, ModelRouting, ROUTING_MAX_BYTES};
@@ -262,8 +263,40 @@ fn apply(operation: &Operation, policy_path: &Path, routing_path: &Path) -> anyh
             // A new file takes the policy's root:jarvis ownership.
             atomic_root_write_like(routing_path, policy_path, &replacement, 0o640)?;
         }
+        Operation::BudgetMonthlySet {
+            expected_budget_sha256,
+            ..
+        } => {
+            // Derived next to the policy, so the directory lock covers it.
+            let budget_path = jarvis_api::model_control::budget_path(policy_path)
+                .context("policy has no parent")?;
+            let current = match fs::symlink_metadata(&budget_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                _ => read_protected(&budget_path)?,
+            };
+            let budget = operation
+                .monthly_budget()
+                .context("invalid budget operation")?;
+            let replacement = budget_replacement(&current, &budget, expected_budget_sha256)?;
+            atomic_root_write_like(&budget_path, policy_path, &replacement, 0o640)?;
+        }
     }
     Ok(())
+}
+
+/// The full replacement for `budget.json`. The approval binds the exact
+/// current bytes, valid or not, so a broken file can be repaired. The ceiling
+/// is checked here again, from the broker's own binary.
+fn budget_replacement(
+    current: &[u8],
+    budget: &MonthlyBudget,
+    expected_sha256: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if hex::encode(Sha256::digest(current)) != expected_sha256 {
+        bail!("budget version changed");
+    }
+    budget.validate().map_err(anyhow::Error::msg)?;
+    Ok(serde_json::to_vec_pretty(budget)?)
 }
 
 /// The directory lock must cover the routing file, and a routing write must
@@ -562,6 +595,76 @@ mod request_tests {
         assert!(!elsewhere.exists());
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires root in an isolated CI runner; fixture paths only"]
+    fn root_budget_fixture_creates_repairs_and_rejects_stale_writes() {
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let directory =
+            std::env::temp_dir().join(format!("jarvis-budget-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+        let policy = directory.join("policy.json");
+        let budget_path = directory.join("budget.json");
+        fs::write(&policy, br#"{"version":1,"models":[]}"#).unwrap();
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o640)).unwrap();
+        let file = fs::File::open(&policy).unwrap();
+        assert_eq!(unsafe { libc::fchown(file.as_raw_fd(), 0, 42424) }, 0);
+        let operation = |expected: &[u8]| Operation::BudgetMonthlySet {
+            monthly_hard_cents: 12_000,
+            monthly_soft_cents: 10_000,
+            expected_budget_sha256: hex::encode(Sha256::digest(expected)),
+        };
+        let routing_path = directory.join("routing.json");
+        // Stale: the approval saw a file that is not there.
+        assert!(apply(&operation(b"{}"), &policy, &routing_path).is_err());
+        assert!(!budget_path.exists());
+        // Absent file: created root:<policy group> 0640.
+        apply(&operation(b""), &policy, &routing_path).unwrap();
+        let metadata = fs::metadata(&budget_path).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (0, 42424));
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        let written = read_protected(&budget_path).unwrap();
+        let file = jarvis_api::model_control::BudgetFile::from_bytes(Some(&written));
+        assert_eq!(
+            file.budget,
+            Ok(Some(MonthlyBudget {
+                monthly_hard_cents: 12_000,
+                monthly_soft_cents: 10_000,
+            }))
+        );
+        // The same approval cannot be applied to the new version.
+        assert!(apply(&operation(b""), &policy, &routing_path).is_err());
+        // An invalid file is repaired by an approval bound to its bytes.
+        let broken = b"{\"monthly_hard_cents\":-1}\n";
+        fs::write(&budget_path, broken).unwrap();
+        apply(&operation(broken), &policy, &routing_path).unwrap();
+        assert_eq!(read_protected(&budget_path).unwrap(), written);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn budget_replacement_binds_bytes_and_enforces_the_ceiling() {
+        let hash = |raw: &[u8]| hex::encode(Sha256::digest(raw));
+        let budget = |hard, soft| MonthlyBudget {
+            monthly_hard_cents: hard,
+            monthly_soft_cents: soft,
+        };
+        let replacement = budget_replacement(b"", &budget(12_000, 10_000), &hash(b"")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MonthlyBudget>(&replacement).unwrap(),
+            budget(12_000, 10_000)
+        );
+        let error = budget_replacement(b"{}", &budget(1, 0), &hash(b"")).unwrap_err();
+        assert_eq!(error.to_string(), "budget version changed");
+        let broken = b"not json";
+        assert!(budget_replacement(broken, &budget(0, 0), &hash(broken)).is_ok());
+        for invalid in [budget(50_001, 0), budget(100, 101)] {
+            assert!(budget_replacement(b"", &invalid, &hash(b"")).is_err());
+        }
     }
 
     fn discovered(models: &[(&str, &str)]) -> ModelAccessPolicy {

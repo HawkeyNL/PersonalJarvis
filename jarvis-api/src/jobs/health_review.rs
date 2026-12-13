@@ -249,7 +249,7 @@ const RULES: [(&str, bool, &[&str]); 30] = [
     ]),
     ("budget_over", true, &[
         "The month's model spend reached the budget; paid model calls stop until the next month.",
-        "Wait for the next month, or raise JARVIS_LLM_MONTHLY_BUDGET_EUR in Core's configuration and restart Core.",
+        "Wait for the next month, or raise the monthly budget in the app (Health, Usage), or in core.env (JARVIS_LLM_MONTHLY_BUDGET_EUR, then restart Core) if no budget was set in the app.",
     ]),
 ];
 

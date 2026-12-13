@@ -8,7 +8,7 @@ until `JARVIS_NOTIFY_NTFY_URL` is set.
 
 | Event | Title | Message | Priority | Tap opens |
 |---|---|---|---|---|
-| Monthly LLM spend reaches 90% of the hard budget (`JARVIS_LLM_MONTHLY_BUDGET_EUR`), once per calendar month (UTC) | Jarvis | Budget reached 90% this month | default | `jarvis://health/usage` |
+| Monthly LLM spend reaches 90% of the live hard budget (set in the app, else `JARVIS_LLM_MONTHLY_BUDGET_EUR`), once per calendar month (UTC) | Jarvis | Budget reached 90% this month | default | `jarvis://health/usage` |
 | A new device pairing request was created with a verified account password | New device wants to pair - verify in Jarvis | `IP 192.0.2.7 · iOS · named “Gus-s iPad” (iPad14,1)`<br>`Key a1b2 c3d4 e5f6 0718… Compare the full fingerprint in Jarvis before approving.` | high | `jarvis://approvals/pairing` |
 | Another pairing request within 60 s of the first (once per window) | New device wants to pair - verify in Jarvis | Another device also asks to pair — check every request in Jarvis. | high | `jarvis://approvals/pairing` |
 | A signed-in device asks another device to approve its unlock | Device asks to unlock Jarvis | `Linux device named “Work laptop”. Open Jarvis to approve or deny.` | high | `jarvis://approvals/unlock` |
@@ -69,7 +69,9 @@ Behaviour in Core:
   on iOS it replaces the first (same collapse id). Anything after that sends
   nothing until the window ends; the app lists every pending request.
 - The budget marker is kept in memory. At startup a month that is already at
-  or above 90% counts as notified, so restarts do not repeat the push.
+  or above 90% counts as notified, so restarts do not repeat the push. A
+  budget change in the app does the same for the new budget, and a month
+  that already alerted does not alert again after a raise.
 - Logs name the event kind and HTTP status only, never the token or topic.
 - A pairing request accepted without a password check (an owner with no
   stored account password) sends no push, so an unauthenticated caller cannot
