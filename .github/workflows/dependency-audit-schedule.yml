@@ -1,0 +1,23 @@
+name: Scheduled dependency audit
+
+# Weekly, so a new advisory or an exception that is about to expire shows up
+# without waiting for the next push or PR.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - run: cargo install cargo-audit --locked
+      - name: Check dependency exceptions (fails 14 days before expiry)
+        run: bash scripts/ci/check-dependency-exceptions.sh 14
+      - run: cargo audit
