@@ -33,7 +33,7 @@ if git grep -nE '^\s*surrealdb\b|\.surrealdb\]' -- '*Cargo.toml' ':!Cargo.toml' 
 fi
 # A renamed dependency, a quoted key or a direct surrealdb-core dependency
 # would bypass the check above and could bring the local engine back.
-if git grep -nE "package\s*=\s*[\"']surrealdb(-core)?[\"']|^\s*\"surrealdb\"\s*[.=]|^\s*\"?surrealdb-core\"?\s*[.=]|\.\s*\"surrealdb\"\s*\]|\.\s*\"?surrealdb-core\"?\s*\]" -- '*Cargo.toml'; then
+if git grep -nE "package\s*=\s*[\"']surrealdb(-core)?[\"']|^\s*[\"']surrealdb[\"']\s*[.=]|^\s*[\"']?surrealdb-core[\"']?\s*[.=]|\.\s*[\"']surrealdb[\"']\s*\]|\.\s*[\"']?surrealdb-core[\"']?\s*\]" -- '*Cargo.toml'; then
   echo "surrealdb is renamed or surrealdb-core is a direct dependency: re-review RUSTSEC-2026-0453/0454" >&2
   exit 1
 fi
