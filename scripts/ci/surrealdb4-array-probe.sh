@@ -32,6 +32,20 @@ run() { # name sql
   echo "### no element definition"
   printf 'DEFINE DATABASE g;' | qn >/dev/null
   printf '%s' "DEFINE TABLE r SCHEMAFULL; DEFINE FIELD phases ON r TYPE array<string, 20>; $relax $test" | q g | jq -c '.[] | {status, result: (.result | tostring | .[0:400])}'
+  twenty="['p1','p2','p3','p4','p5','p6','p7','p8','p9','p10','p11','p12','p13','p14','p15','p16','p17','p18','p19','p20']"
+  echo "### h: populated, change kind in a transaction"
+  printf 'DEFINE DATABASE h;' | qn >/dev/null
+  printf '%s' "$base CREATE r:1 SET phases = $twenty;" | q h | jq -c '[.[] | .status]'
+  printf '%s' "BEGIN TRANSACTION; $relax $kid COMMIT TRANSACTION;" | q h | jq -c '.[] | {status, result: (.result | tostring | .[0:600])}'
+  printf '%s' "$test" | q h | jq -c '.[] | {status, result: (.result | tostring | .[0:300])}'
+  echo "### h2: populated, change kind without a transaction"
+  printf 'DEFINE DATABASE h2;' | qn >/dev/null
+  printf '%s' "$base CREATE r:1 SET phases = $twenty;" | q h2 | jq -c '[.[] | .status]'
+  printf '%s' "$relax" | q h2 | jq -c '.[] | {status, result: (.result | tostring | .[0:600])}'
+  echo "### i: populated, identical redefinition"
+  printf 'DEFINE DATABASE i;' | qn >/dev/null
+  printf '%s' "DEFINE TABLE r SCHEMAFULL; $relax $kid CREATE r:1 SET phases = ['a'];" | q i | jq -c '[.[] | .status]'
+  printf '%s' "BEGIN TRANSACTION; $relax $kid COMMIT TRANSACTION;" | q i | jq -c '.[] | {status, result: (.result | tostring | .[0:600])}'
   echo '```'
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 docker rm -f arr >/dev/null
