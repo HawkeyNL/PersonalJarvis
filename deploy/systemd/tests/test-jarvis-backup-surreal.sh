@@ -31,6 +31,9 @@ for attempt in $(seq 1 30); do
     (( attempt < 30 )) || { echo 'fixture database did not become ready' >&2; exit 1; }
     sleep 1
 done
+# SurrealDB 4 does not create a namespace or database on first use.
+printf 'DEFINE NAMESPACE jarvis; USE NS jarvis; DEFINE DATABASE core;\n' | "$real_docker" exec -i "$name" /surreal sql \
+    --hide-welcome --endpoint ws://127.0.0.1:8000 --auth-level root >/dev/null
 "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
     --auth-level root --namespace jarvis --database core >/dev/null <<'SQL'
 DEFINE TABLE device SCHEMAFULL;
