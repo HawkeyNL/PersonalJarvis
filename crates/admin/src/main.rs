@@ -1179,7 +1179,8 @@ fn migrate_update(target: Option<String>, yes: bool, presentation: &Presentation
         trusted_updater_command()?.args(["--stage", &tag]),
         &format!("an update or backup is running; rerun sudo jarvis update --migrate {tag}"),
     )?;
-    println!("{}", migration_notice(&tag));
+    let engine = staged_engine_switch(&Path::new(RELEASES_ROOT).join(&tag));
+    println!("{}", migration_notice(&tag, engine.as_deref()));
     if !yes {
         confirm_typed(&format!("Type {tag} to start the migration:"), &tag)?;
     }
@@ -1242,15 +1243,45 @@ fn migration_target(summary: &UpdateSummary) -> Result<String> {
     }
 }
 
-fn migration_notice(tag: &str) -> String {
-    format!(
-        "{tag} changes the database schema. Migrating will:\n\
-         - stop Jarvis Core and SurrealDB; connected clients disconnect until Core is ready again;\n\
-         - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
-         - activate {tag}, which migrates the database on first start;\n\
-         - on failure, restore the snapshot and restart the previous release.\n\
-         After a successful migration, a binary-only rollback across the schema change is refused."
-    )
+fn migration_notice(tag: &str, engine: Option<&str>) -> String {
+    match engine {
+        None => format!(
+            "{tag} changes the database schema. Migrating will:\n\
+             - stop Jarvis Core and SurrealDB; connected clients disconnect until Core is ready again;\n\
+             - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
+             - activate {tag}, which migrates the database on first start;\n\
+             - on failure, restore the snapshot and restart the previous release.\n\
+             After a successful migration, a binary-only rollback across the schema change is refused."
+        ),
+        Some(image) => format!(
+            "{tag} changes the database schema and converts the database to a new SurrealDB engine ({image}). Migrating will:\n\
+             - stop Jarvis Core, its brokers and SurrealDB; connected clients disconnect until Core is ready again;\n\
+             - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
+             - copy the data into a new database store for the new engine and check it;\n\
+             - switch SurrealDB to the new image, then activate {tag};\n\
+             - on any failure before the migration commits, restore the snapshot, the previous SurrealDB image and the previous release.\n\
+             This takes longer than a schema-only migration. Afterwards, a binary-only rollback across the switch is refused."
+        ),
+    }
+}
+
+/// The SurrealDB image a staged release switches to (schema migration
+/// contract version 2), for the confirmation text only: the candidate's own
+/// updater validates and performs the switch.
+fn staged_engine_switch(release: &Path) -> Option<String> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(release.join("release.json")).ok()?).ok()?;
+    let migration = manifest.get("schema_migration")?;
+    if migration.get("version")?.as_u64()? != 2 {
+        return None;
+    }
+    let image = migration.pointer("/engine/to_image")?.as_str()?;
+    let digest = image.strip_prefix("surrealdb/surrealdb@sha256:")?;
+    (digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| image.to_owned())
 }
 
 /// The candidate updater runs as root, so it must be the exact staged file:
