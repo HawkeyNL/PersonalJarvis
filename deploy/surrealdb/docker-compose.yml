@@ -10,7 +10,7 @@ services:
     # floating tags before Docker is invoked.
     image: ${SURREALDB_IMAGE:?set an immutable SurrealDB image digest}
     restart: unless-stopped
-    # RocksDB needs a writable data directory. The container itself gets no
+    # SurrealKV needs a writable data directory. The container itself gets no
     # Docker socket, host network, capabilities, or privileged mode.
     user: "0:0"
     # The official image is intentionally shell-less. Keep root credentials in
@@ -20,7 +20,7 @@ services:
       SURREAL_BIND: 0.0.0.0:8000
       SURREAL_USER: ${SURREAL_ROOT_USER:?set root user}
       SURREAL_PASS: ${SURREAL_ROOT_PASSWORD:?set root password}
-    command: start rocksdb:/data/jarvis.db
+    command: start surrealkv:/data/jarvis.db
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

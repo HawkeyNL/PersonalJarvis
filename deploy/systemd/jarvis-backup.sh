@@ -433,16 +433,17 @@ normalize_export() {
     log "normalized $normalized_fields wildcard field definitions for import"
 }
 
-# SurrealDB 2.x import failure messages (surrealdb-core 2.6.5 err/mod.rs and
-# the SDK's HTTP import), most specific first, as "class|ERE".
+# SurrealDB import failure messages (surrealdb-core 2.6.5 err/mod.rs, 4.1
+# err/wire_snapshot.txt and the HTTP import), most specific first, as
+# "class|ERE".
 readonly import_error_classes=(
     'parse error|Parse error|not parsed fully|-->[[:space:]]*\[[0-9]+:[0-9]+\]'
     'unique index conflict|already contains'
     'duplicate record or definition|already exists'
     'memory or size limit|memory threshold|too large'
     'timeout|exceeded the timeout'
-    'failed transaction|due to a (failed|cancelled) transaction|read or write conflict'
-    'schema check|but expected a|must conform to'
+    'failed transaction|due to a (failed|cancelled) transaction|read or write conflict|can be retried'
+    'schema check|but expected a|must conform to|Couldn.t coerce|no such field exists'
     'missing definition|does not exist'
     'permission denied|permission|not allowed'
     'thrown error|An error occurred:'

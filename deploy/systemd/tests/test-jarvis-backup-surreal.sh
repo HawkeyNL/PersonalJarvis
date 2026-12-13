@@ -19,8 +19,8 @@ cleanup() {
     rm -rf -- "$fixture"
 }
 trap cleanup EXIT
-"$real_docker" pull -q surrealdb/surrealdb:v2.6.5 >/dev/null
-image=$("$real_docker" image inspect --format '{{index .RepoDigests 0}}' surrealdb/surrealdb:v2.6.5)
+"$real_docker" pull -q surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e >/dev/null
+image=$("$real_docker" image inspect --format '{{index .RepoDigests 0}}' surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e)
 [[ $image =~ ^surrealdb/surrealdb@sha256:[0-9a-f]{64}$ ]]
 "$real_docker" run -d --name "$name" --network none --user 0:0 \
     --cap-drop ALL --security-opt no-new-privileges:true \

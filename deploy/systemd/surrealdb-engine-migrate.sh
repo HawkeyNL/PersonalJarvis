@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# Database engine switch for `update-core-release --migrate-staged` (schema
+# migration contract version 2): SurrealDB 2.x on RocksDB to SurrealDB 4.x on
+# SurrealKV. Root-only, fixed paths, no credentials: the conversion containers
+# run networkless and unauthenticated on private copies, never on the live
+# tree.
+#   preflight FROM TO           checks only; nothing is stopped or changed
+#   convert TXN FROM TO         build and check a new store from the verified
+#                               cold snapshot TXN (schema-backup create)
+#   switch TXN FROM TO COMPOSE  point the image line, the compose file and the
+#                               data directory at the new store
+#   restore TXN                 undo `switch` for the configuration and drop an
+#                               unused new store; schema-backup restores data
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+fail() { echo "jarvis engine migration: $*" >&2; exit 1; }
+log() { echo "jarvis engine migration: $*" >&2; }
+[[ $EUID == 0 ]] || fail 'root required'
+
+readonly digest_re='surrealdb/surrealdb@sha256:[0-9a-f]{64}'
+readonly txn_re='txn\.[A-Za-z0-9]{8}'
+readonly name_re='[A-Za-z][A-Za-z0-9_]{0,63}'
+# The shipped compose command lines before and after the switch.
+readonly from_command='    command: start rocksdb:/data/jarvis.db'
+readonly to_command='    command: start surrealkv:/data/jarvis.db'
+# 2.6.5's `export --v3` drops FLEXIBLE from the one flexible field (schema
+# 0010), so 4.x would refuse the nested checkpoint keys on import.
+readonly export_line='DEFINE FIELD checkpoint ON coding_sessions TYPE option<object> PERMISSIONS FULL;'
+readonly import_line='DEFINE FIELD checkpoint ON coding_sessions TYPE option<object> FLEXIBLE PERMISSIONS FULL;'
+readonly schema_version=26
+# SurrealDB 4 reads `array<T, N>` as exactly N elements, 2.x as at most N, so
+# 4.x would refuse shorter stored arrays on import. Schema 0027 redefines
+# these fields with an explicit length assertion; the conversion applies the
+# same statements to its private 2.x copy before the export.
+bounded_arrays() {
+    cat <<'SQL'
+DEFINE FIELD OVERWRITE skipped_positions ON ibkr_portfolio TYPE array<object> ASSERT array::len($value) <= 50;
+DEFINE FIELD OVERWRITE phases ON roadmaps TYPE array<string> ASSERT array::len($value) <= 20 AND array::len(array::distinct($value)) = array::len($value);
+DEFINE FIELD OVERWRITE depends_on ON roadmap_items TYPE array<string> ASSERT array::len($value) <= 20 AND array::len(array::distinct($value)) = array::len($value);
+DEFINE FIELD OVERWRITE links ON roadmap_items TYPE array<object> ASSERT array::len($value) <= 10;
+DEFINE FIELD OVERWRITE fields ON roadmap_changes TYPE array<string> ASSERT array::len($value) <= 10 AND $value ALLINSIDE ['title', 'description', 'phases', 'status', 'phase', 'position', 'notes', 'depends_on', 'links'];
+DEFINE FIELD OVERWRITE ops ON roadmap_proposals TYPE array<string> ASSERT array::len($value) <= 20 AND array::len($value) >= 1;
+DEFINE FIELD OVERWRITE priorities ON scheduled_job_runs TYPE array<object> ASSERT array::len($value) <= 20;
+DEFINE FIELD OVERWRITE attachments ON chat_messages TYPE option<array<string>> ASSERT $value = NONE OR (array::len($value) <= 4 AND array::len(array::distinct($value)) = array::len($value));
+DEFINE FIELD OVERWRITE chains ON crypto_wallets TYPE array<string> ASSERT array::len($value) <= 5 AND array::len(array::distinct($value)) = array::len($value) AND ((kind = 'bitcoin' AND $value = ['bitcoin']) OR (kind = 'solana' AND $value = ['solana']) OR (kind = 'evm' AND array::len($value) >= 1 AND $value ALLINSIDE ['ethereum', 'base', 'arbitrum', 'optimism', 'polygon']));
+SQL
+}
+
+root=/var/lib/jarvis
+backups=/var/backups/jarvis-migrations
+env_file=/etc/jarvis/surrealdb.env
+marker=/etc/jarvis/surrealdb-core-provisioned
+compose_file=/opt/jarvis/surrealdb/docker-compose.yml
+fault=
+if [[ -n ${JARVIS_SCHEMA_FIXTURE_ROOT:-} ]]; then
+    [[ ${GITHUB_ACTIONS:-} == true && ${JARVIS_SCHEMA_TEST_MODE:-} == true && $JARVIS_SCHEMA_FIXTURE_ROOT == /tmp/* ]] || fail 'test-only override refused'
+    root=$JARVIS_SCHEMA_FIXTURE_ROOT
+    [[ $(realpath -e -- "$root") == "$root" ]] || fail 'test root must be canonical'
+    backups="$root/migration-backups"
+    env_file="$root/etc/surrealdb.env"
+    marker="$root/etc/surrealdb-core-provisioned"
+    compose_file="$root/opt/docker-compose.yml"
+    # Fault injection for the CI upgrade fixture only.
+    fault=${JARVIS_ENGINE_TEST_FAULT:-}
+fi
+database="$root/surrealdb"
+
+private_root_file() {
+    [[ -f $1 && ! -L $1 && $(stat -c '%u:%g:%a' "$1") == 0:0:600 ]] || fail "$2 must be a root:root 0600 regular file"
+}
+
+root_file() {
+    local metadata
+    [[ -f $1 && ! -L $1 ]] || fail "$2 is missing or a link"
+    metadata=$(stat -c '%u:%g:%a' "$1")
+    [[ $metadata == 0:0:* ]] && (( (8#${metadata##*:} & 0022) == 0 )) || fail "$2 has unsafe ownership or permissions"
+}
+
+# Print the value of exactly one KEY=VALUE line matching the anchored regex.
+single_value() {
+    local file=$1 key=$2 pattern=$3 values
+    values=$(grep -E "^$key=" "$file" | cut -d= -f2-) || return 1
+    [[ $values != *$'\n'* && $values =~ ^$pattern$ ]] || return 1
+    printf '%s\n' "$values"
+}
+
+check_images() {
+    [[ $1 =~ ^$digest_re$ && $2 =~ ^$digest_re$ && $1 != "$2" ]] || fail 'expected two different digest-pinned official images'
+}
+
+check_txn() {
+    [[ $1 =~ ^$txn_re$ ]] || fail 'invalid snapshot ID'
+}
+
+# The configured image, read from its single line; the file is never sourced.
+configured_image() {
+    private_root_file "$env_file" 'surrealdb.env'
+    single_value "$env_file" SURREALDB_IMAGE "$digest_re" || fail 'surrealdb.env needs exactly one digest-pinned SURREALDB_IMAGE'
+}
+
+read_identity() {
+    private_root_file "$marker" 'the Core provisioning marker'
+    namespace=$(single_value "$marker" namespace "$name_re") || fail 'provisioning marker needs exactly one valid namespace'
+    db_name=$(single_value "$marker" database "$name_re") || fail 'provisioning marker needs exactly one valid database'
+    core_user=$(single_value "$marker" username "$name_re") || fail 'provisioning marker needs exactly one valid username'
+}
+
+compose() {
+    docker compose --env-file "$env_file" -f "$compose_file" "$@"
+}
+
+# Present locally (pulled now if needed) under exactly this digest.
+require_image() {
+    docker image inspect "$1" >/dev/null 2>&1 || docker pull --quiet "$1" >/dev/null || fail "cannot pull $1"
+    docker image inspect --format '{{join .RepoDigests "\n"}}' "$1" | grep -qxF "$1" || fail "$1 is not present under its digest"
+}
+
+kib_used() {
+    du -skx -- "$1" 2>/dev/null | awk '{print $1}'
+}
+
+preflight() {
+    local from=$1 to=$2 id running size needed available
+    check_images "$from" "$to"
+    [[ $(configured_image) == "$from" ]] || fail "the configured database image is not $from; this release does not convert from it"
+    read_identity
+    root_file "$compose_file" 'the SurrealDB compose file'
+    [[ $(grep -cxF -- "$from_command" "$compose_file") == 1 && $(grep -c 'command:' "$compose_file") == 1 ]] || \
+        fail 'the SurrealDB compose file is not the shipped RocksDB one; refusing to replace a hand-edited file'
+    [[ -d $database && ! -L $database && -f $database/jarvis.db/CURRENT ]] || fail 'the database directory does not hold a RocksDB store'
+    id=$(compose ps -q surrealdb) || fail 'cannot query the database container'
+    [[ $id =~ ^[0-9a-f]{12,64}$ ]] || fail 'the database container is not running'
+    running=$(docker inspect --format '{{.Config.Image}}' "$id") || fail 'cannot inspect the database container'
+    [[ $running == "$from" ]] || fail "the running database image is not $from"
+    if compgen -G "$root/.surrealdb-engine-txn.*" >/dev/null; then
+        fail "an earlier engine switch left $root/.surrealdb-engine-txn.*; inspect it before retrying"
+    fi
+    require_image "$from"
+    require_image "$to"
+    # Beyond the cold snapshot itself: a private source copy and the export
+    # (backup filesystem), the new store with its ~32 MiB preallocated
+    # SurrealKV log, and on failure a restore copy (database filesystem).
+    size=$(kib_used "$database")
+    [[ $size =~ ^[0-9]+$ ]] || fail 'could not measure the database size'
+    needed=$((2 * size + 2 * size + 32768))
+    [[ $(stat -c %d -- "$database") != "$(stat -c %d -- "$backups")" ]] || needed=$((needed + size))
+    needed=$((needed + needed / 10 + 131072))
+    available=$(df -Pk -- "$root" | awk 'NR == 2 {print $4}')
+    [[ $available =~ ^[0-9]+$ ]] && (( available >= needed )) || \
+        fail "not enough free space for the engine switch: need $((needed / 1024)) MiB on $root"
+    log "preflight passed: $from to $to"
+}
+
+containers=()
+convert_work=
+convert_target=
+convert_ok=false
+cleanup_convert() {
+    local name
+    for name in "${containers[@]}"; do docker rm -f "$name" >/dev/null 2>&1 || true; done
+    [[ -z $convert_work ]] || rm -rf -- "$convert_work"
+    if [[ $convert_ok != true && -n $convert_target ]]; then rm -rf -- "$convert_target"; fi
+}
+
+run_container() { # name image data-mount extra-mount store
+    containers+=("$1")
+    docker run -d --name "$1" --network none --user 0:0 \
+        --cap-drop ALL --security-opt no-new-privileges:true --memory 2g --cpus 2 --pids-limit 256 \
+        -v "$3" -v "$4" "$2" start --unauthenticated --log error "$5" >/dev/null || fail "cannot start $1"
+    local attempt
+    for attempt in $(seq 1 60); do
+        docker exec "$1" /surreal isready --endpoint http://127.0.0.1:8000 >/dev/null 2>&1 && return 0
+        (( attempt < 60 )) || fail "$1 did not become ready"
+        sleep 1
+    done
+}
+
+sql() { # container statement
+    printf '%s\n' "$2" | docker exec -i "$1" /surreal sql --hide-welcome --json \
+        --endpoint ws://127.0.0.1:8000 --namespace "$namespace" --database "$db_name"
+}
+
+list_tables() { # container
+    local tables table
+    tables=$(sql "$1" 'INFO FOR DB;' | jq -r '.[0].tables // {} | keys[]') || fail 'cannot list tables'
+    while IFS= read -r table; do
+        [[ -n $table ]] || continue
+        [[ $table =~ ^[A-Za-z_][A-Za-z0-9_]{0,127}$ ]] || fail 'unexpected table name'
+        printf '%s\n' "$table"
+    done <<< "$tables"
+}
+
+# {"table": count, ...}; table names are checked before they enter a query.
+table_counts() {
+    local container=$1 tables table count counts='{}'
+    tables=$(list_tables "$container")
+    while IFS= read -r table; do
+        [[ -n $table ]] || continue
+        count=$(sql "$container" "SELECT count() AS n FROM \`$table\` GROUP ALL;" | jq -r '.[0][0].n // 0')
+        [[ $count =~ ^[0-9]+$ ]] || fail 'unexpected count result'
+        counts=$(jq -c --arg t "$table" --argjson n "$count" '. + {($t): $n}' <<< "$counts")
+    done <<< "$tables"
+    jq -S -c . <<< "$counts"
+}
+
+check_store() { # container label
+    sql "$1" 'SELECT VALUE version FROM schema_version:baseline;' | jq -e --argjson v "$schema_version" '.[0] == [$v]' >/dev/null || \
+        fail "$2 is not at schema version $schema_version"
+    sql "$1" 'INFO FOR DB;' | jq -e --arg u "$core_user" '.[0].users // {} | has($u)' >/dev/null || \
+        fail "$2 lacks the Core database user"
+}
+
+convert() {
+    local txn=$1 from=$2 to=$3 transaction source_counts target_counts suffix
+    check_txn "$txn"
+    check_images "$from" "$to"
+    read_identity
+    transaction="$backups/$txn"
+    [[ -d $transaction && ! -L $transaction && $(stat -c '%u:%g:%a' "$transaction") == 0:0:700 ]] || fail 'snapshot directory is unsafe'
+    [[ -f $transaction/complete && ! -e $transaction/committed ]] || fail 'snapshot is incomplete or already committed'
+    [[ -d $transaction/database && ! -L $transaction/database ]] || fail 'snapshot has no database copy'
+    suffix=${txn#txn.}
+    trap cleanup_convert EXIT
+    # Set only once created, so cleanup never removes an earlier run's tree.
+    mkdir -m 0700 -- "$transaction/engine" || fail 'a conversion already ran for this snapshot'
+    convert_work="$transaction/engine"
+    mkdir -m 0700 -- "$root/.surrealdb-engine-$txn" || fail "$root/.surrealdb-engine-$txn already exists"
+    convert_target="$root/.surrealdb-engine-$txn"
+    # The old engine writes to the store it opens: give it a copy.
+    cp -a --reflink=auto -- "$transaction/database" "$convert_work/source" || fail 'cannot copy the snapshot'
+    mkdir -m 0700 -- "$convert_work/out"
+
+    run_container "jarvis-engine-from-$suffix" "$from" "$convert_work/source:/data" "$convert_work/out:/out" rocksdb:/data/jarvis.db
+    check_store "jarvis-engine-from-$suffix" 'the snapshot'
+    source_counts=$(table_counts "jarvis-engine-from-$suffix")
+    sql "jarvis-engine-from-$suffix" "$(bounded_arrays)" >/dev/null || fail 'cannot redefine the bounded array fields'
+    local tables table fields
+    tables=$(list_tables "jarvis-engine-from-$suffix")
+    while IFS= read -r table; do
+        [[ -n $table ]] || continue
+        fields=$(sql "jarvis-engine-from-$suffix" "INFO FOR TABLE \`$table\`;" | jq -r '.[0].fields | if type == "object" then .[] else error("no fields") end') || \
+            fail "cannot read the fields of table $table"
+        if grep -Eq 'array<[^>]*, *[0-9]+>' <<< "$fields"; then
+            fail "table $table still has a length-bounded array field"
+        fi
+    done <<< "$tables"
+    docker exec "jarvis-engine-from-$suffix" /surreal export --v3 --log error --endpoint http://127.0.0.1:8000 \
+        --namespace "$namespace" --database "$db_name" /out/export.surql >/dev/null || fail 'export from the old engine failed'
+    docker stop --time 30 "jarvis-engine-from-$suffix" >/dev/null || fail 'the old engine did not stop'
+    [[ -s $convert_work/out/export.surql ]] || fail 'the export is empty'
+    if grep -q $'\x1b' "$convert_work/out/export.surql"; then fail 'the export contains log output'; fi
+
+    # Exactly one line changes, and only by the FLEXIBLE keyword; otherwise
+    # the export is not the one this release was tested with.
+    [[ $(grep -cxF -- "$export_line" "$convert_work/out/export.surql") == 1 ]] || \
+        fail 'the export does not hold the expected checkpoint field definition exactly once'
+    awk -v from="$export_line" -v to="$import_line" '$0 == from { print to; next } { print }' \
+        "$convert_work/out/export.surql" > "$convert_work/out/import.surql"
+    (( $(stat -c %s "$convert_work/out/import.surql") == $(stat -c %s "$convert_work/out/export.surql") + 9 )) && \
+        [[ $(diff "$convert_work/out/export.surql" "$convert_work/out/import.surql" | grep -c '^[<>]') == 2 ]] || \
+        fail 'normalising the export changed more than the checkpoint field definition'
+    rm -f -- "$convert_work/out/export.surql"
+    [[ $fault != bad-export ]] || printf 'THIS IS NOT SURREALQL;\n' >> "$convert_work/out/import.surql"
+
+    run_container "jarvis-engine-to-$suffix" "$to" "$convert_target:/data" "$convert_work/out:/in:ro" surrealkv:/data/jarvis.db
+    # SurrealDB 4 does not create them on first use; names are validated.
+    printf 'DEFINE NAMESPACE IF NOT EXISTS %s; USE NS %s; DEFINE DATABASE IF NOT EXISTS %s;\n' "$namespace" "$namespace" "$db_name" \
+        | docker exec -i "jarvis-engine-to-$suffix" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 >/dev/null || \
+        fail 'cannot define the namespace and database in the new store'
+    [[ $fault != kill-import ]] || docker kill "jarvis-engine-to-$suffix" >/dev/null
+    # SurrealDB 4 imports are not atomic: on failure the whole new store goes.
+    if ! docker exec "jarvis-engine-to-$suffix" /surreal import --log error --endpoint http://127.0.0.1:8000 \
+        --namespace "$namespace" --database "$db_name" /in/import.surql >/dev/null 2>"$transaction/engine-import.err"; then
+        fail "import into the new engine failed; the new store was discarded (root-only details: $transaction/engine-import.err)"
+    fi
+    [[ $fault != drop-row ]] || sql "jarvis-engine-to-$suffix" 'DELETE schema_version:baseline;' >/dev/null
+    target_counts=$(table_counts "jarvis-engine-to-$suffix")
+    [[ $target_counts == "$source_counts" ]] || fail 'per-table row counts differ after the import; the new store was discarded'
+    check_store "jarvis-engine-to-$suffix" 'the new store'
+    docker stop --time 30 "jarvis-engine-to-$suffix" >/dev/null || fail 'the new engine did not stop'
+    [[ -d $convert_target/jarvis.db ]] || fail 'the new store is missing'
+    sync -f "$convert_target"
+    convert_ok=true
+    log "converted $(jq 'length' <<< "$source_counts") tables with equal row counts into a new store"
+}
+
+switch() {
+    local txn=$1 from=$2 to=$3 source=$4 target env_new compose_new
+    check_txn "$txn"
+    check_images "$from" "$to"
+    target="$root/.surrealdb-engine-$txn"
+    [[ -d $target && ! -L $target && -d $target/jarvis.db ]] || fail 'no converted store for this snapshot'
+    [[ -d $database && ! -L $database ]] || fail 'the database directory is missing or a link'
+    root_file "$source" 'the release compose file'
+    [[ $(grep -cxF -- "$to_command" "$source") == 1 && $(grep -c 'command:' "$source") == 1 ]] || fail 'the release compose file does not start SurrealKV'
+    root_file "$compose_file" 'the SurrealDB compose file'
+    [[ $(configured_image) == "$from" ]] || fail "the configured database image is not $from"
+    [[ ! -e $env_file.v2-$txn && ! -e $compose_file.v2-$txn ]] || fail 'configuration copies for this snapshot already exist'
+    cp -p -- "$env_file" "$env_file.v2-$txn"
+    cp -p -- "$compose_file" "$compose_file.v2-$txn"
+    sync -f "$env_file.v2-$txn" "$compose_file.v2-$txn"
+
+    # Only the image line changes; the root credential lines are copied as is.
+    env_new=$(mktemp "${env_file%/*}/.surrealdb.env.XXXXXXXX")
+    awk -v from="SURREALDB_IMAGE=$from" -v to="SURREALDB_IMAGE=$to" '$0 == from { print to; next } { print }' \
+        "$env_file" > "$env_new"
+    [[ $(diff "$env_file" "$env_new" | grep -c '^[<>]') == 2 ]] || { rm -f -- "$env_new"; fail 'rewriting the image line changed more than that line'; }
+    chown root:root "$env_new"
+    chmod 0600 "$env_new"
+    compose_new="$compose_file.new-$txn"
+    install -m 0644 -o root -g root -- "$source" "$compose_new"
+    sync -f "$env_new" "$compose_new"
+    mv -f -- "$env_new" "$env_file"
+    mv -f -- "$compose_new" "$compose_file"
+    mv -T -- "$database" "$root/.surrealdb-rocksdb-$txn"
+    mv -T -- "$target" "$database"
+    sync -f "$root"
+    log "switched to $to; the RocksDB tree stays at $root/.surrealdb-rocksdb-$txn and the old configuration at *.v2-$txn"
+}
+
+restore() {
+    local txn=$1
+    check_txn "$txn"
+    if [[ -e $env_file.v2-$txn ]]; then
+        private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'
+        mv -f -- "$env_file.v2-$txn" "$env_file"
+    fi
+    if [[ -e $compose_file.v2-$txn ]]; then
+        root_file "$compose_file.v2-$txn" 'the saved compose file'
+        mv -f -- "$compose_file.v2-$txn" "$compose_file"
+    fi
+    rm -f -- "$compose_file.new-$txn"
+    rm -rf -- "$root/.surrealdb-engine-$txn"
+    sync -f "$root"
+    log 'previous SurrealDB image line and compose file restored'
+}
+
+case ${1:-} in
+    preflight) [[ $# == 3 ]] || fail 'usage: preflight FROM TO'; preflight "$2" "$3" ;;
+    convert) [[ $# == 4 ]] || fail 'usage: convert TXN FROM TO'; convert "$2" "$3" "$4" ;;
+    switch) [[ $# == 5 ]] || fail 'usage: switch TXN FROM TO COMPOSE'; switch "$2" "$3" "$4" "$5" ;;
+    restore) [[ $# == 2 ]] || fail 'usage: restore TXN'; restore "$2" ;;
+    *) fail 'usage: surrealdb-engine-migrate preflight FROM TO | convert TXN FROM TO | switch TXN FROM TO COMPOSE | restore TXN' ;;
+esac

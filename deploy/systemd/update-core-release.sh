@@ -18,6 +18,8 @@ repository=
 github_curl_netrc=
 schema_backup_id=
 schema_backup_helper=
+engine_helper=
+codex_broker_was_active=false
 laya_socket_was_active=false
 laya_service_was_active=false
 laya_socket_was_enabled=false
@@ -907,9 +909,36 @@ restart_managed_services() {
     systemctl try-restart jarvis-backup.timer >/dev/null 2>&1 || true
 }
 
+# Engine switch (contract version 2): the database clients stop with Core and
+# SurrealDB, so no old client talks to the new engine. Only a Codex broker
+# that was running is started again.
+engine_stop_clients() {
+    if systemctl is-active --quiet jarvis-codex-broker.service; then codex_broker_was_active=true; fi
+    systemctl stop jarvis-config-broker.service jarvis-codex-broker.service
+}
+
+engine_start_clients() {
+    [[ $codex_broker_was_active == true ]] || return 0
+    systemctl start jarvis-codex-broker.service || echo 'jarvis updater: warning: could not start jarvis-codex-broker.service again' >&2
+}
+
+# A failure before activation: the previous release is still current, so put
+# back the image line, compose file and data, then start the old services.
+engine_abort() {
+    "$engine_helper" restore "$schema_backup_id" || return 1
+    "$schema_backup_helper" restore "$schema_backup_id" || return 1
+    systemctl start jarvis-surrealdb.service || return 1
+    systemctl start jarvis-config-broker.service || return 1
+    engine_start_clients
+    systemctl start jarvis-core.service || return 1
+}
+
 restore_release_transaction() {
     local previous=$1 unit_manager=$2 backup=$3 temporary_link=/opt/jarvis/.current.new
     if [[ -n $schema_backup_id ]]; then
+        if [[ -n $engine_helper ]]; then
+            "$engine_helper" restore "$schema_backup_id" || return 1
+        fi
         "$schema_backup_helper" restore "$schema_backup_id" || return 1
     fi
     rm -f -- "$temporary_link"
@@ -1057,7 +1086,10 @@ activate_managed_release() {
     chmod 0700 "$backup"
     if ! "$unit_manager" validate-release "$release" || \
         ! "$unit_manager" install "$release" "$backup"; then
-        if [[ -n $schema_backup_id ]]; then
+        if [[ -n $engine_helper ]]; then
+            # The engine was switched before activation: switch it back.
+            engine_abort || echo "jarvis updater: CRITICAL: engine switch restore failed; snapshot $schema_backup_id retained" >&2
+        elif [[ -n $schema_backup_id ]]; then
             # Core was stopped before the cold snapshot. No candidate process
             # has started yet; restore original service availability.
             systemctl start jarvis-surrealdb.service || true
@@ -1175,15 +1207,29 @@ if [[ $mode == migrate_staged ]]; then
     candidate="$releases_dir/$requested_tag"
     [[ $requested_tag != "$current_tag" ]] || fail "migration requires a different candidate release"
     candidate_migration_supported "$candidate/release.json" || fail "candidate does not authorize this exact schema transition"
-    # This updater can stage an engine switch (version 2) but not perform it:
-    # refuse before the cold snapshot stops anything.
-    jq -e "$migration_jq"'.schema_migration | version_is("1")' "$candidate/release.json" >/dev/null || \
-        fail "$requested_tag switches the database engine, which this updater cannot do; nothing was stopped"
+    engine_from= engine_to= engine_compose=
+    if jq -e "$migration_jq"'.schema_migration | version_is("2")' "$candidate/release.json" >/dev/null; then
+        # Version 2 also switches the database engine. This is the candidate's
+        # own updater, so it runs the candidate's verified engine helper.
+        engine_from=$(jq -r '.schema_migration.engine.from_image' "$candidate/release.json")
+        engine_to=$(jq -r '.schema_migration.engine.to_image' "$candidate/release.json")
+        for engine_file in surrealdb-engine-migrate surrealdb-compose.yml; do
+            [[ -f $candidate/$engine_file && ! -L $candidate/$engine_file ]] || fail "verified $engine_file is missing"
+            [[ $(awk -v f="$engine_file" '$2 == f { n++ } END { print n+0 }' "$candidate/artifact-binaries.sha256") == 1 ]] || \
+                fail "$engine_file is not checksum-bound"
+        done
+        [[ -x $candidate/surrealdb-engine-migrate ]] || fail "verified engine helper is not executable"
+        engine_compose="$candidate/surrealdb-compose.yml"
+    fi
     schema_backup_helper="$candidate/schema-backup"
     [[ -f $schema_backup_helper && ! -L $schema_backup_helper && -x $schema_backup_helper ]] || fail "verified schema backup helper is missing"
     [[ $(awk '$2 == "schema-backup" { n++ } END { print n+0 }' "$candidate/artifact-binaries.sha256") == 1 ]] || fail "schema backup helper is not checksum-bound"
     (cd "$candidate" && sha256sum --check --strict artifact-binaries.sha256 >/dev/null) || fail "candidate integrity check failed"
     "$candidate/manage-systemd-units" validate-release "$candidate"
+    if [[ -n $engine_from ]]; then
+        "$candidate/surrealdb-engine-migrate" preflight "$engine_from" "$engine_to" || \
+            fail "engine switch preflight failed; nothing was stopped"
+    fi
     # No database password enters this helper's argv, logs or environment.
     if ! schema_backup_id=$("$schema_backup_helper" create "$current_tag" "$requested_tag"); then
         systemctl start jarvis-surrealdb.service || true
@@ -1192,11 +1238,25 @@ if [[ $mode == migrate_staged ]]; then
     fi
     [[ $schema_backup_id =~ ^txn\.[A-Za-z0-9]{8}$ ]] || fail "invalid cold backup receipt; services remain stopped"
     echo "jarvis updater: cold snapshot $schema_backup_id verified; starting controlled schema transition"
+    if [[ -n $engine_from ]]; then
+        # From here until commit every failure restores the snapshot, the
+        # previous image line, compose file and release automatically.
+        engine_helper="$candidate/surrealdb-engine-migrate"
+        echo "jarvis updater: converting the database to $engine_to"
+        if ! engine_stop_clients || \
+            ! "$engine_helper" convert "$schema_backup_id" "$engine_from" "$engine_to" || \
+            ! "$engine_helper" switch "$schema_backup_id" "$engine_from" "$engine_to" "$engine_compose"; then
+            engine_abort || fail "CRITICAL: the engine switch failed and its automatic restore failed; snapshot $schema_backup_id retained"
+            fail "engine switch failed; previous database, SurrealDB image and release restored"
+        fi
+    fi
     if activate_managed_release "$candidate" "$current_target"; then
         "$schema_backup_helper" commit "$schema_backup_id" || fail "candidate healthy but backup commit failed; snapshot retained for operator inspection"
+        [[ -z $engine_helper ]] || engine_start_clients
         echo "jarvis updater: migrated and activated $requested_tag; private cold snapshot retained"
         exit 0
     fi
+    [[ -z $engine_helper ]] || engine_start_clients
     fail "migration activation failed; inspect recovery outcome before retrying"
 fi
 
