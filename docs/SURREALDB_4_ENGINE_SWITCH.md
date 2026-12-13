@@ -47,7 +47,12 @@ the release. Both are checksum-bound and root-owned.
 
 If anything fails before the commit, the updater restores the previous
 configuration, the snapshot, the previous release and its units, and restarts
-the services. There is no engine rollback after a successful commit. To go
+the services. The data goes back first: the RocksDB tree that was moved aside
+was cold and never opened again, so it is renamed back without a copy. The
+image line and compose file follow. If that restore stops halfway, the image,
+compose file and store still match each other, so the old engine is never
+started on the new store. The converted store is kept at
+`/var/lib/jarvis/.surrealdb-converted-<txn>` for inspection. There is no engine rollback after a successful commit. To go
 back after that, you need a new release or a restore from a backup made with
 the old image.
 
@@ -84,9 +89,11 @@ sudo /opt/jarvis/releases/vX.Y.Z/schema-backup restore txn.XXXXXXXX
 readlink -f /opt/jarvis/current
 ```
 
-The first command puts the previous env and compose file back and drops an
-unused new store. The second command puts the snapshot back as the live
-database. If `/opt/jarvis/current` still points at the previous release,
+The first command stops Core and SurrealDB, renames the untouched RocksDB
+tree back (also after a switch that stopped between its two renames), and then
+puts the previous env and compose file back. The second command puts the
+snapshot back as the live database as well; it is a second copy of the same
+data and can be skipped if it fails for lack of space. If `/opt/jarvis/current` still points at the previous release,
 start `jarvis-surrealdb`, `jarvis-config-broker` and `jarvis-core`. If it
 already points at the new release, the previous release and units still need
 restoring. That case is not automated: keep every tree and do not delete

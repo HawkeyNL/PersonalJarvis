@@ -53,7 +53,15 @@ sql() {
     curl -fsS "${auth[@]}" -H 'Accept: application/json' -H 'surreal-ns: jarvis' -H 'surreal-db: core' \
         --data-binary @- "http://127.0.0.1:$port/sql"
 }
-ok() { jq -e 'all(.[]; .status == "OK")' >/dev/null || { echo "statement failed: $1" >&2; exit 1; }; }
+ok() {
+    local out
+    out=$(cat)
+    jq -e 'all(.[]; .status == "OK")' <<< "$out" >/dev/null || {
+        echo "statement failed: $1" >&2
+        jq -c '.[] | select(.status != "OK")' <<< "$out" >&2
+        exit 1
+    }
+}
 counts() { # user pass
     local tables t n acc='{}'
     tables=$(echo 'INFO FOR DB;' | sql "$@" | jq -r '.[0].result.tables | keys[]')
@@ -83,7 +91,7 @@ CREATE devices SET id = 'd-1', user_id = 'u-1', name = 'Mac "quoted"', platform 
 CREATE device_keys SET id = 'k-1', device_id = 'd-1', algorithm = 'ed25519', public_key = encoding::base64::decode('AAF/gP7/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBk'), created_at = time::now(), revoked_at = NONE;
 CREATE coding_sessions SET id = 'c-1', user_id = 'u-1', repository = 'r', base_revision = 'abc', objective = 'o', state = 'active', checkpoint = { step: 3, files: ['a.rs'], nested: { k: 'v', deep: { x: 1.5 } } }, owner_constraints = ['x'], created_at = time::now(), updated_at = time::now();
 UPSERT ibkr_portfolio:current SET id = 'current', as_of = time::now(), base_currency = 'EUR', net_liquidation = '2500.5', cash = '-1000', skipped_count = 2, skipped_positions = [{ symbol: 'AAPL', currency: 'USD' }, { symbol: 'NOCUR' }];
-CREATE crypto_wallets SET id = 'w-1', kind = 'evm', address = '0xabababababababababababababababababababab', chains = ['ethereum', 'base'], created_at = time::now();
+CREATE crypto_wallets SET id = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', kind = 'evm', address = '0xabababababababababababababababababababab', chains = ['ethereum', 'base'], created_at = time::now();
 CREATE holdings SET id = 'h-1', user_id = 'u-1', symbol = 'VWRL', quantity = '12345678901234.123456789012', avg_cost = '0.000000000000000001', currency = 'EUR', created_at = time::now(), updated_at = time::now();
 SQL
 before=$(counts root "$root_pass")
@@ -94,7 +102,7 @@ cat > "$fixture/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 case $1 in
-    stop) [[ $2 != jarvis-surrealdb.service ]] || "$FIXTURE_DOCKER" stop "$FIXTURE_CONTAINER" >/dev/null 2>&1 || true ;;
+    stop) [[ " $* " != *' jarvis-surrealdb.service '* ]] || "$FIXTURE_DOCKER" stop "$FIXTURE_CONTAINER" >/dev/null 2>&1 || true ;;
     is-active) exit 3 ;;
     *) exit 1 ;;
 esac
@@ -162,6 +170,9 @@ echo 'SELECT VALUE version FROM schema_version:baseline;' | sql core core-fixtur
 # old engine opens its RocksDB store with the original rows.
 export FIXTURE_CONTAINER="$new_name"
 bash "$engine" restore "$id"
+# The untouched RocksDB tree is back without a copy; the converted store is kept.
+[[ $(tree) == "$live" && -d $state/.surrealdb-converted-$id/jarvis.db && ! -e $state/.surrealdb-rocksdb-$id ]]
+[[ -z $(compgen -G "$state/etc/.surrealdb.env.*") ]]
 bash "$backup" restore "$id"
 grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
 grep -qxF '    command: start rocksdb:/data/jarvis.db' "$state/opt/docker-compose.yml"

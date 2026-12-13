@@ -9,8 +9,9 @@
 #                               cold snapshot TXN (schema-backup create)
 #   switch TXN FROM TO COMPOSE  point the image line, the compose file and the
 #                               data directory at the new store
-#   restore TXN                 undo `switch` for the configuration and drop an
-#                               unused new store; schema-backup restores data
+#   restore TXN                 undo `switch`: the untouched RocksDB tree first,
+#                               then the image line and compose file; drops an
+#                               unused new store
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
@@ -113,7 +114,28 @@ compose() {
 # Present locally (pulled now if needed) under exactly this digest.
 require_image() {
     docker image inspect "$1" >/dev/null 2>&1 || docker pull --quiet "$1" >/dev/null || fail "cannot pull $1"
-    docker image inspect --format '{{join .RepoDigests "\n"}}' "$1" | grep -qxF "$1" || fail "$1 is not present under its digest"
+    local digests
+    digests=$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$1") || fail "cannot inspect $1"
+    grep -qxF -- "$1" <<< "$digests" || fail "$1 is not present under its digest"
+}
+
+# Free KiB on the filesystem holding $1.
+kib_free() {
+    df -Pk -- "$1" | awk 'NR == 2 {print $4}'
+}
+
+need_space() { # directory KiB
+    local available
+    available=$(kib_free "$1")
+    [[ $available =~ ^[0-9]+$ ]] && (( available >= $2 )) || \
+        fail "not enough free space for the engine switch: need $(($2 / 1024)) MiB on $1"
+}
+
+# The image line rewrite, as switch does it; prints the number of changed
+# diff lines (2 when only that line changes). Nothing else is printed.
+image_line_changes() { # from to
+    diff "$env_file" <(awk -v from="SURREALDB_IMAGE=$1" -v to="SURREALDB_IMAGE=$2" '$0 == from { print to; next } { print }' "$env_file") \
+        | grep -c '^[<>]' || true
 }
 
 kib_used() {
@@ -124,6 +146,7 @@ preflight() {
     local from=$1 to=$2 id running size needed available
     check_images "$from" "$to"
     [[ $(configured_image) == "$from" ]] || fail "the configured database image is not $from; this release does not convert from it"
+    [[ $(image_line_changes "$from" "$to") == 2 ]] || fail 'surrealdb.env cannot be rewritten by changing only its image line'
     read_identity
     root_file "$compose_file" 'the SurrealDB compose file'
     [[ $(grep -cxF -- "$from_command" "$compose_file") == 1 && $(grep -c 'command:' "$compose_file") == 1 ]] || \
@@ -133,22 +156,23 @@ preflight() {
     [[ $id =~ ^[0-9a-f]{12,64}$ ]] || fail 'the database container is not running'
     running=$(docker inspect --format '{{.Config.Image}}' "$id") || fail 'cannot inspect the database container'
     [[ $running == "$from" ]] || fail "the running database image is not $from"
-    if compgen -G "$root/.surrealdb-engine-txn.*" >/dev/null; then
-        fail "an earlier engine switch left $root/.surrealdb-engine-txn.*; inspect it before retrying"
+    if compgen -G "$root/.surrealdb-engine-txn.*" >/dev/null || compgen -G "$root/.surrealdb-rocksdb-txn.*" >/dev/null; then
+        fail "an earlier engine switch left $root/.surrealdb-engine-txn.* or .surrealdb-rocksdb-txn.*; inspect it before retrying"
     fi
     require_image "$from"
     require_image "$to"
-    # Beyond the cold snapshot itself: a private source copy and the export
-    # (backup filesystem), the new store with its ~32 MiB preallocated
-    # SurrealKV log, and on failure a restore copy (database filesystem).
+    # A first estimate; convert checks again once the export size is known.
+    # Backup filesystem: the cold snapshot, a private source copy and the
+    # export. Database filesystem: the new store (with its ~32 MiB SurrealKV
+    # log) and, on failure, a restore copy.
     size=$(kib_used "$database")
     [[ $size =~ ^[0-9]+$ ]] || fail 'could not measure the database size'
-    needed=$((2 * size + 2 * size + 32768))
-    [[ $(stat -c %d -- "$database") != "$(stat -c %d -- "$backups")" ]] || needed=$((needed + size))
-    needed=$((needed + needed / 10 + 131072))
-    available=$(df -Pk -- "$root" | awk 'NR == 2 {print $4}')
-    [[ $available =~ ^[0-9]+$ ]] && (( available >= needed )) || \
-        fail "not enough free space for the engine switch: need $((needed / 1024)) MiB on $root"
+    if [[ $(stat -c %d -- "$database") == "$(stat -c %d -- "$backups")" ]]; then
+        need_space "$root" $(( (5 * size + 32768) * 11 / 10 + 131072 ))
+    else
+        need_space "$backups" $(( 3 * size * 11 / 10 + 131072 ))
+        need_space "$root" $(( (2 * size + 32768) * 11 / 10 + 131072 ))
+    fi
     log "preflight passed: $from to $to"
 }
 
@@ -156,6 +180,7 @@ containers=()
 convert_work=
 convert_target=
 convert_ok=false
+env_new=
 cleanup_convert() {
     local name
     for name in "${containers[@]}"; do docker rm -f "$name" >/dev/null 2>&1 || true; done
@@ -167,23 +192,26 @@ run_container() { # name image data-mount extra-mount store
     containers+=("$1")
     docker run -d --name "$1" --network none --user 0:0 \
         --cap-drop ALL --security-opt no-new-privileges:true --memory 2g --cpus 2 --pids-limit 256 \
-        -v "$3" -v "$4" "$2" start --unauthenticated --log error "$5" >/dev/null || fail "cannot start $1"
+        --log-driver none -v "$3" -v "$4" "$2" start --unauthenticated --log error "$5" >/dev/null || fail "cannot start $1"
     local attempt
     for attempt in $(seq 1 60); do
-        docker exec "$1" /surreal isready --endpoint http://127.0.0.1:8000 >/dev/null 2>&1 && return 0
+        timeout 10 docker exec "$1" /surreal isready --endpoint http://127.0.0.1:8000 >/dev/null 2>&1 && return 0
         (( attempt < 60 )) || fail "$1 did not become ready"
         sleep 1
     done
 }
 
+# Every client call is bounded: the updater ignores INT and HUP, so a hung
+# call would keep the database down. The EXIT trap removes the containers.
 sql() { # container statement
-    printf '%s\n' "$2" | docker exec -i "$1" /surreal sql --hide-welcome --json \
+    printf '%s\n' "$2" | timeout --kill-after=10 300 docker exec -i "$1" /surreal sql --hide-welcome --json \
         --endpoint ws://127.0.0.1:8000 --namespace "$namespace" --database "$db_name"
 }
 
 list_tables() { # container
     local tables table
-    tables=$(sql "$1" 'INFO FOR DB;' | jq -r '.[0].tables // {} | keys[]') || fail 'cannot list tables'
+    tables=$(sql "$1" 'INFO FOR DB;' | jq -r '.[0].tables | if type == "object" and length > 0 then keys[] else error("no tables") end') || \
+        fail 'cannot list tables'
     while IFS= read -r table; do
         [[ -n $table ]] || continue
         [[ $table =~ ^[A-Za-z_][A-Za-z0-9_]{0,127}$ ]] || fail 'unexpected table name'
@@ -197,7 +225,8 @@ table_counts() {
     tables=$(list_tables "$container")
     while IFS= read -r table; do
         [[ -n $table ]] || continue
-        count=$(sql "$container" "SELECT count() AS n FROM \`$table\` GROUP ALL;" | jq -r '.[0][0].n // 0')
+        count=$(sql "$container" "SELECT count() AS n FROM \`$table\` GROUP ALL;" | jq -r '.[0] | if type != "array" then error("bad result") elif length == 0 then 0 else .[0].n end') || \
+            fail 'cannot count rows'
         [[ $count =~ ^[0-9]+$ ]] || fail 'unexpected count result'
         counts=$(jq -c --arg t "$table" --argjson n "$count" '. + {($t): $n}' <<< "$counts")
     done <<< "$tables"
@@ -212,7 +241,7 @@ check_store() { # container label
 }
 
 convert() {
-    local txn=$1 from=$2 to=$3 transaction source_counts target_counts suffix
+    local txn=$1 from=$2 to=$3 transaction source_counts target_counts suffix limit export_size
     check_txn "$txn"
     check_images "$from" "$to"
     read_identity
@@ -230,6 +259,10 @@ convert() {
     # The old engine writes to the store it opens: give it a copy.
     cp -a --reflink=auto -- "$transaction/database" "$convert_work/source" || fail 'cannot copy the snapshot'
     mkdir -m 0700 -- "$convert_work/out"
+    # Export and import time limit: 30 minutes plus 1 second per 100 KiB.
+    limit=$(kib_used "$convert_work/source")
+    [[ $limit =~ ^[0-9]+$ ]] || fail 'could not measure the snapshot copy'
+    limit=$((1800 + limit / 100))
 
     run_container "jarvis-engine-from-$suffix" "$from" "$convert_work/source:/data" "$convert_work/out:/out" rocksdb:/data/jarvis.db
     check_store "jarvis-engine-from-$suffix" 'the snapshot'
@@ -245,12 +278,22 @@ convert() {
             fail "table $table still has a length-bounded array field"
         fi
     done <<< "$tables"
-    docker exec "jarvis-engine-from-$suffix" /surreal export --v3 --log error --endpoint http://127.0.0.1:8000 \
+    timeout --kill-after=30 "$limit" docker exec "jarvis-engine-from-$suffix" /surreal export --v3 --log error --endpoint http://127.0.0.1:8000 \
         --namespace "$namespace" --database "$db_name" /out/export.surql >/dev/null || fail 'export from the old engine failed'
     docker stop --time 30 "jarvis-engine-from-$suffix" >/dev/null || fail 'the old engine did not stop'
     [[ -s $convert_work/out/export.surql ]] || fail 'the export is empty'
     if grep -q $'\x1b' "$convert_work/out/export.surql"; then fail 'the export contains log output'; fi
 
+    # Now that the export size is known: its normalised copy next to it, and
+    # a new store of about the export's size.
+    export_size=$(kib_used "$convert_work/out/export.surql")
+    [[ $export_size =~ ^[0-9]+$ ]] || fail 'could not measure the export'
+    if [[ $(stat -c %d -- "$convert_work") == "$(stat -c %d -- "$root")" ]]; then
+        need_space "$root" $(( 2 * (export_size * 11 / 10 + 65536) ))
+    else
+        need_space "$convert_work" $(( export_size * 11 / 10 + 65536 ))
+        need_space "$root" $(( export_size * 11 / 10 + 65536 ))
+    fi
     # Exactly one line changes, and only by the FLEXIBLE keyword; otherwise
     # the export is not the one this release was tested with.
     [[ $(grep -cxF -- "$export_line" "$convert_work/out/export.surql") == 1 ]] || \
@@ -270,7 +313,7 @@ convert() {
         fail 'cannot define the namespace and database in the new store'
     [[ $fault != kill-import ]] || docker kill "jarvis-engine-to-$suffix" >/dev/null
     # SurrealDB 4 imports are not atomic: on failure the whole new store goes.
-    if ! docker exec "jarvis-engine-to-$suffix" /surreal import --log error --endpoint http://127.0.0.1:8000 \
+    if ! timeout --kill-after=30 "$limit" docker exec "jarvis-engine-to-$suffix" /surreal import --log error --endpoint http://127.0.0.1:8000 \
         --namespace "$namespace" --database "$db_name" /in/import.surql >/dev/null 2>"$transaction/engine-import.err"; then
         fail "import into the new engine failed; the new store was discarded (root-only details: $transaction/engine-import.err)"
     fi
@@ -286,7 +329,7 @@ convert() {
 }
 
 switch() {
-    local txn=$1 from=$2 to=$3 source=$4 target env_new compose_new
+    local txn=$1 from=$2 to=$3 source=$4 target compose_new
     check_txn "$txn"
     check_images "$from" "$to"
     target="$root/.surrealdb-engine-$txn"
@@ -302,10 +345,12 @@ switch() {
     sync -f "$env_file.v2-$txn" "$compose_file.v2-$txn"
 
     # Only the image line changes; the root credential lines are copied as is.
+    # The temporary copy holds the root password: never leave it behind.
     env_new=$(mktemp "${env_file%/*}/.surrealdb.env.XXXXXXXX")
+    trap '[[ -z $env_new ]] || rm -f -- "$env_new"' EXIT
     awk -v from="SURREALDB_IMAGE=$from" -v to="SURREALDB_IMAGE=$to" '$0 == from { print to; next } { print }' \
         "$env_file" > "$env_new"
-    [[ $(diff "$env_file" "$env_new" | grep -c '^[<>]') == 2 ]] || { rm -f -- "$env_new"; fail 'rewriting the image line changed more than that line'; }
+    [[ $(diff "$env_file" "$env_new" | grep -c '^[<>]') == 2 ]] || fail 'rewriting the image line changed more than that line'
     chown root:root "$env_new"
     chmod 0600 "$env_new"
     compose_new="$compose_file.new-$txn"
@@ -319,9 +364,28 @@ switch() {
     log "switched to $to; the RocksDB tree stays at $root/.surrealdb-rocksdb-$txn and the old configuration at *.v2-$txn"
 }
 
+# Data first, from the RocksDB tree `switch` moved aside: it was cold when it
+# moved and nothing opened it since, so renaming it back needs no copy and no
+# space. The configuration follows, so a failure in between leaves a matching
+# 4.x image, compose file and store rather than the old engine on the new one.
 restore() {
-    local txn=$1
+    local txn=$1 old_tree failed running
     check_txn "$txn"
+    old_tree="$root/.surrealdb-rocksdb-$txn"
+    failed="$root/.surrealdb-converted-$txn"
+    systemctl stop jarvis-core.service jarvis-surrealdb.service || fail 'could not stop Core and SurrealDB'
+    running=$(compose ps --status running -q) || fail 'cannot query the database container'
+    [[ -z $running ]] || fail 'the database container is still running'
+    if [[ -e $old_tree ]]; then
+        [[ -d $old_tree && ! -L $old_tree && -f $old_tree/jarvis.db/CURRENT ]] || fail "$old_tree is not a RocksDB store"
+        if [[ -e $database || -L $database ]]; then
+            [[ ! -e $failed ]] || fail "$failed already exists; preserve both trees for inspection"
+            mv -T -- "$database" "$failed"
+        fi
+        mv -T -- "$old_tree" "$database"
+        sync -f "$root"
+        log "previous RocksDB store restored; the converted store stays at $failed"
+    fi
     if [[ -e $env_file.v2-$txn ]]; then
         private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'
         mv -f -- "$env_file.v2-$txn" "$env_file"
@@ -330,9 +394,9 @@ restore() {
         root_file "$compose_file.v2-$txn" 'the saved compose file'
         mv -f -- "$compose_file.v2-$txn" "$compose_file"
     fi
-    rm -f -- "$compose_file.new-$txn"
+    rm -f -- "$compose_file.new-$txn" "${env_file%/*}"/.surrealdb.env.????????
     rm -rf -- "$root/.surrealdb-engine-$txn"
-    sync -f "$root"
+    sync -f "$root" "${env_file%/*}"
     log 'previous SurrealDB image line and compose file restored'
 }
 

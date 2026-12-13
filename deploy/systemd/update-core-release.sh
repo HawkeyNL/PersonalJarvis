@@ -19,6 +19,7 @@ github_curl_netrc=
 schema_backup_id=
 schema_backup_helper=
 engine_helper=
+engine_restored=false
 codex_broker_was_active=false
 laya_socket_was_active=false
 laya_service_was_active=false
@@ -925,6 +926,7 @@ engine_start_clients() {
 # A failure before activation: the previous release is still current, so put
 # back the image line, compose file and data, then start the old services.
 engine_abort() {
+    engine_restored=true
     "$engine_helper" restore "$schema_backup_id" || return 1
     "$schema_backup_helper" restore "$schema_backup_id" || return 1
     systemctl start jarvis-surrealdb.service || return 1
@@ -937,6 +939,7 @@ restore_release_transaction() {
     local previous=$1 unit_manager=$2 backup=$3 temporary_link=/opt/jarvis/.current.new
     if [[ -n $schema_backup_id ]]; then
         if [[ -n $engine_helper ]]; then
+            engine_restored=true
             "$engine_helper" restore "$schema_backup_id" || return 1
         fi
         "$schema_backup_helper" restore "$schema_backup_id" || return 1
@@ -1251,12 +1254,18 @@ if [[ $mode == migrate_staged ]]; then
         fi
     fi
     if activate_managed_release "$candidate" "$current_target"; then
-        "$schema_backup_helper" commit "$schema_backup_id" || fail "candidate healthy but backup commit failed; snapshot retained for operator inspection"
         [[ -z $engine_helper ]] || engine_start_clients
+        "$schema_backup_helper" commit "$schema_backup_id" || fail "candidate healthy but backup commit failed; snapshot retained for operator inspection"
         echo "jarvis updater: migrated and activated $requested_tag; private cold snapshot retained"
         exit 0
     fi
-    [[ -z $engine_helper ]] || engine_start_clients
+    if [[ -n $engine_helper && $engine_restored != true ]]; then
+        # A check before the unit install refused the candidate: the previous
+        # release is still current, but the engine was already switched.
+        engine_abort || fail "CRITICAL: activation failed and the engine switch restore failed; snapshot $schema_backup_id retained"
+    elif [[ -n $engine_helper ]]; then
+        engine_start_clients
+    fi
     fail "migration activation failed; inspect recovery outcome before retrying"
 fi
 
