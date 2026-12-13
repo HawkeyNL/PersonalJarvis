@@ -2382,7 +2382,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "uuid",
  "zeroize",
 ]
@@ -2395,7 +2395,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2478,7 +2478,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "zeroize",
 ]
@@ -2491,7 +2491,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "uuid",
 ]
@@ -2514,7 +2514,7 @@ dependencies = [
  "subtle",
  "tar",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "uuid",
@@ -2543,7 +2543,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -2568,7 +2568,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2590,7 +2590,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "surrealdb",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "uuid",
@@ -2607,7 +2607,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2625,7 +2625,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "tiny-keccak",
  "tokio",
@@ -2648,7 +2648,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
 ]
 
@@ -2677,7 +2677,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -2699,7 +2699,7 @@ dependencies = [
  "serde",
  "serde_json",
  "surrealdb",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "tracing",
@@ -2718,7 +2718,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "time",
  "uuid",
 ]
@@ -2742,7 +2742,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -2765,7 +2765,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rustfft",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "whisper-rs",
@@ -2777,7 +2777,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "surrealdb",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -2799,7 +2799,7 @@ name = "jarvis-workspace"
 version = "0.1.0"
 dependencies = [
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
