@@ -484,7 +484,7 @@ fn derive_brains(
             cost: CostTier::Metered,
             available: input.has_openrouter_key,
             note: if input.has_openrouter_key {
-                "per-token; no data collection, zero data retention".into()
+                "per-token; priced models only; requests no data collection and ZDR".into()
             } else {
                 "no API key set".into()
             },

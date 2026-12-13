@@ -263,7 +263,7 @@ pub struct AppConfig {
     pub llm_ollama_cloud_model_cheap: String,
 
     /// OpenRouter (OpenAI-compatible). Empty key keeps it disabled; requests
-    /// refuse data-collecting providers and require zero data retention.
+    /// ask for no-data-collection, zero-data-retention endpoints.
     #[serde(default)]
     pub llm_openrouter_api_key: String,
     #[serde(default = "default_openrouter_base_url")]

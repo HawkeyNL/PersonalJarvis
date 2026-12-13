@@ -227,6 +227,13 @@ impl PricingRegistry {
         Ok(())
     }
 
+    /// Whether the registry has an entry for exactly this provider and model.
+    pub fn has_exact_price(&self, provider: &str, model: &str) -> bool {
+        self.models
+            .iter()
+            .any(|entry| entry.provider == provider && entry.model == model)
+    }
+
     pub fn price_for(&self, backend: &str, model: &str) -> (Price, PriceStatus) {
         match compute_class(backend) {
             ComputeClass::Local => return (Price::new(0.0, 0.0), PriceStatus::Local),

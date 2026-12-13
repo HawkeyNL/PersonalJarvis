@@ -29,9 +29,11 @@ pub struct OpenAiCompatProvider {
     provider_routing: Option<Value>,
 }
 
-/// OpenRouter routes to many upstream providers. Only use providers that do
-/// not collect user data and only zero-data-retention endpoints; a model
-/// without such an endpoint fails instead of leaking the prompt.
+/// OpenRouter routes to many upstream providers. Ask for providers that do not
+/// collect user data and for zero-data-retention endpoints; a model without
+/// such an endpoint fails. These fields cannot exclude Safety Retention
+/// endpoints (abuse checks) if the account allows them: the owner must set the
+/// account or key to ZDR-only.
 /// <https://openrouter.ai/docs/features/provider-routing>,
 /// <https://openrouter.ai/docs/features/zdr>
 fn openrouter_privacy() -> Value {

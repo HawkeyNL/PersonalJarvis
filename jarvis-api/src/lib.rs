@@ -478,11 +478,13 @@ async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
 /// it route on what's actually up *and* affordable (ADR-027). A backend is
 /// available iff the registry marks it available AND, for metered API backends,
 /// this month's spend is still under the budget. A poisoned lock degrades to
-/// "try it" so a bug here never bricks the brain.
+/// "try it" so a bug here never bricks the brain. An OpenRouter model is only
+/// sent when the loaded pricing registry has its exact price.
 pub struct BrainAvailability {
     pub registry: Arc<RwLock<registry::Registry>>,
     pub spent_cents: Arc<AtomicU64>,
     pub budget_cents: u64,
+    pub pricing: Arc<usage::PricingRegistry>,
 }
 
 /// Map the registry's model catalog (available models only) into the router's
@@ -525,6 +527,13 @@ impl llm::Availability for BrainAvailability {
             .read()
             .map(|reg| reg.brains.iter().any(|b| b.id == backend_id && b.available))
             .unwrap_or(true)
+    }
+
+    /// OpenRouter fronts hundreds of models without a reviewed price, and the
+    /// budget is only charged after a call. An unpriced model would be billed
+    /// at a guess, so it is refused before the call instead.
+    fn allows_model(&self, backend_id: &str, model: &str) -> bool {
+        backend_id != "openrouter-api" || self.pricing.has_exact_price(backend_id, model)
     }
 }
 
@@ -569,10 +578,47 @@ mod tests {
             })),
             spent_cents: Arc::new(AtomicU64::new(0)),
             budget_cents: 1_000,
+            pricing: Arc::new(usage::PricingRegistry::builtin()),
         };
         assert!(!llm::Availability::is_available(
             &availability,
             "unreviewed"
         ));
+    }
+
+    #[test]
+    fn openrouter_models_without_an_exact_price_are_refused_before_the_call() {
+        let mut pricing = usage::PricingRegistry::builtin();
+        let mut priced = pricing.models[0].clone();
+        priced.provider = "openrouter-api".into();
+        priced.model = "vendor/priced".into();
+        pricing.models.push(priced);
+        let availability = BrainAvailability {
+            registry: Arc::new(RwLock::new(registry::Registry {
+                host: registry::HostInfo {
+                    os: "fixture".into(),
+                    arch: "x86_64".into(),
+                    cpu: "fixture".into(),
+                    cpu_cores: 1,
+                    mem_total_gb: 1.0,
+                    gpu: String::new(),
+                },
+                software: vec![],
+                brains: vec![],
+                models: vec![],
+                active_brain: "fixture".into(),
+            })),
+            spent_cents: Arc::new(AtomicU64::new(0)),
+            budget_cents: 1_000,
+            pricing: Arc::new(pricing),
+        };
+        let allows =
+            |backend, model| llm::Availability::allows_model(&availability, backend, model);
+        assert!(allows("openrouter-api", "vendor/priced"));
+        assert!(!allows("openrouter-api", "vendor/unpriced"));
+        // Same model name under another provider is not a price for OpenRouter.
+        assert!(!allows("openrouter-api", "gpt-4.1"));
+        // Other providers keep their existing pricing fallbacks.
+        assert!(allows("openai-api", "unreviewed-model"));
     }
 }
