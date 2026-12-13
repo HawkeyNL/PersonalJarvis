@@ -121,14 +121,42 @@ pub async fn apply_baseline_schema(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentysix(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0027_usage_routing.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0027_usage_routing.surql"),
+    )
+    .await?;
     Ok(())
+}
+
+/// Run one migration script. SurrealDB 4 builds an index over existing rows
+/// alongside the migration's transaction and can then refuse its commit with
+/// a transaction conflict; the whole transaction is rolled back and the
+/// server marks it as retryable. Every script is idempotent, and the build
+/// that conflicted has finished by then, so retry it a few times.
+async fn migration(db: &Database, script: &str) -> Result<(), StoreError> {
+    const ATTEMPTS: u32 = 3;
+    for attempt in 1..=ATTEMPTS {
+        let outcome = db
+            .query(script)
+            .await
+            .map_err(StoreError::schema)?
+            .check_cause();
+        match outcome {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempt < ATTEMPTS
+                    && matches!(
+                        error.query_details(),
+                        Some(surrealdb::types::QueryError::TransactionConflict)
+                    ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(StoreError::schema(error)),
+        }
+    }
+    unreachable!("the last attempt always returns")
 }
 
 async fn apply_through_twentysix(db: &Database) -> Result<(), StoreError> {
@@ -137,13 +165,11 @@ async fn apply_through_twentysix(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentyfive(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0026_memecoin_signals.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0026_memecoin_signals.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -153,11 +179,11 @@ async fn apply_through_twentyfive(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentyfour(db).await?;
-    db.query(include_str!("../../../schema/surreal/0025_memories.surql"))
-        .await
-        .map_err(StoreError::schema)?
-        .check_cause()
-        .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0025_memories.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -167,13 +193,11 @@ async fn apply_through_twentyfour(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentythree(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0024_chat_summary.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0024_chat_summary.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -183,13 +207,11 @@ async fn apply_through_twentythree(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentytwo(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0023_crypto_wallets.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0023_crypto_wallets.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -199,13 +221,11 @@ async fn apply_through_twentytwo(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twentyone(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0022_health_review.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0022_health_review.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -215,13 +235,11 @@ async fn apply_through_twentyone(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twenty(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0021_jobs_via_chat.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0021_jobs_via_chat.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -231,13 +249,11 @@ async fn apply_through_twenty(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_nineteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0020_chat_photos.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0020_chat_photos.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -247,13 +263,11 @@ async fn apply_through_nineteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_eighteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0019_scheduled_jobs.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0019_scheduled_jobs.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -263,11 +277,11 @@ async fn apply_through_eighteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_seventeen(db).await?;
-    db.query(include_str!("../../../schema/surreal/0018_roadmaps.surql"))
-        .await
-        .map_err(StoreError::schema)?
-        .check_cause()
-        .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0018_roadmaps.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -277,13 +291,11 @@ async fn apply_through_seventeen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_sixteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0017_memecoin_strategies.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0017_memecoin_strategies.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -293,13 +305,11 @@ async fn apply_through_sixteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_fifteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0016_session_password_anchor.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0016_session_password_anchor.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -309,13 +319,11 @@ async fn apply_through_fifteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_fourteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0015_ibkr_portfolio.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0015_ibkr_portfolio.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -325,13 +333,11 @@ async fn apply_through_fourteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_thirteen(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0014_memecoin_paper.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0014_memecoin_paper.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -341,13 +347,11 @@ async fn apply_through_thirteen(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_twelve(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0013_pairing_request_details.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0013_pairing_request_details.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -357,13 +361,11 @@ async fn apply_through_twelve(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_eleven(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0012_device_push_targets.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0012_device_push_targets.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -373,13 +375,11 @@ async fn apply_through_eleven(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_ten(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0011_account_recovery.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0011_account_recovery.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -389,13 +389,11 @@ async fn apply_through_ten(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_nine(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0010_coding_reservations.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0010_coding_reservations.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -405,13 +403,11 @@ async fn apply_through_nine(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_eight(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0009_coding_runs.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0009_coding_runs.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -421,13 +417,11 @@ async fn apply_through_eight(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_seven(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0008_account_passwords.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0008_account_passwords.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -437,13 +431,11 @@ async fn apply_through_seven(db: &Database) -> Result<(), StoreError> {
         return Ok(());
     }
     apply_through_six(db).await?;
-    db.query(include_str!(
-        "../../../schema/surreal/0007_assistant_runs.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0007_assistant_runs.surql"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -454,169 +446,129 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             return Ok(());
         }
         if current.version == 5 {
-            db.query(include_str!(
-                "../../../schema/surreal/0006_coding_sessions.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+            )
+            .await?;
             return Ok(());
         }
         if current.version == 4 {
-            db.query(include_str!(
-                "../../../schema/surreal/0005_owner_brain_preferences.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0006_coding_sessions.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0005_owner_brain_preferences.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+            )
+            .await?;
             return Ok(());
         }
         if current.version == 3 {
-            db.query(include_str!(
-                "../../../schema/surreal/0004_llm_routing_telemetry.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0005_owner_brain_preferences.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0006_coding_sessions.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0004_llm_routing_telemetry.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0005_owner_brain_preferences.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+            )
+            .await?;
             return Ok(());
         }
         if current.version == 2 {
-            db.query(include_str!(
-                "../../../schema/surreal/0003_llm_budget_reservations.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0004_llm_routing_telemetry.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0005_owner_brain_preferences.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0006_coding_sessions.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0003_llm_budget_reservations.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0004_llm_routing_telemetry.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0005_owner_brain_preferences.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+            )
+            .await?;
             return Ok(());
         }
         if current.version == 1 {
-            db.query(include_str!(
-                "../../../schema/surreal/0002_device_pairing.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0003_llm_budget_reservations.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0004_llm_routing_telemetry.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0005_owner_brain_preferences.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
-            db.query(include_str!(
-                "../../../schema/surreal/0006_coding_sessions.surql"
-            ))
-            .await
-            .map_err(StoreError::schema)?
-            .check_cause()
-            .map_err(StoreError::schema)?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0002_device_pairing.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0003_llm_budget_reservations.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0004_llm_routing_telemetry.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0005_owner_brain_preferences.surql"),
+            )
+            .await?;
+            migration(
+                db,
+                include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+            )
+            .await?;
             return Ok(());
         }
         // An unknown schema must never be silently overwritten or downgraded.
         return Err(StoreError::UnsupportedSchema(current.version));
     }
 
-    db.query(include_str!("../../../schema/surreal/0001_baseline.surql"))
-        .await
-        .map_err(StoreError::schema)?
-        .check_cause()
-        .map_err(StoreError::schema)?;
-    db.query(include_str!(
-        "../../../schema/surreal/0002_device_pairing.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
-    db.query(include_str!(
-        "../../../schema/surreal/0003_llm_budget_reservations.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
-    db.query(include_str!(
-        "../../../schema/surreal/0004_llm_routing_telemetry.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
-    db.query(include_str!(
-        "../../../schema/surreal/0005_owner_brain_preferences.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
-    db.query(include_str!(
-        "../../../schema/surreal/0006_coding_sessions.surql"
-    ))
-    .await
-    .map_err(StoreError::schema)?
-    .check_cause()
-    .map_err(StoreError::schema)?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0001_baseline.surql"),
+    )
+    .await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0002_device_pairing.surql"),
+    )
+    .await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0003_llm_budget_reservations.surql"),
+    )
+    .await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0004_llm_routing_telemetry.surql"),
+    )
+    .await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0005_owner_brain_preferences.surql"),
+    )
+    .await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0006_coding_sessions.surql"),
+    )
+    .await?;
     Ok(())
 }
 
