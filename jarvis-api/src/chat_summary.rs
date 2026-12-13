@@ -441,6 +441,7 @@ mod tests {
             "openai-api",
             "deepseek-api",
             "zai-api",
+            "openrouter-api",
             "huggingface",
             "Claude-CLI",
             "claude-cli ",

@@ -54,7 +54,7 @@ EOF
 }
 
 valid_provider() {
-    [[ $1 =~ ^(anthropic-api|openai-api|deepseek-api|xai-api|zai-api|ollama|ollama-cloud|claude-cli|codex-cli|huggingface)$ ]]
+    [[ $1 =~ ^(anthropic-api|openai-api|deepseek-api|xai-api|zai-api|ollama|ollama-cloud|openrouter-api|claude-cli|codex-cli|huggingface)$ ]]
 }
 
 # Older pre-release installs could leave /etc/jarvis or model-policy.json with
@@ -149,6 +149,9 @@ configured_models() {
         --arg ollama_cloud_default "${JARVIS_LLM_OLLAMA_CLOUD_MODEL:-}" \
         --arg ollama_cloud_hard "${JARVIS_LLM_OLLAMA_CLOUD_MODEL_HARD:-}" \
         --arg ollama_cloud_cheap "${JARVIS_LLM_OLLAMA_CLOUD_MODEL_CHEAP:-}" \
+        --arg openrouter_default "${JARVIS_LLM_OPENROUTER_MODEL:-}" \
+        --arg openrouter_hard "${JARVIS_LLM_OPENROUTER_MODEL_HARD:-}" \
+        --arg openrouter_cheap "${JARVIS_LLM_OPENROUTER_MODEL_CHEAP:-}" \
         --arg huggingface_default "${JARVIS_LLM_HUGGINGFACE_MODEL:-}" \
         --arg huggingface_hard "${JARVIS_LLM_HUGGINGFACE_MODEL_HARD:-}" \
         --arg huggingface_cheap "${JARVIS_LLM_HUGGINGFACE_MODEL_CHEAP:-}" \
@@ -160,6 +163,7 @@ configured_models() {
           ["xai-api", $xai_default], ["xai-api", $xai_hard], ["xai-api", $xai_cheap],
           ["zai-api", $zai_default], ["zai-api", $zai_hard], ["zai-api", $zai_cheap],
           ["ollama-cloud", $ollama_cloud_default], ["ollama-cloud", $ollama_cloud_hard], ["ollama-cloud", $ollama_cloud_cheap],
+          ["openrouter-api", $openrouter_default], ["openrouter-api", $openrouter_hard], ["openrouter-api", $openrouter_cheap],
           ["claude-cli", $anthropic_default], ["claude-cli", $anthropic_hard], ["claude-cli", $anthropic_cheap],
           ["huggingface", $huggingface_default], ["huggingface", $huggingface_hard], ["huggingface", $huggingface_cheap],
           ["ollama", $ollama]
@@ -174,6 +178,7 @@ provider_secret_var() {
         xai-api) printf '%s\n' JARVIS_LLM_XAI_API_KEY ;;
         zai-api) printf '%s\n' JARVIS_LLM_ZAI_API_KEY ;;
         ollama-cloud) printf '%s\n' JARVIS_LLM_OLLAMA_CLOUD_API_KEY ;;
+        openrouter-api) printf '%s\n' JARVIS_LLM_OPENROUTER_API_KEY ;;
         huggingface) printf '%s\n' JARVIS_LLM_HUGGINGFACE_API_KEY ;;
         *) return 1 ;;
     esac
@@ -206,6 +211,7 @@ provider_base_url() {
         xai-api) printf '%s\n' "${JARVIS_LLM_XAI_BASE_URL:-https://api.x.ai/v1}" ;;
         zai-api) printf '%s\n' "${JARVIS_LLM_ZAI_BASE_URL:-https://api.z.ai/api/paas/v4}" ;;
         ollama-cloud) printf '%s\n' "${JARVIS_LLM_OLLAMA_CLOUD_BASE_URL:-$ollama_cloud_default_base_url}" ;;
+        openrouter-api) printf '%s\n' "${JARVIS_LLM_OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}" ;;
         huggingface) printf '%s\n' "${JARVIS_LLM_HUGGINGFACE_BASE_URL:-$huggingface_default_base_url}" ;;
         *) return 1 ;;
     esac
@@ -218,7 +224,7 @@ parse_remote_model_response() {
     local provider=$1 response=$2 jq_filter
     case $provider in
         ollama-cloud) jq_filter='.models[]?.name?' ;;
-        anthropic-api|openai-api|deepseek-api|xai-api|zai-api|huggingface) jq_filter='.data[]?.id?' ;;
+        anthropic-api|openai-api|deepseek-api|xai-api|zai-api|openrouter-api|huggingface) jq_filter='.data[]?.id?' ;;
         *) return 1 ;;
     esac
     # Validate the whole bounded document before jq can emit any partial rows.
@@ -357,7 +363,7 @@ credential_configured() {
 
 refresh_configured() {
     local provider failed=0 count=0
-    for provider in anthropic-api openai-api deepseek-api xai-api zai-api ollama-cloud huggingface; do
+    for provider in anthropic-api openai-api deepseek-api xai-api zai-api ollama-cloud openrouter-api huggingface; do
         credential_configured "$provider" || continue
         count=$((count + 1))
         if (refresh "$provider"); then
@@ -388,7 +394,7 @@ refresh() {
         known=$(jq --arg provider "$provider" '[.[] | select(.[0] == $provider)]' <<<"$known")
     fi
     discovered='[]'
-    for candidate in anthropic-api openai-api deepseek-api xai-api zai-api ollama-cloud huggingface; do
+    for candidate in anthropic-api openai-api deepseek-api xai-api zai-api ollama-cloud openrouter-api huggingface; do
         [[ -z $provider || $provider == "$candidate" ]] || continue
         if ! discovered=$(discover_remote_models "$candidate" | aggregate_discovered_models 2>/dev/null); then
             discovered='[]'
@@ -558,7 +564,7 @@ readonly routing_validator='
     and ((has("research_web_search") | not) or (.research_web_search | IN("off", "on", "auto")))
     and ((has("tiers") | not)
          or (.tiers | fields(["cheap", "default", "hard"]) and all(.[]; tier_ok))))'
-readonly routing_providers='["anthropic-api","openai-api","deepseek-api","xai-api","zai-api","ollama","ollama-cloud","huggingface","claude-cli","codex-cli"]'
+readonly routing_providers='["anthropic-api","openai-api","deepseek-api","xai-api","zai-api","ollama","ollama-cloud","openrouter-api","huggingface","claude-cli","codex-cli"]'
 
 valid_routing() {
     local document=$1

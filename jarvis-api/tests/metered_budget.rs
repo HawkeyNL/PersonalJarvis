@@ -10,7 +10,7 @@ use jarvis_llm::{
     ProviderConfig, ROUTING_PROVIDERS,
 };
 use jarvis_registry::{Brain, CostTier, HostInfo, Registry};
-use jarvis_usage::{compute_class, ComputeClass};
+use jarvis_usage::{compute_class, ComputeClass, PricingRegistry};
 
 fn build_with_ollama(url: &str) {
     build_provider(ProviderConfig {
@@ -28,6 +28,7 @@ fn build_with_ollama(url: &str) {
         xai: OpenAiBackend::default(),
         zai: OpenAiBackend::default(),
         ollama_cloud: OpenAiBackend::default(),
+        openrouter: OpenAiBackend::default(),
         huggingface: HuggingFaceBackend::default(),
     });
 }
@@ -51,7 +52,7 @@ fn availability(spent_cents: u64) -> BrainAvailability {
                 gpu: String::new(),
             },
             software: vec![],
-            brains: ["ollama", "ollama-cloud", "claude-cli"]
+            brains: ["ollama", "ollama-cloud", "openrouter-api", "claude-cli"]
                 .into_iter()
                 .map(brain)
                 .collect(),
@@ -60,6 +61,7 @@ fn availability(spent_cents: u64) -> BrainAvailability {
         })),
         spent_cents: Arc::new(AtomicU64::new(spent_cents)),
         budget_cents: 1_000,
+        pricing: Arc::new(PricingRegistry::builtin()),
     }
 }
 
@@ -69,7 +71,7 @@ fn exhausted_budget_refuses_every_backend_the_router_meters() {
     let (under, over) = (availability(999), availability(1_000));
 
     build_with_ollama("http://192.168.1.20:11434");
-    for backend in ["ollama", "ollama-cloud"] {
+    for backend in ["ollama", "ollama-cloud", "openrouter-api"] {
         assert!(under.is_available(backend), "{backend}");
         assert!(!over.is_available(backend), "{backend}");
     }

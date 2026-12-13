@@ -17,7 +17,8 @@ usage() {
 Usage: sudo jarvis-credentials <set|list|test|remove> [provider]
        sudo jarvis-credentials <set|status> <ibkr-oauth|market-data>
 
-Providers: anthropic, openai, deepseek, xai, zai, ollama-cloud, huggingface, jev.
+Providers: anthropic, openai, deepseek, xai, zai, ollama-cloud, openrouter,
+huggingface, jev.
 Local Ollama has no credential; configure its loopback URL/model in core.env.
 ibkr-oauth: the read-only IBKR broker; never readable by Core.
 market-data: two Solana RPC URLs and an optional Jupiter key for the memecoin
@@ -273,6 +274,7 @@ provider_var() {
         xai) printf '%s\n' JARVIS_LLM_XAI_API_KEY ;;
         zai) printf '%s\n' JARVIS_LLM_ZAI_API_KEY ;;
         ollama-cloud) printf '%s\n' JARVIS_LLM_OLLAMA_CLOUD_API_KEY ;;
+        openrouter) printf '%s\n' JARVIS_LLM_OPENROUTER_API_KEY ;;
         huggingface) printf '%s\n' JARVIS_LLM_HUGGINGFACE_API_KEY ;;
         jev) printf '%s\n' JARVIS_LLM_JEV_API_KEY ;;
         *) return 1 ;;
@@ -420,7 +422,7 @@ install_credential_candidate() (
 list_credentials() {
     local provider file configured
     printf '%-16s %-12s %s\n' PROVIDER CONFIGURED STATUS
-    for provider in anthropic openai deepseek xai zai ollama-cloud huggingface jev; do
+    for provider in anthropic openai deepseek xai zai ollama-cloud openrouter huggingface jev; do
         file=$(credential_file "$provider")
         configured=no
         [[ -f $file && ! -L $file && $(stat -c '%U:%G:%a' "$file" 2>/dev/null || true) == root:jarvis:640 ]] && configured=yes
@@ -476,6 +478,13 @@ probe_provider() (
             url=$ollama_cloud_tags_url
             printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' "$url" "$escaped_key" > "$config"
             ;;
+        openrouter)
+            # OpenRouter's model list is public; only the key endpoint proves
+            # the key. https://openrouter.ai/docs/api/reference/limits
+            base=$(openai_compatible_base_url "$provider") || return 1
+            [[ $base =~ ^https://[A-Za-z0-9._:/-]+$ ]] || return 1
+            printf 'url = "%s/key"\nheader = "Authorization: Bearer %s"\n' "${base%/}" "$escaped_key" > "$config"
+            ;;
         jev)
             printf 'url = "https://api.typesafe.ai/v1/models"\nheader = "Authorization: Bearer %s"\n' "$escaped_key" > "$config"
             ;;
@@ -497,6 +506,8 @@ probe_provider() (
         jq -e '(.models | type == "array") and any(.models[]?; (.name | type == "string") and (.name | length > 0))' "$response_file" >/dev/null 2>&1
     elif [[ $provider == jev ]]; then
         valid_jev_model_response "$response_file" 2>/dev/null
+    elif [[ $provider == openrouter ]]; then
+        jq -e '.data | type == "object"' "$response_file" >/dev/null 2>&1
     else
         valid_huggingface_model_response "$response_file" 2>/dev/null
     fi
@@ -530,6 +541,7 @@ openai_compatible_base_url() {
         xai) printf '%s\n' "${JARVIS_LLM_XAI_BASE_URL:-https://api.x.ai/v1}" ;;
         zai) printf '%s\n' "${JARVIS_LLM_ZAI_BASE_URL:-https://api.z.ai/api/paas/v4}" ;;
         ollama-cloud) printf '%s\n' "${JARVIS_LLM_OLLAMA_CLOUD_BASE_URL:-$ollama_cloud_default_base_url}" ;;
+        openrouter) printf '%s\n' "${JARVIS_LLM_OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}" ;;
         huggingface) printf '%s\n' "${JARVIS_LLM_HUGGINGFACE_BASE_URL:-$huggingface_default_base_url}" ;;
         *) return 1 ;;
     esac

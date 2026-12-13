@@ -1,9 +1,11 @@
-//! OpenAI-compatible chat provider — covers OpenAI and DeepSeek, which share the
-//! `POST {base}/chat/completions` wire format (`Authorization: Bearer <key>`).
+//! OpenAI-compatible chat provider — covers OpenAI, DeepSeek, OpenRouter and the
+//! other backends that share the `POST {base}/chat/completions` wire format
+//! (`Authorization: Bearer <key>`).
 //!
 //! A thin reqwest client (no SDK). The API key lives only here, injected from
-//! backend config/env — never logged. One type, two instances: OpenAI and
-//! DeepSeek differ only in base URL, key, models, and the `backend`/label tag.
+//! backend config/env — never logged. One type, many instances: they differ
+//! only in base URL, key, models, and the `backend`/label tag, plus
+//! OpenRouter's privacy routing preferences.
 
 use std::time::Duration;
 
@@ -23,6 +25,19 @@ pub struct OpenAiCompatProvider {
     model_hard: String,
     model_cheap: String,
     label: String,
+    /// OpenRouter `provider` preferences, sent with every request.
+    provider_routing: Option<Value>,
+}
+
+/// OpenRouter routes to many upstream providers. Ask for providers that do not
+/// collect user data and for zero-data-retention endpoints; a model without
+/// such an endpoint fails. These fields cannot exclude Safety Retention
+/// endpoints (abuse checks) if the account allows them: the owner must set the
+/// account or key to ZDR-only.
+/// <https://openrouter.ai/docs/features/provider-routing>,
+/// <https://openrouter.ai/docs/features/zdr>
+fn openrouter_privacy() -> Value {
+    json!({ "data_collection": "deny", "zdr": true })
 }
 
 impl OpenAiCompatProvider {
@@ -48,16 +63,26 @@ impl OpenAiCompatProvider {
             .timeout(Duration::from_secs(60))
             .build()?;
         let model_default = model_default.into();
+        let backend: String = backend.into();
         Ok(Self {
+            provider_routing: (backend == "openrouter-api").then(openrouter_privacy),
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
-            backend: backend.into(),
+            backend,
             label: format!("{provider}:{model_default}"),
             model_default,
             model_hard: model_hard.into(),
             model_cheap: model_cheap.into(),
         })
+    }
+
+    /// Add the backend's fixed request fields to a request body.
+    fn with_routing(&self, mut body: Value) -> Value {
+        if let Some(routing) = &self.provider_routing {
+            body["provider"] = routing.clone();
+        }
+        body
     }
 
     fn model_for(&self, tier: Tier) -> &str {
@@ -90,7 +115,7 @@ impl LlmProvider for OpenAiCompatProvider {
         }
         messages.extend(req.messages.iter().map(|m|json!({"role":match m.role { Role::User=>"user",Role::Assistant=>"assistant" },"content":m.content})));
         let mut response = self.http.post(format!("{}/chat/completions",self.base_url))
-            .bearer_auth(&self.api_key).json(&json!({"model":model,"messages":messages,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}}))
+            .bearer_auth(&self.api_key).json(&self.with_routing(json!({"model":model,"messages":messages,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}})))
             .send().await?;
         if !response.status().is_success() {
             return Err(LlmError::Api {
@@ -138,11 +163,11 @@ impl LlmProvider for OpenAiCompatProvider {
             })
         }));
 
-        let body = json!({
+        let body = self.with_routing(json!({
             "model": model,
             "max_tokens": req.max_tokens,
             "messages": messages,
-        });
+        }));
 
         let resp = self
             .http
@@ -313,6 +338,77 @@ mod tests {
         assert_eq!(reply.text, "Live. Done.");
         assert_eq!(reply.usage.unwrap().output_tokens, 2);
         server.await.unwrap();
+    }
+
+    /// Answer one request with `response` and hand back its JSON body.
+    async fn capture_one(response: &'static [u8]) -> (String, tokio::task::JoinHandle<Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 16_384);
+            }
+            let size: usize = String::from_utf8(request)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; size];
+            socket.read_exact(&mut body).await.unwrap();
+            socket.write_all(response).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        });
+        (base, server)
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            system: None,
+            messages: vec![crate::ChatMessage::user("question")],
+            tier: Tier::Default,
+            mode: crate::RoutingMode::Auto,
+            max_tokens: 64,
+            model: None,
+            provider: None,
+        }
+    }
+
+    fn fixture_provider(backend: &str, base: String) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new("fixture", backend, "fixture-only", base, "m", "m", "m").unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_openrouter_requests_carry_the_privacy_routing() {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+        const STREAM: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let private = json!({"data_collection": "deny", "zdr": true});
+        for (backend, expected) in [("openrouter-api", &private), ("openai-api", &Value::Null)] {
+            let (base, server) = capture_one(REPLY).await;
+            fixture_provider(backend, base)
+                .chat(&request())
+                .await
+                .unwrap();
+            assert_eq!(&server.await.unwrap()["provider"], expected, "{backend}");
+
+            let (base, server) = capture_one(STREAM).await;
+            fixture_provider(backend, base)
+                .chat_stream(&request(), std::sync::Arc::new(|_: &str| {}))
+                .await
+                .unwrap();
+            let body = server.await.unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(&body["provider"], expected, "{backend} stream");
+        }
     }
 
     #[test]

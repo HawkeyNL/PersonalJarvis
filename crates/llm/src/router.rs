@@ -27,6 +27,11 @@ use crate::{LiveModelPolicy, LiveRouting, LlmProvider};
 /// resource registry (`jarvis-registry`), so the router routes on what's up now.
 pub trait Availability: Send + Sync {
     fn is_available(&self, backend_id: &str) -> bool;
+    /// Whether `model` may be sent to `backend_id` at all, checked before
+    /// every attempt (e.g. refused while it has no exact price).
+    fn allows_model(&self, _backend_id: &str, _model: &str) -> bool {
+        true
+    }
 }
 
 struct AlwaysAvailable;
@@ -251,6 +256,7 @@ impl RouterProvider {
                 "xai-api",
                 "anthropic-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
             ],
             Tier::Default => &[
@@ -261,6 +267,7 @@ impl RouterProvider {
                 "xai-api",
                 "zai-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
                 "ollama",
             ],
@@ -271,6 +278,7 @@ impl RouterProvider {
                 "xai-api",
                 "zai-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
             ],
         }
@@ -416,6 +424,7 @@ impl RouterProvider {
                 .then(|| model.to_string()),
             (None, None) => self.model_for(backend, tier),
         }
+        .filter(|model| self.availability.allows_model(backend, model))
     }
 
     /// The plan is a snapshot; the owner may switch paid APIs off while a
@@ -456,6 +465,7 @@ impl RouterProvider {
                 | "xai-api"
                 | "zai-api"
                 | "ollama-cloud"
+                | "openrouter-api"
                 | "huggingface"
         )
     }
@@ -1105,6 +1115,7 @@ mod tests {
             "anthropic-api",
             "openai-api",
             "zai-api",
+            "openrouter-api",
             "huggingface",
             "new",
         ] {
@@ -1433,6 +1444,29 @@ mod tests {
         );
         assert_eq!(ids(f.router.plan(Tier::Cheap, true, None)), ["claude-cli"]);
         f.router.chat(&ask(Tier::Cheap, None)).await.unwrap();
+        assert_eq!(f.calls("zai-api"), 0);
+
+        // Model availability (an unpriced model): skipped, never attempted.
+        struct RefuseModel(&'static str);
+        impl Availability for RefuseModel {
+            fn is_available(&self, _: &str) -> bool {
+                true
+            }
+            fn allows_model(&self, _: &str, model: &str) -> bool {
+                model != self.0
+            }
+        }
+        let f = fleet(
+            routing(CHEAP_ROUTE),
+            &[
+                ("zai-api", "glm-5.3-flash"),
+                ("claude-cli", "claude-haiku-4-5"),
+            ],
+            Arc::new(RefuseModel("glm-5.3-flash")),
+            &[],
+        );
+        let reply = f.router.chat(&ask(Tier::Cheap, None)).await.unwrap();
+        assert_eq!(reply.model, "claude-haiku-4-5");
         assert_eq!(f.calls("zai-api"), 0);
 
         // Health: a failing entry falls through, then cools down.

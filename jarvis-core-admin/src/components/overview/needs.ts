@@ -36,7 +36,7 @@ export const logServiceFor = (label: string): LogService | null => LOGS[label] ?
 // Credential ids name model providers differently (credential_setup.rs).
 const MODEL_PROVIDER: Record<string, string> = {
   anthropic: "anthropic-api", openai: "openai-api", deepseek: "deepseek-api", xai: "xai-api", zai: "zai-api",
-  "ollama-cloud": "ollama-cloud", huggingface: "huggingface",
+  "ollama-cloud": "ollama-cloud", openrouter: "openrouter-api", huggingface: "huggingface",
 };
 
 /** What uses a credential: enabled models and routing tiers. */

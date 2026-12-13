@@ -2688,6 +2688,7 @@ mod tests {
             Some("codex-cli"),
             Some("anthropic-api"),
             Some("ollama-cloud"),
+            Some("openrouter-api"),
             Some("huggingface"),
             Some("Ollama"),
             Some("ollama "),

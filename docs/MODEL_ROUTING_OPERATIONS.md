@@ -36,6 +36,24 @@ models remain disabled. If this refresh fails, the validated credential remains
 saved and the command reports the partial failure with a retry command.
 Local Ollama has no credential. Remote Ollama is a distinct `ollama-cloud`
 provider and must use an explicit credential and model allowlist entry.
+OpenRouter (credential `openrouter`, provider `openrouter-api`) is probed
+through its key endpoint, because its model list is public. Every OpenRouter
+request sets `"provider": {"data_collection": "deny", "zdr": true}`: it asks
+for providers that do not collect data and for zero-data-retention (ZDR)
+endpoints, and a model without such an endpoint fails. These request fields
+cannot exclude OpenRouter's Safety Retention endpoints, which may keep prompts
+for abuse checks if the account settings allow them, so Core cannot guarantee
+that no prompt is retained. Owner steps before use:
+
+1. In the OpenRouter account privacy settings (or the API key's guardrail),
+   allow ZDR endpoints only, so Safety Retention endpoints are excluded.
+2. Keep OpenRouter's input/output logging off.
+3. Add an exact `openrouter-api` price for every OpenRouter model you enable
+   or configure to the owner pricing registry (`llm_pricing_registry_path`,
+   env `JARVIS_LLM_PRICING_REGISTRY_PATH`, default
+   `/etc/jarvis/pricing-registry.json`; see "Routing, health and spend"),
+   then restart Core. Core refuses an OpenRouter model without such an entry
+   before any call and logs a warning naming it at startup.
 
 ## Model access
 
@@ -145,7 +163,7 @@ Validation (Core, broker and CLI apply the same rules): only these fields
 missing tier keeps the built-in order for that tier; a chain has 1 to 9
 entries; providers are the routable provider IDs (`anthropic-api`,
 `openai-api`, `deepseek-api`, `xai-api`, `zai-api`, `ollama`, `ollama-cloud`,
-`huggingface`, `claude-cli`, `codex-cli`); a model has 1 to 256 characters
+`openrouter-api`, `huggingface`, `claude-cli`, `codex-cli`); a model has 1 to 256 characters
 and no control characters; no duplicate pairs. A metered entry after a
 subscription entry (`claude-cli`, `codex-cli`) is refused unless the tier sets
 `"metered_after_subscription": true`, so a full plan never silently becomes a
@@ -467,8 +485,10 @@ older binary can still read its previous configuration after rollback.
 
 The September 24 catalog covers reviewed text models from OpenAI, Anthropic,
 DeepSeek, xAI, Z.ai and Ollama Cloud. HF prices remain discovered per route;
-there is intentionally no fabricated universal HF model price. Discovery and
-pricing are separate: a newly discovered model is disabled and may have unknown
+there is intentionally no fabricated universal HF model price. OpenRouter has
+no reviewed entries yet, and an OpenRouter model is only routed once the owner
+registry has its exact `openrouter-api` price. Discovery and pricing are
+separate: a newly discovered model is disabled and may have unknown
 pricing until its exact ID is reviewed. No model-name prefix matching is used.
 
 Shown rates are standard global USD/million text tokens, not a provider invoice.

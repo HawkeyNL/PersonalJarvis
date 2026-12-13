@@ -184,6 +184,10 @@ async fn main() -> anyhow::Result<()> {
         ollama_cloud_model: config.llm_ollama_cloud_model.clone(),
         ollama_cloud_model_hard: config.llm_ollama_cloud_model_hard.clone(),
         ollama_cloud_model_cheap: config.llm_ollama_cloud_model_cheap.clone(),
+        has_openrouter_key: !config.llm_openrouter_api_key.trim().is_empty(),
+        openrouter_model: config.llm_openrouter_model.clone(),
+        openrouter_model_hard: config.llm_openrouter_model_hard.clone(),
+        openrouter_model_cheap: config.llm_openrouter_model_cheap.clone(),
         has_huggingface_key: !config.llm_huggingface_api_key.trim().is_empty(),
         huggingface_model: config.llm_huggingface_model.clone(),
         huggingface_model_hard: config.llm_huggingface_model_hard.clone(),
@@ -256,6 +260,13 @@ async fn main() -> anyhow::Result<()> {
             model_hard: config.llm_ollama_cloud_model_hard.clone(),
             model_cheap: config.llm_ollama_cloud_model_cheap.clone(),
         },
+        openrouter: jarvis_llm::OpenAiBackend {
+            api_key: non_empty(&config.llm_openrouter_api_key),
+            base_url: config.llm_openrouter_base_url.clone(),
+            model_default: config.llm_openrouter_model.clone(),
+            model_hard: config.llm_openrouter_model_hard.clone(),
+            model_cheap: config.llm_openrouter_model_cheap.clone(),
+        },
         huggingface: jarvis_llm::HuggingFaceBackend {
             api_key: non_empty(&config.llm_huggingface_api_key),
             base_url: config.llm_huggingface_base_url.clone(),
@@ -296,15 +307,6 @@ async fn main() -> anyhow::Result<()> {
         "llm monthly budget"
     );
 
-    // All production requests go through this one router.  Keeping legacy
-    // single-provider configuration values must not create an allowlist or
-    // budget bypass around the owner model policy.
-    let availability = Arc::new(BrainAvailability {
-        registry: registry.clone(),
-        spent_cents: spent_cents.clone(),
-        budget_cents,
-    });
-    let catalog = jarvis_api::router_catalog(&registry);
     let mut pricing_registry = match jarvis_usage::PricingRegistry::load_with_builtin(
         &config.llm_pricing_registry_path,
     ) {
@@ -374,6 +376,42 @@ async fn main() -> anyhow::Result<()> {
             "Hugging Face catalog unavailable; conservative unknown pricing remains active"
         ),
     }
+    // OpenRouter models without an exact price are refused before any call
+    // (see `BrainAvailability::allows_model`); say which, so the owner can
+    // price them in the pricing registry.
+    let openrouter_models = [
+        &config.llm_openrouter_model,
+        &config.llm_openrouter_model_hard,
+        &config.llm_openrouter_model_cheap,
+    ]
+    .into_iter()
+    .chain(
+        model_policy
+            .models
+            .iter()
+            .filter(|entry| entry.provider == "openrouter-api" && entry.enabled)
+            .map(|entry| &entry.model),
+    )
+    .filter(|model| !model.trim().is_empty())
+    .collect::<std::collections::BTreeSet<_>>();
+    if !config.llm_openrouter_api_key.trim().is_empty() {
+        for model in openrouter_models {
+            if !pricing_registry.has_exact_price("openrouter-api", model) {
+                tracing::warn!(%model, path = %config.llm_pricing_registry_path, "OpenRouter model has no exact price in the pricing registry; it is refused until priced");
+            }
+        }
+    }
+    let pricing_registry = Arc::new(pricing_registry);
+    // All production requests go through this one router.  Keeping legacy
+    // single-provider configuration values must not create an allowlist or
+    // budget bypass around the owner model policy.
+    let availability = Arc::new(BrainAvailability {
+        registry: registry.clone(),
+        spent_cents: spent_cents.clone(),
+        budget_cents,
+        pricing: pricing_registry.clone(),
+    });
+    let catalog = jarvis_api::router_catalog(&registry);
     let model_policy = Arc::new(jarvis_llm::LiveModelPolicy::new(model_policy));
     // Owner routing is loaded once; it changes only through a verified
     // activation or a restart. Unusable input fails closed without paid APIs.
@@ -654,7 +692,7 @@ async fn main() -> anyhow::Result<()> {
             .with_routing_path(PathBuf::from(&config.llm_model_routing_path))
             .with_unavailable_hf_routes(unavailable_hf_routes),
         ),
-        pricing_registry: Arc::new(pricing_registry),
+        pricing_registry,
         usage_snapshot_path: Some(Arc::new(PathBuf::from(
             "/var/lib/jarvis/usage-summary.json",
         ))),

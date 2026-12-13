@@ -173,10 +173,11 @@ export type CredentialProvider =
   | "xai"
   | "zai"
   | "ollama-cloud"
+  | "openrouter"
   | "huggingface"
   | "jev";
 export interface CredentialRecord { provider: CredentialProvider; configured: boolean }
-export const credentialLabels: Record<CredentialProvider, string> = { anthropic: "Anthropic", openai: "OpenAI", deepseek: "DeepSeek", xai: "xAI", zai: "Z.ai", "ollama-cloud": "Ollama Cloud", huggingface: "Hugging Face", jev: "TypeSafe Jev" };
+export const credentialLabels: Record<CredentialProvider, string> = { anthropic: "Anthropic", openai: "OpenAI", deepseek: "DeepSeek", xai: "xAI", zai: "Z.ai", "ollama-cloud": "Ollama Cloud", openrouter: "OpenRouter", huggingface: "Hugging Face", jev: "TypeSafe Jev" };
 export type AiAccountProvider = "claude" | "codex";
 export type AiAccountAction = "connect" | "test" | "reconnect" | "disconnect";
 export type AiWorkerAction = "enable" | "disable";
