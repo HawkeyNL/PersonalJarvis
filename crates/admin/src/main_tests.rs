@@ -1159,6 +1159,49 @@ fn typed_confirmation_requires_the_exact_tag() {
 }
 
 #[test]
+fn engine_switch_notice_names_only_a_pinned_official_image() {
+    let release = tempfile::tempdir().unwrap();
+    let image = format!("surrealdb/surrealdb@sha256:{}", "e".repeat(64));
+    let write = |migration: serde_json::Value| {
+        fs::write(
+            release.path().join("release.json"),
+            serde_json::json!({"schema_migration": migration}).to_string(),
+        )
+        .unwrap();
+    };
+    assert!(staged_engine_switch(release.path()).is_err());
+    write(serde_json::json!({"version": 1, "target": 26}));
+    assert_eq!(staged_engine_switch(release.path()).unwrap(), None);
+    write(serde_json::json!({"version": 2, "target": 27, "engine": {"to_image": image}}));
+    assert_eq!(
+        staged_engine_switch(release.path()).unwrap(),
+        Some(image.clone())
+    );
+    for unsafe_image in [
+        "surrealdb/surrealdb:v4.1.0".to_owned(),
+        format!("other/surrealdb@sha256:{}", "e".repeat(64)),
+        format!("surrealdb/surrealdb@sha256:{}\x1b[2J", "e".repeat(64)),
+    ] {
+        write(serde_json::json!({"version": 2, "engine": {"to_image": unsafe_image}}));
+        assert!(staged_engine_switch(release.path()).is_err());
+    }
+    for version in [
+        serde_json::json!(2.0),
+        serde_json::json!(3),
+        serde_json::json!(null),
+    ] {
+        write(serde_json::json!({"version": version, "engine": {"to_image": image}}));
+        assert!(staged_engine_switch(release.path()).is_err());
+    }
+
+    let engine = migration_notice("v1.2.3", Some(&image));
+    assert!(engine.contains("new SurrealDB engine") && engine.contains(&image));
+    assert!(engine
+        .contains("restore the snapshot, the previous SurrealDB image and the previous release"));
+    assert!(!migration_notice("v1.2.3", None).contains("engine"));
+}
+
+#[test]
 fn candidate_updater_must_be_the_exact_owned_staged_file() {
     let directory = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(directory.path()).unwrap();
