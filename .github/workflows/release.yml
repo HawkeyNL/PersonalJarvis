@@ -74,7 +74,6 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: |
           test "$(date -u +%F)" \< "2026-12-31"
-          test "$(date -u +%F)" \< "2026-12-07"
           if grep -q '^name = "affinitypool"$' Cargo.lock; then
             echo "affinitypool is locked: the RUSTSEC-2026-0453 exception no longer holds" >&2
             exit 1

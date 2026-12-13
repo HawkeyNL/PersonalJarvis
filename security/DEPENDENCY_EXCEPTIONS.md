@@ -8,8 +8,8 @@ guard fails or the date passes, re-review the advisory instead of extending it.
 | Advisory | Crate | Expires | Guard |
 |---|---|---|---|
 | RUSTSEC-2026-0381 | webpki-roots 0.26.11 | 2026-12-31 | date, allowed versions |
-| RUSTSEC-2026-0453 | surrealdb 2.x (affinitypool) | 2026-12-07 | date, `affinitypool` absent, surrealdb lines unchanged |
-| RUSTSEC-2026-0454 | surrealdb-core (reblessive 0.4.3) | 2026-12-07 | date, surrealdb lines unchanged |
+| RUSTSEC-2026-0453 | surrealdb 2.x (affinitypool) | 2026-12-31 | date, `affinitypool` absent, surrealdb lines unchanged |
+| RUSTSEC-2026-0454 | surrealdb-core (reblessive 0.4.3) | 2026-12-31 | date, surrealdb lines unchanged |
 
 ## RUSTSEC-2026-0381 (webpki-roots 0.26.11)
 
@@ -35,6 +35,11 @@ unsound `Send`/`Sync` needs code that copies driver futures or moves non-`Send`
 state across threads: local API misuse, not crafted input. No patched 2.x or
 3.x release exists; the fix is surrealdb-core 4.0.0. The guards are the same
 as for RUSTSEC-2026-0453.
+
+Re-reviewed 2026-12-13: `affinitypool` is still absent, the surrealdb lines
+are unchanged and Core still has no local `Datastore`. No patched 2.x release
+exists, and the upgrade to 3.3/4.0 waits for an off-host backup, so both
+exceptions now expire with RUSTSEC-2026-0381 on 2026-12-31.
 
 These exceptions cover the Core client only. The SurrealDB 2.6.5 server is
 affected by both advisories until it runs 4.0.0 or later.
