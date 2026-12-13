@@ -3,6 +3,16 @@ use crate::serde_bridge::{BindExt, TakeExt};
 use std::env;
 use surrealdb::opt::auth::Root;
 
+/// `apply_baseline_schema` with the test line in the error, so a failing
+/// migration path names itself.
+macro_rules! migrate {
+    ($db:expr) => {
+        apply_baseline_schema(&$db)
+            .await
+            .map_err(|error| format!("migration at line {}: {error}", line!()))?
+    };
+}
+
 #[tokio::test]
 #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
 async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
@@ -22,8 +32,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     apply_through_six(&db).await?;
     db.query("CREATE users:fixture SET id = 'fixture', display_name = 'Migration fixture', status = 'active', created_at = time::now(), updated_at = time::now();")
         .await?.check()?;
-    apply_baseline_schema(&db).await?;
-    apply_baseline_schema(&db).await?; // Idempotent startup, no duplicate data.
+    migrate!(db);
+    migrate!(db); // Idempotent startup, no duplicate data.
     let mut result = db.query("SELECT version FROM schema_version:baseline; SELECT VALUE display_name FROM users:fixture;").await?.check()?;
     let version: Option<SchemaVersion> = result.take_serde(0)?;
     let names: Vec<String> = result.take_serde(1)?;
@@ -33,16 +43,16 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     // fixture; WebSocket connections intentionally do not implement exports.
     crate::testing::use_scratch_db(&db, "from_seven").await?;
     apply_through_seven(&db).await?;
-    apply_baseline_schema(&db).await?; // Also support 7 -> 10 explicitly.
+    migrate!(db); // Also support 7 -> 10 explicitly.
     crate::testing::use_scratch_db(&db, "from_eight").await?;
     apply_through_eight(&db).await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     crate::testing::use_scratch_db(&db, "from_nine").await?;
     apply_through_nine(&db).await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     crate::testing::use_scratch_db(&db, "from_eleven").await?;
     apply_through_eleven(&db).await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let from_eleven: Option<SchemaVersion> = db
         .query("SELECT version FROM schema_version:baseline")
         .await?
@@ -54,7 +64,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     // A v12 pairing row has none of the new optional fields and stays valid.
     db.query("CREATE device_pairing_requests SET id = 'legacy', user_id = 'fixture', candidate_name = 'old', candidate_platform = 'ios', candidate_public_key = <bytes>'k', candidate_fingerprint = 'f', nonce = <bytes>'n', status = 'pending', created_at = time::now(), expires_at = time::now() + 5m;")
         .await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_twelve = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE candidate_ip = NONE FROM device_pairing_requests:legacy;")
         .await?
@@ -83,7 +93,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()
         .is_err());
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut migrated = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE action FROM account_actions:legacy;")
         .await?
@@ -132,7 +142,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .check()?;
     crate::testing::use_scratch_db(&db, "from_thirteen").await?;
     apply_through_thirteen(&db).await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let from_thirteen: Option<SchemaVersion> = db
         .query("SELECT version FROM schema_version:baseline")
         .await?
@@ -185,7 +195,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .check()?;
     crate::testing::use_scratch_db(&db, "from_fourteen").await?;
     apply_through_fourteen(&db).await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let from_fourteen: Option<SchemaVersion> = db
         .query("SELECT version FROM schema_version:baseline")
         .await?
@@ -230,7 +240,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         format!("CREATE sessions SET id = '{id}', user_id = 'u', device_id = 'd', token_hash = <bytes>'{id}', created_at = time::now(), expires_at = time::now() + 7d{extra};")
     };
     db.query(session("legacy", "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_fifteen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE password_verified_at = NONE FROM sessions:legacy;")
         .await?
@@ -267,7 +277,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     db.query(trip("held", mint, "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_sixteen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE strategy_id = NONE AND family = NONE FROM memecoin_strategy_versions:v1;")
         .await?
@@ -369,7 +379,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query(strategy("momentum-a", "").replace("active_version = 2", "active_version = 1"))
         .await?
         .check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_seventeen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE record::id(id) FROM memecoin_strategies;")
         .await?
@@ -510,7 +520,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query(roadmap(r, "").replace("['Now', 'Next']", &format!("[{}]", twenty.join(", "))))
         .await?
         .check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_eighteen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE record::id(id) FROM roadmaps;")
         .await?
@@ -613,7 +623,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         format!("CREATE chat_messages SET id = '{id}', conversation_id = '{r}', user_id = '{d}', role = 'user', content = 'Hello', created_at = time::now(){extra};")
     };
     db.query(message(r, "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_nineteen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE attachments = NONE FROM chat_messages;")
         .await?
@@ -664,7 +674,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     // A stored job makes 0021 rebuild the kind index over an existing row,
     // which once failed to commit on RocksDB.
     db.query(job(r, "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_twenty = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE origin = NONE AND every = NONE AND run_count = NONE AND params.title = NONE FROM scheduled_jobs;")
         .await?
@@ -752,7 +762,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query(job(r, "")).await?.check()?;
     db.query(new_job(i, "")).await?.check()?;
     db.query(run(r, "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let mut from_twentyone = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE kind FROM scheduled_jobs ORDER BY kind;")
         .await?
@@ -790,7 +800,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     crate::testing::use_scratch_db(&db, "from_twentytwo").await?;
     apply_through_twentytwo(&db).await?;
     db.query(job(r, "")).await?.check()?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let from_twentytwo: Option<SchemaVersion> = db
         .query("SELECT version FROM schema_version:baseline")
         .await?
@@ -860,8 +870,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query("CREATE conversations SET id = 'legacy', user_id = 'fixture', title = 'Old chat', created_at = time::now(), updated_at = time::now();")
         .await?
         .check()?;
-    apply_baseline_schema(&db).await?;
-    apply_baseline_schema(&db).await?; // Idempotent.
+    migrate!(db);
+    migrate!(db); // Idempotent.
     let mut from_twentythree = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE [title, history_summary = NONE, summary_through = NONE, summary_untrusted = NONE] FROM conversations:legacy;")
         .await?
@@ -890,7 +900,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     ] {
         assert!(db.query(bad).await?.check().is_err(), "{bad}");
     }
-    apply_baseline_schema(&db).await?; // A rerun keeps the summary.
+    migrate!(db); // A rerun keeps the summary.
     let kept: Vec<usize> = db
         .query("SELECT VALUE string::len(history_summary) FROM conversations:legacy;")
         .await?
@@ -902,8 +912,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query("CREATE conversations SET id = 'legacy', user_id = 'fixture', title = 'Old chat', created_at = time::now(), updated_at = time::now(), history_summary = 'Kept.', summary_through = time::now(), summary_untrusted = false;")
         .await?
         .check()?;
-    apply_baseline_schema(&db).await?;
-    apply_baseline_schema(&db).await?; // Idempotent.
+    migrate!(db);
+    migrate!(db); // Idempotent.
     let mut from_twentyfour = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE history_summary FROM conversations:legacy;")
         .await?
@@ -951,7 +961,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     ))
     .await?
     .check()?;
-    apply_baseline_schema(&db).await?; // A rerun keeps the facts.
+    migrate!(db); // A rerun keeps the facts.
     let mut kept: Vec<String> = db
         .query("SELECT VALUE user_id FROM memories;")
         .await?
@@ -981,8 +991,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     db.query(candidate("c1", "sell_impact_too_high"))
         .await?
         .check()?;
-    apply_baseline_schema(&db).await?;
-    apply_baseline_schema(&db).await?; // Idempotent.
+    migrate!(db);
+    migrate!(db); // Idempotent.
     let mut from_twentyfive = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE volume_1h_usd = NONE AND buys_1h = NONE AND sells_1h = NONE FROM memecoin_observations:o1; SELECT VALUE creator = NONE FROM memecoin_universe; SELECT VALUE [family, exit_reason] FROM memecoin_strategy_versions:v2, memecoin_paper_trips:old;")
         .await?
@@ -1168,7 +1178,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     ] {
         assert!(db.query(&bad).await?.check().is_err(), "{bad}");
     }
-    apply_baseline_schema(&db).await?; // A rerun keeps the rows.
+    migrate!(db); // A rerun keeps the rows.
     let mut kept = db
         .query("SELECT VALUE record::id(id) FROM memecoin_copy_wallets; SELECT count() FROM memecoin_copy_signals WHERE wallet = $w AND detected_at > time::now() - 1h GROUP ALL;")
         .bind_vars(("w", mint))
@@ -1181,7 +1191,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     assert_eq!(signals, Some(12));
     // A fresh database goes straight to the current schema.
     crate::testing::use_scratch_db(&db, "fresh").await?;
-    apply_baseline_schema(&db).await?;
+    migrate!(db);
     let fresh: Option<SchemaVersion> = db
         .query("SELECT version FROM schema_version:baseline")
         .await?
