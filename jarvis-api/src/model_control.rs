@@ -96,9 +96,11 @@ pub fn startup_routing(path: &Path) -> RoutingSnapshot {
 }
 
 /// `budget.json` always sits next to the model policy, under the same root
-/// ownership and directory lock. It is derived, never configured or requested.
+/// ownership and directory lock. It is derived, never configured or requested,
+/// and never the policy itself.
 pub fn budget_path(policy_path: &Path) -> Option<PathBuf> {
-    Some(policy_path.parent()?.join("budget.json"))
+    let path = policy_path.parent()?.join("budget.json");
+    (path != policy_path).then_some(path)
 }
 
 /// What `budget.json` holds right now. Like routing, the hash covers the exact
@@ -451,6 +453,10 @@ mod tests {
         assert_eq!(
             budget_path(Path::new("/srv/model-policy/policy.json")),
             Some(PathBuf::from("/srv/model-policy/budget.json"))
+        );
+        assert_eq!(
+            budget_path(Path::new("/srv/model-policy/budget.json")),
+            None
         );
         assert!(ModelControl::new(None).read_budget().is_err());
         let dir = tempfile::tempdir().unwrap();

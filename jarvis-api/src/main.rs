@@ -304,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
         ),
         Err(reason) => tracing::warn!(
             reason,
-            "monthly budget file unusable; paid APIs are off until a signed budget is set"
+            "monthly budget file unusable; paid APIs are off until it is repaired"
         ),
     }
     let budget_cents = Arc::new(AtomicU64::new(startup_budget.monthly_hard_cents));
@@ -326,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
     // Re-adopt holds that survived a restart before any new reservation.
     budget_gate.reconcile().await?;
     tracing::info!(
-        budget_eur = config.llm_monthly_budget_eur,
+        budget_eur = startup_budget.monthly_hard_cents as f64 / 100.0,
         spent_eur,
         "llm monthly budget"
     );

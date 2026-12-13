@@ -540,9 +540,11 @@ policy path; there is no setting for it. The content is integer EUR cents:
   `JARVIS_LLM_MONTHLY_SOFT_BUDGET_EUR` from core.env apply
   (`budget_source: "core_env"`).
 - **Valid file:** it wins over core.env (`budget_source: "file"`).
-- **Invalid, unsafe (symlink, not root-owned, group/world-writable) or
-  oversized file:** Core fails closed to a budget of 0/0, so paid APIs are
+- **Invalid content:** Core fails closed to a budget of 0/0, so paid APIs are
   off. Its hash is still published, so a signed app change can repair it.
+- **Unsafe (symlink, not root-owned, group/world-writable), oversized or
+  unreadable file:** also 0/0, but no hash is published and the broker
+  refuses to touch it; root has to fix or remove it.
 - To go back to core.env, remove the file as root and restart Core.
 - The per-request cap (`JARVIS_LLM_REQUEST_HARD_CAP_EUR`) stays in core.env.
 

@@ -475,7 +475,10 @@ async fn set_budget(
         }
         BudgetActivation::KeepLive => (
             "denied",
-            request.operation.action().to_owned(),
+            format!(
+                "budget.monthly_set refused hard {} soft {} cents",
+                signed.monthly_hard_cents, signed.monthly_soft_cents
+            ),
             Err((
                 StatusCode::FORBIDDEN,
                 Json(json!({"error":"privileged operation denied"})),
@@ -492,7 +495,10 @@ async fn set_budget(
             tracing::warn!("monthly budget change unverified; paid APIs are off");
             (
                 "denied",
-                "budget.monthly_set unverified; budget set to 0".to_owned(),
+                format!(
+                    "budget.monthly_set unverified hard {} soft {} cents; budget set to 0",
+                    signed.monthly_hard_cents, signed.monthly_soft_cents
+                ),
                 Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(
