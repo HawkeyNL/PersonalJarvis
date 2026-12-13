@@ -75,7 +75,9 @@ root_file() {
     local metadata
     [[ -f $1 && ! -L $1 ]] || fail "$2 is missing or a link"
     metadata=$(stat -c '%u:%g:%a' "$1")
-    [[ $metadata == 0:0:* ]] && (( (8#${metadata##*:} & 0022) == 0 )) || fail "$2 has unsafe ownership or permissions"
+    if [[ $metadata != 0:0:* ]] || (( (8#${metadata##*:} & 0022) != 0 )); then
+        fail "$2 has unsafe ownership or permissions"
+    fi
 }
 
 # Print the value of exactly one KEY=VALUE line matching the anchored regex.
@@ -127,8 +129,9 @@ kib_free() {
 need_space() { # directory KiB
     local available
     available=$(kib_free "$1")
-    [[ $available =~ ^[0-9]+$ ]] && (( available >= $2 )) || \
+    if [[ ! $available =~ ^[0-9]+$ ]] || (( available < $2 )); then
         fail "not enough free space for the engine switch: need $(($2 / 1024)) MiB on $1"
+    fi
 }
 
 # The image line rewrite, as switch does it; prints the number of changed
