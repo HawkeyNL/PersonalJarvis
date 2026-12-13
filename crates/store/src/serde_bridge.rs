@@ -111,11 +111,19 @@ impl<T: DeserializeOwned> FromStatement for Vec<T> {
 pub trait TakeExt {
     /// `IndexedResults::take` into serde types (see the module).
     fn take_serde<R: FromStatement>(&mut self, index: impl Index) -> surrealdb::Result<R>;
+    /// The index of the last statement inside a transaction that ends the
+    /// query. SurrealDB 4 answers `BEGIN` and `COMMIT` with a result of
+    /// their own, so the statements inside count from 1.
+    fn before_commit(&self) -> Option<usize>;
 }
 
 impl TakeExt for IndexedResults {
     fn take_serde<R: FromStatement>(&mut self, index: impl Index) -> surrealdb::Result<R> {
         R::from_statement(self, index)
+    }
+
+    fn before_commit(&self) -> Option<usize> {
+        self.num_statements().checked_sub(2)
     }
 }
 

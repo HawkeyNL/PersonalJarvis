@@ -695,10 +695,7 @@ pub async fn create(
         });
     };
     // The last two statements: whether it bumped, and the row.
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(MemoryError::InvalidData)?;
+    let last = response.before_commit().ok_or(MemoryError::InvalidData)?;
     let before = last.checked_sub(1).ok_or(MemoryError::InvalidData)?;
     let bumped: Option<bool> = response.take_serde(before)?;
     let saved: Vec<Fact> = response.take_serde(last)?;
@@ -762,10 +759,7 @@ pub async fn update(
     };
     // The row as committed, so the caller's event and audit never depend on
     // a second read.
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(MemoryError::InvalidData)?;
+    let last = response.before_commit().ok_or(MemoryError::InvalidData)?;
     let done: Vec<Fact> = response.take_serde(last)?;
     done.into_iter().next().ok_or(MemoryError::InvalidData)
 }

@@ -2392,7 +2392,7 @@ async fn append_to_live_conversation(
         .map_err(|_| ())?
         .check()
         .map_err(|_| ())?;
-    let last = response.num_statements().checked_sub(1).ok_or(())?;
+    let last = response.before_commit().ok_or(())?;
     let titles: Vec<String> = response.take_serde(last).map_err(|_| ())?;
     Ok(titles.into_iter().next().map(|title| {
         let message = CanonicalMessage {
@@ -2546,8 +2546,9 @@ pub(crate) async fn delete_conversation(
          DELETE chat_photos WHERE conversation_id = $id AND user_id = $user_id; \
          DELETE conversations WHERE record::id(id) = $id AND user_id = $user_id RETURN $id AS id; COMMIT TRANSACTION;",
     ).bind_vars(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()})).await.map_err(|_| internal_error())?;
-    let photos: Vec<String> = response.take_serde(1).map_err(|_| internal_error())?;
-    let deleted: Option<Value> = response.take_serde(3).map_err(|_| internal_error())?;
+    // `BEGIN` is statement 0.
+    let photos: Vec<String> = response.take_serde(2).map_err(|_| internal_error())?;
+    let deleted: Option<Value> = response.take_serde(4).map_err(|_| internal_error())?;
     if deleted.is_none() {
         return Err((
             StatusCode::NOT_FOUND,
