@@ -119,6 +119,34 @@ impl TakeExt for IndexedResults {
     }
 }
 
+/// `check` for a multi-statement script such as a migration. SurrealDB 4
+/// reports every statement of a failed transaction as "not executed"; the
+/// first error by position is often one of those, so report the statement
+/// that actually failed.
+pub trait CheckCause: Sized {
+    fn check_cause(self) -> surrealdb::Result<Self>;
+}
+
+impl CheckCause for IndexedResults {
+    fn check_cause(mut self) -> surrealdb::Result<Self> {
+        let mut errors: Vec<_> = self.take_errors().into_iter().collect();
+        errors.sort_by_key(|(index, _)| *index);
+        let not_executed = |error: &surrealdb::Error| {
+            matches!(
+                error.query_details(),
+                Some(surrealdb::types::QueryError::NotExecuted)
+            )
+        };
+        match errors.iter().position(|(_, error)| !not_executed(error)) {
+            Some(cause) => Err(errors.swap_remove(cause).1),
+            None => match errors.into_iter().next() {
+                Some((_, error)) => Err(error),
+                None => Ok(self),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

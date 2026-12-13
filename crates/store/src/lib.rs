@@ -5,7 +5,7 @@
 //! identity, approvals and audit code own their typed repository operations.
 //! This module only owns connection setup and the versioned baseline schema.
 
-use crate::serde_bridge::TakeExt;
+use crate::serde_bridge::{CheckCause, TakeExt};
 use surrealdb::{engine::remote::ws::Ws, opt::auth::Database as DatabaseAuth, Surreal};
 
 #[cfg(test)]
@@ -126,7 +126,7 @@ pub async fn apply_baseline_schema(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -142,7 +142,7 @@ async fn apply_through_twentysix(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -156,7 +156,7 @@ async fn apply_through_twentyfive(db: &Database) -> Result<(), StoreError> {
     db.query(include_str!("../../../schema/surreal/0025_memories.surql"))
         .await
         .map_err(StoreError::schema)?
-        .check()
+        .check_cause()
         .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -172,7 +172,7 @@ async fn apply_through_twentyfour(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -188,7 +188,7 @@ async fn apply_through_twentythree(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -204,7 +204,7 @@ async fn apply_through_twentytwo(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -220,7 +220,7 @@ async fn apply_through_twentyone(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -236,7 +236,7 @@ async fn apply_through_twenty(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -252,7 +252,7 @@ async fn apply_through_nineteen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -266,7 +266,7 @@ async fn apply_through_eighteen(db: &Database) -> Result<(), StoreError> {
     db.query(include_str!("../../../schema/surreal/0018_roadmaps.surql"))
         .await
         .map_err(StoreError::schema)?
-        .check()
+        .check_cause()
         .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -282,7 +282,7 @@ async fn apply_through_seventeen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -298,7 +298,7 @@ async fn apply_through_sixteen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -314,7 +314,7 @@ async fn apply_through_fifteen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -330,7 +330,7 @@ async fn apply_through_fourteen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -346,7 +346,7 @@ async fn apply_through_thirteen(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -362,7 +362,7 @@ async fn apply_through_twelve(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -378,7 +378,7 @@ async fn apply_through_eleven(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -394,7 +394,7 @@ async fn apply_through_ten(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -410,7 +410,7 @@ async fn apply_through_nine(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -426,7 +426,7 @@ async fn apply_through_eight(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -442,7 +442,7 @@ async fn apply_through_seven(db: &Database) -> Result<(), StoreError> {
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
@@ -459,7 +459,7 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             return Ok(());
         }
@@ -469,14 +469,14 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0006_coding_sessions.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             return Ok(());
         }
@@ -486,21 +486,21 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0005_owner_brain_preferences.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0006_coding_sessions.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             return Ok(());
         }
@@ -510,28 +510,28 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0004_llm_routing_telemetry.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0005_owner_brain_preferences.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0006_coding_sessions.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             return Ok(());
         }
@@ -541,35 +541,35 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0003_llm_budget_reservations.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0004_llm_routing_telemetry.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0005_owner_brain_preferences.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             db.query(include_str!(
                 "../../../schema/surreal/0006_coding_sessions.surql"
             ))
             .await
             .map_err(StoreError::schema)?
-            .check()
+            .check_cause()
             .map_err(StoreError::schema)?;
             return Ok(());
         }
@@ -580,42 +580,42 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
     db.query(include_str!("../../../schema/surreal/0001_baseline.surql"))
         .await
         .map_err(StoreError::schema)?
-        .check()
+        .check_cause()
         .map_err(StoreError::schema)?;
     db.query(include_str!(
         "../../../schema/surreal/0002_device_pairing.surql"
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     db.query(include_str!(
         "../../../schema/surreal/0003_llm_budget_reservations.surql"
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     db.query(include_str!(
         "../../../schema/surreal/0004_llm_routing_telemetry.surql"
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     db.query(include_str!(
         "../../../schema/surreal/0005_owner_brain_preferences.surql"
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     db.query(include_str!(
         "../../../schema/surreal/0006_coding_sessions.surql"
     ))
     .await
     .map_err(StoreError::schema)?
-    .check()
+    .check_cause()
     .map_err(StoreError::schema)?;
     Ok(())
 }
