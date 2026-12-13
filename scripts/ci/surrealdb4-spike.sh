@@ -70,6 +70,11 @@ for flag in unauthenticated auth-level hide-welcome json endpoint namespace data
     note "- 4.1 \`--$flag\` accepted by: ${hits:-none}"
 done
 
+## 2.x-style `start --user/--pass` (CI and the dev compose use it)
+docker run -d --name s4c -p 127.0.0.1:8007:8000 "$V4" start --bind 0.0.0.0:8000 --user root --pass root memory >/dev/null
+if wait_ready s4c; then note "- 4.1 \`start --user root --pass root memory\`: ready; root login: $(echo 'RETURN 1;' | sql 8007 x x | head -c 120)"; else note "- 4.1 \`start --user/--pass\`: NOT accepted"; fi
+docker rm -f s4c >/dev/null 2>&1
+
 ## `start memory` and root from the environment on 4.1
 docker run -d --name s4m -p 127.0.0.1:8005:8000 -e SURREAL_USER=root -e SURREAL_PASS=root "$V4" start --bind 0.0.0.0:8000 memory >/dev/null
 if wait_ready s4m; then note "- 4.1 \`start memory\` (root from SURREAL_USER/PASS): ready"; fi
