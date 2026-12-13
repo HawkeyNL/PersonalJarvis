@@ -589,12 +589,23 @@ SHA-256: 414ab78a2b9811eda7d2c203d758c3c03957e607d8c0ae7e41e9c9b7330e7c5a
 
 The broker checks signature, device, expiry and replay marker, takes the
 directory lock, compares the state hash, validates the amounts and writes the
-file atomically. Core forwards the request, reads the file back and applies
-the new limits only when it holds exactly the signed values. A broker refusal
-with the file unchanged keeps the live budget (403). Anything else (a lost
-reply, a different read-back) sets the budget to 0/0 and returns 503; a new
-signed change repairs it. Every change is recorded in `security_audit` with
-the old and new values.
+file atomically. Before forwarding, Core checks the state hash (409 when it is
+stale) and the device signature itself (403), then lowers the live budget to
+the per-field minimum of the live and the signed values, so a late broker
+write or a dropped request can never leave more live than the owner signed.
+After forwarding it reads the file back:
+
+- the file holds exactly the signed values (also when the broker's reply was
+  lost): they go live (200, `{"status":"active","restart_required":false}`);
+- the broker refused and the file is unchanged: the lowered values stay live,
+  so a refused lowering still applies and a refused raise changes nothing
+  (403);
+- anything else: the budget goes to 0/0 (503) until a new signed change.
+
+An unreadable or unsafe file is refused with 503 before anything changes.
+Every outcome is recorded in `security_audit` with the amounts. A budget of
+0 that the file does not explain shows up in the health review as
+`budget_unusable`.
 
 ## Security notes
 

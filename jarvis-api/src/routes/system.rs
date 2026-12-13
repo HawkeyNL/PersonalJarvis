@@ -426,8 +426,11 @@ fn routing_activation_error() -> (StatusCode, Json<Value>) {
 }
 
 /// Signed replacement of `budget.json`. All budget writes run here under the
-/// model mutation lock, so no in-memory compare-and-swap is needed. The new
-/// limits go live only when the file read back holds exactly the signed values.
+/// model mutation lock, so no in-memory compare-and-swap is needed. Core checks
+/// the device signature itself and applies the per-field minimum of the live
+/// and signed budget before it waits on the broker, so neither a late broker
+/// write nor a dropped request can leave a higher budget live than signed.
+/// The signed values go live only when the file read back holds them exactly.
 async fn set_budget(
     state: &AppState,
     device_id: Uuid,
@@ -448,7 +451,27 @@ async fn set_budget(
             Json(json!({"error":"monthly budget changed; refresh before approving"})),
         ));
     }
+    if !device_signed(state, request).await {
+        record_security_event(
+            state,
+            Some(device_id),
+            "privileged_config",
+            "denied",
+            Some("budget.monthly_set signature"),
+        )
+        .await;
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"privileged operation denied"})),
+        ));
+    }
     let before = state.budget_gate.snapshot();
+    let before = MonthlyBudget {
+        monthly_hard_cents: before.monthly_hard_cents,
+        monthly_soft_cents: before.monthly_soft_cents,
+    };
+    let lowered = lower_budget(before, signed);
+    set_live_budget(state, lowered);
     let forwarded = forward_to_broker(socket, request).await.is_ok();
     let readback = state.model_control.read_budget();
     let (event, detail, outcome) = match budget_activation(
@@ -473,11 +496,16 @@ async fn set_budget(
                 Ok(Json(json!({"status":"active","restart_required":false}))),
             )
         }
+        // The lowered values stay: the owner signed them, and the old ones
+        // must not come back.
         BudgetActivation::KeepLive => (
             "denied",
             format!(
-                "budget.monthly_set refused hard {} soft {} cents",
-                signed.monthly_hard_cents, signed.monthly_soft_cents
+                "budget.monthly_set refused hard {} soft {} cents; live hard {} soft {}",
+                signed.monthly_hard_cents,
+                signed.monthly_soft_cents,
+                lowered.monthly_hard_cents,
+                lowered.monthly_soft_cents,
             ),
             Err((
                 StatusCode::FORBIDDEN,
@@ -485,13 +513,7 @@ async fn set_budget(
             )),
         ),
         BudgetActivation::FailClosed => {
-            set_live_budget(
-                state,
-                MonthlyBudget {
-                    monthly_hard_cents: 0,
-                    monthly_soft_cents: 0,
-                },
-            );
+            set_live_budget(state, ZERO_BUDGET);
             tracing::warn!("monthly budget change unverified; paid APIs are off");
             (
                 "denied",
@@ -519,12 +541,43 @@ async fn set_budget(
     outcome
 }
 
+const ZERO_BUDGET: MonthlyBudget = MonthlyBudget {
+    monthly_hard_cents: 0,
+    monthly_soft_cents: 0,
+};
+
+/// The active owner device signed this exact request. The broker checks it
+/// again (with the pinned key and the one-time request ID); Core checks it
+/// first so a bearer session alone cannot even lower the live budget.
+async fn device_signed(state: &AppState, request: &jarvis_privileged::SignedRequest) -> bool {
+    let (Ok(message), Ok(signature)) = (request.message(), hex::decode(&request.signature_hex))
+    else {
+        return false;
+    };
+    let key = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        jarvis_identity::active_device_public_key(&state.db, request.user_id, request.device_id),
+    )
+    .await;
+    matches!(key, Ok(Ok(key)) if jarvis_identity::verify_signature(&key, &message, &signature).is_ok())
+}
+
+/// Per-field minimum: never higher than either the live or the signed budget.
+fn lower_budget(live: MonthlyBudget, signed: MonthlyBudget) -> MonthlyBudget {
+    MonthlyBudget {
+        monthly_hard_cents: live.monthly_hard_cents.min(signed.monthly_hard_cents),
+        monthly_soft_cents: live.monthly_soft_cents.min(signed.monthly_soft_cents),
+    }
+}
+
 /// What a signed budget change leaves live.
 #[derive(Debug, PartialEq, Eq)]
 enum BudgetActivation {
-    /// The file holds exactly the signed values: apply them.
+    /// The file holds exactly the signed values (even if the broker's reply
+    /// was lost): apply them.
     Activate,
-    /// The broker refused and the file is provably unchanged.
+    /// The broker refused and the file is provably unchanged: keep the
+    /// lowered values.
     KeepLive,
     /// Anything else: an unverified write must not leave paid APIs on.
     FailClosed,
@@ -540,7 +593,7 @@ fn budget_activation(
         Ok(crate::model_control::BudgetFile {
             budget: Ok(Some(stored)),
             ..
-        }) if forwarded && stored == signed => BudgetActivation::Activate,
+        }) if stored == signed => BudgetActivation::Activate,
         Ok(file) if !forwarded && file.sha256 == expected_sha256 => BudgetActivation::KeepLive,
         _ => BudgetActivation::FailClosed,
     }
@@ -1226,14 +1279,41 @@ mod tests {
             budget_activation(signed, false, &empty, unchanged()),
             KeepLive
         );
+        // A lost reply whose write landed exactly is still verified.
         assert_eq!(
             budget_activation(signed, false, &empty, written()),
+            Activate
+        );
+        assert_eq!(
+            budget_activation(signed, false, &empty, other()),
             FailClosed
         );
         assert_eq!(
             budget_activation(signed, false, &empty, Err("budget_unreadable")),
             FailClosed
         );
+    }
+
+    #[test]
+    fn a_refused_or_timed_out_change_leaves_at_most_the_signed_budget_live() {
+        let budget = |hard, soft| MonthlyBudget {
+            monthly_hard_cents: hard,
+            monthly_soft_cents: soft,
+        };
+        // Lowering: the signed lower values are live before the broker answers.
+        assert_eq!(
+            lower_budget(budget(12_000, 10_000), budget(5_000, 4_000)),
+            budget(5_000, 4_000)
+        );
+        // Raising: nothing changes until the readback verifies the write.
+        assert_eq!(
+            lower_budget(budget(5_000, 4_000), budget(12_000, 10_000)),
+            budget(5_000, 4_000)
+        );
+        // Mixed: each field takes the lower value; soft stays <= hard.
+        let mixed = lower_budget(budget(12_000, 2_000), budget(8_000, 6_000));
+        assert_eq!(mixed, budget(8_000, 2_000));
+        assert!(mixed.validate().is_ok());
     }
 
     #[test]
