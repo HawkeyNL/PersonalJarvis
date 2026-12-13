@@ -50,8 +50,16 @@ SQL
 # with rows written the way Core writes them.
 owner=0190f0aa-0000-7000-8000-00000000a001
 migrations=("$repo"/schema/surreal/[0-9]*.surql)
-cat "${migrations[@]}" | "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
-    --auth-level root --namespace jarvis --database core >/dev/null
+# One import of the whole chain, as a file: the import reports which
+# statement failed.
+cat "${migrations[@]}" > "$fixture/schema.surql"
+"$real_docker" cp "$fixture/schema.surql" "$name:/schema.surql"
+if ! "$real_docker" exec "$name" /surreal import --log error --endpoint http://127.0.0.1:8000 --auth-level root \
+    --namespace jarvis --database core /schema.surql >/dev/null 2>"$fixture/schema.err" || [[ -s $fixture/schema.err ]]; then
+    echo 'applying the Jarvis schema failed:' >&2
+    head -c 4000 "$fixture/schema.err" >&2
+    exit 1
+fi
 "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
     --auth-level root --namespace jarvis --database core >/dev/null <<SQL
 CREATE users SET id = '$owner', display_name = 'Jarvis owner', status = 'active', created_at = time::now(), updated_at = time::now();
