@@ -19,16 +19,18 @@ twenty="['P1','P2','P3','P4','P5','P6','P7','P8','P9','P10','P11','P12','P13','P
 {
   echo '## Migration replay on 4.1 SurrealKV'
   echo '```'
-  printf 'DEFINE DATABASE e;' | qn >/dev/null
-  for f in schema/surreal/00{0,1}[0-8]_*.surql schema/surreal/0009_*.surql; do [[ $f == *0019* ]] || apply e "$f"; done 2>&1 | grep -v '^OK' || true
-  echo "schema at: $(echo 'SELECT VALUE version FROM schema_version:baseline;' | q e | jq -c '.[0].result')"
-  echo "CREATE roadmaps SET id = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', title = 'Plan', description = NONE, phases = $twenty, revision = 1, created_at = time::now(), updated_at = time::now();" | q e | jq -c '[.[] | .status]'
-  for f in schema/surreal/0019_*.surql schema/surreal/002*.surql; do apply e "$f"; done
-  echo '--- 0027 statements one by one, no transaction, on a fresh 26 copy'
-  printf 'DEFINE DATABASE f;' | qn >/dev/null
-  for f in schema/surreal/00{0,1}*.surql schema/surreal/002[0-6]_*.surql; do apply f "$f" >/dev/null; done
-  echo "CREATE roadmaps SET id = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', title = 'Plan', description = NONE, phases = $twenty, revision = 1, created_at = time::now(), updated_at = time::now();" | q f | jq -c '[.[] | .status]'
-  grep -v '^BEGIN\|^COMMIT\|^--\|^$' schema/surreal/0027_usage_routing.surql | q f | jq -c 'to_entries[] | {i: .key, s: .value.status, r: (.value.result | tostring | .[0:200])}'
+  files=(schema/surreal/00*.surql)
+  upto() { local n=$1 f; for f in "${files[@]}"; do b=${f##*/}; (( 10#${b:0:4} <= n )) && echo "$f"; done; }
+  after() { local n=$1 f; for f in "${files[@]}"; do b=${f##*/}; (( 10#${b:0:4} > n )) && echo "$f"; done; }
+  path() { # db through-N legacy-sql
+      echo "### $1: through $2, then legacy row, then the rest"
+      printf 'DEFINE DATABASE %s;' "$1" | qn >/dev/null
+      while read -r f; do apply "$1" "$f"; done < <(upto "$2") | grep -v '^OK' || true
+      printf '%s' "$3" | q "$1" | jq -c '[.[] | .status]'
+      while read -r f; do apply "$1" "$f"; done < <(after "$2")
+  }
+  path n19 19 "CREATE chat_messages SET id = 'm1', conversation_id = 'c', user_id = 'u', role = 'user', content = 'Hello', created_at = time::now();"
+  path n20 20 "CREATE scheduled_jobs SET id = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', kind = 'dependency_review', cadence = 'weekly', weekday = 1, at_minute = 420, enabled = true, revision = 1, params = {}, created_at = time::now(), updated_at = time::now();"
   echo '```'
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 docker rm -f arr >/dev/null
