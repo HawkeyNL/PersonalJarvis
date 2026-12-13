@@ -108,7 +108,7 @@ wait_ready s2
 note ""; note "## 2.6.5 RocksDB source (unauthenticated, as the converter runs it)"
 note "- define: $(define_db 8002 jarvis core none)"
 note "- chain on 2.6.5: $(apply_chain 8002 jarvis core none x raw)"
-cat <<'SQL' | sql 8002 jarvis core none | statuses | sed 's/^/- seed fixture statuses: /' | tee -a "$out"
+cat <<'SQL' | sql 8002 jarvis core none | errors | sed 's/^/- seed fixture errors: /' | tee -a "$out"
 DEFINE USER core ON DATABASE PASSWORD 'core-pw' ROLES EDITOR;
 CREATE users SET id = 'u-1', display_name = 'Gebruiker é ✓ 🚀 «»', status = 'active', created_at = d'2026-10-05T12:34:56.123456789Z', updated_at = d'2026-10-05T12:34:56Z';
 CREATE devices SET id = 'd-1', user_id = 'u-1', name = 'Mac "quoted" \\ back', platform = 'macos', status = 'active', created_at = time::now(), updated_at = time::now(), last_seen_at = NONE;
@@ -120,7 +120,14 @@ CREATE coding_sessions SET id = 'c-2', user_id = 'u-1', repository = 'r', base_r
 CREATE holdings SET id = 'h-1', user_id = 'u-1', symbol = 'VWRL', quantity = '12345678901234.123456789012', avg_cost = '0.000000000000000001', currency = 'EUR', created_at = time::now(), updated_at = time::now();
 CREATE account_actions SET id = 'a-1', user_id = 'u-1', device_id = 'd-1', action = 'password-reset', target = 'u-1', nonce = encoding::base64::decode('AAAA'), verifier = NONE, created_at = time::now(), expires_at = time::now() + 5m, consumed_at = NONE;
 DEFINE TABLE spike_samples SCHEMALESS;
-CREATE spike_samples:typed SET b = encoding::base64::decode('AP8='), dt = d'2026-10-05T12:34:56.789123456Z', dur = 1h30m5s, dec = 12345678901234.123456789012dec, f = 1.5f, i = 42, s = 'tekst é 日本', n = NULL, arr = [1, 'two', NULL], obj = { nested: { list: [1, 'two'] } }, u = u'0190c2a4-6d4f-7c1a-9b8e-123456789abc';
+CREATE spike_samples:typed SET s = 'tekst é 日本', i = 42;
+UPDATE spike_samples:typed SET b = encoding::base64::decode('AP8=');
+UPDATE spike_samples:typed SET dt = d'2026-10-05T12:34:56.789123456Z';
+UPDATE spike_samples:typed SET dur = 1h30m5s;
+UPDATE spike_samples:typed SET dec = 12345678901234.123456789012dec;
+UPDATE spike_samples:typed SET f = 1.5f;
+UPDATE spike_samples:typed SET n = NULL, arr = [1, 'two', NULL], obj = { nested: { list: [1, 'two'] } };
+UPDATE spike_samples:typed SET u = u'0190c2a4-6d4f-7c1a-9b8e-123456789abc';
 CREATE spike_samples:link SET other = spike_samples:typed;
 CREATE spike_samples:⟨key with space⟩ SET v = 1;
 CREATE spike_samples:[1, 'compound'] SET v = 2;
@@ -148,30 +155,28 @@ import4() { # container port file label
     block "import log ($4)" <"$work/import-$1.log"
     return $rc
 }
-docker run -d --name s4 -p 127.0.0.1:8004:8000 -v "$work/v4:/data" -e SURREAL_USER=root -e SURREAL_PASS=root \
-    "$V4" start --bind 0.0.0.0:8000 surrealkv:/data/jarvis.db >/dev/null
-wait_ready s4
-note ""; note "## Single hop 2.6.5 export --v3 -> 4.1 SurrealKV"
-if import4 s4 8004 export-v3.surql 'single hop'; then
-    target=8004; target_name=s4; hop='single hop'
-else
-    note ""; note "## Single hop failed: two hops via 3.3.5"
-    docker run -d --name s33 -p 127.0.0.1:8003:8000 -e SURREAL_USER=root -e SURREAL_PASS=root "$V33" start --bind 0.0.0.0:8000 memory >/dev/null
-    wait_ready s33
-    note "- define on 3.3.5: $(define_db 8003 jarvis core)"
-    docker run --rm --network container:s33 -v "$work/run:/io" "$V33" import --endpoint http://127.0.0.1:8000 \
-        --username root --password root --namespace jarvis --database core /io/export-v3.surql >"$work/import33.log" 2>&1
-    note "- 3.3.5 import exit: $?"; block '3.3.5 import log' <"$work/import33.log"
-    docker run --rm --network container:s33 -v "$work/run:/io" "$V33" export --endpoint http://127.0.0.1:8000 \
-        --username root --password root --namespace jarvis --database core /io/export-33.surql >"$work/export33.log" 2>&1
-    note "- 3.3.5 export exit: $?"; block '3.3.5 export log' <"$work/export33.log"
-    docker rm -f s4 >/dev/null; sudo rm -rf "$work/v4"; mkdir -m 0777 "$work/v4"
+fresh_s4() {
+    docker rm -f s4 >/dev/null 2>&1; sudo rm -rf "$work/v4"; mkdir -m 0777 "$work/v4"
     docker run -d --name s4 -p 127.0.0.1:8004:8000 -v "$work/v4:/data" -e SURREAL_USER=root -e SURREAL_PASS=root \
         "$V4" start --bind 0.0.0.0:8000 surrealkv:/data/jarvis.db >/dev/null
     wait_ready s4
-    import4 s4 8004 export-33.surql 'second hop (3.3.5 export)'
-    target=8004; target_name=s4; hop='two hops'
-fi
+}
+note ""; note "## Single hop 2.6.5 export --v3 -> 4.1 SurrealKV"
+fresh_s4
+import4 s4 8004 export-v3.surql 'single hop, export as written'
+note "- rows left behind by the failed import (import is not atomic): \`$(counts 8004 jarvis core | jq -c 'with_entries(select(.value > 0))')\`"
+# 2.6.5's --v3 export drops FLEXIBLE from the one flexible field (0010), so
+# the nested checkpoint keys are refused. Restore it on exactly that line.
+flexible_line='DEFINE FIELD checkpoint ON coding_sessions TYPE option<object> PERMISSIONS FULL;'
+note "- export lines matching the FLEXIBLE-less checkpoint definition: $(grep -cxF "$flexible_line" "$work/run/export-v3.surql")"
+note "- any FLEXIBLE in the export: $(grep -c FLEXIBLE "$work/run/export-v3.surql")"
+sed "s/^DEFINE FIELD checkpoint ON coding_sessions TYPE option<object> PERMISSIONS FULL;\$/DEFINE FIELD checkpoint ON coding_sessions TYPE option<object> FLEXIBLE PERMISSIONS FULL;/" \
+    "$work/run/export-v3.surql" > "$work/run/export-v3-flexible.surql"
+note "- normalized export differs only on that line: $(diff "$work/run/export-v3.surql" "$work/run/export-v3-flexible.surql" | grep -c '^[<>]') changed lines"
+fresh_s4
+if import4 s4 8004 export-v3-flexible.surql 'single hop, FLEXIBLE restored'; then hop='single hop (FLEXIBLE restored on the checkpoint field)'; else hop='single hop FAILED even with FLEXIBLE restored'; fi
+target=8004; target_name=s4
+note "- (run 1 also tried two hops via 3.3.5: 3.3.5 import fails on the same field and its export silently lacks every coding_sessions row)"
 
 ## Verify the migrated store
 after=$(counts "$target" jarvis core)

@@ -63,7 +63,13 @@ fn bind<T: Serialize + for<'de> Deserialize<'de> + 'static>(bindings: T) -> Valu
 /// Rows come back as a surreal `Value` and go through serde, so Core's
 /// existing row structs keep their serde attributes.
 async fn rows<T: for<'de> Deserialize<'de>>(db: &Db, query: &str, bindings: Value) -> Res<Vec<T>> {
-    let value: Value = db.query(query).bind(bindings).await?.check()?.take(0)?;
+    let mut request = db.query(query);
+    // Binding `Value::None` is refused ("Invalid variables type"): only
+    // objects are variables.
+    if !matches!(bindings, Value::None) {
+        request = request.bind(bindings);
+    }
+    let value: Value = request.await?.check()?.take(0)?;
     Ok(Vec::<T>::deserialize(value)?)
 }
 
@@ -177,7 +183,7 @@ async fn bridge(endpoint: &str) -> Res<()> {
 
     line("raw row shape (Value::into_json_value)", async {
         let value: Value = db
-            .query("SELECT * FROM t WHERE id = 'a'")
+            .query("SELECT * FROM t WHERE record::id(id) = 'a'")
             .await?
             .check()?
             .take(0)?;
@@ -187,7 +193,7 @@ async fn bridge(endpoint: &str) -> Res<()> {
     line("take into serde row struct (datetime, bytes, decimal, NONE, record id as text)", async {
         let found: Vec<Row> = rows(
             &db,
-            "SELECT record::id(id) AS id, dt, b, d, ds, s, <string>r AS r FROM t WHERE id IN ['a', 'flat'] ORDER BY id",
+            "SELECT record::id(id) AS id, dt, b, d, ds, s, <string>r AS r FROM t WHERE record::id(id) IN ['a', 'flat'] ORDER BY id",
             Value::None,
         )
         .await?;
@@ -202,24 +208,29 @@ async fn bridge(endpoint: &str) -> Res<()> {
     }.await);
 
     line("record id taken directly through serde", async {
-        let value: Value = db.query("SELECT VALUE id FROM t WHERE id = 'a'").await?.check()?.take(0)?;
+        let value: Value = db.query("SELECT VALUE id FROM t WHERE record::id(id) = 'a'").await?.check()?.take(0)?;
         let json = serde_json::Value::deserialize(value.clone())?;
         let typed = Vec::<RecordId>::from_value(value)?;
         Ok(format!("serde_json sees `{json}`; SurrealValue gives `{typed:?}`"))
     }.await);
 
     line("decimal stored as decimal, taken into f64", async {
-        let found: Vec<f64> = rows(&db, "SELECT VALUE d FROM t WHERE id = 'a'", Value::None).await?;
+        let found: Vec<f64> = rows(&db, "SELECT VALUE d FROM t WHERE record::id(id) = 'a'", Value::None).await?;
         Ok(format!("{found:?}"))
     }.await);
 
     line("NONE vs NULL read back", async {
         let value: Value = db
-            .query("SELECT id, s, s IS NONE AS is_none FROM t WHERE id IN ['null', 'none'] ORDER BY id")
+            .query("SELECT record::id(id) AS id, s, s IS NONE AS is_none FROM t WHERE record::id(id) IN ['null', 'none', 'a'] ORDER BY id")
             .await?
             .check()?
             .take(0)?;
         Ok(format!("`{}`", value.into_json_value()))
+    }.await);
+
+    line("binding Value::None directly", async {
+        db.query("RETURN 1").bind(Value::None).await?.check()?;
+        Ok("accepted".into())
     }.await);
 
     line("query helper error shape for an unknown table (no rows vs error)", async {
@@ -249,7 +260,7 @@ async fn editor(endpoint: &str, ns: &str, database: &str, user: &str, pass: &str
             .await?
             .check()?
             .take(0)?;
-        let users: Vec<String> = rows(&db, "SELECT VALUE id FROM users", Value::None).await?;
+        let users: Vec<String> = rows(&db, "SELECT VALUE record::id(id) FROM users", Value::None).await?;
         db.query("CREATE users SET id = 'editor-write', display_name = 'x', status = 'active', created_at = time::now(), updated_at = time::now() RETURN NONE")
             .await?
             .check()?;
