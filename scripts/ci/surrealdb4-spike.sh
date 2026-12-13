@@ -66,7 +66,7 @@ for help in 'help' 'start --help' 'export --help' 'import --help' 'sql --help' '
     docker run --rm "$V4" $help 2>&1 | block "4.1 \`surreal $help\`"
 done
 for flag in unauthenticated auth-level hide-welcome json endpoint namespace database username password; do
-    hits=$(for c in start export import sql isready; do docker run --rm "$V4" "$c" --help 2>&1 | grep -q -- "--$flag" && printf '%s ' "$c"; done)
+    hits=$(for c in start export import sql isready; do h=$(docker run --rm "$V4" "$c" --help 2>&1); grep -q -- "--$flag" <<<"$h" && printf '%s ' "$c"; done)
     note "- 4.1 \`--$flag\` accepted by: ${hits:-none}"
 done
 
@@ -121,7 +121,7 @@ CREATE holdings SET id = 'h-1', user_id = 'u-1', symbol = 'VWRL', quantity = '12
 CREATE account_actions SET id = 'a-1', user_id = 'u-1', device_id = 'd-1', action = 'password-reset', target = 'u-1', nonce = encoding::base64::decode('AAAA'), verifier = NONE, created_at = time::now(), expires_at = time::now() + 5m, consumed_at = NONE;
 DEFINE TABLE spike_samples SCHEMALESS;
 CREATE spike_samples:typed SET s = 'tekst é 日本', i = 42;
-UPDATE spike_samples:typed SET b = encoding::base64::decode('AP8=');
+UPDATE spike_samples:typed SET b = encoding::base64::decode('AP8');
 UPDATE spike_samples:typed SET dt = d'2026-10-05T12:34:56.789123456Z';
 UPDATE spike_samples:typed SET dur = 1h30m5s;
 UPDATE spike_samples:typed SET dec = 12345678901234.123456789012dec;
@@ -204,7 +204,7 @@ echo 'INFO FOR DB;' | sql "$target" jarvis core | jq '.[0].result | with_entries
 note "- 4.1 restart on the migrated SurrealKV dir keeps data: $(docker restart "$target_name" >/dev/null; wait_ready "$target_name" && counts "$target" jarvis core | cmp -s - <(printf '%s\n' "$after") && echo yes || echo NO)"
 "$probe" editor "127.0.0.1:$target" jarvis core core core-pw 2>&1 | tee -a "$out"
 note "- re-applying 0026 on the migrated store (Core skips it at version 26): $(sql "$target" jarvis core core core-pw <"$repo/schema/surreal/0026_memecoin_signals.surql" | errors | head -c 300)"
-du -sh "$work/v2" "$work/v4" 2>&1 | block 'on-disk sizes (RocksDB 2.6.5 vs SurrealKV 4.1)'
+sudo du -sh "$work/v2" "$work/v4" 2>&1 | block 'on-disk sizes (RocksDB 2.6.5 vs SurrealKV 4.1)'
 sudo find "$work/v4" -maxdepth 3 | sed "s|$work/||" | head -40 | block 'SurrealKV 4.1 directory layout'
 note "- 4.1 export of the migrated DB (for jarvis-backup): $(docker exec "$target_name" /surreal export --endpoint http://127.0.0.1:8000 --username root --password root --namespace jarvis --database core - 2>&1 | head -c 120 | tr '\n' ' ')"
 

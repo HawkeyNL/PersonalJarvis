@@ -207,6 +207,23 @@ async fn bridge(endpoint: &str) -> Res<()> {
         Ok(format!("exact round trip, e.g. {:?}", found[0]))
     }.await);
 
+    line("take into serde row struct via Value::into_json_value + serde_json::from_value", async {
+        let value: Value = db
+            .query("SELECT record::id(id) AS id, dt, b, d, ds, s, <string>r AS r FROM t WHERE record::id(id) IN ['a', 'flat'] ORDER BY id")
+            .await?
+            .check()?
+            .take(0)?;
+        let found: Vec<Row> = serde_json::from_value(value.into_json_value())?;
+        let ok = found.len() == 2
+            && found.iter().all(|row| {
+                row.dt == dt && row.b == BYTES && row.d == decimal && row.ds == DECIMAL && row.s.is_none()
+            });
+        if !ok {
+            return Err(format!("mismatch: {found:?}").into());
+        }
+        Ok(format!("exact round trip, e.g. {:?}", found[0]))
+    }.await);
+
     line("record id taken directly through serde", async {
         let value: Value = db.query("SELECT VALUE id FROM t WHERE record::id(id) = 'a'").await?.check()?.take(0)?;
         let json = serde_json::Value::deserialize(value.clone())?;
