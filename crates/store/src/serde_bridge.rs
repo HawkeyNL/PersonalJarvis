@@ -81,10 +81,19 @@ fn decode<T: DeserializeOwned>(value: Json) -> surrealdb::Result<T> {
     serde_json::from_value(value).map_err(<surrealdb::Error as serde::de::Error>::custom)
 }
 
+/// Like the 2.x SDK, a NONE or NULL result (a plain `RETURN`, a `[NULL]` row
+/// or a NONE field) is no row, not a row of null.
+fn optional<T: DeserializeOwned>(value: Option<Json>) -> surrealdb::Result<Option<T>> {
+    value
+        .filter(|value| !value.is_null())
+        .map(decode)
+        .transpose()
+}
+
 impl<T: DeserializeOwned> FromStatement for Option<T> {
     #[allow(clippy::disallowed_methods)]
     fn from_statement(results: &mut IndexedResults, index: impl Index) -> surrealdb::Result<Self> {
-        results.take::<Option<Json>>(index)?.map(decode).transpose()
+        optional(results.take::<Option<Json>>(index)?)
     }
 }
 
@@ -125,6 +134,14 @@ mod tests {
         key: Vec<u8>,
         record: RecordId,
         absent: Option<String>,
+    }
+
+    #[test]
+    fn null_results_are_no_row() {
+        assert_eq!(optional::<i64>(Some(Json::Null)).unwrap(), None);
+        assert_eq!(optional::<i64>(None).unwrap(), None);
+        assert_eq!(optional::<i64>(Some(json!(7))).unwrap(), Some(7));
+        assert!(optional::<i64>(Some(json!("seven"))).is_err());
     }
 
     #[test]
