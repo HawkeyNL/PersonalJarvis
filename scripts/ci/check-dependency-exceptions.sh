@@ -10,10 +10,12 @@ set -euo pipefail
 
 expires=2026-12-31
 warn_days=${1:-0}
+[[ $warn_days =~ ^[0-9]+$ ]] || { echo "warn-days must be a number" >&2; exit 2; }
+deadline=$(date -u -d "+${warn_days} days" +%F)
 
 # RUSTSEC-2026-0381 (webpki-roots 0.26.11 shim) and RUSTSEC-2026-0453/0454
 # (surrealdb 2.x local engine, reblessive) share this date.
-if ! test "$(date -u -d "+${warn_days} days" +%F)" \< "$expires"; then
+if ! test "$deadline" \< "$expires"; then
   echo "dependency exceptions expire on $expires: re-review security/DEPENDENCY_EXCEPTIONS.md" >&2
   exit 1
 fi
@@ -29,9 +31,9 @@ if git grep -nE '^\s*surrealdb\b|\.surrealdb\]' -- '*Cargo.toml' ':!Cargo.toml' 
   echo "a workspace member overrides surrealdb: re-review RUSTSEC-2026-0453/0454" >&2
   exit 1
 fi
-# A renamed dependency or a direct surrealdb-core dependency would bypass the
-# check above and could bring the local engine back.
-if git grep -nE 'package\s*=\s*"surrealdb(-core)?"|^\s*surrealdb-core\b|\.surrealdb-core\]' -- '*Cargo.toml'; then
+# A renamed dependency, a quoted key or a direct surrealdb-core dependency
+# would bypass the check above and could bring the local engine back.
+if git grep -nE "package\s*=\s*[\"']surrealdb(-core)?[\"']|^\s*\"surrealdb\"\s*[.=]|^\s*\"?surrealdb-core\"?\s*[.=]|\.\s*\"surrealdb\"\s*\]|\.\s*\"?surrealdb-core\"?\s*\]" -- '*Cargo.toml'; then
   echo "surrealdb is renamed or surrealdb-core is a direct dependency: re-review RUSTSEC-2026-0453/0454" >&2
   exit 1
 fi
