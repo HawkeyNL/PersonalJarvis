@@ -1097,8 +1097,10 @@ for filter in '.schema_migration.target = 26' '.schema_migration.version = 3' \
     if run_updater --stage v10.1.1 2>"$fixture_dir/engine-malformed.err"; then
         echo "stage accepted a malformed engine migration: $filter" >&2; exit 1
     fi
-    grep -Eq 'does not authorize a migration|declares a migration this updater does not support' \
-        "$fixture_dir/engine-malformed.err"
+    # The unit manager (artifact validation) refuses most of them before the
+    # schema check; the rest fail that check.
+    grep -Eq 'unsupported schema migration declaration|does not authorize a migration|declares a migration this updater does not support' \
+        "$fixture_dir/engine-malformed.err" || { cat "$fixture_dir/engine-malformed.err" >&2; exit 1; }
     [[ ! -e /opt/jarvis/releases/v10.1.1 ]]
     [[ -z $(find /opt/jarvis/releases -maxdepth 1 -name '.staging.*' -print -quit) ]]
 done
