@@ -179,7 +179,10 @@ fn with_latency(mut totals: UsageTotals, latency: Option<&AggregateRow>) -> Usag
 }
 
 const FIELDS: &str = "count() AS requests, math::sum(input_tokens) AS input_tokens, math::sum(output_tokens) AS output_tokens, math::sum(cache_read_tokens) AS cache_read_tokens, math::sum(cache_write_tokens) AS cache_write_tokens, math::sum(cost_eur) AS cost_eur, count(failure_category != NONE) AS failures, math::sum(fallback_count ?? 0) AS fallbacks";
-const LATENCY: &str = "math::percentile(latency_ms, 50) AS latency_p50_ms, math::percentile(latency_ms, 95) AS latency_p95_ms";
+/// SurrealDB 4 has no percentile aggregate: the grouped SELECT collects the
+/// latencies and an outer SELECT takes the percentiles of each group's list.
+const COLLECT: &str = "array::collect(latency_ms) AS latency";
+const LATENCY: &str = "math::percentile(latency, 50) AS latency_p50_ms, math::percentile(latency, 95) AS latency_p95_ms";
 
 /// Bounded monthly aggregates only. Prompts, responses and request identifiers
 /// never leave the database through this statistics boundary. Failure
@@ -193,8 +196,8 @@ fn month_statistics_query() -> String {
          SELECT backend, model, {FIELDS} FROM llm_usage WHERE {since} GROUP BY backend, model ORDER BY cost_eur DESC; \
          SELECT time::format(ts, '%Y-%m-%d') AS day, {FIELDS} FROM llm_usage WHERE {since} GROUP BY day ORDER BY day ASC; \
          SELECT failure_category, count() AS requests FROM llm_usage WHERE {since} AND failure_category != NONE GROUP BY failure_category ORDER BY requests DESC; \
-         SELECT {LATENCY} FROM llm_usage WHERE {measured} GROUP ALL; \
-         SELECT backend, {LATENCY} FROM llm_usage WHERE {measured} GROUP BY backend"
+         SELECT {LATENCY} FROM (SELECT {COLLECT} FROM llm_usage WHERE {measured} GROUP ALL); \
+         SELECT backend, {LATENCY} FROM (SELECT backend, {COLLECT} FROM llm_usage WHERE {measured} GROUP BY backend)"
     )
 }
 
@@ -208,7 +211,7 @@ fn month_agent_statistics_query() -> String {
         "SELECT *, time::format(last_used, '%+') AS last_used FROM \
          (SELECT agent_id, {FIELDS}, time::max(ts) AS last_used FROM llm_usage WHERE {since} GROUP BY agent_id) \
          ORDER BY cost_eur DESC; \
-         SELECT agent_id, {LATENCY} FROM llm_usage WHERE {since} AND latency_ms > 0 GROUP BY agent_id"
+         SELECT agent_id, {LATENCY} FROM (SELECT agent_id, {COLLECT} FROM llm_usage WHERE {since} AND latency_ms > 0 GROUP BY agent_id)"
     )
 }
 
