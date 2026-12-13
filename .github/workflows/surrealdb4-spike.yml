@@ -1,0 +1,115 @@
+# Throwaway spike for the SurrealDB 2.6.5 -> 4.1 upgrade. Never merged.
+name: SurrealDB 4 spike
+
+on:
+  pull_request:
+    paths:
+      - scripts/ci/surrealdb4-spike.sh
+      - scripts/ci/surrealdb4-array-probe.sh
+      - spike/surrealdb4/**
+      - .github/workflows/surrealdb4-spike.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  api-errors:
+    name: Server-side errors of the jarvis-api DB tests on 4.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: feat/surrealdb-4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the DB-backed API tests with every SDK error printed
+        run: |
+          cargo fetch
+          sdk=$(ls -d "$CARGO_HOME"/registry/src/*/surrealdb-4.1.0/src/method/query.rs)
+          perl -0pi -e 's/\t\tindex\.query_result\(self\)\n/\t\t{ let r = index.query_result(self); if let Err(e) = &r { eprintln!("SURREAL-ERR take: {e}"); } r }\n/' "$sdk"
+          perl -0pi -e 's/(swap_remove\(&key\)\n\t\t\{\n)(\t\t\treturn Err\(error\);)/$1\t\t\teprintln!("SURREAL-ERR check: {error}");\n$2/' "$sdk"
+          perl -0pi -e 's/(\t\tlet mut first_error = None;\n)/$1\t\tfor (k, r) in &self.results { if let Err(e) = &r.1 { eprintln!("SURREAL-ERR all {k}: {e}"); } }\n/' "$sdk"
+          grep -c SURREAL-ERR "$sdk"
+          cargo clean -p surrealdb
+          perl -0pi -e 's/(fn decode<T: DeserializeOwned>\(value: Json\) -> surrealdb::Result<T> \{\n)/$1    if let Err(e) = serde_json::from_value::<T>(value.clone()) { eprintln!("SURREAL-ERR decode {}: {e} in {}", std::any::type_name::<T>(), value.to_string().chars().take(300).collect::<String>()); }\n/' crates/store/src/serde_bridge.rs
+          grep -c 'SURREAL-ERR' crates/store/src/serde_bridge.rs
+          docker run --detach --name s4 -p 127.0.0.1:8000:8000 \
+            surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e \
+            start --bind 0.0.0.0:8000 --user root --pass test-root-password memory
+          sleep 3
+          export JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password
+          set +e
+          {
+            echo '## SDK errors per failing test'
+            echo '```'
+            cargo test -p jarvis-api --test surreal_api -- --ignored --test-threads=1 --nocapture 2>&1 \
+              | grep -E '^test |SURREAL-ERR' | grep -B1 -A0 -E 'SURREAL-ERR|FAILED' | cut -c1-500 | uniq | head -400
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  array-probe:
+    name: Bounded array redefinition on 4.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/surrealdb4-array-probe.sh
+
+  sdk-tree:
+    name: SDK 4.1 dependency tree and audit (workspace)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Swap the workspace SDK line to 4.1 and resolve
+        run: |
+          sed -i 's|^surrealdb = { version = "2.6.5", default-features = false, features = \["protocol-ws", "rustls"\] }|surrealdb = { version = "=4.1.0", default-features = false, features = ["protocol-ws"] }|' Cargo.toml
+          grep -n '^surrealdb = ' Cargo.toml
+          cargo update -p surrealdb
+          {
+            echo "## Workspace dependency tree with surrealdb =4.1.0, protocol-ws only"
+            for crate in surrealdb-core reblessive affinitypool webpki-roots@0.26.11 surrealdb-syn aws-lc-rs; do
+              if out=$(cargo tree -i "$crate" -e all 2>&1); then
+                echo "- \`$crate\`: PRESENT"; echo '```'; echo "$out" | head -20; echo '```'
+              else
+                echo "- \`$crate\`: absent ($(echo "$out" | head -1))"
+              fi
+            done
+            echo "- surrealdb crates: $(cargo tree -e normal --prefix none | grep -o '^surrealdb[a-z-]* v[0-9.]*' | sort -u | tr '\n' ' ')"
+            echo "- webpki-roots versions: $(grep -A1 '^name = "webpki-roots"' Cargo.lock | grep version | tr '\n' ' ')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: cargo audit with no ignores
+        run: |
+          cargo install cargo-audit --locked
+          rm .cargo/audit.toml
+          set +e
+          cargo audit > audit.txt 2>&1
+          rc=$?
+          { echo "## cargo audit, no ignore list: exit $rc"; echo '```'; grep -E '^(ID|Crate|Warning|error)|vulnerabilit|warning:' audit.txt | head -60; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  probes:
+    name: SurrealDB 4.1 server and SDK probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spike/surrealdb4
+      - name: Build the SDK 4.1 probe
+        working-directory: spike/surrealdb4
+        run: |
+          cargo build --locked
+          { echo "## SDK 4.1 probe crate tree"; for c in surrealdb-core reblessive affinitypool webpki-roots aws-lc-rs; do cargo tree -i "$c" -e all >/dev/null 2>&1 && echo "- $c: PRESENT" || echo "- $c: absent"; done; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bash scripts/ci/surrealdb4-spike.sh "$GITHUB_WORKSPACE/spike/surrealdb4/target/debug/surrealdb4-spike"
