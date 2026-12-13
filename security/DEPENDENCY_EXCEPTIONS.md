@@ -1,9 +1,11 @@
 # Dependency exceptions
 
 `cargo audit` ignores the advisories below through `.cargo/audit.toml`. Each
-exception has an expiry date and guards that CI (`.github/workflows/ci.yml`)
-and the release workflow (`.github/workflows/release.yml`) enforce. When a
-guard fails or the date passes, re-review the advisory instead of extending it.
+exception has an expiry date and guards in
+`scripts/ci/check-dependency-exceptions.sh`, which CI, the release workflow and
+a weekly scheduled audit run. The weekly run fails 14 days before the expiry.
+When a guard fails or the date passes, re-review the advisory instead of
+extending it.
 
 | Advisory | Crate | Expires | Guard |
 |---|---|---|---|
