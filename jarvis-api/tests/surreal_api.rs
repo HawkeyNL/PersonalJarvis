@@ -4300,13 +4300,16 @@ async fn signed_budget_change_never_leaves_more_than_the_signed_budget_live(
 
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let dir = tempfile::tempdir()?;
     let budget_file = dir.path().join("budget.json");
