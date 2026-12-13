@@ -1,0 +1,68 @@
+# Throwaway spike for the SurrealDB 2.6.5 -> 4.1 upgrade. Never merged.
+name: SurrealDB 4 spike
+
+on:
+  pull_request:
+    paths:
+      - scripts/ci/surrealdb4-spike.sh
+      - spike/surrealdb4/**
+      - .github/workflows/surrealdb4-spike.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-tree:
+    name: SDK 4.1 dependency tree and audit (workspace)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Swap the workspace SDK line to 4.1 and resolve
+        run: |
+          sed -i 's|^surrealdb = { version = "2.6.5", default-features = false, features = \["protocol-ws", "rustls"\] }|surrealdb = { version = "=4.1.0", default-features = false, features = ["protocol-ws"] }|' Cargo.toml
+          grep -n '^surrealdb = ' Cargo.toml
+          cargo update -p surrealdb
+          {
+            echo "## Workspace dependency tree with surrealdb =4.1.0, protocol-ws only"
+            for crate in surrealdb-core reblessive affinitypool webpki-roots@0.26.11 surrealdb-syn aws-lc-rs; do
+              if out=$(cargo tree -i "$crate" -e all 2>&1); then
+                echo "- \`$crate\`: PRESENT"; echo '```'; echo "$out" | head -20; echo '```'
+              else
+                echo "- \`$crate\`: absent ($(echo "$out" | head -1))"
+              fi
+            done
+            echo "- surrealdb crates: $(cargo tree -e normal --prefix none | grep -o '^surrealdb[a-z-]* v[0-9.]*' | sort -u | tr '\n' ' ')"
+            echo "- webpki-roots versions: $(grep -A1 '^name = "webpki-roots"' Cargo.lock | grep version | tr '\n' ' ')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: cargo audit with no ignores
+        run: |
+          cargo install cargo-audit --locked
+          rm .cargo/audit.toml
+          set +e
+          cargo audit > audit.txt 2>&1
+          rc=$?
+          { echo "## cargo audit, no ignore list: exit $rc"; echo '```'; grep -E '^(ID|Crate|Warning|error)|vulnerabilit|warning:' audit.txt | head -60; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  probes:
+    name: SurrealDB 4.1 server and SDK probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spike/surrealdb4
+      - name: Build the SDK 4.1 probe
+        working-directory: spike/surrealdb4
+        run: |
+          cargo build --locked
+          { echo "## SDK 4.1 probe crate tree"; for c in surrealdb-core reblessive affinitypool webpki-roots aws-lc-rs; do cargo tree -i "$c" -e all >/dev/null 2>&1 && echo "- $c: PRESENT" || echo "- $c: absent"; done; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bash scripts/ci/surrealdb4-spike.sh "$GITHUB_WORKSPACE/spike/surrealdb4/target/debug/surrealdb4-spike"

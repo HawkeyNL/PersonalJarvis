@@ -1,0 +1,17 @@
+[package]
+name = "surrealdb4-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: never part of the Core workspace.
+[workspace]
+
+[dependencies]
+surrealdb = { version = "=4.1.0", default-features = false, features = ["protocol-ws"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_bytes = "0.11"
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+rust_decimal = { version = "1", features = ["serde-str"] }
