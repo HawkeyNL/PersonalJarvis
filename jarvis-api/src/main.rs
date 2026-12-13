@@ -281,17 +281,39 @@ async fn main() -> anyhow::Result<()> {
     // Cost guardrail (ADR-027): a hard monthly EUR cap on metered API backends.
     // Seed the in-memory spend counter from this month's DB total so the gate is
     // correct across restarts; the router refuses paid calls once it's reached.
-    let budget_cents = Arc::new(AtomicU64::new(
-        (config.llm_monthly_budget_eur * 100.0).round().max(0.0) as u64,
-    ));
+    // A signed `budget.json` next to the model policy overrides core.env;
+    // an unusable one fails closed to 0/0 until a signed write repairs it.
+    let env_budget = jarvis_client_core::model_control::MonthlyBudget {
+        monthly_hard_cents: (config.llm_monthly_budget_eur * 100.0).round().max(0.0) as u64,
+        monthly_soft_cents: (config.llm_monthly_soft_budget_eur * 100.0)
+            .round()
+            .max(0.0) as u64,
+    };
+    let budget_file =
+        jarvis_api::model_control::budget_path(std::path::Path::new(&config.llm_model_policy_path))
+            .ok_or("budget_unavailable")
+            .and_then(|path| jarvis_api::model_control::load_budget(&path));
+    let (startup_budget, budget_source) =
+        jarvis_api::model_control::startup_budget(budget_file, env_budget);
+    match budget_source {
+        Ok(source) => tracing::info!(
+            source = source.as_str(),
+            hard_cents = startup_budget.monthly_hard_cents,
+            soft_cents = startup_budget.monthly_soft_cents,
+            "monthly budget loaded"
+        ),
+        Err(reason) => tracing::warn!(
+            reason,
+            "monthly budget file unusable; paid APIs are off until it is repaired"
+        ),
+    }
+    let budget_cents = Arc::new(AtomicU64::new(startup_budget.monthly_hard_cents));
     let spent_eur = jarvis_usage::month_total_eur(&db).await.unwrap_or(0.0);
     let spent_cents = Arc::new(AtomicU64::new((spent_eur * 100.0).round().max(0.0) as u64));
     let budget_book = jarvis_usage::BudgetBook::new(
         jarvis_usage::BudgetLimits {
-            monthly_soft_cents: (config.llm_monthly_soft_budget_eur * 100.0)
-                .round()
-                .max(0.0) as u64,
-            monthly_hard_cents: budget_cents.load(std::sync::atomic::Ordering::Relaxed),
+            monthly_soft_cents: startup_budget.monthly_soft_cents,
+            monthly_hard_cents: startup_budget.monthly_hard_cents,
             per_request_hard_cents: (config.llm_request_hard_cap_eur * 100.0).round().max(0.0)
                 as u64,
         },
@@ -304,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
     // Re-adopt holds that survived a restart before any new reservation.
     budget_gate.reconcile().await?;
     tracing::info!(
-        budget_eur = config.llm_monthly_budget_eur,
+        budget_eur = startup_budget.monthly_hard_cents as f64 / 100.0,
         spent_eur,
         "llm monthly budget"
     );
@@ -692,6 +714,7 @@ async fn main() -> anyhow::Result<()> {
                 &config.llm_model_policy_path,
             )))
             .with_routing_path(PathBuf::from(&config.llm_model_routing_path))
+            .with_env_budget(env_budget)
             .with_unavailable_hf_routes(unavailable_hf_routes),
         ),
         pricing_registry,

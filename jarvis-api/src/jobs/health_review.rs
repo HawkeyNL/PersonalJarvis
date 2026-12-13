@@ -114,7 +114,7 @@ const LOGS: &str = "Jarvis never reads logs; these commands are for you to run o
 /// owner's fixed fix steps; `{subject}` is the id after the code (an
 /// allowlisted name). The `ibkr` steps are followed by the IBKR status's own
 /// commands.
-const RULES: [(&str, bool, &[&str]); 30] = [
+const RULES: [(&str, bool, &[&str]); 31] = [
     ("disk_full", true, &[
         "Disk {subject} is nearly full; Core and SurrealDB stop writing when it is full.",
         "See both disks on the Health page in Jarvis, or on the Home Node: df -h / /var/lib/jarvis",
@@ -249,7 +249,11 @@ const RULES: [(&str, bool, &[&str]); 30] = [
     ]),
     ("budget_over", true, &[
         "The month's model spend reached the budget; paid model calls stop until the next month.",
-        "Wait for the next month, or raise JARVIS_LLM_MONTHLY_BUDGET_EUR in Core's configuration and restart Core.",
+        "Wait for the next month, or raise the monthly budget in the app (Health, Usage), or in core.env (JARVIS_LLM_MONTHLY_BUDGET_EUR, then restart Core) if no budget was set in the app.",
+    ]),
+    ("budget_unusable", true, &[
+        "The monthly budget file is unusable or a budget change was not verified, so the budget is 0 and paid model calls are off.",
+        "Set the monthly budget again in the app (Health, Usage). If the app cannot, see docs/MODEL_ROUTING_OPERATIONS.md (Monthly budget): root fixes or removes budget.json, then restarts Core.",
     ]),
 ];
 
@@ -386,6 +390,9 @@ struct Signals {
     memecoin_failing: bool,
     spent_cents: u64,
     budget_cents: u64,
+    /// The budget is 0 because `budget.json` is unusable or a signed change
+    /// was not verified.
+    budget_unusable: bool,
 }
 
 /// A database read within [`DB_TIMEOUT`]; `None` when it failed.
@@ -459,7 +466,27 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
         budget_cents: state
             .budget_cents
             .load(std::sync::atomic::Ordering::Relaxed),
+        budget_unusable: budget_unusable(state),
     }
+}
+
+/// A zero live budget that the disk does not explain (an unusable file, or a
+/// fail-closed change). A 0/0 budget set on purpose is not a finding.
+fn budget_unusable(state: &AppState) -> bool {
+    let live = state.budget_gate.snapshot();
+    if live.monthly_hard_cents != 0 {
+        return false;
+    }
+    let live = jarvis_client_core::model_control::MonthlyBudget {
+        monthly_hard_cents: live.monthly_hard_cents,
+        monthly_soft_cents: live.monthly_soft_cents,
+    };
+    let (_, reason, _) = crate::model_control::budget_status(
+        live,
+        state.model_control.env_budget(),
+        state.model_control.read_budget(),
+    );
+    reason.is_some_and(|reason| reason != "budget_unavailable")
 }
 
 /// Counts of the allowlisted security events since `since`.
@@ -849,6 +876,14 @@ fn findings(s: &Signals) -> Vec<Finding> {
             "The memecoin paper trader is failing".into(),
         ));
     }
+    if s.budget_unusable {
+        found.push(Finding::new(
+            "budget_unusable",
+            Medium,
+            false,
+            "The monthly model budget is off because it is unusable or unverified".into(),
+        ));
+    }
     if s.budget_cents > 0 && s.spent_cents >= s.budget_cents {
         found.push(Finding::new(
             "budget_over",
@@ -992,7 +1027,8 @@ fn seen(s: &Signals, id: &str) -> bool {
         "agent_registry_degraded"
         | "memecoin_not_running"
         | "memecoin_tick_failing"
-        | "budget_over" => true,
+        | "budget_over"
+        | "budget_unusable" => true,
         _ => false,
     }
 }
@@ -1259,6 +1295,7 @@ mod tests {
             memecoin_failing: true,
             spent_cents: 100,
             budget_cents: 0,
+            budget_unusable: false,
         }
     }
 
@@ -1643,6 +1680,10 @@ mod tests {
             one("budget_over", Medium, false)
         );
         assert!(with(|s| s.budget_cents = 101).is_empty());
+        assert_eq!(
+            with(|s| s.budget_unusable = true),
+            one("budget_unusable", Medium, false)
+        );
     }
 
     #[test]
@@ -2031,6 +2072,7 @@ mod tests {
                 "claude_worker_off",
                 "memecoin_not_running",
                 "memecoin_tick_failing",
+                "budget_unusable",
                 "budget_over",
             ])
         );
@@ -2107,6 +2149,7 @@ mod tests {
             memecoin_enabled: true,
             memecoin_running: false,
             budget_cents: 100,
+            budget_unusable: true,
             ..healthy()
         };
         let found = findings(&everything);

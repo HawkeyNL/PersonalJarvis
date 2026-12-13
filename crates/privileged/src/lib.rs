@@ -2,6 +2,7 @@
 //! broker.  It intentionally describes only allowlisted configuration actions;
 //! it has no shell, path, environment or arbitrary-file operation.
 
+use jarvis_client_core::model_control::MonthlyBudget;
 use jarvis_llm::ModelRouting;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ pub mod trusted_keys;
 
 pub const ACTION_MODEL_SET_ENABLED: &str = "model.set_enabled";
 pub const ACTION_MODEL_ROUTING_SET: &str = "model.routing_set";
+pub const ACTION_BUDGET_MONTHLY_SET: &str = "budget.monthly_set";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,6 +38,14 @@ pub enum Operation {
         routing: ModelRouting,
         expected_routing_sha256: String,
     },
+    /// Replace the monthly paid-API budget (`budget.json`, EUR cents). The
+    /// per-request cap is not part of it. `expected_budget_sha256` binds the
+    /// exact current file bytes, or empty bytes when the file is absent.
+    BudgetMonthlySet {
+        monthly_hard_cents: u64,
+        monthly_soft_cents: u64,
+        expected_budget_sha256: String,
+    },
 }
 
 fn valid_sha256_hex(value: &str) -> bool {
@@ -47,6 +57,7 @@ impl Operation {
         match self {
             Self::ModelSetEnabled { .. } => ACTION_MODEL_SET_ENABLED,
             Self::ModelRoutingSet { .. } => ACTION_MODEL_ROUTING_SET,
+            Self::BudgetMonthlySet { .. } => ACTION_BUDGET_MONTHLY_SET,
         }
     }
 
@@ -61,6 +72,10 @@ impl Operation {
                 expected_routing_sha256,
                 ..
             } => expected_routing_sha256,
+            Self::BudgetMonthlySet {
+                expected_budget_sha256,
+                ..
+            } => expected_budget_sha256,
         }
     }
 
@@ -101,8 +116,34 @@ impl Operation {
                     return Err(ProtocolError::InvalidOperation);
                 }
             }
+            Self::BudgetMonthlySet {
+                expected_budget_sha256,
+                ..
+            } => {
+                let budget = self
+                    .monthly_budget()
+                    .ok_or(ProtocolError::InvalidOperation)?;
+                if budget.validate().is_err() || !valid_sha256_hex(expected_budget_sha256) {
+                    return Err(ProtocolError::InvalidOperation);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The requested budget of a `budget_monthly_set`, unvalidated.
+    pub fn monthly_budget(&self) -> Option<MonthlyBudget> {
+        match self {
+            Self::BudgetMonthlySet {
+                monthly_hard_cents,
+                monthly_soft_cents,
+                ..
+            } => Some(MonthlyBudget {
+                monthly_hard_cents: *monthly_hard_cents,
+                monthly_soft_cents: *monthly_soft_cents,
+            }),
+            _ => None,
+        }
     }
 
     /// Compact serde_json bytes of the validated operation, SHA-256-bound in
@@ -358,6 +399,142 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    fn budget_approval() -> jarvis_client_core::model_control::MonthlyBudgetApproval {
+        jarvis_client_core::model_control::MonthlyBudgetApproval {
+            request_id: Uuid::from_bytes([1; 16]),
+            nonce_hex: "02".repeat(32),
+            user_id: Uuid::from_bytes([3; 16]),
+            device_id: Uuid::from_bytes([4; 16]),
+            issued_at: 1,
+            expires_at: 121,
+            budget: MonthlyBudget {
+                monthly_hard_cents: 12_000,
+                monthly_soft_cents: 10_000,
+            },
+            expected_budget_sha256: hex::encode(Sha256::digest(b"")),
+        }
+    }
+
+    #[test]
+    fn native_budget_approval_matches_the_fixed_vector_and_broker_bytes() {
+        let approval = budget_approval();
+        let key = SigningKey::from_bytes(&[6; 32]);
+        let signature = hex::encode(key.sign(&approval.message().unwrap()).to_bytes());
+        let request: SignedRequest =
+            serde_json::from_value(approval.signed_request(&signature).unwrap()).unwrap();
+        assert_eq!(request.operation.action(), ACTION_BUDGET_MONTHLY_SET);
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                request.operation.canonical_payload().unwrap()
+            )),
+            "414ab78a2b9811eda7d2c203d758c3c03957e607d8c0ae7e41e9c9b7330e7c5a"
+        );
+        assert_eq!(request.message().unwrap(), approval.message().unwrap());
+        assert_eq!(request.operation.monthly_budget(), Some(approval.budget));
+        assert!(jarvis_identity::verify_signature(
+            key.verifying_key().as_bytes(),
+            &request.message().unwrap(),
+            &hex::decode(&signature).unwrap()
+        )
+        .is_ok());
+        // Other amounts cannot reuse the signature.
+        let mut changed = request.clone();
+        let Operation::BudgetMonthlySet {
+            monthly_hard_cents, ..
+        } = &mut changed.operation
+        else {
+            unreachable!()
+        };
+        *monthly_hard_cents = 50_000;
+        assert!(jarvis_identity::verify_signature(
+            key.verifying_key().as_bytes(),
+            &changed.message().unwrap(),
+            &hex::decode(&signature).unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn budget_signature_cannot_approve_a_routing_change_or_the_reverse() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let sign = |message: Vec<u8>| hex::encode(key.sign(&message).to_bytes());
+        let budget: SignedRequest = serde_json::from_value(
+            budget_approval()
+                .signed_request(&sign(budget_approval().message().unwrap()))
+                .unwrap(),
+        )
+        .unwrap();
+        let routing: SignedRequest = serde_json::from_value(
+            routing_approval()
+                .signed_request(&sign(routing_approval().message().unwrap()))
+                .unwrap(),
+        )
+        .unwrap();
+        // Same envelope and state hash (both empty-file hashes), operation swapped.
+        for (signed, other) in [(&budget, &routing), (&routing, &budget)] {
+            let mut forged = signed.clone();
+            forged.operation = other.operation.clone();
+            assert_eq!(
+                forged.operation.expected_state_sha256(),
+                signed.operation.expected_state_sha256()
+            );
+            assert!(jarvis_identity::verify_signature(
+                key.verifying_key().as_bytes(),
+                &forged.message().unwrap(),
+                &hex::decode(&signed.signature_hex).unwrap()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn budget_operation_rejects_bad_amounts_hashes_and_shapes() {
+        let base: SignedRequest =
+            serde_json::from_value(budget_approval().signed_request(&"00".repeat(64)).unwrap())
+                .unwrap();
+        assert!(base.message().is_ok());
+        let with = |hard: u64, soft: u64, hash: &str| {
+            let mut request = base.clone();
+            request.operation = Operation::BudgetMonthlySet {
+                monthly_hard_cents: hard,
+                monthly_soft_cents: soft,
+                expected_budget_sha256: hash.into(),
+            };
+            request.message()
+        };
+        let empty = hex::encode(Sha256::digest(b""));
+        assert!(with(0, 0, &empty).is_ok());
+        assert!(with(50_000, 50_000, &empty).is_ok());
+        for result in [
+            with(100, 101, &empty),
+            with(50_001, 0, &empty),
+            with(100, 0, &"zz".repeat(32)),
+            with(100, 0, &"00".repeat(31)),
+        ] {
+            assert_eq!(result, Err(ProtocolError::InvalidOperation));
+        }
+        let wire = serde_json::to_value(&base).unwrap();
+        for (field, value) in [
+            ("monthly_hard_cents", serde_json::json!(12.5)),
+            ("monthly_hard_cents", serde_json::json!(-1)),
+            ("monthly_soft_cents", serde_json::json!("100")),
+            ("per_request_hard_cents", serde_json::json!(1)),
+        ] {
+            let mut changed = wire.clone();
+            changed["operation"][field] = value;
+            assert!(
+                serde_json::from_value::<SignedRequest>(changed).is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire;
+        missing["operation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("monthly_soft_cents");
+        assert!(serde_json::from_value::<SignedRequest>(missing).is_err());
     }
 
     #[test]

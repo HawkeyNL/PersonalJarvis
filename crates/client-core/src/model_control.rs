@@ -255,6 +255,113 @@ impl ModelRoutingApproval {
     }
 }
 
+/// Highest monthly hard budget a signed app change may set, in EUR cents.
+/// Core, the root broker and the apps all enforce this one constant; a
+/// core.env value above it still applies until the owner lowers it.
+pub const MAX_MONTHLY_BUDGET_CENTS: u64 = 50_000;
+
+/// Monthly paid-API budget in EUR cents, as stored in `budget.json`.
+/// Integers only, so every client produces the same signed bytes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MonthlyBudget {
+    pub monthly_hard_cents: u64,
+    pub monthly_soft_cents: u64,
+}
+
+impl MonthlyBudget {
+    /// `soft <= hard <= MAX_MONTHLY_BUDGET_CENTS`; zero is a real hard stop.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.monthly_soft_cents > self.monthly_hard_cents
+            || self.monthly_hard_cents > MAX_MONTHLY_BUDGET_CENTS
+        {
+            return Err("invalid monthly budget");
+        }
+        Ok(())
+    }
+}
+
+/// Approval for `budget.monthly_set`: replace the monthly hard and soft
+/// budget. The per-request cap is not part of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonthlyBudgetApproval {
+    pub request_id: Uuid,
+    pub nonce_hex: String,
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub budget: MonthlyBudget,
+    /// `budget_sha256` from `GET /v1/system/models`.
+    pub expected_budget_sha256: String,
+}
+
+// Field order is part of the canonical payload.
+#[derive(Serialize)]
+struct BudgetOperation<'a> {
+    action: &'static str,
+    monthly_hard_cents: u64,
+    monthly_soft_cents: u64,
+    expected_budget_sha256: &'a str,
+}
+
+impl MonthlyBudgetApproval {
+    fn operation(&self) -> BudgetOperation<'_> {
+        BudgetOperation {
+            action: "budget_monthly_set",
+            monthly_hard_cents: self.budget.monthly_hard_cents,
+            monthly_soft_cents: self.budget.monthly_soft_cents,
+            expected_budget_sha256: &self.expected_budget_sha256,
+        }
+    }
+
+    /// Canonical payload: compact serde_json of the operation.
+    pub fn canonical_payload(&self) -> Result<Vec<u8>, &'static str> {
+        serde_json::to_vec(&self.operation()).map_err(|_| "invalid operation")
+    }
+
+    pub fn message(&self) -> Result<Vec<u8>, &'static str> {
+        self.budget.validate()?;
+        let state: [u8; 32] = hex::decode(&self.expected_budget_sha256)
+            .map_err(|_| "invalid budget hash")?
+            .try_into()
+            .map_err(|_| "invalid budget hash")?;
+        let nonce = hex::decode(&self.nonce_hex).map_err(|_| "invalid nonce")?;
+        approval_message(
+            "budget.monthly_set",
+            &Sha256::digest(self.canonical_payload()?).into(),
+            self.request_id,
+            &nonce,
+            self.user_id,
+            self.device_id,
+            OffsetDateTime::from_unix_timestamp(self.issued_at).map_err(|_| "invalid time")?,
+            OffsetDateTime::from_unix_timestamp(self.expires_at).map_err(|_| "invalid time")?,
+            &state,
+        )
+    }
+
+    /// Produce only the narrow broker request, never arbitrary signed JSON.
+    pub fn signed_request(&self, signature_hex: &str) -> Result<serde_json::Value, &'static str> {
+        self.message()?;
+        if hex::decode(signature_hex)
+            .map_err(|_| "invalid signature")?
+            .len()
+            != 64
+        {
+            return Err("invalid signature");
+        }
+        let format = &time::format_description::well_known::Rfc3339;
+        Ok(serde_json::json!({
+            "request_id": self.request_id, "nonce_hex": self.nonce_hex,
+            "user_id": self.user_id, "device_id": self.device_id,
+            "issued_at": OffsetDateTime::from_unix_timestamp(self.issued_at).map_err(|_| "invalid time")?.format(format).map_err(|_| "invalid time")?,
+            "expires_at": OffsetDateTime::from_unix_timestamp(self.expires_at).map_err(|_| "invalid time")?.format(format).map_err(|_| "invalid time")?,
+            "operation": self.operation(), "signature_hex": signature_hex,
+        }))
+    }
+}
+
 /// Stable v1 broker signing format. Hashes bind the operation and policy snapshot;
 /// native clients must obtain fresh OS authentication before signing these bytes.
 #[allow(clippy::too_many_arguments)]
@@ -396,6 +503,95 @@ mod tests {
         changed.routing.version = 2;
         assert!(changed.message().is_err());
         assert!(serde_json::from_str::<RoutingDocument>(r#"{"version":1,"extra":1}"#).is_err());
+    }
+
+    /// Fixed `budget.monthly_set` vector for the Swift, Kotlin and desktop clients.
+    const BUDGET_CANONICAL_PAYLOAD: &str = r#"{"action":"budget_monthly_set","monthly_hard_cents":12000,"monthly_soft_cents":10000,"expected_budget_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#;
+    const BUDGET_CANONICAL_PAYLOAD_SHA256: &str =
+        "414ab78a2b9811eda7d2c203d758c3c03957e607d8c0ae7e41e9c9b7330e7c5a";
+
+    fn budget_approval() -> MonthlyBudgetApproval {
+        MonthlyBudgetApproval {
+            request_id: Uuid::from_bytes([1; 16]),
+            nonce_hex: "02".repeat(32),
+            user_id: Uuid::from_bytes([3; 16]),
+            device_id: Uuid::from_bytes([4; 16]),
+            issued_at: 1,
+            expires_at: 121,
+            budget: MonthlyBudget {
+                monthly_hard_cents: 12_000,
+                monthly_soft_cents: 10_000,
+            },
+            expected_budget_sha256:
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        }
+    }
+
+    #[test]
+    fn fixed_budget_vector_binds_action_amounts_and_state() {
+        let approval = budget_approval();
+        let payload = approval.canonical_payload().unwrap();
+        assert_eq!(
+            String::from_utf8(payload.clone()).unwrap(),
+            BUDGET_CANONICAL_PAYLOAD
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&payload)),
+            BUDGET_CANONICAL_PAYLOAD_SHA256
+        );
+        let message = approval.message().unwrap();
+        let action = b"budget.monthly_set";
+        assert_eq!(&message[30..30 + action.len()], action);
+        assert_eq!(
+            hex::encode(&message[30 + action.len()..30 + action.len() + 32]),
+            BUDGET_CANONICAL_PAYLOAD_SHA256
+        );
+        let mut changed = approval.clone();
+        changed.budget.monthly_hard_cents += 1;
+        assert_ne!(changed.message().unwrap(), message);
+        changed = approval.clone();
+        changed.budget.monthly_soft_cents -= 1;
+        assert_ne!(changed.message().unwrap(), message);
+        changed = approval.clone();
+        changed.expected_budget_sha256 = "00".repeat(32);
+        assert_ne!(changed.message().unwrap(), message);
+        changed = approval;
+        changed.expected_budget_sha256 = "00".repeat(31);
+        assert!(changed.message().is_err());
+    }
+
+    #[test]
+    fn monthly_budget_is_bounded_and_soft_never_exceeds_hard() {
+        let budget = |hard, soft| MonthlyBudget {
+            monthly_hard_cents: hard,
+            monthly_soft_cents: soft,
+        };
+        for valid in [
+            budget(0, 0),
+            budget(MAX_MONTHLY_BUDGET_CENTS, MAX_MONTHLY_BUDGET_CENTS),
+            budget(12_000, 0),
+        ] {
+            assert!(valid.validate().is_ok(), "{valid:?}");
+        }
+        for invalid in [
+            budget(100, 101),
+            budget(MAX_MONTHLY_BUDGET_CENTS + 1, 0),
+            budget(u64::MAX, u64::MAX),
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+            let mut approval = budget_approval();
+            approval.budget = invalid;
+            assert!(approval.message().is_err());
+        }
+        for raw in [
+            r#"{"monthly_hard_cents":12.5,"monthly_soft_cents":0}"#,
+            r#"{"monthly_hard_cents":-1,"monthly_soft_cents":0}"#,
+            r#"{"monthly_hard_cents":1e3,"monthly_soft_cents":0}"#,
+            r#"{"monthly_hard_cents":100}"#,
+            r#"{"monthly_hard_cents":100,"monthly_soft_cents":0,"per_request":1}"#,
+        ] {
+            assert!(serde_json::from_str::<MonthlyBudget>(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

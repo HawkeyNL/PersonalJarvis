@@ -4223,3 +4223,138 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn signed_budget_change_never_leaves_more_than_the_signed_budget_live(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jarvis_client_core::model_control::{MonthlyBudget, MonthlyBudgetApproval};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
+        .use_db("core")
+        .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let dir = tempfile::tempdir()?;
+    let budget_file = dir.path().join("budget.json");
+    let mut state = state(db, None).await;
+    // Nothing listens here, and a non-root peer is refused anyway: every
+    // forwarded change is unconfirmed, like a broker reply that never came.
+    state.privileged_broker_socket = Some(Arc::from(
+        dir.path().join("broker.sock").to_str().ok_or("path")?,
+    ));
+    let env_budget = MonthlyBudget {
+        monthly_hard_cents: 5_000,
+        monthly_soft_cents: 4_000,
+    };
+    state.model_control = Arc::new(
+        jarvis_api::model_control::ModelControl::new(Some(dir.path().join("policy.json")))
+            .with_env_budget(env_budget),
+    );
+    let (gate, cents) = (state.budget_gate.clone(), state.budget_cents.clone());
+    // Book and router mirror always agree.
+    let live = || {
+        let snapshot = gate.snapshot();
+        assert_eq!(snapshot.monthly_hard_cents, cents.load(Ordering::Relaxed));
+        (snapshot.monthly_hard_cents, snapshot.monthly_soft_cents)
+    };
+    let app = build_router(state);
+    let signing = SigningKey::from_bytes(&rand::random());
+    let (token, _) = enroll_login(&app, &signing).await;
+    let call = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        app.clone().oneshot(request.body(body).unwrap())
+    };
+    let me = json_body(call("GET", "/v1/auth/me", None).await?).await;
+    let user: uuid::Uuid = me["user_id"].as_str().ok_or("user_id")?.parse()?;
+    let device: uuid::Uuid = me["device_id"].as_str().ok_or("device_id")?.parse()?;
+    let empty = hex::encode(sha2::Sha256::digest(b""));
+
+    let models = json_body(call("GET", "/v1/system/models", None).await?).await;
+    assert_eq!(
+        models["budget"],
+        json!({"monthly_hard_cents": 5_000, "monthly_soft_cents": 4_000})
+    );
+    assert_eq!(models["budget_source"], "core_env");
+    assert_eq!(models["budget_sha256"], empty.as_str());
+    assert_eq!(models["budget_unavailable_reason"], Value::Null);
+    assert_eq!(models["budget_mutation"], "device-signed-budget-v1");
+    assert_eq!(models["budget_max_cents"], 50_000);
+
+    let set = |hard: u64, soft: u64, expected: &str, sign: bool| {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let approval = MonthlyBudgetApproval {
+            request_id: uuid::Uuid::now_v7(),
+            nonce_hex: hex::encode(rand::random::<[u8; 32]>()),
+            user_id: user,
+            device_id: device,
+            issued_at: now,
+            expires_at: now + 120,
+            budget: MonthlyBudget {
+                monthly_hard_cents: hard,
+                monthly_soft_cents: soft,
+            },
+            expected_budget_sha256: expected.into(),
+        };
+        let signature = if sign {
+            signing.sign(&approval.message().unwrap()).to_bytes()
+        } else {
+            [0; 64]
+        };
+        let body = approval.signed_request(&hex::encode(signature)).unwrap();
+        call("POST", "/v1/system/config/privileged", Some(body))
+    };
+
+    // Stale hash: refused before anything changes.
+    let stale = set(3_000, 2_000, &"00".repeat(32), true).await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(live(), (5_000, 4_000));
+    // A bearer session with a junk signature cannot even lower it.
+    let junk = set(3_000, 2_000, &empty, false).await?;
+    assert_eq!(junk.status(), StatusCode::FORBIDDEN);
+    assert_eq!(live(), (5_000, 4_000));
+    // An unconfirmed lowering keeps the signed lower budget live.
+    let lowered = set(3_000, 2_000, &empty, true).await?;
+    assert_eq!(lowered.status(), StatusCode::FORBIDDEN);
+    assert_eq!(live(), (3_000, 2_000));
+    let models = json_body(call("GET", "/v1/system/models", None).await?).await;
+    assert_eq!(
+        models["budget"],
+        json!({"monthly_hard_cents": 3_000, "monthly_soft_cents": 2_000})
+    );
+    assert_eq!(
+        models["budget_unavailable_reason"],
+        "budget_reload_required"
+    );
+    assert_eq!(models["budget_source"], Value::Null);
+    // An unconfirmed raise changes nothing.
+    let raised = set(9_000, 8_000, &empty, true).await?;
+    assert_eq!(raised.status(), StatusCode::FORBIDDEN);
+    assert_eq!(live(), (3_000, 2_000));
+    // An unsafe file is unreadable for Core: 503 and nothing changes.
+    std::fs::write(
+        &budget_file,
+        br#"{"monthly_hard_cents":1,"monthly_soft_cents":0}"#,
+    )?;
+    std::fs::set_permissions(&budget_file, std::fs::Permissions::from_mode(0o666))?;
+    let unreadable = set(1_000, 0, &empty, true).await?;
+    assert_eq!(unreadable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(live(), (3_000, 2_000));
+    let models = json_body(call("GET", "/v1/system/models", None).await?).await;
+    assert_eq!(models["budget_unavailable_reason"], "budget_unsafe");
+    assert_eq!(models["budget_sha256"], Value::Null);
+    assert_eq!(models["budget_mutation"], "unavailable");
+    Ok(())
+}
