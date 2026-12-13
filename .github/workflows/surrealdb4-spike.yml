@@ -14,6 +14,33 @@ permissions:
   contents: read
 
 jobs:
+  api-errors:
+    name: Server-side errors of the jarvis-api DB tests on 4.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: feat/surrealdb-4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the DB-backed API tests against a logging 4.1 server
+        run: |
+          docker run --detach --name s4 -p 127.0.0.1:8000:8000 \
+            surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e \
+            start --log debug --bind 0.0.0.0:8000 --user root --pass test-root-password memory
+          sleep 3
+          export JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password
+          set +e
+          cargo test -p jarvis-api --test surreal_api -- --ignored --test-threads=1 2>&1 | grep -E '^test |panicked|left:|right:' | tail -80
+          {
+            echo '## Server log lines with errors'
+            echo '```'
+            docker logs s4 2>&1 | grep -iE 'error|failed|coerce|expected|not allowed|does not exist|invalid|parse' | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-600 | sort | uniq -c | sort -rn | head -80
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   array-probe:
     name: Bounded array redefinition on 4.1
     runs-on: ubuntu-24.04
