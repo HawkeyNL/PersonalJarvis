@@ -128,7 +128,7 @@ pub struct HuggingFaceBackend {
 /// map from its `AppConfig` without this crate depending on the config crate.
 pub struct ProviderConfig {
     /// `router`/`auto` (smart), `anthropic`, `claude-cli`, `openai`, `deepseek`,
-    /// `huggingface`, or `ollama`.
+    /// `openrouter`, `huggingface`, or `ollama`.
     pub provider: String,
     /// Anthropic API key; `None`/empty ⇒ Anthropic disabled (used as fallback).
     pub api_key: Option<String>,
@@ -152,6 +152,9 @@ pub struct ProviderConfig {
     /// Credentialed remote Ollama API.  This is intentionally distinct from
     /// the local loopback Ollama provider.
     pub ollama_cloud: OpenAiBackend,
+    /// OpenRouter (OpenAI-compatible); every request carries its privacy
+    /// routing preferences.
+    pub openrouter: OpenAiBackend,
     pub huggingface: HuggingFaceBackend,
 }
 
@@ -283,6 +286,10 @@ pub fn build_provider(cfg: ProviderConfig) -> Arc<dyn LlmProvider> {
             build_openai_compat("deepseek", "deepseek-api", &cfg.deepseek),
             ollama,
         ),
+        "openrouter" => single_or_fallback(
+            build_openai_compat("openrouter", "openrouter-api", &cfg.openrouter),
+            ollama,
+        ),
         "huggingface" => single_or_fallback(
             build_huggingface(&cfg.huggingface, &ModelAccessPolicy::deny_by_default()),
             ollama,
@@ -411,6 +418,12 @@ pub fn build_router_with_live_policy(
             provider: ollama_cloud,
         });
     }
+    if let Some(openrouter) = build_openai_compat("openrouter", "openrouter-api", &cfg.openrouter) {
+        candidates.push(router::Candidate {
+            id: "openrouter-api".into(),
+            provider: openrouter,
+        });
+    }
     if let Some(huggingface) = build_huggingface(&cfg.huggingface, &model_policy.snapshot()) {
         candidates.push(router::Candidate {
             id: "huggingface".into(),
@@ -523,6 +536,7 @@ mod tests {
             xai: OpenAiBackend::default(),
             zai: OpenAiBackend::default(),
             ollama_cloud: OpenAiBackend::default(),
+            openrouter: OpenAiBackend::default(),
             huggingface: HuggingFaceBackend::default(),
         });
         // With no API key, this resolves to the Ollama-only brain.
@@ -546,6 +560,7 @@ mod tests {
             xai: OpenAiBackend::default(),
             zai: OpenAiBackend::default(),
             ollama_cloud: OpenAiBackend::default(),
+            openrouter: OpenAiBackend::default(),
             huggingface: HuggingFaceBackend::default(),
         });
         assert_eq!(brain.label(), "claude-cli:claude-sonnet-5");
@@ -568,6 +583,7 @@ mod tests {
             xai: OpenAiBackend::default(),
             zai: OpenAiBackend::default(),
             ollama_cloud: OpenAiBackend::default(),
+            openrouter: OpenAiBackend::default(),
             huggingface: HuggingFaceBackend::default(),
         });
         // Registry-aware router over local + plan + API, in fixed id order.

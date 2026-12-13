@@ -81,6 +81,7 @@ impl Operation {
                         | "zai-api"
                         | "ollama"
                         | "ollama-cloud"
+                        | "openrouter-api"
                         | "huggingface"
                         | "claude-cli"
                         | "codex-cli"

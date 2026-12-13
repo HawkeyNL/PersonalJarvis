@@ -8,7 +8,7 @@ export const TIERS: { tier: RouteTier; label: string }[] = [
   { tier: "hard", label: "Hard" },
 ];
 // jarvis_llm::ROUTING_PROVIDERS. Only the subscriptions and ollama (local) are not metered.
-export const ROUTE_PROVIDERS = ["anthropic-api", "openai-api", "deepseek-api", "xai-api", "zai-api", "ollama", "ollama-cloud", "huggingface", "claude-cli", "codex-cli"];
+export const ROUTE_PROVIDERS = ["anthropic-api", "openai-api", "deepseek-api", "xai-api", "zai-api", "ollama", "ollama-cloud", "openrouter-api", "huggingface", "claude-cli", "codex-cli"];
 const SUBSCRIPTIONS = ["claude-cli", "codex-cli"];
 export const MAX_CHAIN = 9;
 

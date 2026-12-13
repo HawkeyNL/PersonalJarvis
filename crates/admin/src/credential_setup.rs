@@ -9,6 +9,7 @@ fn model_provider(provider: &CredentialProvider) -> Option<Provider> {
         CredentialProvider::Xai => Some(Provider::XaiApi),
         CredentialProvider::Zai => Some(Provider::ZaiApi),
         CredentialProvider::OllamaCloud => Some(Provider::OllamaCloud),
+        CredentialProvider::Openrouter => Some(Provider::OpenrouterApi),
         CredentialProvider::Huggingface => Some(Provider::Huggingface),
         CredentialProvider::Jev => None,
     }
@@ -51,6 +52,7 @@ mod tests {
             (CredentialProvider::Xai, "xai-api"),
             (CredentialProvider::Zai, "zai-api"),
             (CredentialProvider::OllamaCloud, "ollama-cloud"),
+            (CredentialProvider::Openrouter, "openrouter-api"),
             (CredentialProvider::Huggingface, "huggingface"),
         ] {
             let mut calls = Vec::new();

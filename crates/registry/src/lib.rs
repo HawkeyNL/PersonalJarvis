@@ -146,6 +146,10 @@ pub struct CollectInput {
     pub ollama_cloud_model: String,
     pub ollama_cloud_model_hard: String,
     pub ollama_cloud_model_cheap: String,
+    pub has_openrouter_key: bool,
+    pub openrouter_model: String,
+    pub openrouter_model_hard: String,
+    pub openrouter_model_cheap: String,
     pub has_huggingface_key: bool,
     pub huggingface_model: String,
     pub huggingface_model_hard: String,
@@ -342,6 +346,14 @@ fn derive_models(
         ModelCost::Mid,
     );
     add_cloud(
+        "openrouter-api",
+        input.has_openrouter_key,
+        &input.openrouter_model_cheap,
+        &input.openrouter_model,
+        &input.openrouter_model_hard,
+        ModelCost::Mid,
+    );
+    add_cloud(
         "huggingface",
         input.has_huggingface_key,
         &input.huggingface_model_cheap,
@@ -365,6 +377,7 @@ fn derive_models(
             "xai-api" => input.has_xai_key,
             "zai-api" => input.has_zai_key,
             "ollama-cloud" => input.has_ollama_cloud_key,
+            "openrouter-api" => input.has_openrouter_key,
             "anthropic-api" => input.has_api_key,
             _ => false,
         };
@@ -461,6 +474,17 @@ fn derive_brains(
             available: input.has_ollama_cloud_key,
             note: if input.has_ollama_cloud_key {
                 "credentialed remote API".into()
+            } else {
+                "no API key set".into()
+            },
+        },
+        Brain {
+            id: "openrouter-api".into(),
+            label: format!("OpenRouter · {}", input.openrouter_model),
+            cost: CostTier::Metered,
+            available: input.has_openrouter_key,
+            note: if input.has_openrouter_key {
+                "per-token; no data collection, zero data retention".into()
             } else {
                 "no API key set".into()
             },
@@ -637,6 +661,10 @@ mod tests {
             ollama_cloud_model: String::new(),
             ollama_cloud_model_hard: String::new(),
             ollama_cloud_model_cheap: String::new(),
+            has_openrouter_key: true,
+            openrouter_model: "vendor/default".into(),
+            openrouter_model_hard: "vendor/hard".into(),
+            openrouter_model_cheap: "vendor/cheap".into(),
             has_huggingface_key: true,
             huggingface_model: "org/default".into(),
             huggingface_model_hard: "org/hard".into(),
@@ -718,6 +746,8 @@ mod tests {
         assert!(brain(&brains, "anthropic-api").available); // has_api_key
         assert!(brain(&brains, "openai-api").available); // has_openai_key
         assert!(brain(&brains, "deepseek-api").available); // has_deepseek_key
+        assert_eq!(brain(&brains, "openrouter-api").cost, CostTier::Metered);
+        assert!(brain(&brains, "openrouter-api").available); // has_openrouter_key
         assert_eq!(brain(&brains, "ollama").cost, CostTier::Local);
         assert!(brain(&brains, "ollama").available); // one ollama model present
         assert_eq!(brain(&brains, "codex-cli").cost, CostTier::Plan);
@@ -779,7 +809,7 @@ mod tests {
         let mut i = input();
         i.claude_cli_bin = "definitely-not-a-real-binary-xyz".into();
         let reg = collect(&i).await;
-        assert_eq!(reg.brains.len(), 10);
+        assert_eq!(reg.brains.len(), 11);
         assert!(reg.brains.iter().any(|brain| brain.id == "huggingface"));
         assert!(reg.host.cpu_cores >= 1);
         assert!(!reg.host.os.is_empty());

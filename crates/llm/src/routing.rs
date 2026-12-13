@@ -20,7 +20,7 @@ pub const ROUTING_MAX_BYTES: usize = 64 * 1024;
 
 /// Providers a routed chain may name. Keep in sync with the provider list of
 /// `jarvis_privileged::Operation::validate` (jarvis-api tests both).
-pub const ROUTING_PROVIDERS: [&str; 10] = [
+pub const ROUTING_PROVIDERS: [&str; 11] = [
     "anthropic-api",
     "openai-api",
     "deepseek-api",
@@ -28,6 +28,7 @@ pub const ROUTING_PROVIDERS: [&str; 10] = [
     "zai-api",
     "ollama",
     "ollama-cloud",
+    "openrouter-api",
     "huggingface",
     "claude-cli",
     "codex-cli",

@@ -17,13 +17,14 @@ pub mod surreal;
 /// The metered backends — the only ones that spend money. This is the pricing
 /// class; whether a call is paid (budget gate, paid-API switch) is decided by
 /// `jarvis_llm::is_metered_backend`, and jarvis-api tests that the two agree.
-pub const METERED_BACKENDS: [&str; 8] = [
+pub const METERED_BACKENDS: [&str; 9] = [
     "anthropic-api",
     "openai-api",
     "deepseek-api",
     "xai-api",
     "zai-api",
     "ollama-cloud",
+    "openrouter-api",
     "huggingface",
     "jev",
 ];

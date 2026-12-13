@@ -421,6 +421,7 @@ mod tests {
                 xai: OpenAiBackend::default(),
                 zai: OpenAiBackend::default(),
                 ollama_cloud: OpenAiBackend::default(),
+                openrouter: OpenAiBackend::default(),
                 huggingface: HuggingFaceBackend {
                     api_key: Some("hf-fixture-secret".into()),
                     base_url,

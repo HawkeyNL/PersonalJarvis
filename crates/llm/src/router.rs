@@ -251,6 +251,7 @@ impl RouterProvider {
                 "xai-api",
                 "anthropic-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
             ],
             Tier::Default => &[
@@ -261,6 +262,7 @@ impl RouterProvider {
                 "xai-api",
                 "zai-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
                 "ollama",
             ],
@@ -271,6 +273,7 @@ impl RouterProvider {
                 "xai-api",
                 "zai-api",
                 "ollama-cloud",
+                "openrouter-api",
                 "huggingface",
             ],
         }
@@ -456,6 +459,7 @@ impl RouterProvider {
                 | "xai-api"
                 | "zai-api"
                 | "ollama-cloud"
+                | "openrouter-api"
                 | "huggingface"
         )
     }
@@ -1105,6 +1109,7 @@ mod tests {
             "anthropic-api",
             "openai-api",
             "zai-api",
+            "openrouter-api",
             "huggingface",
             "new",
         ] {

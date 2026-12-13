@@ -192,6 +192,7 @@ test("model confirms: enabling a paid model is danger, others primary, disable s
   assert.equal(kind("claude-cli"), "subscription");
   assert.equal(kind("ollama"), "local");
   assert.equal(kind("ollama-cloud"), "paid API");
+  assert.equal(kind("openrouter-api"), "paid API");
   assert.equal(kind("some-new-provider"), "paid API", "unknown providers count as paid");
   assert.equal(isPaidModel(row("huggingface")), true);
   assert.equal(isPaidModel(row("codex-cli")), false);

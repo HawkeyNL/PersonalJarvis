@@ -22,6 +22,7 @@ fn build_with_ollama(url: &str) {
         xai: OpenAiBackend::default(),
         zai: OpenAiBackend::default(),
         ollama_cloud: OpenAiBackend::default(),
+        openrouter: OpenAiBackend::default(),
         huggingface: HuggingFaceBackend::default(),
     });
 }

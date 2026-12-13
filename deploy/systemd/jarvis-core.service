@@ -21,6 +21,7 @@ EnvironmentFile=-/etc/jarvis/secrets/deepseek.env
 EnvironmentFile=-/etc/jarvis/secrets/xai.env
 EnvironmentFile=-/etc/jarvis/secrets/zai.env
 EnvironmentFile=-/etc/jarvis/secrets/ollama-cloud.env
+EnvironmentFile=-/etc/jarvis/secrets/openrouter.env
 EnvironmentFile=-/etc/jarvis/secrets/huggingface.env
 EnvironmentFile=-/etc/jarvis/secrets/jev.env
 # Optional read-only market-data endpoints and keys for the paper trader

@@ -435,6 +435,8 @@ enum Provider {
     Ollama,
     #[value(name = "ollama-cloud")]
     OllamaCloud,
+    #[value(name = "openrouter-api")]
+    OpenrouterApi,
     #[value(name = "claude-cli")]
     ClaudeCli,
     #[value(name = "codex-cli")]
@@ -451,6 +453,7 @@ impl Provider {
             Self::ZaiApi => "zai-api",
             Self::Ollama => "ollama",
             Self::OllamaCloud => "ollama-cloud",
+            Self::OpenrouterApi => "openrouter-api",
             Self::ClaudeCli => "claude-cli",
             Self::CodexCli => "codex-cli",
             Self::Huggingface => "huggingface",
@@ -467,6 +470,7 @@ enum CredentialProvider {
     Zai,
     #[value(name = "ollama-cloud")]
     OllamaCloud,
+    Openrouter,
     Huggingface,
     Jev,
 }
@@ -479,6 +483,7 @@ impl CredentialProvider {
             Self::Xai => "xai",
             Self::Zai => "zai",
             Self::OllamaCloud => "ollama-cloud",
+            Self::Openrouter => "openrouter",
             Self::Huggingface => "huggingface",
             Self::Jev => "jev",
         }
@@ -1876,6 +1881,7 @@ fn credential_statuses() -> Vec<CredentialStatus> {
         "xai",
         "zai",
         "ollama-cloud",
+        "openrouter",
         "huggingface",
         "jev",
     ]

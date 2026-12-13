@@ -34,6 +34,7 @@ bash deploy/systemd/tests/test-ibkr-oauth-credentials.sh
 bash deploy/systemd/tests/test-market-data-credentials.sh
 bash deploy/systemd/tests/test-huggingface-credential-probe.sh
 bash deploy/systemd/tests/test-jev-credential-probe.sh
+bash deploy/systemd/tests/test-openrouter-credential-probe.sh
 sudo env GITHUB_ACTIONS=true bash deploy/surrealdb/tests/test-provision-core-user-shellless.sh
 sudo env GITHUB_ACTIONS=true bash deploy/systemd/tests/test-stage-core-release.sh
 sudo env GITHUB_ACTIONS=true bash deploy/systemd/tests/test-prepare-codex-worktree.sh

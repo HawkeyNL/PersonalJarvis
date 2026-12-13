@@ -262,6 +262,19 @@ pub struct AppConfig {
     #[serde(default)]
     pub llm_ollama_cloud_model_cheap: String,
 
+    /// OpenRouter (OpenAI-compatible). Empty key keeps it disabled; requests
+    /// refuse data-collecting providers and require zero data retention.
+    #[serde(default)]
+    pub llm_openrouter_api_key: String,
+    #[serde(default = "default_openrouter_base_url")]
+    pub llm_openrouter_base_url: String,
+    #[serde(default)]
+    pub llm_openrouter_model: String,
+    #[serde(default)]
+    pub llm_openrouter_model_hard: String,
+    #[serde(default)]
+    pub llm_openrouter_model_cheap: String,
+
     /// Hugging Face Inference Providers. The token is opaque and backend-only;
     /// model authorization remains in the root-owned model policy.
     #[serde(default)]
@@ -624,6 +637,10 @@ fn default_zai_base_url() -> String {
     "https://api.z.ai/api/paas/v4".to_string()
 }
 
+fn default_openrouter_base_url() -> String {
+    "https://openrouter.ai/api/v1".to_string()
+}
+
 fn default_huggingface_base_url() -> String {
     "https://router.huggingface.co/v1".to_string()
 }
@@ -957,6 +974,12 @@ impl fmt::Debug for AppConfig {
             .field("llm_ollama_cloud_base_url", &self.llm_ollama_cloud_base_url)
             .field("llm_ollama_cloud_model", &self.llm_ollama_cloud_model)
             .field(
+                "llm_openrouter_api_key",
+                &redact(&self.llm_openrouter_api_key),
+            )
+            .field("llm_openrouter_base_url", &self.llm_openrouter_base_url)
+            .field("llm_openrouter_model", &self.llm_openrouter_model)
+            .field(
                 "llm_huggingface_api_key",
                 &redact(&self.llm_huggingface_api_key),
             )
@@ -1142,6 +1165,11 @@ mod tests {
             llm_ollama_cloud_model: String::new(),
             llm_ollama_cloud_model_hard: String::new(),
             llm_ollama_cloud_model_cheap: String::new(),
+            llm_openrouter_api_key: "openrouter-supersecret".to_string(),
+            llm_openrouter_base_url: default_openrouter_base_url(),
+            llm_openrouter_model: String::new(),
+            llm_openrouter_model_hard: String::new(),
+            llm_openrouter_model_cheap: String::new(),
             llm_huggingface_api_key: "hf-supersecret".to_string(),
             llm_huggingface_base_url: default_huggingface_base_url(),
             llm_huggingface_model: String::new(),
@@ -1318,6 +1346,11 @@ mod tests {
             llm_ollama_cloud_model: String::new(),
             llm_ollama_cloud_model_hard: String::new(),
             llm_ollama_cloud_model_cheap: String::new(),
+            llm_openrouter_api_key: String::new(),
+            llm_openrouter_base_url: String::new(),
+            llm_openrouter_model: String::new(),
+            llm_openrouter_model_hard: String::new(),
+            llm_openrouter_model_cheap: String::new(),
             llm_huggingface_api_key: String::new(),
             llm_huggingface_base_url: default_huggingface_base_url(),
             llm_huggingface_model: String::new(),
