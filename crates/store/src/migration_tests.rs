@@ -504,7 +504,12 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     }
     crate::testing::use_scratch_db(&db, "from_eighteen").await?;
     apply_through_eighteen(&db).await?;
-    db.query(roadmap(r, "")).await?.check()?;
+    // Before 0027, SurrealDB 4 reads `array<string, 20>` as exactly 20
+    // phases (2.x: at most 20), so the legacy row has all 20.
+    let twenty: Vec<String> = (1..=20).map(|n| format!("'P{n}'")).collect();
+    db.query(roadmap(r, "").replace("['Now', 'Next']", &format!("[{}]", twenty.join(", "))))
+        .await?
+        .check()?;
     apply_baseline_schema(&db).await?;
     let mut from_eighteen = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE record::id(id) FROM roadmaps;")
