@@ -222,16 +222,20 @@ list_tables() { # container
     done <<< "$tables"
 }
 
-# {"table": count, ...}; table names are checked before they enter a query.
+# {"table": {"rows": count, "indexes": [names]}, ...}: what must survive the
+# import. Field lists differ by design (4.x adds the element definitions an
+# array type implies). Table names are checked before they enter a query.
 table_counts() {
-    local container=$1 tables table count counts='{}'
+    local container=$1 tables table count indexes counts='{}'
     tables=$(list_tables "$container")
     while IFS= read -r table; do
         [[ -n $table ]] || continue
         count=$(sql "$container" "SELECT count() AS n FROM \`$table\` GROUP ALL;" | jq -r '.[0] | if type != "array" then error("bad result") elif length == 0 then 0 else .[0].n end') || \
             fail 'cannot count rows'
         [[ $count =~ ^[0-9]+$ ]] || fail 'unexpected count result'
-        counts=$(jq -c --arg t "$table" --argjson n "$count" '. + {($t): $n}' <<< "$counts")
+        indexes=$(sql "$container" "INFO FOR TABLE \`$table\`;" | jq -c '.[0].indexes | if type == "object" then keys else error("no indexes") end') || \
+            fail "cannot read the indexes of table $table"
+        counts=$(jq -c --arg t "$table" --argjson n "$count" --argjson i "$indexes" '. + {($t): {rows: $n, indexes: $i}}' <<< "$counts")
     done <<< "$tables"
     jq -S -c . <<< "$counts"
 }
@@ -317,7 +321,10 @@ convert() {
     [[ $fault != kill-import ]] || docker kill "jarvis-engine-to-$suffix" >/dev/null
     # SurrealDB 4 imports are not atomic: on failure the whole new store goes.
     if ! timeout --kill-after=30 "$limit" docker exec "jarvis-engine-to-$suffix" /surreal import --log error --endpoint http://127.0.0.1:8000 \
-        --namespace "$namespace" --database "$db_name" /in/import.surql >/dev/null 2>"$transaction/engine-import.err"; then
+        --namespace "$namespace" --database "$db_name" /in/import.surql >/dev/null 2>"$transaction/engine-import.err" || \
+        [[ -s $transaction/engine-import.err ]]; then
+        # Any error output counts: a statement the import skips may be a
+        # definition that no row count would miss.
         fail "import into the new engine failed; the new store was discarded (root-only details: $transaction/engine-import.err)"
     fi
     [[ $fault != drop-row ]] || sql "jarvis-engine-to-$suffix" 'DELETE schema_version:baseline;' >/dev/null
@@ -328,7 +335,7 @@ convert() {
     [[ -d $convert_target/jarvis.db ]] || fail 'the new store is missing'
     sync -f "$convert_target"
     convert_ok=true
-    log "converted $(jq 'length' <<< "$source_counts") tables with equal row counts into a new store"
+    log "converted $(jq 'length' <<< "$source_counts") tables with equal row counts and indexes into a new store"
 }
 
 switch() {
