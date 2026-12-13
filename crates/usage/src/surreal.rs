@@ -180,8 +180,9 @@ fn with_latency(mut totals: UsageTotals, latency: Option<&AggregateRow>) -> Usag
 
 const FIELDS: &str = "count() AS requests, math::sum(input_tokens) AS input_tokens, math::sum(output_tokens) AS output_tokens, math::sum(cache_read_tokens) AS cache_read_tokens, math::sum(cache_write_tokens) AS cache_write_tokens, math::sum(cost_eur) AS cost_eur, count(failure_category != NONE) AS failures, math::sum(fallback_count ?? 0) AS fallbacks";
 /// SurrealDB 4 has no percentile aggregate: the grouped SELECT collects the
-/// latencies and an outer SELECT takes the percentiles of each group's list.
-const COLLECT: &str = "array::collect(latency_ms) AS latency";
+/// latencies (a plain field of a group is the list of its rows' values,
+/// duplicates kept) and an outer SELECT takes the percentiles of each list.
+const COLLECT: &str = "latency_ms AS latency";
 const LATENCY: &str = "math::percentile(latency, 50) AS latency_p50_ms, math::percentile(latency, 95) AS latency_p95_ms";
 
 /// Bounded monthly aggregates only. Prompts, responses and request identifiers
