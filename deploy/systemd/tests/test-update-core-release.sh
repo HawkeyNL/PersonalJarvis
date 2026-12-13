@@ -1088,16 +1088,25 @@ for filter in '.schema_migration.target = 26' '.schema_migration.version = 3' \
     'del(.schema_migration.engine)' '.schema_migration.engine.to_image = "surrealdb/surrealdb:v4.1.0"' \
     '.schema_migration.engine.to_image = .schema_migration.engine.from_image' \
     '.schema_migration.engine.to_image |= sub("^surrealdb/"; "other/")' \
-    '.schema_migration.engine.from_image = null' 'del(.tooling.local_devices)'; do
+    '.schema_migration.engine.from_image = null' 'del(.tooling.local_devices)' \
+    '.schema_migration.version = "2"' '.schema_migration.version = 2.0' '.schema_migration.target = 31' \
+    '.schema_migration.engine.to_image |= ascii_upcase' '.schema_migration.engine.to_image += "\n"' \
+    '.schema_migration.engine = "engine"' '.schema_migration.engine = []' \
+    'del(.schema_migration.engine.to_image)' '.schema_migration.engine.extra = "x"'; do
     prepare_engine_candidate v10.1.1 "$filter"
     if run_updater --stage v10.1.1 2>"$fixture_dir/engine-malformed.err"; then
         echo "stage accepted a malformed engine migration: $filter" >&2; exit 1
     fi
-    grep -Eq 'does not authorize a migration|declares a migration this updater does not support|unsupported schema migration declaration' \
+    grep -Eq 'does not authorize a migration|declares a migration this updater does not support' \
         "$fixture_dir/engine-malformed.err"
     [[ ! -e /opt/jarvis/releases/v10.1.1 ]]
     [[ -z $(find /opt/jarvis/releases -maxdepth 1 -name '.staging.*' -print -quit) ]]
 done
+
+# The target range for version 2 is closed: 27 through 30.
+prepare_engine_candidate v10.1.1 '.schema_migration.target = 30'
+run_updater --stage v10.1.1
+rm -rf -- /opt/jarvis/releases/v10.1.1
 
 # A well-formed one stages without touching services; this updater then
 # refuses to perform the engine switch before anything is stopped.
@@ -1118,6 +1127,19 @@ cmp <(printf 'old database\n') "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
 if grep -Evq '^(is-active|is-enabled)( |$)' "$fixture_dir/systemctl.log"; then
     echo 'engine migration refusal changed service state' >&2; exit 1
 fi
+# The unit manager checks the declaration on its own, too.
+engine_release=/opt/jarvis/releases/v10.1.1
+"$engine_release/manage-systemd-units" validate-artifacts "$engine_release"
+cp "$engine_release/release.json" "$fixture_dir/engine-release.json"
+for filter in '.schema_migration.engine.to_image += "\n"' '.schema_migration.from_sha256[0] += "\n"' \
+    '.schema_migration.version = "2"' '.schema_migration.version = 2.0' '.schema_migration.target = 31' \
+    '.schema_migration.engine.extra = "x"' '.schema_migration.engine.from_image |= ascii_upcase'; do
+    jq "$filter" "$fixture_dir/engine-release.json" > "$engine_release/release.json"
+    if "$engine_release/manage-systemd-units" validate-artifacts "$engine_release" 2>"$fixture_dir/engine-units.err"; then
+        echo "unit manager accepted a malformed engine migration: $filter" >&2; exit 1
+    fi
+    grep -Fq 'unsupported schema migration declaration' "$fixture_dir/engine-units.err"
+done
 rm -rf -- /opt/jarvis/releases/v10.1.1
 
 prepare_migration_candidate v10.1.1 "$same_migrations"
