@@ -31,7 +31,8 @@ jobs:
           sdk=$(ls -d "$CARGO_HOME"/registry/src/*/surrealdb-4.1.0/src/method/query.rs)
           perl -0pi -e 's/\t\tindex\.query_result\(self\)\n/\t\t{ let r = index.query_result(self); if let Err(e) = &r { eprintln!("SURREAL-ERR take: {e}"); } r }\n/' "$sdk"
           perl -0pi -e 's/(swap_remove\(&key\)\n\t\t\{\n)(\t\t\treturn Err\(error\);)/$1\t\t\teprintln!("SURREAL-ERR check: {error}");\n$2/' "$sdk"
-          grep -c 'SURREAL-ERR' "$sdk"
+          grep -c SURREAL-ERR "$sdk"
+          cargo clean -p surrealdb
           perl -0pi -e 's/(fn decode<T: DeserializeOwned>\(value: Json\) -> surrealdb::Result<T> \{\n)/$1    if let Err(e) = serde_json::from_value::<T>(value.clone()) { eprintln!("SURREAL-ERR decode {}: {e} in {}", std::any::type_name::<T>(), value.to_string().chars().take(300).collect::<String>()); }\n/' crates/store/src/serde_bridge.rs
           grep -c 'SURREAL-ERR' crates/store/src/serde_bridge.rs
           docker run --detach --name s4 -p 127.0.0.1:8000:8000 \
