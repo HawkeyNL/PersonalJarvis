@@ -483,7 +483,8 @@ async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
 pub struct BrainAvailability {
     pub registry: Arc<RwLock<registry::Registry>>,
     pub spent_cents: Arc<AtomicU64>,
-    pub budget_cents: u64,
+    /// Live hard monthly cap, shared with `AppState::budget_cents`.
+    pub budget_cents: Arc<AtomicU64>,
     pub pricing: Arc<usage::PricingRegistry>,
 }
 
@@ -519,7 +520,7 @@ impl llm::Availability for BrainAvailability {
         // The router's classification decides, so a non-loopback Ollama that
         // the router treats as paid is cut off too.
         if llm::is_metered_backend(backend_id)
-            && self.spent_cents.load(Ordering::Relaxed) >= self.budget_cents
+            && self.spent_cents.load(Ordering::Relaxed) >= self.budget_cents.load(Ordering::Relaxed)
         {
             return false;
         }
@@ -577,7 +578,7 @@ mod tests {
                 active_brain: "fixture".into(),
             })),
             spent_cents: Arc::new(AtomicU64::new(0)),
-            budget_cents: 1_000,
+            budget_cents: Arc::new(AtomicU64::new(1_000)),
             pricing: Arc::new(usage::PricingRegistry::builtin()),
         };
         assert!(!llm::Availability::is_available(
@@ -609,7 +610,7 @@ mod tests {
                 active_brain: "fixture".into(),
             })),
             spent_cents: Arc::new(AtomicU64::new(0)),
-            budget_cents: 1_000,
+            budget_cents: Arc::new(AtomicU64::new(1_000)),
             pricing: Arc::new(pricing),
         };
         let allows =

@@ -455,8 +455,8 @@ async fn forward_to_broker(
 /// This month's LLM spend vs. the budget, with a per-backend breakdown (ADR-027).
 pub(crate) async fn usage_value(state: &AppState) -> Result<Value, jarvis_store::StoreError> {
     let spent_eur = state.spent_cents.load(Ordering::Relaxed) as f64 / 100.0;
-    let budget_eur = state.budget_cents as f64 / 100.0;
     let reservation = state.budget_gate.snapshot();
+    let budget_eur = reservation.monthly_hard_cents as f64 / 100.0;
     let mut statistics = usage::month_statistics(&state.db).await?;
     statistics.by_model.truncate(250);
     statistics.failures_by_category.truncate(32);
@@ -762,7 +762,7 @@ pub(crate) async fn system_self_improve(
         Err(_) => "(ecosystem temporarily unreadable)".to_string(),
     };
     let spent_eur = state.spent_cents.load(Ordering::Relaxed) as f64 / 100.0;
-    let budget_eur = state.budget_cents as f64 / 100.0;
+    let budget_eur = state.budget_cents.load(Ordering::Relaxed) as f64 / 100.0;
     let result = selfdev::propose(
         &state.llm,
         &state.jarvis_system,

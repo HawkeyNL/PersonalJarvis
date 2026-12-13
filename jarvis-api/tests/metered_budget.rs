@@ -2,7 +2,10 @@
 //! is metered depends on the configured URL, a process-wide fact, so this runs
 //! in its own test binary.
 
-use std::sync::{atomic::AtomicU64, Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
+};
 
 use jarvis_api::BrainAvailability;
 use jarvis_llm::{
@@ -60,7 +63,7 @@ fn availability(spent_cents: u64) -> BrainAvailability {
             active_brain: "fixture".into(),
         })),
         spent_cents: Arc::new(AtomicU64::new(spent_cents)),
-        budget_cents: 1_000,
+        budget_cents: Arc::new(AtomicU64::new(1_000)),
         pricing: Arc::new(PricingRegistry::builtin()),
     }
 }
@@ -90,4 +93,12 @@ fn exhausted_budget_refuses_every_backend_the_router_meters() {
             "{provider}"
         );
     }
+
+    // A live budget change applies to the next routing decision on the same
+    // instance, with no restart.
+    under.budget_cents.store(500, Ordering::Relaxed);
+    assert!(!under.is_available("openrouter-api"));
+    assert!(under.is_available("claude-cli"));
+    under.budget_cents.store(2_000, Ordering::Relaxed);
+    assert!(under.is_available("openrouter-api"));
 }

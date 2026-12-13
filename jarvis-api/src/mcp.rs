@@ -198,7 +198,7 @@ fn mcp_status(state: &AppState) -> String {
         Err(_) => "(ecosystem temporarily unreadable)".to_string(),
     };
     let spent = state.spent_cents.load(Ordering::Relaxed) as f64 / 100.0;
-    let budget = state.budget_cents as f64 / 100.0;
+    let budget = state.budget_cents.load(Ordering::Relaxed) as f64 / 100.0;
     format!(
         "{eco}\nBudget: €{spent:.2} of €{budget:.2} used this month (€{:.2} left).",
         (budget - spent).max(0.0)

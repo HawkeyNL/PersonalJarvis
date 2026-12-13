@@ -176,6 +176,10 @@ impl BudgetGate {
     pub fn reconcile_actual(&self, actual_cents: u64) {
         self.book.reconcile_actual(actual_cents);
     }
+
+    pub fn set_monthly_limits(&self, soft_cents: u64, hard_cents: u64) {
+        self.book.set_monthly_limits(soft_cents, hard_cents);
+    }
 }
 
 #[cfg(test)]
