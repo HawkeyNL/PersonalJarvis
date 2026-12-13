@@ -11,6 +11,7 @@
 //! and returns union results that satisfy either. The stable core — `tools/call`
 //! → `{content:[{type:"text"}], isError}` — is identical everywhere.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::sync::atomic::Ordering;
 
 use axum::{
@@ -230,14 +231,14 @@ async fn mcp_recent_conversations(
              AND record::id(id) NOTINSIDE $locked ORDER BY updated_at DESC LIMIT $limit",
             crate::routes::chat_context::LOCKED_CHATS
         ))
-        .bind(json!({"user": authed.user.id.to_string(), "limit": limit,
+        .bind_vars(json!({"user": authed.user.id.to_string(), "limit": limit,
             "local": crate::routes::chat_context::LOCAL_MODEL_PREFIX}))
         .await
         .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?
         .check()
         .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?;
     let rows: Vec<ConversationRow> = response
-        .take(1)
+        .take_serde(1)
         .map_err(|_| ToolErr::Failed("conversations not readable".to_string()))?;
     if rows.is_empty() {
         return Ok("No conversations yet.".to_string());

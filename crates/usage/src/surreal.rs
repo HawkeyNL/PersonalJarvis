@@ -1,3 +1,4 @@
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -32,7 +33,7 @@ pub async fn record(db: &Database, entry: &UsageEntry) -> Result<(), jarvis_stor
          input_tokens = $input_tokens, output_tokens = $output_tokens, cache_read_tokens = $cache_read_tokens, \
          cache_write_tokens = $cache_write_tokens, cost_eur = $cost_eur RETURN NONE",
     )
-    .bind(json!({
+    .bind_vars(json!({
         "id": Uuid::now_v7().to_string(), "request_id": entry.request_id, "backend": entry.backend, "model": entry.model,
         "requested_route": entry.requested_route, "actual_provider": entry.actual_provider,
         "cost_estimate_classification": entry.cost_estimate_classification,
@@ -59,7 +60,9 @@ pub async fn month_total_eur(db: &Database) -> Result<f64, jarvis_store::StoreEr
     struct Total {
         total: Option<f64>,
     }
-    let row: Option<Total> = response.take(0).map_err(jarvis_store::StoreError::schema)?;
+    let row: Option<Total> = response
+        .take_serde(0)
+        .map_err(jarvis_store::StoreError::schema)?;
     Ok(row.and_then(|row| row.total).unwrap_or(0.0))
 }
 
@@ -75,7 +78,9 @@ pub async fn month_breakdown(
         .query(month_breakdown_query())
         .await
         .map_err(jarvis_store::StoreError::schema)?;
-    let rows: Vec<Row> = response.take(0).map_err(jarvis_store::StoreError::schema)?;
+    let rows: Vec<Row> = response
+        .take_serde(0)
+        .map_err(jarvis_store::StoreError::schema)?;
     Ok(rows
         .into_iter()
         .map(|row| (row.backend, row.total.unwrap_or(0.0)))
@@ -214,7 +219,7 @@ pub async fn month_statistics(db: &Database) -> Result<UsageStatistics, jarvis_s
         .map_err(jarvis_store::StoreError::schema)?;
     let mut take = |index: usize| -> Result<Vec<AggregateRow>, jarvis_store::StoreError> {
         response
-            .take(index)
+            .take_serde(index)
             .map_err(jarvis_store::StoreError::schema)
     };
     let total_rows = take(0)?;
@@ -281,10 +286,12 @@ pub async fn month_agent_statistics(
         .query(month_agent_statistics_query())
         .await
         .map_err(jarvis_store::StoreError::schema)?;
-    let agent_rows: Vec<AggregateRow> =
-        response.take(0).map_err(jarvis_store::StoreError::schema)?;
-    let agent_latency: Vec<AggregateRow> =
-        response.take(1).map_err(jarvis_store::StoreError::schema)?;
+    let agent_rows: Vec<AggregateRow> = response
+        .take_serde(0)
+        .map_err(jarvis_store::StoreError::schema)?;
+    let agent_latency: Vec<AggregateRow> = response
+        .take_serde(1)
+        .map_err(jarvis_store::StoreError::schema)?;
     Ok(agent_rows
         .into_iter()
         .filter_map(|row| {
@@ -333,12 +340,12 @@ pub async fn failures_since(
     since: &str,
 ) -> Result<Vec<UsageFailures>, jarvis_store::StoreError> {
     db.query(failures_since_query())
-        .bind(("since", since.to_owned()))
+        .bind_vars(("since", since.to_owned()))
         .await
         .map_err(jarvis_store::StoreError::schema)?
         .check()
         .map_err(jarvis_store::StoreError::schema)?
-        .take(0)
+        .take_serde(0)
         .map_err(jarvis_store::StoreError::schema)
 }
 
@@ -357,7 +364,7 @@ pub async fn reserve_task(
          projected_cents = $projected_cents, status = 'active', created_at = time::now(), \
          expires_at = time::now() + <duration>$ttl RETURN NONE",
     )
-    .bind(json!({
+    .bind_vars(json!({
         "id": Uuid::now_v7().to_string(), "task_id": task_id, "user_id": user_id,
         "projected_cents": projected_cents as i64, "ttl": format!("{}s", ttl_seconds),
     }))
@@ -375,7 +382,7 @@ pub async fn release_task(db: &Database, task_id: &str) -> Result<(), jarvis_sto
         "UPDATE llm_budget_reservations SET status = 'released', released_at = time::now() \
          WHERE task_id = $task_id AND status = 'active' RETURN NONE",
     )
-    .bind(json!({ "task_id": task_id }))
+    .bind_vars(json!({ "task_id": task_id }))
     .await
     .map_err(jarvis_store::StoreError::schema)?
     .check()
@@ -416,10 +423,10 @@ pub async fn active_tasks(
          FROM llm_budget_reservations WHERE status = 'active' AND expires_at > time::now() \
          LIMIT $limit",
     )
-    .bind(json!({ "limit": limit }))
+    .bind_vars(json!({ "limit": limit }))
     .await
     .map_err(jarvis_store::StoreError::schema)?
-    .take(0)
+    .take_serde(0)
     .map_err(jarvis_store::StoreError::schema)
 }
 

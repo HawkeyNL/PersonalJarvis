@@ -5,6 +5,7 @@
 //! returned: a refused write may quote the address it was given. All values
 //! are bound parameters.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -187,7 +188,7 @@ pub async fn list(db: &Database) -> Result<Vec<Wallet>> {
         ))
         .await?
         .check()?
-        .take(0)?)
+        .take_serde(0)?)
 }
 
 async fn get(db: &Database, id: &str) -> Result<Option<Wallet>> {
@@ -195,10 +196,10 @@ async fn get(db: &Database, id: &str) -> Result<Option<Wallet>> {
         .query(format!(
             "SELECT {WALLET_FIELDS} FROM crypto_wallets WHERE record::id(id) = $id LIMIT 1"
         ))
-        .bind(json!({ "id": id }))
+        .bind_vars(json!({ "id": id }))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(found.into_iter().next())
 }
 
@@ -228,7 +229,7 @@ pub async fn create(db: &Database, wallet: &NewWallet) -> Result<Wallet> {
                chains = $chains, label = $label, created_at = time::now() RETURN NONE; \
              COMMIT TRANSACTION;",
         )
-        .bind(bindings.clone())
+        .bind_vars(bindings.clone())
         .await?;
     if response.check().is_err() {
         // Explain the refusal from the state after it.
@@ -238,11 +239,11 @@ pub async fn create(db: &Database, wallet: &NewWallet) -> Result<Wallet> {
                    WHERE kind = $kind AND address = $address; \
                  SELECT VALUE record::id(id) FROM crypto_wallets;",
             )
-            .bind(bindings)
+            .bind_vars(bindings)
             .await?
             .check()?;
-        let same: Vec<String> = state.take(0)?;
-        let all: Vec<String> = state.take(1)?;
+        let same: Vec<String> = state.take_serde(0)?;
+        let all: Vec<String> = state.take_serde(1)?;
         return Err(if !same.is_empty() {
             CryptoStoreError::Duplicate
         } else if all.len() >= MAX_WALLETS {
@@ -296,7 +297,7 @@ pub async fn balances(db: &Database) -> Result<Vec<StoredBalance>> {
         ))
         .await?
         .check()?
-        .take(0)?)
+        .take_serde(0)?)
 }
 
 pub async fn prices(db: &Database) -> Result<Vec<StoredPrice>> {
@@ -304,7 +305,7 @@ pub async fn prices(db: &Database) -> Result<Vec<StoredPrice>> {
         .query("SELECT record::id(id) AS asset, eur, as_of FROM crypto_prices LIMIT 100")
         .await?
         .check()?
-        .take(0)?)
+        .take_serde(0)?)
 }
 
 fn rfc3339(at: OffsetDateTime) -> Result<String> {
@@ -333,7 +334,7 @@ pub async fn write_prices(db: &Database, prices: &[Price]) -> Result<()> {
            as_of = <datetime>$p.as_of RETURN NONE; }; \
          COMMIT TRANSACTION;",
     )
-    .bind(json!({ "keys": keys, "rows": rows }))
+    .bind_vars(json!({ "keys": keys, "rows": rows }))
     .await?
     .check()?;
     Ok(())
@@ -379,7 +380,7 @@ pub async fn write_refresh(db: &Database, wallet_id: &str, refresh: &Refresh<'_>
              UPDATE crypto_wallets SET {status}{other} WHERE record::id(id) = $id RETURN NONE; \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "id": wallet_id,
             "chains": refresh.chains,
             "rows": rows,
@@ -407,7 +408,7 @@ pub async fn delete(db: &Database, id: &str) -> Result<Wallet> {
              DELETE crypto_balances WHERE wallet_id = $id RETURN NONE; \
              COMMIT TRANSACTION;",
         )
-        .bind(json!({ "id": id }))
+        .bind_vars(json!({ "id": id }))
         .await?;
     if response.check().is_err() {
         return Err(match get(db, id).await? {

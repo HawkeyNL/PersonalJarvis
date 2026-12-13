@@ -87,12 +87,12 @@ jobs:
       - name: SurrealDB persistence security tests
         run: |
           docker run --detach --rm --name jarvis-surreal-test -p 127.0.0.1:8000:8000 \
-            surrealdb/surrealdb:v2.6.5 start --bind 0.0.0.0:8000 --user root --pass test-root-password memory
-          # Migrations run on RocksDB, the production engine: the memory engine
-          # misses transaction conflicts that RocksDB reports (schema 0021).
-          docker run --detach --rm --name jarvis-surreal-rocksdb-test -p 127.0.0.1:8001:8000 --tmpfs /data:mode=1777 \
-            surrealdb/surrealdb:v2.6.5 start --bind 0.0.0.0:8000 --user root --pass test-root-password rocksdb:/data/jarvis.db
-          for server in jarvis-surreal-test:8000 jarvis-surreal-rocksdb-test:8001; do
+            surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e start --bind 0.0.0.0:8000 --user root --pass test-root-password memory
+          # Migrations also run on SurrealKV, the production engine, which
+          # reports transaction conflicts (schema 0021) on disk.
+          docker run --detach --rm --name jarvis-surreal-kv-test -p 127.0.0.1:8001:8000 --tmpfs /data:mode=1777 \
+            surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e start --bind 0.0.0.0:8000 --user root --pass test-root-password surrealkv:/data/jarvis.db
+          for server in jarvis-surreal-test:8000 jarvis-surreal-kv-test:8001; do
             ready=false
             for attempt in $(seq 1 20); do
               curl --fail --silent "http://127.0.0.1:${server#*:}/health" && { ready=true; break; }
@@ -152,9 +152,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      - name: Check dependency-exception expiry
-        # Conditions and expiry: security/DEPENDENCY_EXCEPTIONS.md.
-        run: bash scripts/ci/check-dependency-exceptions.sh
       - run: cargo audit
 
   # Desktop, Android, and iOS CI live in HawkeyNL/PersonalJarvisApp.

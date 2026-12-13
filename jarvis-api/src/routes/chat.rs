@@ -8,6 +8,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -2130,8 +2131,8 @@ async fn conversation_brain_override(
         brain_model: Option<String>,
     }
     db.query("SELECT brain_provider, brain_model FROM conversations WHERE record::id(id) = $id AND user_id = $user_id LIMIT 1")
-        .bind(json!({"id":conversation_id.to_string(), "user_id":user_id.to_string()})).await.ok()
-        .and_then(|mut r| r.take::<Option<Row>>(0).ok()).flatten()
+        .bind_vars(json!({"id":conversation_id.to_string(), "user_id":user_id.to_string()})).await.ok()
+        .and_then(|mut r| r.take_serde::<Option<Row>>(0).ok()).flatten()
         .and_then(|r| r.brain_provider.zip(r.brain_model))
 }
 
@@ -2146,10 +2147,10 @@ async fn async_global_brain(state: &AppState, user_id: Uuid) -> Option<(String, 
         .query(
             "SELECT provider, model FROM owner_brain_preferences WHERE user_id = $user_id LIMIT 1",
         )
-        .bind(json!({"user_id":user_id.to_string()}))
+        .bind_vars(json!({"user_id":user_id.to_string()}))
         .await
         .ok()
-        .and_then(|mut r| r.take::<Option<Row>>(0).ok())
+        .and_then(|mut r| r.take_serde::<Option<Row>>(0).ok())
         .flatten()
         .and_then(|r| r.provider.zip(r.model))
 }
@@ -2206,9 +2207,9 @@ pub(super) async fn conversation_title(
 ) -> Option<String> {
     let mut response = db.query(
         "SELECT title FROM conversations WHERE record::id(id) = $id AND user_id = $user_id LIMIT 1",
-    ).bind(json!({"id": id.to_string(), "user_id": user_id.to_string()})).await.ok()?;
+    ).bind_vars(json!({"id": id.to_string(), "user_id": user_id.to_string()})).await.ok()?;
     response
-        .take::<Option<TitleRow>>(0)
+        .take_serde::<Option<TitleRow>>(0)
         .ok()
         .flatten()
         .map(|row| row.title)
@@ -2245,10 +2246,10 @@ pub(crate) async fn history_summary(
              WHERE record::id(id) = $id AND user_id = $user_id \
              AND history_summary != NONE AND summary_through != NONE LIMIT 1",
         )
-        .bind(json!({"id": id.to_string(), "user_id": user_id.to_string()}))
+        .bind_vars(json!({"id": id.to_string(), "user_id": user_id.to_string()}))
         .await
         .map_err(|_| ())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| ())?;
     Ok(row.map(|row| HistorySummary {
         text: row.history_summary,
@@ -2285,13 +2286,13 @@ pub(crate) async fn store_history_summary(
              AND (summary_through = NONE OR summary_through < <datetime>$through) \
              RETURN VALUE record::id(id)",
         )
-        .bind(json!({"id": id.to_string(), "user_id": user_id.to_string(),
+        .bind_vars(json!({"id": id.to_string(), "user_id": user_id.to_string(),
             "summary": summary, "through": through, "untrusted": untrusted}))
         .await
         .map_err(|_| ())?
         .check()
         .map_err(|_| ())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| ())?;
     Ok(!updated.is_empty())
 }
@@ -2307,7 +2308,7 @@ async fn create_conversation(
         "CREATE conversations SET id = $id, user_id = $user_id, title = $title, \
          created_at = time::now(), updated_at = time::now() RETURN NONE",
     )
-    .bind(json!({"id": id.to_string(), "user_id": user_id.to_string(), "title": title}))
+    .bind_vars(json!({"id": id.to_string(), "user_id": user_id.to_string(), "title": title}))
     .await
     .map_err(|_| ())?
     .check()
@@ -2338,7 +2339,7 @@ async fn append_message(
         "BEGIN TRANSACTION; CREATE chat_messages SET id = $id, conversation_id = $conversation_id, \
          user_id = $user_id, role = $role, content = $content, model = $model, created_at = <datetime>$at{attachments_field}; \
          UPDATE conversations SET updated_at = time::now() WHERE record::id(id) = $conversation_id AND user_id = $user_id; COMMIT TRANSACTION;",
-    )).bind(json!({"id": id.to_string(), "at": at.format(&time::format_description::well_known::Rfc3339).map_err(|_| ())?, "conversation_id": conv_id.to_string(),
+    )).bind_vars(json!({"id": id.to_string(), "at": at.format(&time::format_description::well_known::Rfc3339).map_err(|_| ())?, "conversation_id": conv_id.to_string(),
         "user_id": user_id.to_string(), "role": role, "content": content, "model": model,
         "attachments": attachments.iter().map(Uuid::to_string).collect::<Vec<_>>()})).await;
     res.map_err(|_| ())?.check().map_err(|_| ())?;
@@ -2383,7 +2384,7 @@ async fn append_to_live_conversation(
              WHERE record::id(id) = $conversation_id AND user_id = $user_id; \
              COMMIT TRANSACTION;",
         )
-        .bind(json!({"id": id.to_string(),
+        .bind_vars(json!({"id": id.to_string(),
             "at": at.format(&time::format_description::well_known::Rfc3339).map_err(|_| ())?,
             "conversation_id": conv_id.to_string(), "user_id": user_id.to_string(),
             "content": content, "model": model}))
@@ -2392,7 +2393,7 @@ async fn append_to_live_conversation(
         .check()
         .map_err(|_| ())?;
     let last = response.num_statements().checked_sub(1).ok_or(())?;
-    let titles: Vec<String> = response.take(last).map_err(|_| ())?;
+    let titles: Vec<String> = response.take_serde(last).map_err(|_| ())?;
     Ok(titles.into_iter().next().map(|title| {
         let message = CanonicalMessage {
             id,
@@ -2424,7 +2425,7 @@ pub(crate) async fn list_conversations(
     let rows: Vec<ConversationRow> = match state.db.query(
         "SELECT record::id(id) AS id, title, updated_at FROM conversations WHERE user_id = $user_id \
          ORDER BY updated_at DESC LIMIT 100",
-    ).bind(json!({"user_id": authed.user.id.to_string()})).await { Ok(mut response) => response.take(0).unwrap_or_default(), Err(error) => { tracing::warn!(%error, "failed to list conversations"); Vec::new() } };
+    ).bind_vars(json!({"user_id": authed.user.id.to_string()})).await { Ok(mut response) => response.take_serde(0).unwrap_or_default(), Err(error) => { tracing::warn!(%error, "failed to list conversations"); Vec::new() } };
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| json!({ "id": row.id, "title": row.title, "updated_at": row.updated_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default() }))
@@ -2467,9 +2468,9 @@ pub(crate) async fn get_conversation(
     let mut response = state.db.query(
         "SELECT record::id(id) AS id, role, content, model, created_at, attachments FROM chat_messages WHERE conversation_id = $id AND user_id = $user ORDER BY created_at ASC; \
          SELECT record::id(id) AS id, saved, created_at FROM chat_photos WHERE conversation_id = $id AND user_id = $user ORDER BY created_at ASC",
-    ).bind(json!({"id": id.to_string(), "user":authed.user.id.to_string()})).await.map_err(|_| internal_error())?;
-    let rows: Vec<MessageRow> = response.take(0).map_err(|_| internal_error())?;
-    let photos: Vec<PhotoRow> = response.take(1).map_err(|_| internal_error())?;
+    ).bind_vars(json!({"id": id.to_string(), "user":authed.user.id.to_string()})).await.map_err(|_| internal_error())?;
+    let rows: Vec<MessageRow> = response.take_serde(0).map_err(|_| internal_error())?;
+    let photos: Vec<PhotoRow> = response.take_serde(1).map_err(|_| internal_error())?;
     let messages: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -2505,9 +2506,9 @@ pub(crate) async fn conversation_brain_set(
     let mut response = state.db.query(
         "UPDATE conversations SET brain_provider = $provider, brain_model = $model, updated_at = time::now() \
          WHERE record::id(id) = $id AND user_id = $user_id RETURN record::id(id) AS id",
-    ).bind(json!({"id":id.to_string(), "user_id":authed.user.id.to_string(), "provider":req.provider, "model":req.model})).await
+    ).bind_vars(json!({"id":id.to_string(), "user_id":authed.user.id.to_string(), "provider":req.provider, "model":req.model})).await
         .map_err(|_| internal_error())?;
-    let updated: Option<Value> = response.take(0).map_err(|_| internal_error())?;
+    let updated: Option<Value> = response.take_serde(0).map_err(|_| internal_error())?;
     if updated.is_none() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -2544,9 +2545,9 @@ pub(crate) async fn delete_conversation(
          SELECT VALUE record::id(id) FROM chat_photos WHERE conversation_id = $id AND user_id = $user_id; \
          DELETE chat_photos WHERE conversation_id = $id AND user_id = $user_id; \
          DELETE conversations WHERE record::id(id) = $id AND user_id = $user_id RETURN $id AS id; COMMIT TRANSACTION;",
-    ).bind(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()})).await.map_err(|_| internal_error())?;
-    let photos: Vec<String> = response.take(1).map_err(|_| internal_error())?;
-    let deleted: Option<Value> = response.take(3).map_err(|_| internal_error())?;
+    ).bind_vars(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()})).await.map_err(|_| internal_error())?;
+    let photos: Vec<String> = response.take_serde(1).map_err(|_| internal_error())?;
+    let deleted: Option<Value> = response.take_serde(3).map_err(|_| internal_error())?;
     if deleted.is_none() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -3279,13 +3280,16 @@ mod tests {
         use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("chat_summary_{}", Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("chat_summary_{}", Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let (owner, other) = (Uuid::now_v7(), Uuid::now_v7());
         let id = create_conversation(&db, owner, "Long chat")
@@ -3332,7 +3336,7 @@ mod tests {
             .is_err());
         // A deleted conversation gets no summary back.
         db.query("DELETE conversations WHERE record::id(id) = $id")
-            .bind(("id", id.to_string()))
+            .bind_vars(("id", id.to_string()))
             .await?
             .check()?;
         assert_eq!(store("gone", at(50)?, false).await, Ok(false));

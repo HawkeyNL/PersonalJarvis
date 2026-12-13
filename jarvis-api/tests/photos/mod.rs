@@ -1,6 +1,7 @@
 use super::*;
 use image::{codecs::png::PngEncoder, ImageEncoder, Rgba, RgbaImage};
 use jarvis_api::photos::PhotoStore;
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use uuid::Uuid;
 
 fn noisy_png(width: u32, height: u32) -> Vec<u8> {
@@ -90,13 +91,16 @@ async fn photo_routes_are_owner_scoped_bounded_and_inert() -> Result<(), Box<dyn
 {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("photos_http_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("photos_http_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let owner = jarvis_identity::first_user_or_create(&db, "fixture owner").await?;
     let (_, token) = realtime::device_token(&db, owner.id).await;
@@ -203,7 +207,7 @@ async fn photo_routes_are_owner_scoped_bounded_and_inert() -> Result<(), Box<dyn
     let day_after = kept["expires_at"].as_str().unwrap().to_string();
     // Once sent, a kept photo never expires.
     db.query("UPDATE chat_photos SET conversation_id = 'c' WHERE record::id(id) = $id")
-        .bind(json!({"id": id.to_string()}))
+        .bind_vars(json!({"id": id.to_string()}))
         .await?
         .check()?;
     let response = send(
@@ -292,7 +296,7 @@ async fn photo_routes_are_owner_scoped_bounded_and_inert() -> Result<(), Box<dyn
         "FOR $i IN array::repeat(0, 49) { CREATE chat_photos SET id = <string>rand::uuid::v4(), user_id = $user, \
          conversation_id = NONE, saved = false, width = 1, height = 1, bytes = 1, created_at = time::now() - 1h; }",
     )
-    .bind(json!({"user": owner.id.to_string()}))
+    .bind_vars(json!({"user": owner.id.to_string()}))
     .await?
     .check()?;
     let response = send(
@@ -316,7 +320,7 @@ async fn photo_routes_are_owner_scoped_bounded_and_inert() -> Result<(), Box<dyn
          FOR $i IN array::repeat(0, 2048) { CREATE chat_photos SET id = <string>rand::uuid::v4(), user_id = $user, \
          conversation_id = NONE, saved = true, width = 1, height = 1, bytes = 1048576, created_at = time::now() - 2d; }",
     )
-    .bind(json!({"user": owner.id.to_string()}))
+    .bind_vars(json!({"user": owner.id.to_string()}))
     .await?
     .check()?;
     let response = send(
@@ -338,13 +342,16 @@ async fn photos_join_a_message_atomically_and_leave_with_its_conversation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("photos_runs_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("photos_runs_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let owner = jarvis_identity::first_user_or_create(&db, "fixture owner").await?;
     let (device, token) = realtime::device_token(&db, owner.id).await;
@@ -373,10 +380,10 @@ async fn photos_join_a_message_atomically_and_leave_with_its_conversation(
         async move {
             let rows: Vec<bool> = db
                 .query("SELECT VALUE conversation_id = NONE FROM chat_photos WHERE record::id(id) = $id")
-                .bind(json!({"id": id.to_string()}))
+                .bind_vars(json!({"id": id.to_string()}))
                 .await
                 .unwrap()
-                .take(0)
+                .take_serde(0)
                 .unwrap();
             rows == [true]
         }
@@ -388,7 +395,7 @@ async fn photos_join_a_message_atomically_and_leave_with_its_conversation(
                 .query("RETURN [count(SELECT * FROM conversations), count(SELECT * FROM chat_messages WHERE role = 'user'), count(SELECT * FROM assistant_runs)]")
                 .await
                 .unwrap();
-            response.take::<Vec<u64>>(0).unwrap()
+            response.take_serde::<Vec<u64>>(0).unwrap()
         }
     };
     let run = |attachments: Vec<Uuid>, content: &str| {
@@ -469,7 +476,7 @@ async fn photos_join_a_message_atomically_and_leave_with_its_conversation(
     // A photo about to expire unsent is not claimed.
     let late = upload(&app, &token).await;
     db.query("UPDATE chat_photos SET created_at = time::now() - 23h30m WHERE record::id(id) = $id")
-        .bind(json!({"id": late.to_string()}))
+        .bind_vars(json!({"id": late.to_string()}))
         .await?
         .check()?;
     let (status, _) =
@@ -626,13 +633,16 @@ async fn the_model_sees_this_runs_photos_and_can_show_one_back(
     use jarvis_client_core::realtime::Event;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("photos_model_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("photos_model_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let owner = jarvis_identity::first_user_or_create(&db, "fixture owner").await?;
     let (device, token) = realtime::device_token(&db, owner.id).await;

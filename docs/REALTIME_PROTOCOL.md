@@ -353,7 +353,7 @@ local speech is not yet implemented; text/realtime remain available.
 
 ## Reproducible server verification
 
-Use a disposable in-memory SurrealDB 2.6.5 on a separate loopback port, never the
+Use a disposable in-memory SurrealDB 4.1.0 on a separate loopback port, never the
 Home Node production database. Then run:
 
 ```sh

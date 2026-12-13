@@ -10,6 +10,7 @@
 //! photo that is not the caller's is indistinguishable from a missing one.
 //! Logs carry counts only, never ids or image content.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -404,10 +405,10 @@ async fn owns(state: &AppState, user: Uuid, id: Uuid) -> Result<bool, PhotoError
     let rows: Vec<String> = state
         .db
         .query("SELECT VALUE record::id(id) FROM chat_photos WHERE record::id(id) = $id AND user_id = $user LIMIT 1")
-        .bind(json!({"id": id.to_string(), "user": user.to_string()}))
+        .bind_vars(json!({"id": id.to_string(), "user": user.to_string()}))
         .await
         .map_err(database_error)?
-        .take(0)
+        .take_serde(0)
         .map_err(database_error)?;
     Ok(!rows.is_empty())
 }
@@ -427,10 +428,10 @@ async fn check_caps(state: &AppState, user: Uuid) -> Result<(), PhotoError> {
              uploads: (SELECT count() AS n FROM chat_photos WHERE user_id = $user AND created_at > time::now() - 24h GROUP ALL)[0].n ?? 0, \
              bytes: (SELECT math::sum(bytes) AS n FROM chat_photos WHERE user_id = $user GROUP ALL)[0].n ?? 0 }",
         )
-        .bind(json!({"user": user.to_string()}))
+        .bind_vars(json!({"user": user.to_string()}))
         .await
         .map_err(database_error)?
-        .take(0)
+        .take_serde(0)
         .map_err(database_error)?;
     let usage = usage.ok_or(PhotoError::Internal)?;
     if usage.uploads >= UPLOADS_PER_DAY {
@@ -523,7 +524,7 @@ pub(crate) async fn upload(
             "CREATE chat_photos SET id = $id, user_id = $user, conversation_id = NONE, saved = false, \
              width = $width, height = $height, bytes = $bytes, created_at = time::now() RETURN NONE",
         )
-        .bind(json!({"id": id.to_string(), "user": auth.user.id.to_string(),
+        .bind_vars(json!({"id": id.to_string(), "user": auth.user.id.to_string(),
             "width": width, "height": height, "bytes": bytes}))
         .await
         .map(|response| response.check().is_ok());
@@ -611,10 +612,12 @@ pub(crate) async fn update(
             "UPDATE chat_photos SET saved = $saved WHERE record::id(id) = $id AND user_id = $user \
              RETURN saved, conversation_id = NONE AS pending, created_at",
         )
-        .bind(json!({"id": id.to_string(), "user": auth.user.id.to_string(), "saved": req.saved}))
+        .bind_vars(
+            json!({"id": id.to_string(), "user": auth.user.id.to_string(), "saved": req.saved}),
+        )
         .await
         .map_err(database_error)?
-        .take(0)
+        .take_serde(0)
         .map_err(database_error)?;
     let kept = rows.into_iter().next().ok_or(PhotoError::NotFound)?;
     Ok(Json(json!({
@@ -643,7 +646,7 @@ pub(crate) async fn delete(
     state
         .db
         .query("DELETE chat_photos WHERE record::id(id) = $id AND user_id = $user")
-        .bind(json!({"id": id.to_string(), "user": auth.user.id.to_string()}))
+        .bind_vars(json!({"id": id.to_string(), "user": auth.user.id.to_string()}))
         .await
         .map_err(database_error)?
         .check()
@@ -673,10 +676,10 @@ pub async fn prune(db: &jarvis_store::Database, store: &PhotoStore) -> Result<Pr
         .query(format!(
             "SELECT VALUE record::id(id) FROM chat_photos WHERE {EXPIRED} LIMIT $limit"
         ))
-        .bind(json!({"limit": PRUNE_BATCH}))
+        .bind_vars(json!({"limit": PRUNE_BATCH}))
         .await
         .map_err(database_error)?
-        .take(0)
+        .take_serde(0)
         .map_err(database_error)?;
     let expired: Vec<Uuid> = expired
         .iter()
@@ -696,7 +699,7 @@ pub async fn prune(db: &jarvis_store::Database, store: &PhotoStore) -> Result<Pr
         db.query(format!(
             "DELETE chat_photos WHERE record::id(id) IN $ids AND ({EXPIRED})"
         ))
-        .bind(json!({"ids": unlinked}))
+        .bind_vars(json!({"ids": unlinked}))
         .await
         .map_err(database_error)?
         .check()
@@ -734,10 +737,10 @@ async fn sweep_orphans(db: &jarvis_store::Database, dir: PathBuf) -> Result<usiz
         let ids: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
         let known: Vec<String> = db
             .query("SELECT VALUE record::id(id) FROM chat_photos WHERE record::id(id) IN $ids")
-            .bind(json!({"ids": ids}))
+            .bind_vars(json!({"ids": ids}))
             .await
             .map_err(database_error)?
-            .take(0)
+            .take_serde(0)
             .map_err(database_error)?;
         orphans.extend(
             chunk
@@ -1109,13 +1112,16 @@ mod tests {
         use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("photos_{}", Uuid::now_v7().simple()))
-            .use_db("fixture")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("photos_{}", Uuid::now_v7().simple()),
+            "fixture",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let root = tempfile::tempdir()?;
         let dir = root.path().join("photos");
@@ -1192,7 +1198,7 @@ mod tests {
         let mut left: Vec<String> = db
             .query("SELECT VALUE record::id(id) FROM chat_photos")
             .await?
-            .take(0)?;
+            .take_serde(0)?;
         left.sort();
         let mut want: Vec<String> = [kept_saved, recent, fresh_pending]
             .iter()

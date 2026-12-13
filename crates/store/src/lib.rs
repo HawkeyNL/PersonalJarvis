@@ -5,10 +5,12 @@
 //! identity, approvals and audit code own their typed repository operations.
 //! This module only owns connection setup and the versioned baseline schema.
 
+use crate::serde_bridge::TakeExt;
 use surrealdb::{engine::remote::ws::Ws, opt::auth::Database as DatabaseAuth, Surreal};
 
 #[cfg(test)]
 mod migration_tests;
+pub mod serde_bridge;
 
 #[derive(serde::Deserialize)]
 struct SchemaVersion {
@@ -61,10 +63,10 @@ pub async fn connect(
         .await
         .map_err(StoreError::connect)?;
     db.signin(DatabaseAuth {
-        namespace,
-        database,
-        username,
-        password,
+        namespace: namespace.to_owned(),
+        database: database.to_owned(),
+        username: username.to_owned(),
+        password: password.to_owned(),
     })
     .await
     .map_err(StoreError::authenticate)?;
@@ -87,7 +89,7 @@ async fn schema_version(db: &Database) -> Result<Option<SchemaVersion>, StoreErr
         .query("INFO FOR DB")
         .await
         .map_err(StoreError::schema)?
-        .take(0)
+        .take_serde(0)
         .map_err(StoreError::schema)?;
     if !info.is_some_and(|info| info.tables.contains_key("schema_version")) {
         return Ok(None);
@@ -95,7 +97,7 @@ async fn schema_version(db: &Database) -> Result<Option<SchemaVersion>, StoreErr
     db.query("SELECT version FROM schema_version:baseline")
         .await
         .map_err(StoreError::schema)?
-        .take(0)
+        .take_serde(0)
         .map_err(StoreError::schema)
 }
 
@@ -114,6 +116,22 @@ async fn schema_version(db: &Database) -> Result<Option<SchemaVersion>, StoreErr
 ///   defines an index on it;
 /// - avoid `DEFINE INDEX OVERWRITE` on a populated table.
 pub async fn apply_baseline_schema(db: &Database) -> Result<(), StoreError> {
+    let current = schema_version(db).await?;
+    if current.is_some_and(|v| v.version == 27) {
+        return Ok(());
+    }
+    apply_through_twentysix(db).await?;
+    db.query(include_str!(
+        "../../../schema/surreal/0027_usage_routing.surql"
+    ))
+    .await
+    .map_err(StoreError::schema)?
+    .check()
+    .map_err(StoreError::schema)?;
+    Ok(())
+}
+
+async fn apply_through_twentysix(db: &Database) -> Result<(), StoreError> {
     let current = schema_version(db).await?;
     if current.is_some_and(|v| v.version == 26) {
         return Ok(());
@@ -600,4 +618,44 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
     .check()
     .map_err(StoreError::schema)?;
     Ok(())
+}
+
+/// Database test fixtures. SurrealDB 4 refuses `USE` of a namespace or
+/// database that was never defined, so fixtures define theirs first.
+pub mod testing {
+    use super::Database;
+
+    fn identifier(name: &str) -> surrealdb::Result<&str> {
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            Ok(name)
+        } else {
+            Err(<surrealdb::Error as serde::de::Error>::custom(
+                "fixture names are ASCII letters, digits and underscores",
+            ))
+        }
+    }
+
+    /// Define (if needed) and select `namespace` and `database`.
+    pub async fn use_scratch(
+        db: &Database,
+        namespace: impl AsRef<str>,
+        database: impl AsRef<str>,
+    ) -> surrealdb::Result<()> {
+        let namespace = identifier(namespace.as_ref())?;
+        db.query(format!("DEFINE NAMESPACE IF NOT EXISTS {namespace}"))
+            .await?
+            .check()?;
+        db.use_ns(namespace).await?;
+        use_scratch_db(db, database).await
+    }
+
+    /// Define (if needed) and select `database` in the current namespace.
+    pub async fn use_scratch_db(db: &Database, database: impl AsRef<str>) -> surrealdb::Result<()> {
+        let database = identifier(database.as_ref())?;
+        db.query(format!("DEFINE DATABASE IF NOT EXISTS {database}"))
+            .await?
+            .check()?;
+        db.use_db(database).await?;
+        Ok(())
+    }
 }

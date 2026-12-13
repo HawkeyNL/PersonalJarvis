@@ -9,7 +9,9 @@ publish = false
 surrealdb.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
 uuid.workspace = true
+serde_bytes.workspace = true

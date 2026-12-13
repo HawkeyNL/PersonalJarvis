@@ -6,6 +6,7 @@
 //! Only the owner's subscription workers (claude-cli, codex-cli) or the local
 //! brain write a summary, never a metered backend. The input is stored
 //! messages only: never memory notes, photos or the system prompt.
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::time::Duration;
 
 use jarvis_llm as llm;
@@ -222,9 +223,9 @@ pub(crate) async fn pending(
              WHERE conversation_id = $conversation AND user_id = $user \
              ORDER BY created_at DESC, id DESC LIMIT $limit",
         )
-        .bind(json!({"conversation": conversation, "user": user, "limit": WINDOW_ROWS + 1}))
+        .bind_vars(json!({"conversation": conversation, "user": user, "limit": WINDOW_ROWS + 1}))
         .await?
-        .take(0)
+        .take_serde(0)
     })
     .await
     .map_err(|_| ())?
@@ -249,13 +250,13 @@ pub(crate) async fn pending(
              AND created_at > <datetime>$after AND created_at <= <datetime>$boundary \
              ORDER BY created_at ASC, id ASC LIMIT $limit",
         )
-        .bind(
+        .bind_vars(
             json!({"conversation": conversation, "user": user, "after": after,
             "boundary": boundary, "limit": MAX_SPAN_ROWS}),
         )
         .await
         .map_err(|_| ())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| ())
     })
     .await

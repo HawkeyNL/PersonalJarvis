@@ -15,6 +15,6 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
     ignore:
-      # Pinned on purpose: the SurrealDB 4 move waits for an off-host backup
-      # and CI guards the exact version (security/DEPENDENCY_EXCEPTIONS.md).
+      # Pinned on purpose: the SDK must match the Home Node's SurrealDB server
+      # release exactly, and a server upgrade is an engine migration.
       - dependency-name: surrealdb
