@@ -214,9 +214,13 @@ async fn bridge(endpoint: &str) -> Res<()> {
             .check()?
             .take(0)?;
         let found: Vec<Row> = serde_json::from_value(value.into_json_value())?;
+        // 'flat' was written with whole seconds.
+        let flat_dt = OffsetDateTime::parse("2026-10-05T12:34:56Z", &time::format_description::well_known::Rfc3339)?;
         let ok = found.len() == 2
             && found.iter().all(|row| {
-                row.dt == dt && row.b == BYTES && row.d == decimal && row.ds == DECIMAL && row.s.is_none()
+                row.dt == if row.id == "a" { dt } else { flat_dt }
+                    && row.b == BYTES && row.d == decimal && row.ds == DECIMAL && row.s.is_none()
+                    && row.r.as_deref() == Some("t:a")
             });
         if !ok {
             return Err(format!("mismatch: {found:?}").into());

@@ -209,7 +209,7 @@ echo 'INFO FOR DB;' | sql "$target" jarvis core | jq '.[0].result | with_entries
 note "- 4.1 restart on the migrated SurrealKV dir keeps data: $(docker restart "$target_name" >/dev/null; wait_ready "$target_name" && counts "$target" jarvis core | cmp -s - <(printf '%s\n' "$after") && echo yes || echo NO)"
 "$probe" editor "127.0.0.1:$target" jarvis core core core-pw 2>&1 | tee -a "$out"
 note "- re-applying 0026 on the migrated store (Core skips it at version 26): $(sql "$target" jarvis core core core-pw <"$repo/schema/surreal/0026_memecoin_signals.surql" | errors | head -c 300)"
-sudo du -sh "$work/v2" "$work/v4" 2>&1 | block 'on-disk sizes (RocksDB 2.6.5 vs SurrealKV 4.1)'
+{ sudo du -sh "$work/v2" "$work/v4"; sudo du -ah "$work/v4" | sort -h | tail -6; } 2>&1 | block 'on-disk sizes (RocksDB 2.6.5 vs SurrealKV 4.1)'
 sudo find "$work/v4" -maxdepth 3 | sed "s|$work/||" | head -40 | block 'SurrealKV 4.1 directory layout'
 note "- 4.1 export of the migrated DB (for jarvis-backup): $(docker exec "$target_name" /surreal export --endpoint http://127.0.0.1:8000 --username root --password root --namespace jarvis --database core - 2>&1 | head -c 120 | tr '\n' ' ')"
 
