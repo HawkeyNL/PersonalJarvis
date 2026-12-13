@@ -359,10 +359,7 @@ pub async fn record_outcome(db: &Database, job_id: &str, failed: bool) -> Result
         json!({"id": job_id, "failed": failed, "max": MAX_FAILURES}),
     )
     .await?;
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(JobError::InvalidData)?;
+    let last = response.before_commit().ok_or(JobError::InvalidData)?;
     let paused: Vec<String> = response.take_serde(last)?;
     Ok(!paused.is_empty())
 }
@@ -384,10 +381,7 @@ pub async fn delete_expired(db: &Database) -> Result<Vec<String>> {
         json!({}),
     )
     .await?;
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(JobError::InvalidData)?;
+    let last = response.before_commit().ok_or(JobError::InvalidData)?;
     Ok(response.take_serde(last)?)
 }
 
