@@ -761,7 +761,16 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     // Stored jobs and runs of every kind before 0022 widens the kind lists.
     db.query(job(r, "")).await?.check()?;
     db.query(new_job(i, "")).await?.check()?;
-    db.query(run(r, "")).await?.check()?;
+    // Before 0027, SurrealDB 4 reads `array<object, 20>` as exactly 20.
+    let priorities: Vec<String> = (1..=20)
+        .map(|rank| format!("{{ ref: 'a{rank}', rank: {rank}, reason: 'r' }}"))
+        .collect();
+    db.query(run(
+        r,
+        &format!(", priorities = [{}]", priorities.join(", ")),
+    ))
+    .await?
+    .check()?;
     migrate!(db);
     let mut from_twentyone = db
         .query("SELECT version FROM schema_version:baseline; SELECT VALUE kind FROM scheduled_jobs ORDER BY kind;")
