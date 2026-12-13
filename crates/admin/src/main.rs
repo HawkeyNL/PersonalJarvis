@@ -1179,7 +1179,7 @@ fn migrate_update(target: Option<String>, yes: bool, presentation: &Presentation
         trusted_updater_command()?.args(["--stage", &tag]),
         &format!("an update or backup is running; rerun sudo jarvis update --migrate {tag}"),
     )?;
-    let engine = staged_engine_switch(&Path::new(RELEASES_ROOT).join(&tag));
+    let engine = staged_engine_switch(&Path::new(RELEASES_ROOT).join(&tag))?;
     println!("{}", migration_notice(&tag, engine.as_deref()));
     if !yes {
         confirm_typed(&format!("Type {tag} to start the migration:"), &tag)?;
@@ -1266,22 +1266,34 @@ fn migration_notice(tag: &str, engine: Option<&str>) -> String {
 }
 
 /// The SurrealDB image a staged release switches to (schema migration
-/// contract version 2), for the confirmation text only: the candidate's own
-/// updater validates and performs the switch.
-fn staged_engine_switch(release: &Path) -> Option<String> {
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(release.join("release.json")).ok()?).ok()?;
-    let migration = manifest.get("schema_migration")?;
-    if migration.get("version")?.as_u64()? != 2 {
-        return None;
+/// contract version 2), so the owner confirms the right text. Anything but
+/// an integer version 1, or 2 with a pinned official image, is refused: the
+/// candidate's own updater validates and performs the switch.
+fn staged_engine_switch(release: &Path) -> Result<Option<String>> {
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(release.join("release.json")).context("read staged release manifest")?,
+    )
+    .context("parse staged release manifest")?;
+    let migration = &manifest["schema_migration"];
+    match migration["version"].as_u64() {
+        Some(1) => Ok(None),
+        Some(2) => {
+            let image = migration["engine"]["to_image"].as_str().unwrap_or_default();
+            let pinned = image
+                .strip_prefix("surrealdb/surrealdb@sha256:")
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                });
+            if !pinned {
+                bail!("staged release declares an engine switch without a pinned SurrealDB image");
+            }
+            Ok(Some(image.to_owned()))
+        }
+        _ => bail!("staged release declares an unknown schema migration"),
     }
-    let image = migration.pointer("/engine/to_image")?.as_str()?;
-    let digest = image.strip_prefix("surrealdb/surrealdb@sha256:")?;
-    (digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    .then(|| image.to_owned())
 }
 
 /// The candidate updater runs as root, so it must be the exact staged file:

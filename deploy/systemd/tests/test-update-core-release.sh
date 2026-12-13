@@ -1093,6 +1093,8 @@ for filter in '.schema_migration.target = 26' '.schema_migration.version = 3' \
     if run_updater --stage v10.1.1 2>"$fixture_dir/engine-malformed.err"; then
         echo "stage accepted a malformed engine migration: $filter" >&2; exit 1
     fi
+    grep -Eq 'does not authorize a migration|declares a migration this updater does not support|unsupported schema migration declaration' \
+        "$fixture_dir/engine-malformed.err"
     [[ ! -e /opt/jarvis/releases/v10.1.1 ]]
     [[ -z $(find /opt/jarvis/releases -maxdepth 1 -name '.staging.*' -print -quit) ]]
 done
@@ -1105,7 +1107,8 @@ run_updater --stage v10.1.1
 grep -Eqx '[0-9a-f]{64}  jarvis-core-v10.1.1-linux-x86_64.tar.gz' /opt/jarvis/releases/v10.1.1/release.verification
 printf 'old database\n' > "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
 snapshots_before=$(find "$JARVIS_SCHEMA_FIXTURE_ROOT" -path '*/migration-backups/*' | wc -l)
-if run_updater --migrate-staged v10.1.1 2>"$fixture_dir/engine-migrate.err"; then
+# --migrate-staged relays its stderr through stdout.
+if run_updater --migrate-staged v10.1.1 >"$fixture_dir/engine-migrate.err" 2>&1; then
     echo 'this updater performed an engine migration' >&2; exit 1
 fi
 grep -Fq 'v10.1.1 switches the database engine, which this updater cannot do; nothing was stopped' "$fixture_dir/engine-migrate.err"

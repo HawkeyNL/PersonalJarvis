@@ -1169,18 +1169,29 @@ fn engine_switch_notice_names_only_a_pinned_official_image() {
         )
         .unwrap();
     };
-    assert_eq!(staged_engine_switch(release.path()), None);
+    assert!(staged_engine_switch(release.path()).is_err());
     write(serde_json::json!({"version": 1, "target": 26}));
-    assert_eq!(staged_engine_switch(release.path()), None);
+    assert_eq!(staged_engine_switch(release.path()).unwrap(), None);
     write(serde_json::json!({"version": 2, "target": 27, "engine": {"to_image": image}}));
-    assert_eq!(staged_engine_switch(release.path()), Some(image.clone()));
+    assert_eq!(
+        staged_engine_switch(release.path()).unwrap(),
+        Some(image.clone())
+    );
     for unsafe_image in [
         "surrealdb/surrealdb:v4.1.0".to_owned(),
         format!("other/surrealdb@sha256:{}", "e".repeat(64)),
         format!("surrealdb/surrealdb@sha256:{}\x1b[2J", "e".repeat(64)),
     ] {
         write(serde_json::json!({"version": 2, "engine": {"to_image": unsafe_image}}));
-        assert_eq!(staged_engine_switch(release.path()), None);
+        assert!(staged_engine_switch(release.path()).is_err());
+    }
+    for version in [
+        serde_json::json!(2.0),
+        serde_json::json!(3),
+        serde_json::json!(null),
+    ] {
+        write(serde_json::json!({"version": version, "engine": {"to_image": image}}));
+        assert!(staged_engine_switch(release.path()).is_err());
     }
 
     let engine = migration_notice("v1.2.3", Some(&image));
