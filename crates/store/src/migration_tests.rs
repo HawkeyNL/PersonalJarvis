@@ -9,7 +9,7 @@ macro_rules! migrate {
     ($db:expr) => {
         apply_baseline_schema(&$db)
             .await
-            .map_err(|error| format!("migration at line {}: {error}", line!()))?
+            .map_err(|error| format!("migration at line {}: {error:?}", line!()))?
     };
 }
 
