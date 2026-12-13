@@ -31,6 +31,7 @@ jobs:
           sdk=$(ls -d "$CARGO_HOME"/registry/src/*/surrealdb-4.1.0/src/method/query.rs)
           perl -0pi -e 's/\t\tindex\.query_result\(self\)\n/\t\t{ let r = index.query_result(self); if let Err(e) = &r { eprintln!("SURREAL-ERR take: {e}"); } r }\n/' "$sdk"
           perl -0pi -e 's/(swap_remove\(&key\)\n\t\t\{\n)(\t\t\treturn Err\(error\);)/$1\t\t\teprintln!("SURREAL-ERR check: {error}");\n$2/' "$sdk"
+          perl -0pi -e 's/(\t\tlet mut first_error = None;\n)/$1\t\tfor (k, r) in &self.results { if let Err(e) = &r.1 { eprintln!("SURREAL-ERR all {k}: {e}"); } }\n/' "$sdk"
           grep -c SURREAL-ERR "$sdk"
           cargo clean -p surrealdb
           perl -0pi -e 's/(fn decode<T: DeserializeOwned>\(value: Json\) -> surrealdb::Result<T> \{\n)/$1    if let Err(e) = serde_json::from_value::<T>(value.clone()) { eprintln!("SURREAL-ERR decode {}: {e} in {}", std::any::type_name::<T>(), value.to_string().chars().take(300).collect::<String>()); }\n/' crates/store/src/serde_bridge.rs
@@ -45,7 +46,7 @@ jobs:
             echo '## SDK errors per failing test'
             echo '```'
             cargo test -p jarvis-api --test surreal_api -- --ignored --test-threads=1 --nocapture 2>&1 \
-              | grep -E '^test |SURREAL-ERR' | grep -B1 -A0 -E 'SURREAL-ERR|FAILED' | cut -c1-700 | uniq | head -150
+              | grep -E '^test |SURREAL-ERR' | grep -B1 -A0 -E 'SURREAL-ERR|FAILED' | cut -c1-500 | uniq | head -400
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
