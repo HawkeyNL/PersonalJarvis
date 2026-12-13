@@ -99,6 +99,8 @@ check_txn() {
 # The configured image, read from its single line; the file is never sourced.
 configured_image() {
     private_root_file "$env_file" 'surrealdb.env'
+    # A second line, such as `export SURREALDB_IMAGE=`, could be the one in effect.
+    [[ $(grep -c SURREALDB_IMAGE "$env_file") == 1 ]] || fail 'surrealdb.env names SURREALDB_IMAGE more than once'
     single_value "$env_file" SURREALDB_IMAGE "$digest_re" || fail 'surrealdb.env needs exactly one digest-pinned SURREALDB_IMAGE'
 }
 
@@ -110,7 +112,7 @@ read_identity() {
 }
 
 compose() {
-    docker compose --env-file "$env_file" -f "$compose_file" "$@"
+    timeout --kill-after=10 60 docker compose --env-file "$env_file" -f "$compose_file" "$@"
 }
 
 # Present locally (pulled now if needed) under exactly this digest.
@@ -142,7 +144,9 @@ image_line_changes() { # from to
 }
 
 kib_used() {
-    du -skx -- "$1" 2>/dev/null | awk '{print $1}'
+    # du exits non-zero when a file goes away during the walk; callers check
+    # the number.
+    { du -skx -- "$1" 2>/dev/null || true; } | awk 'NR == 1 { print $1 }'
 }
 
 preflight() {
@@ -189,7 +193,7 @@ convert_ok=false
 env_new=
 cleanup_convert() {
     local name
-    for name in "${containers[@]}"; do docker rm -f "$name" >/dev/null 2>&1 || true; done
+    for name in "${containers[@]}"; do timeout --kill-after=10 60 docker rm -f "$name" >/dev/null 2>&1 || true; done
     [[ -z $convert_work ]] || rm -rf -- "$convert_work"
     if [[ $convert_ok != true && -n $convert_target ]]; then rm -rf -- "$convert_target"; fi
 }
@@ -319,7 +323,7 @@ convert() {
     run_container "jarvis-engine-to-$suffix" "$to" "$convert_target:/data" "$convert_work/out:/in:ro" surrealkv:/data/jarvis.db
     # SurrealDB 4 does not create them on first use; names are validated.
     printf 'DEFINE NAMESPACE IF NOT EXISTS %s; USE NS %s; DEFINE DATABASE IF NOT EXISTS %s;\n' "$namespace" "$namespace" "$db_name" \
-        | docker exec -i "jarvis-engine-to-$suffix" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 >/dev/null || \
+        | timeout --kill-after=10 60 docker exec -i "jarvis-engine-to-$suffix" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 >/dev/null || \
         fail 'cannot define the namespace and database in the new store'
     [[ $fault != kill-import ]] || docker kill "jarvis-engine-to-$suffix" >/dev/null
     # SurrealDB 4 imports are not atomic: on failure the whole new store goes.
@@ -352,10 +356,15 @@ switch() {
     [[ $(grep -cxF -- "$to_command" "$source") == 1 && $(grep -c 'command:' "$source") == 1 ]] || fail 'the release compose file does not start SurrealKV'
     root_file "$compose_file" 'the SurrealDB compose file'
     [[ $(configured_image) == "$from" ]] || fail "the configured database image is not $from"
-    [[ ! -e $env_file.v2-$txn && ! -e $compose_file.v2-$txn ]] || fail 'configuration copies for this snapshot already exist'
-    cp -p -- "$env_file" "$env_file.v2-$txn"
-    cp -p -- "$compose_file" "$compose_file.v2-$txn"
-    sync -f "$env_file.v2-$txn" "$compose_file.v2-$txn"
+    [[ -z $(compgen -G "$env_file.v2-$txn*") && -z $(compgen -G "$compose_file.v2-$txn*") ]] || \
+        fail 'configuration copies for this snapshot already exist'
+    # A copy cut short (a full disk) must never become the `.v2` file restore
+    # puts back: it appears only once complete.
+    cp -p -- "$env_file" "$env_file.v2-$txn.tmp"
+    cp -p -- "$compose_file" "$compose_file.v2-$txn.tmp"
+    sync -f "$env_file.v2-$txn.tmp" "$compose_file.v2-$txn.tmp"
+    mv -f -- "$env_file.v2-$txn.tmp" "$env_file.v2-$txn"
+    mv -f -- "$compose_file.v2-$txn.tmp" "$compose_file.v2-$txn"
 
     # Only the image line changes; the root credential lines are copied as is.
     # The temporary copy holds the root password: never leave it behind.
@@ -379,8 +388,9 @@ switch() {
 
 # Data first, from the RocksDB tree `switch` moved aside: it was cold when it
 # moved and nothing opened it since, so renaming it back needs no copy and no
-# space. The configuration follows, so a failure in between leaves a matching
-# 4.x image, compose file and store rather than the old engine on the new one.
+# space. The saved configuration is checked before anything moves, so only a
+# failed rename can leave the old store under the new configuration; the
+# database stays stopped then, and the snapshot restore still follows.
 restore() {
     local txn=$1 old_tree failed running
     check_txn "$txn"
@@ -389,6 +399,8 @@ restore() {
     systemctl stop jarvis-core.service jarvis-surrealdb.service || fail 'could not stop Core and SurrealDB'
     running=$(compose ps --status running -q) || fail 'cannot query the database container'
     [[ -z $running ]] || fail 'the database container is still running'
+    if [[ -e $env_file.v2-$txn ]]; then private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'; fi
+    if [[ -e $compose_file.v2-$txn ]]; then root_file "$compose_file.v2-$txn" 'the saved compose file'; fi
     if [[ -e $old_tree ]]; then
         [[ -d $old_tree && ! -L $old_tree && -f $old_tree/jarvis.db/CURRENT ]] || fail "$old_tree is not a RocksDB store"
         if [[ -e $database || -L $database ]]; then
@@ -399,15 +411,10 @@ restore() {
         sync -f "$root"
         log "previous RocksDB store restored; the converted store stays at $failed"
     fi
-    if [[ -e $env_file.v2-$txn ]]; then
-        private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'
-        mv -f -- "$env_file.v2-$txn" "$env_file"
-    fi
-    if [[ -e $compose_file.v2-$txn ]]; then
-        root_file "$compose_file.v2-$txn" 'the saved compose file'
-        mv -f -- "$compose_file.v2-$txn" "$compose_file"
-    fi
-    rm -f -- "$compose_file.new-$txn" "${env_file%/*}"/.surrealdb.env.????????
+    if [[ -e $env_file.v2-$txn ]]; then mv -f -- "$env_file.v2-$txn" "$env_file"; fi
+    if [[ -e $compose_file.v2-$txn ]]; then mv -f -- "$compose_file.v2-$txn" "$compose_file"; fi
+    rm -f -- "$compose_file.new-$txn" "${env_file%/*}"/.surrealdb.env.???????? \
+        "$env_file.v2-$txn.tmp" "$compose_file.v2-$txn.tmp"
     rm -rf -- "$root/.surrealdb-engine-$txn"
     sync -f "$root" "${env_file%/*}"
     log 'previous SurrealDB image line and compose file restored'

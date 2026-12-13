@@ -172,7 +172,7 @@ export FIXTURE_CONTAINER="$new_name"
 bash "$engine" restore "$id"
 # The untouched RocksDB tree is back without a copy; the converted store is kept.
 [[ $(tree) == "$live" && -d $state/.surrealdb-converted-$id/jarvis.db && ! -e $state/.surrealdb-rocksdb-$id ]]
-[[ -z $(compgen -G "$state/etc/.surrealdb.env.*") ]]
+[[ -z $(compgen -G "$state/etc/.surrealdb.env.*") && -z $(compgen -G "$state/etc/surrealdb.env.v2-$id*") ]]
 bash "$backup" restore "$id"
 grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
 grep -qxF '    command: start rocksdb:/data/jarvis.db' "$state/opt/docker-compose.yml"

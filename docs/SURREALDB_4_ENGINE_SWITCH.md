@@ -49,12 +49,16 @@ If anything fails before the commit, the updater restores the previous
 configuration, the snapshot, the previous release and its units, and restarts
 the services. The data goes back first: the RocksDB tree that was moved aside
 was cold and never opened again, so it is renamed back without a copy. The
-image line and compose file follow. If that restore stops halfway, the image,
-compose file and store still match each other, so the old engine is never
-started on the new store. The converted store is kept at
-`/var/lib/jarvis/.surrealdb-converted-<txn>` for inspection. There is no engine rollback after a successful commit. To go
-back after that, you need a new release or a restore from a backup made with
-the old image.
+saved image line and compose file are checked before anything moves and put
+back after the data. The converted store is kept at
+`/var/lib/jarvis/.surrealdb-converted-<txn>` for inspection.
+
+If any restore step fails, including the snapshot restore, the updater stops
+there and leaves every service stopped. This is on purpose: it never starts a
+database it could not verify. Follow "If the updater itself was killed" below.
+
+There is no engine rollback after a successful commit. To go back after that,
+you need a new release or a restore from a backup made with the old image.
 
 ### Bounded arrays
 
@@ -93,7 +97,9 @@ The first command stops Core and SurrealDB, renames the untouched RocksDB
 tree back (also after a switch that stopped between its two renames), and then
 puts the previous env and compose file back. The second command puts the
 snapshot back as the live database as well; it is a second copy of the same
-data and can be skipped if it fails for lack of space. If `/opt/jarvis/current` still points at the previous release,
+data. If it fails for lack of space and the first command succeeded, the
+renamed RocksDB tree is the original data and you may go on. If
+`/opt/jarvis/current` still points at the previous release,
 start `jarvis-surrealdb`, `jarvis-config-broker` and `jarvis-core`. If it
 already points at the new release, the previous release and units still need
 restoring. That case is not automated: keep every tree and do not delete
