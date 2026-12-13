@@ -341,16 +341,7 @@ fn priced_model_policy_with_registry_and_hf(
         .models
         .into_iter()
         .map(|model| {
-            let local = !matches!(
-                model.provider.as_str(),
-                "anthropic-api"
-                    | "openai-api"
-                    | "deepseek-api"
-                    | "xai-api"
-                    | "zai-api"
-                    | "ollama-cloud"
-                    | "huggingface"
-            );
+            let local = !jarvis_llm::is_metered_backend(&model.provider);
             let entry = pricing
                 .models
                 .iter()

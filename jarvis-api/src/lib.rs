@@ -514,7 +514,9 @@ impl llm::Availability for BrainAvailability {
             return false;
         }
         // Metered backends are cut off once the monthly budget is reached.
-        if usage::is_metered(backend_id)
+        // The router's classification decides, so a non-loopback Ollama that
+        // the router treats as paid is cut off too.
+        if llm::is_metered_backend(backend_id)
             && self.spent_cents.load(Ordering::Relaxed) >= self.budget_cents
         {
             return false;

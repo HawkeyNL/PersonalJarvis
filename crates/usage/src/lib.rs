@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 pub mod coding_reservations;
 pub mod surreal;
 
-/// The metered backends — the only ones that spend money.
+/// The metered backends — the only ones that spend money. This is the pricing
+/// class; whether a call is paid (budget gate, paid-API switch) is decided by
+/// `jarvis_llm::is_metered_backend`, and jarvis-api tests that the two agree.
 pub const METERED_BACKENDS: [&str; 8] = [
     "anthropic-api",
     "openai-api",
@@ -47,11 +49,6 @@ pub fn compute_class(backend: &str) -> ComputeClass {
             _ => ComputeClass::Unknown,
         }
     }
-}
-
-/// Whether a backend id bills per token (vs. the free plan/local brains).
-pub fn is_metered(backend: &str) -> bool {
-    compute_class(backend) == ComputeClass::MeteredApi
 }
 
 /// Per-1M-token price in USD.
@@ -802,7 +799,6 @@ mod tests {
         assert_eq!(compute_class("claude-cli"), ComputeClass::Subscription);
         assert_eq!(compute_class("codex"), ComputeClass::Subscription);
         assert_eq!(compute_class("codex-cli"), ComputeClass::Subscription);
-        assert!(!is_metered("codex-cli"));
         assert_eq!(compute_class("laya"), ComputeClass::Local);
         assert_eq!(compute_class("anthropic-api"), ComputeClass::MeteredApi);
         assert_eq!(compute_class("unreviewed"), ComputeClass::Unknown);
@@ -815,8 +811,7 @@ mod tests {
             0.0
         );
         assert_eq!(cost_eur("ollama", "llama3.2", 5000, 5000, 0, 0.92), 0.0);
-        assert!(!is_metered("claude-cli"));
-        assert!(!is_metered("ollama"));
+        assert_eq!(compute_class("ollama"), ComputeClass::Local);
         assert_eq!(
             price_status("claude-cli", "claude-opus-5"),
             PriceStatus::Subscription
@@ -825,11 +820,19 @@ mod tests {
 
     #[test]
     fn metered_backends_cost_money() {
-        assert!(is_metered("anthropic-api"));
-        assert!(is_metered("openai-api"));
-        assert!(is_metered("deepseek-api"));
-        assert!(is_metered("huggingface"));
-        assert!(is_metered("jev"));
+        for backend in [
+            "anthropic-api",
+            "openai-api",
+            "deepseek-api",
+            "huggingface",
+            "jev",
+        ] {
+            assert_eq!(
+                compute_class(backend),
+                ComputeClass::MeteredApi,
+                "{backend}"
+            );
+        }
         // 1M in + 1M out on sonnet = (2 + 10) USD × 0.92 = 11.04 EUR.
         let c = cost_eur(
             "anthropic-api",
