@@ -341,7 +341,9 @@ normalize_export "$norm" 2>/dev/null
 [[ $normalized_fields == 0 && $(sha256sum < "$norm/export.surql") == "$before_norm" ]]
 # Both forms at once is a duplicate.
 write_export "$sub_def;" "${sub_def/#DEFINE FIELD /DEFINE FIELD OVERWRITE };"
+before_norm=$(sha256sum < "$norm/export.surql")
 expect_fail normalize_export "$norm"
+[[ $(sha256sum < "$norm/export.surql") == "$before_norm" ]]
 # An export without a final newline would change size: fail closed.
 write_export "$sub_def;"
 printf '%s' "$(cat "$norm/export.surql")" > "$norm/export.trimmed"

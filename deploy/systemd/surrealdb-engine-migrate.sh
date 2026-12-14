@@ -100,7 +100,7 @@ check_txn() {
 configured_image() {
     private_root_file "$env_file" 'surrealdb.env'
     # A second line, such as `export SURREALDB_IMAGE=`, could be the one in effect.
-    [[ $(grep -c SURREALDB_IMAGE "$env_file") == 1 ]] || fail 'surrealdb.env names SURREALDB_IMAGE more than once'
+    [[ $(grep -c SURREALDB_IMAGE "$env_file") == 1 ]] || fail 'surrealdb.env must name SURREALDB_IMAGE exactly once'
     single_value "$env_file" SURREALDB_IMAGE "$digest_re" || fail 'surrealdb.env needs exactly one digest-pinned SURREALDB_IMAGE'
 }
 
@@ -399,9 +399,18 @@ restore() {
     systemctl stop jarvis-core.service jarvis-surrealdb.service || fail 'could not stop Core and SurrealDB'
     running=$(compose ps --status running -q) || fail 'cannot query the database container'
     [[ -z $running ]] || fail 'the database container is still running'
-    if [[ -e $env_file.v2-$txn ]]; then private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'; fi
+    if [[ -e $env_file.v2-$txn ]]; then
+        private_root_file "$env_file.v2-$txn" 'the saved surrealdb.env'
+        if [[ $(grep -c SURREALDB_IMAGE "$env_file.v2-$txn") != 1 ]] || \
+            ! single_value "$env_file.v2-$txn" SURREALDB_IMAGE "$digest_re" >/dev/null; then
+            fail 'the saved surrealdb.env needs exactly one digest-pinned SURREALDB_IMAGE'
+        fi
+    fi
     if [[ -e $compose_file.v2-$txn ]]; then root_file "$compose_file.v2-$txn" 'the saved compose file'; fi
     if [[ -e $old_tree ]]; then
+        # switch saves both copies before it moves any data.
+        [[ -e $env_file.v2-$txn && -e $compose_file.v2-$txn ]] || \
+            fail 'the saved configuration for this snapshot is missing; not moving the RocksDB store back'
         [[ -d $old_tree && ! -L $old_tree && -f $old_tree/jarvis.db/CURRENT ]] || fail "$old_tree is not a RocksDB store"
         if [[ -e $database || -L $database ]]; then
             [[ ! -e $failed ]] || fail "$failed already exists; preserve both trees for inspection"
