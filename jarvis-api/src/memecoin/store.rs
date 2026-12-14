@@ -926,10 +926,12 @@ pub async fn close_trip(db: &Database, id: &str, close: &TripClose) -> Result<bo
 /// trip becomes stuck and is no longer retried. Returns whether it is now
 /// stuck, or `None` when no open trip has this id.
 pub async fn record_exit_failure(db: &Database, id: &str, cap: u32) -> Result<Option<bool>> {
+    // SurrealDB 4 evaluates every right-hand side of a SET against the row
+    // as it was, so the new count is `exit_failures + 1` there.
     let status: Vec<String> = record_rows(
         db,
         "UPDATE $rid SET exit_failures += 1, \
-         status = IF exit_failures >= $cap THEN 'stuck' ELSE 'open' END \
+         status = IF exit_failures + 1 >= $cap THEN 'stuck' ELSE 'open' END \
          WHERE status = 'open' RETURN VALUE status",
         "memecoin_paper_trips",
         id,
