@@ -334,6 +334,14 @@ for copies in 0 2; do
     expect_fail normalize_export "$norm"
     [[ $(sha256sum < "$norm/export.surql") == "$before_norm" ]]
 done
+# SurrealDB 4 exports the definition with OVERWRITE already: kept as it is.
+write_export "${sub_def/#DEFINE FIELD /DEFINE FIELD OVERWRITE };"
+before_norm=$(sha256sum < "$norm/export.surql")
+normalize_export "$norm" 2>/dev/null
+[[ $normalized_fields == 0 && $(sha256sum < "$norm/export.surql") == "$before_norm" ]]
+# Both forms at once is a duplicate.
+write_export "$sub_def;" "${sub_def/#DEFINE FIELD /DEFINE FIELD OVERWRITE };"
+expect_fail normalize_export "$norm"
 # An export without a final newline would change size: fail closed.
 write_export "$sub_def;"
 printf '%s' "$(cat "$norm/export.surql")" > "$norm/export.trimmed"

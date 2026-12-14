@@ -404,8 +404,9 @@ table_counts() {
 # wildcard field definitions the live database reports (INFO FOR TABLE prints
 # the same text as the export) to DEFINE FIELD OVERWRITE, only in the table
 # structure sections (before each "-- TABLE DATA:"). Each must occur there
-# exactly once and nothing else may change; otherwise fail closed. Sets
-# $normalized_fields.
+# exactly once and nothing else may change; otherwise fail closed. SurrealDB 4
+# exports every field definition with OVERWRITE already: such a line counts as
+# its occurrence and stays as it is. Sets $normalized_fields.
 normalize_export() {
     local run=$1 table size
     : > "$run/wildcard-fields"
@@ -418,15 +419,25 @@ normalize_export() {
     normalized_fields=$(wc -l < "$run/wildcard-fields")
     (( normalized_fields > 0 )) || return 0
     size=$(stat -c %s "$run/export.surql")
-    LC_ALL=C awk -v defs="$run/wildcard-fields" '
-        BEGIN { while ((getline line < defs) > 0) { want[line ";"] = 1; total++ } }
+    LC_ALL=C awk -v defs="$run/wildcard-fields" -v rewritten="$run/wildcard-rewritten" '
+        BEGIN {
+            while ((getline line < defs) > 0) {
+                rest = substr(line, 14)
+                plain[line ";"] = rest
+                overwrite["DEFINE FIELD OVERWRITE " rest ";"] = rest
+                want[rest] = 1
+            }
+        }
         /^-- TABLE DATA: / { data = 1 }
         /^-- TABLE: / { data = 0 }
-        !data && ($0 in want) { seen[$0]++; sub(/^DEFINE FIELD /, "DEFINE FIELD OVERWRITE "); done++ }
+        !data && ($0 in overwrite) { seen[overwrite[$0]]++ }
+        !data && ($0 in plain) { seen[plain[$0]]++; sub(/^DEFINE FIELD /, "DEFINE FIELD OVERWRITE "); done++ }
         { print }
-        END { for (d in want) if (seen[d] != 1) exit 1; exit (done != total) }
+        END { print done + 0 > rewritten; for (d in want) if (seen[d] != 1) exit 1 }
     ' "$run/export.surql" > "$run/export.normalized" \
         || fail 'export field definitions do not match the live schema; not normalizing'
+    normalized_fields=$(< "$run/wildcard-rewritten")
+    [[ $normalized_fields =~ ^[0-9]+$ ]] || fail 'export normalization did not count its changes'
     (( $(stat -c %s "$run/export.normalized") == size + 10 * normalized_fields )) \
         || fail 'export normalization changed more than the field definitions'
     mv -f -- "$run/export.normalized" "$run/export.surql"
