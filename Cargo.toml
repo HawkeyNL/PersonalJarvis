@@ -81,7 +81,7 @@ rust_decimal = { version = "1", features = ["serde-str"] }
 # crypto (device-bound auth)
 ed25519-dalek = "3"
 rand = "0.8"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 ipnet = "2"
 subtle = "2"
