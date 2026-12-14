@@ -8,6 +8,7 @@ use axum::{
 use jarvis_client_core::realtime::{
     CanonicalMessage, ConversationMetadata, Event, MessageRole, RunFailure, RunIdentity,
 };
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -70,8 +71,8 @@ fn identity(user: Uuid, device: Uuid, request: Uuid) -> Uuid {
 
 async fn load(state: &AppState, user: Uuid, id: Uuid) -> Result<Option<Stored>, ApiError> {
     let mut result = state.db.query("SELECT record::id(id) AS id, request_id, conversation_id, payload_hash, epoch, state FROM assistant_runs WHERE record::id(id) = $id AND user_id = $user LIMIT 1")
-        .bind(json!({"id":id.to_string(), "user":user.to_string()})).await.map_err(|_| unavailable())?;
-    result.take(0).map_err(|_| unavailable())
+        .bind_vars(json!({"id":id.to_string(), "user":user.to_string()})).await.map_err(|_| unavailable())?;
+    result.take_serde(0).map_err(|_| unavailable())
 }
 
 /// Whether every id is one of the caller's photos that no message carries
@@ -80,10 +81,10 @@ async fn pending_photos(state: &AppState, user: Uuid, ids: &[String]) -> Result<
     let found: Vec<String> = state
         .db
         .query("SELECT VALUE record::id(id) FROM chat_photos WHERE record::id(id) IN $ids AND user_id = $user AND conversation_id = NONE AND created_at > time::now() - 23h")
-        .bind(json!({"ids": ids, "user": user.to_string()}))
+        .bind_vars(json!({"ids": ids, "user": user.to_string()}))
         .await
         .map_err(|_| unavailable())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| unavailable())?;
     Ok(found.len() == ids.len())
 }
@@ -247,7 +248,7 @@ pub(crate) async fn submit(
          CREATE chat_messages SET id = $message, user_id = $user, conversation_id = $conversation, role = 'user', content = $content, created_at = <datetime>$at{attachments_field}; \
          UPDATE conversations SET updated_at = <datetime>$at WHERE record::id(id) = $conversation AND user_id = $user; \
          COMMIT TRANSACTION;"
-    )).bind(json!({"id":id.to_string(), "user":auth.user.id.to_string(), "device":auth.device.id.to_string(), "request":req.request_id.to_string(), "conversation":conversation.to_string(), "hash":hash, "epoch":epoch.to_string(), "fresh":fresh, "title":title, "message":message.id.to_string(), "content":message.content, "at":at, "attachments":attachments})).await.map_err(|_| unavailable())?;
+    )).bind_vars(json!({"id":id.to_string(), "user":auth.user.id.to_string(), "device":auth.device.id.to_string(), "request":req.request_id.to_string(), "conversation":conversation.to_string(), "hash":hash, "epoch":epoch.to_string(), "fresh":fresh, "title":title, "message":message.id.to_string(), "content":message.content, "at":at, "attachments":attachments})).await.map_err(|_| unavailable())?;
     if result.check().is_err() {
         // A concurrent retry may have won the durable unique-index race.
         if let Some(stored) = load(&state, auth.user.id, id).await? {
@@ -324,7 +325,7 @@ pub(crate) async fn submit(
                 .publish(user, Event::AssistantFailed { run, reason });
         }
         let saved = state.db.query("UPDATE assistant_runs SET state = $state, updated_at = time::now() WHERE record::id(id) = $id AND user_id = $user RETURN NONE")
-            .bind(json!({"state":outcome, "id":id.to_string(), "user":user.to_string()})).await;
+            .bind_vars(json!({"state":outcome, "id":id.to_string(), "user":user.to_string()})).await;
         if !saved.map(|result| result.check().is_ok()).unwrap_or(false) {
             tracing::warn!("assistant run outcome persistence failed; never retry automatically");
         }

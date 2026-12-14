@@ -4,6 +4,7 @@
 //! would have earned. None of them is an order or a limit. Money and token
 //! amounts cross this boundary as `Decimal` and are stored as strings.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::str::FromStr;
 
 use rust_decimal::Decimal;
@@ -234,8 +235,8 @@ pub(super) async fn run(
     db: &Database,
     query: &str,
     bindings: Value,
-) -> Result<surrealdb::Response> {
-    Ok(db.query(query).bind(bindings).await?.check()?)
+) -> Result<surrealdb::IndexedResults> {
+    Ok(db.query(query).bind_vars(bindings).await?.check()?)
 }
 
 pub(super) async fn rows<T: DeserializeOwned>(
@@ -243,7 +244,7 @@ pub(super) async fn rows<T: DeserializeOwned>(
     query: &str,
     bindings: Value,
 ) -> Result<Vec<T>> {
-    Ok(run(db, query, bindings).await?.take(0)?)
+    Ok(run(db, query, bindings).await?.take_serde(0)?)
 }
 
 /// A query on one record. The record id is bound on its own: inside a JSON
@@ -258,11 +259,11 @@ pub(super) async fn record_rows<T: DeserializeOwned>(
 ) -> Result<Vec<T>> {
     Ok(db
         .query(query)
-        .bind(bindings)
-        .bind(("rid", surrealdb::RecordId::from_table_key(table, key)))
+        .bind_vars(bindings)
+        .bind_vars(("rid", surrealdb::types::RecordId::new(table, key)))
         .await?
         .check()?
-        .take(0)?)
+        .take_serde(0)?)
 }
 
 pub async fn insert_candidate(db: &Database, candidate: &Candidate) -> Result<()> {
@@ -925,10 +926,12 @@ pub async fn close_trip(db: &Database, id: &str, close: &TripClose) -> Result<bo
 /// trip becomes stuck and is no longer retried. Returns whether it is now
 /// stuck, or `None` when no open trip has this id.
 pub async fn record_exit_failure(db: &Database, id: &str, cap: u32) -> Result<Option<bool>> {
+    // SurrealDB 4 evaluates every right-hand side of a SET against the row
+    // as it was, so the new count is `exit_failures + 1` there.
     let status: Vec<String> = record_rows(
         db,
         "UPDATE $rid SET exit_failures += 1, \
-         status = IF exit_failures >= $cap THEN 'stuck' ELSE 'open' END \
+         status = IF exit_failures + 1 >= $cap THEN 'stuck' ELSE 'open' END \
          WHERE status = 'open' RETURN VALUE status",
         "memecoin_paper_trips",
         id,
@@ -1704,8 +1707,8 @@ pub async fn strategy_performance(db: &Database, strategy_id: &str) -> Result<St
         json!({"strategy_id": strategy_id}),
     )
     .await?;
-    let closed: Vec<ClosedRow> = bounded(response.take(1)?)?;
-    let costs: Vec<String> = bounded(response.take(2)?)?;
+    let closed: Vec<ClosedRow> = bounded(response.take_serde(1)?)?;
+    let costs: Vec<String> = bounded(response.take_serde(2)?)?;
     let pnls = closed
         .iter()
         .map(|row| decimal(&row.net_pnl_usd))
@@ -1773,7 +1776,7 @@ pub async fn prune(db: &Database) -> Result<usize> {
              DELETE $ids RETURN NONE; RETURN array::len($ids);"
         );
         for _ in 0..PRUNE_MAX_BATCHES {
-            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take(2)?;
+            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(2)?;
             let deleted = deleted.unwrap_or(0);
             total += deleted;
             if deleted < PRUNE_BATCH {
@@ -1805,13 +1808,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("memecoin_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("memecoin_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let now = OffsetDateTime::now_utc();
 
@@ -2178,13 +2184,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("memecoin_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("memecoin_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let now = OffsetDateTime::now_utc();
 
@@ -2324,10 +2333,10 @@ mod tests {
             )
             .await?
             .check()?;
-        let kinds: Vec<String> = left.take(0)?;
-        let mut prices: Vec<String> = left.take(1)?;
+        let kinds: Vec<String> = left.take_serde(0)?;
+        let mut prices: Vec<String> = left.take_serde(1)?;
         prices.sort();
-        let universe: Vec<String> = left.take(2)?;
+        let universe: Vec<String> = left.take_serde(2)?;
         assert_eq!(kinds, ["worker_unavailable"]);
         assert_eq!(prices, ["1", "5", "6"]);
         assert_eq!(universe, [OTHER]);
@@ -2340,13 +2349,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("memecoin_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("memecoin_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
 
         // A series holds the last 25 hours and the daily points before, up
@@ -2498,13 +2510,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("memecoin_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("memecoin_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let now = OffsetDateTime::now_utc();
         let tie = now - Duration::minutes(1);

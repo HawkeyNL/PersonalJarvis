@@ -8,6 +8,7 @@
 //! line, `Jarvis check: <finding id>`, and pushes a count when it newly
 //! proposes something urgent.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -499,10 +500,10 @@ async fn audit_counts(
         "SELECT event, outcome, count() AS count, time::max(ts) AS last_at FROM security_audit \
          WHERE ts > <datetime>$since AND event IN $events GROUP BY event, outcome",
     )
-    .bind(json!({"since": since, "events": AUDIT_EVENTS}))
+    .bind_vars(json!({"since": since, "events": AUDIT_EVENTS}))
     .await?
     .check()?
-    .take(0)
+    .take_serde(0)
 }
 
 /// The id part and the display name of a kind.
@@ -1826,13 +1827,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("health_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("health_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let audit_row = |event: &str, outcome: &str, age: &str| {
             format!(
@@ -2688,13 +2692,16 @@ mod tests {
         use crate::roadmaps::{store as roadmaps, NewRoadmap};
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("health_{}", Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("health_{}", Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let hub = crate::realtime::Hub::default();
         let device = Uuid::now_v7().to_string();

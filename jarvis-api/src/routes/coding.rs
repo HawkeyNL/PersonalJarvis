@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -43,13 +44,13 @@ pub(crate) async fn create(
         return Err(bad());
     }
     s.db.query("CREATE coding_sessions SET id=$id,user_id=$user_id,repository=$repository,base_revision=$base_revision,objective=$objective,owner_constraints=$owner_constraints,state='active',checkpoint=NONE,created_at=time::now(),updated_at=time::now() RETURN NONE")
- .bind(json!({"id":session.id.to_string(),"user_id":a.user.id.to_string(),"repository":session.repository,"base_revision":session.base_revision,"objective":session.objective,"owner_constraints":r.owner_constraints})).await.map_err(|_|err())?;
+ .bind_vars(json!({"id":session.id.to_string(),"user_id":a.user.id.to_string(),"repository":session.repository,"base_revision":session.base_revision,"objective":session.objective,"owner_constraints":r.owner_constraints})).await.map_err(|_|err())?;
     Ok(Json(
         json!({"session_id":session.id,"state":"active","execution":"requires signed approval and OpenSandbox"}),
     ))
 }
 pub(crate) async fn list(a: Authed, State(s): State<AppState>) -> Json<Value> {
-    let rows:Vec<Value>=s.db.query("SELECT record::id(id) AS id,repository,base_revision,objective,state,checkpoint,updated_at FROM coding_sessions WHERE user_id=$user_id ORDER BY updated_at DESC LIMIT 50").bind(json!({"user_id":a.user.id.to_string()})).await.ok().and_then(|mut x|x.take(0).ok()).unwrap_or_default();
+    let rows:Vec<Value>=s.db.query("SELECT record::id(id) AS id,repository,base_revision,objective,state,checkpoint,updated_at FROM coding_sessions WHERE user_id=$user_id ORDER BY updated_at DESC LIMIT 50").bind_vars(json!({"user_id":a.user.id.to_string()})).await.ok().and_then(|mut x|x.take_serde(0).ok()).unwrap_or_default();
     Json(json!({"sessions":rows}))
 }
 
@@ -62,9 +63,9 @@ pub(crate) async fn reserve_run(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut response = s.db.query("SELECT state FROM coding_sessions WHERE record::id(id)=$id AND user_id=$user AND state IN ['active','suspended'] LIMIT 1")
-        .bind(json!({"id":id.to_string(),"user":a.user.id.to_string()}))
+        .bind_vars(json!({"id":id.to_string(),"user":a.user.id.to_string()}))
         .await.map_err(|_|err())?;
-    let rows: Vec<Value> = response.take(0).map_err(|_| err())?;
+    let rows: Vec<Value> = response.take_serde(0).map_err(|_| err())?;
     if rows.is_empty() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -93,8 +94,8 @@ pub(crate) async fn lifecycle(
     if !matches!(r.state.as_str(), "suspended" | "cancelled" | "archived") {
         return Err(bad());
     }
-    let mut q=s.db.query("UPDATE coding_sessions SET state=$state,updated_at=time::now() WHERE record::id(id)=$id AND user_id=$user_id AND state IN ['active','suspended','completed','cancelled'] RETURN record::id(id) AS id").bind(json!({"state":r.state,"id":id.to_string(),"user_id":a.user.id.to_string()})).await.map_err(|_|err())?;
-    let changed: Option<Value> = q.take(0).map_err(|_| err())?;
+    let mut q=s.db.query("UPDATE coding_sessions SET state=$state,updated_at=time::now() WHERE record::id(id)=$id AND user_id=$user_id AND state IN ['active','suspended','completed','cancelled'] RETURN record::id(id) AS id").bind_vars(json!({"state":r.state,"id":id.to_string(),"user_id":a.user.id.to_string()})).await.map_err(|_|err())?;
+    let changed: Option<Value> = q.take_serde(0).map_err(|_| err())?;
     if changed.is_none() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -216,9 +217,9 @@ async fn load_run(
     id: Uuid,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let mut response = db.query("SELECT record::id(id) AS run_id,coding_session_id,repository_id,repository_owner,repository_name,base_sha,snapshot_sha256,status,summary,failure_category,artifacts,compute_class,created_at,updated_at,completed_at FROM coding_runs WHERE record::id(id)=$id AND user_id=$user LIMIT 1")
-        .bind(json!({"id":id.to_string(),"user":user_id.to_string()}))
+        .bind_vars(json!({"id":id.to_string(),"user":user_id.to_string()}))
         .await.map_err(|_|err())?;
-    let rows: Vec<Value> = response.take(0).map_err(|_| err())?;
+    let rows: Vec<Value> = response.take_serde(0).map_err(|_| err())?;
     let row = rows.into_iter().next().ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,

@@ -841,13 +841,16 @@ mod tests {
         use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("jobs_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("jobs_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }

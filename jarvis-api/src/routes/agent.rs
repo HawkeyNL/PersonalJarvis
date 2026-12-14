@@ -10,6 +10,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -191,7 +192,7 @@ pub(crate) async fn agent_action(
              created_at = time::now(), expires_at = time::now() + 5m, resolved_at = NONE, \
              approved_by_device_id = NONE RETURN NONE",
             )
-            .bind(PendingCreate {
+            .bind_vars(PendingCreate {
                 id: id.to_string(),
                 user_id: authed.user.id.to_string(),
                 requesting_device_id: authed.device.id.to_string(),
@@ -262,9 +263,9 @@ async fn pending_count(state: &AppState, user_id: Uuid) -> Option<u64> {
                 "SELECT count() AS n FROM agent_pending_actions WHERE user_id = $user_id \
                  AND status = 'pending' AND expires_at > time::now() GROUP ALL",
             )
-            .bind(json!({"user_id": user_id.to_string()}))
+            .bind_vars(json!({"user_id": user_id.to_string()}))
             .await?
-            .take(0)
+            .take_serde(0)
     }
     .await;
     match rows {
@@ -286,10 +287,10 @@ pub(crate) async fn agent_pending(authed: Authed, State(state): State<AppState>)
          AND expires_at > time::now() ORDER BY created_at DESC \
          LIMIT {MAX_PENDING_AGENT_ACTIONS}"
         ))
-        .bind(json!({"user_id": authed.user.id.to_string()}))
+        .bind_vars(json!({"user_id": authed.user.id.to_string()}))
         .await
     {
-        Ok(mut response) => response.take(0).unwrap_or_default(),
+        Ok(mut response) => response.take_serde(0).unwrap_or_default(),
         Err(error) => {
             tracing::warn!(%error, "failed to list pending actions");
             Vec::new()
@@ -350,9 +351,9 @@ pub(crate) async fn agent_pending_approve(
     let row: Option<PendingApprovalRow> = state.db.query(
         "SELECT nonce, action, action_type FROM agent_pending_actions WHERE record::id(id) = $id \
          AND user_id = $user_id AND status = 'pending' AND expires_at > time::now() LIMIT 1",
-    ).bind(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()})).await
+    ).bind_vars(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()})).await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?
-        .take(0).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?;
+        .take_serde(0).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?;
     let PendingApprovalRow {
         nonce,
         action: action_json,
@@ -410,9 +411,9 @@ pub(crate) async fn agent_pending_approve(
         "UPDATE agent_pending_actions SET status = 'executed', approved_by_device_id = $device_id, \
          resolved_at = time::now() WHERE record::id(id) = $id AND user_id = $user_id \
          AND status = 'pending' AND expires_at > time::now() RETURN record::id(id) AS id",
-    ).bind(json!({"id": id.to_string(), "user_id": authed.user.id.to_string(), "device_id": authed.device.id.to_string()})).await
+    ).bind_vars(json!({"id": id.to_string(), "user_id": authed.user.id.to_string(), "device_id": authed.device.id.to_string()})).await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?;
-    let claimed: Option<Claimed> = claimed_response.take(0).map_err(|_| {
+    let claimed: Option<Claimed> = claimed_response.take_serde(0).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"internal error"})),
@@ -475,7 +476,7 @@ pub(crate) async fn agent_pending_deny(
          WHERE record::id(id) = $id AND user_id = $user_id AND status = 'pending' \
          AND expires_at > time::now() RETURN record::id(id) AS id",
         )
-        .bind(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()}))
+        .bind_vars(json!({"id": id.to_string(), "user_id": authed.user.id.to_string()}))
         .await
         .map_err(|_| {
             (
@@ -483,7 +484,7 @@ pub(crate) async fn agent_pending_deny(
                 Json(json!({"error":"internal error"})),
             )
         })?;
-    let denied: Option<Claimed> = response.take(0).map_err(|_| {
+    let denied: Option<Claimed> = response.take_serde(0).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"internal error"})),

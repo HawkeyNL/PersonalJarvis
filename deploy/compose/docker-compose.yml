@@ -4,15 +4,16 @@ name: jarvis-dev
 
 services:
   surrealdb:
-    image: surrealdb/surrealdb:v2.6.5
+    # v4.1.0, pinned by digest like production.
+    image: surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e
     # The official image runs as an unprivileged UID but Docker creates a new
-    # named volume as root. Start the isolated datastore as root so RocksDB can
+    # named volume as root. Start the isolated datastore as root so SurrealKV can
     # initialize that volume; Core itself remains an unprivileged systemd user.
     user: "0:0"
     restart: unless-stopped
     # Listen on the container interface; the published host port is still bound
     # to loopback only, so SurrealDB is never exposed beyond this machine.
-    command: start --bind 0.0.0.0:8000 --user ${SURREAL_ROOT_USER:-root} --pass ${SURREAL_ROOT_PASS:-change-this-dev-root-password} rocksdb:/data/jarvis.db
+    command: start --bind 0.0.0.0:8000 --user ${SURREAL_ROOT_USER:-root} --pass ${SURREAL_ROOT_PASS:-change-this-dev-root-password} surrealkv:/data/jarvis.db
     ports:
       - "127.0.0.1:${SURREAL_PORT:-8000}:8000"
     volumes:

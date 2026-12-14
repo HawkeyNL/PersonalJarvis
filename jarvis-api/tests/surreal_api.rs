@@ -1,5 +1,6 @@
 //! Security-critical HTTP round trips against a disposable SurrealDB service.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::{
     env,
     sync::{Arc, RwLock},
@@ -143,15 +144,15 @@ async fn coding_subscription_reservation_is_server_issued_single_lease_and_zero_
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!(
-        "reservation_fixture_{}",
-        uuid::Uuid::now_v7().simple()
-    ))
-    .use_db("test")
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("reservation_fixture_{}", uuid::Uuid::now_v7().simple()),
+        "test",
+    )
     .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let user = uuid::Uuid::now_v7();
@@ -194,8 +195,8 @@ async fn coding_subscription_reservation_is_server_issued_single_lease_and_zero_
     .await?
     .is_none());
     let mut query = db.query("SELECT status,api_spend_cents,compute_class,run_id FROM coding_reservations WHERE record::id(id)=$id LIMIT 1")
-        .bind(json!({"id":id.to_string()})).await?.check()?;
-    let rows: Vec<Value> = query.take(0)?;
+        .bind_vars(json!({"id":id.to_string()})).await?.check()?;
+    let rows: Vec<Value> = query.take_serde(0)?;
     assert_eq!(rows[0]["status"], "settled");
     assert_eq!(rows[0]["compute_class"], "subscription");
     assert_eq!(rows[0]["api_spend_cents"], 0);
@@ -222,7 +223,7 @@ async fn coding_subscription_reservation_is_server_issued_single_lease_and_zero_
     .await?
     .is_none());
     db.query("UPDATE coding_reservations SET expires_at=time::now()-1s WHERE record::id(id)=$id RETURN NONE")
-        .bind(json!({"id":expired.to_string()})).await?.check()?;
+        .bind_vars(json!({"id":expired.to_string()})).await?.check()?;
     assert!(jarvis_usage::coding_reservations::lease(
         &db,
         expired,
@@ -268,13 +269,16 @@ async fn durable_budget_reservations_survive_restart_and_expire(
 
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("budget_fixture_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("test")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("budget_fixture_{}", uuid::Uuid::now_v7().simple()),
+        "test",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let gate = || {
         BudgetGate::new(
@@ -306,7 +310,7 @@ async fn durable_budget_reservations_survive_restart_and_expire(
         .query("SELECT task_id, status FROM llm_budget_reservations ORDER BY task_id")
         .await?
         .check()?;
-    let rows: Vec<Value> = rows.take(0)?;
+    let rows: Vec<Value> = rows.take_serde(0)?;
     let statuses: Vec<&str> = rows
         .iter()
         .filter_map(|row| row["status"].as_str())
@@ -465,13 +469,16 @@ async fn owner_read_models_answer_an_owner_session() -> Result<(), Box<dyn std::
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db, None).await);
     let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -512,13 +519,16 @@ async fn owner_brain_preference_round_trips() -> Result<(), Box<dyn std::error::
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db, None).await);
     let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -559,13 +569,16 @@ async fn owner_brain_preference_round_trips() -> Result<(), Box<dyn std::error::
 async fn security_audit_retention_and_dropped_summary() -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("audit_fixture_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("test")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("audit_fixture_{}", uuid::Uuid::now_v7().simple()),
+        "test",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut fixture = state(db.clone(), None).await;
     // Let every failed login reach the handler; only the audit budget applies.
@@ -605,7 +618,7 @@ async fn security_audit_retention_and_dropped_summary() -> Result<(), Box<dyn st
             "CREATE security_audit SET id = $id, ts = time::now() - {age}, \
              device_id = NONE, event = $event, outcome = 'ok', detail = NONE RETURN NONE"
         ))
-        .bind(json!({"id": uuid::Uuid::now_v7().to_string(), "event": event}))
+        .bind_vars(json!({"id": uuid::Uuid::now_v7().to_string(), "event": event}))
         .await?
         .check()?;
     }
@@ -618,10 +631,10 @@ async fn security_audit_retention_and_dropped_summary() -> Result<(), Box<dyn st
         async move {
             let mut response = db
                 .query("SELECT count() AS n FROM security_audit WHERE event = $event GROUP ALL")
-                .bind(json!({"event": event}))
+                .bind_vars(json!({"event": event}))
                 .await?
                 .check()?;
-            let rows: Vec<Value> = response.take(0)?;
+            let rows: Vec<Value> = response.take_serde(0)?;
             Ok::<_, surrealdb::Error>(rows.first().and_then(|r| r["n"].as_u64()).unwrap_or(0))
         }
     };
@@ -632,7 +645,7 @@ async fn security_audit_retention_and_dropped_summary() -> Result<(), Box<dyn st
         .query("SELECT outcome, detail FROM security_audit WHERE event = 'audit.unauthenticated'")
         .await?
         .check()?;
-    let summary: Vec<Value> = summary.take(0)?;
+    let summary: Vec<Value> = summary.take_serde(0)?;
     assert_eq!(summary, vec![json!({"outcome": "dropped", "detail": "1"})]);
     // Nothing left to prune or report.
     assert_eq!(jarvis_api::prune_security_audit(&db).await?, 0);
@@ -696,13 +709,16 @@ async fn unlock_requests_are_rate_limited_superseded_and_audited(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -733,14 +749,14 @@ async fn unlock_requests_are_rate_limited_superseded_and_audited(
     let live: Vec<String> = db
         .query("SELECT VALUE record::id(id) FROM unlock_requests WHERE status = 'pending'")
         .await?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(live, vec![ids[2].clone()]);
     let status = request(format!("/v1/auth/unlock/{}", ids[0]), "GET").await?;
     assert_eq!(json_body(status).await["status"], "pending");
     let mut audited: Vec<String> = db
         .query("SELECT VALUE detail FROM security_audit WHERE event = 'unlock.request' AND outcome = 'created'")
         .await?
-        .take(0)?;
+        .take_serde(0)?;
     audited.sort();
     ids.sort();
     assert_eq!(audited, ids);
@@ -753,13 +769,16 @@ async fn push_targets_are_bound_to_the_caller_validated_and_revoked_with_the_dev
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let (phone, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -913,7 +932,7 @@ async fn push_targets_are_bound_to_the_caller_validated_and_revoked_with_the_dev
     let left: Vec<Value> = db
         .query("SELECT * FROM device_push_targets")
         .await?
-        .take(0)?;
+        .take_serde(0)?;
     assert!(left.is_empty());
 
     // A token held by another account's device never moves across accounts,
@@ -962,13 +981,16 @@ async fn signed_agent_approval_is_single_use_and_core_stays_denied(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let root = std::env::temp_dir().join(format!("jarvis_surreal_agent_{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&root)?;
@@ -1087,7 +1109,7 @@ async fn signed_agent_approval_is_single_use_and_core_stays_denied(
     let other = json_body(app.clone().oneshot(propose("kind")).await.unwrap()).await;
     let other_id = other["pending_id"].as_str().unwrap().to_string();
     db.query("UPDATE agent_pending_actions SET action = $action WHERE record::id(id) = $id")
-        .bind(json!({"id": other_id, "action": r#"{"type":"claude_code","prompt":"x"}"#}))
+        .bind_vars(json!({"id": other_id, "action": r#"{"type":"claude_code","prompt":"x"}"#}))
         .await?
         .check()?;
     let listed = json_body(app.clone().oneshot(list()).await.unwrap()).await;
@@ -1113,7 +1135,7 @@ async fn signed_agent_approval_is_single_use_and_core_stays_denied(
         let db = db.clone();
         async move {
             db.query("UPDATE devices SET platform = $platform WHERE record::id(id) = $id")
-                .bind(json!({"platform": platform, "id": device_id.to_string()}))
+                .bind_vars(json!({"platform": platform, "id": device_id.to_string()}))
                 .await?
                 .check()
         }
@@ -1174,7 +1196,7 @@ async fn signed_agent_approval_is_single_use_and_core_stays_denied(
     );
     // A stored action changed after it was listed no longer matches its hash.
     db.query("UPDATE agent_pending_actions SET action = $action WHERE record::id(id) = $id")
-        .bind(json!({
+        .bind_vars(json!({
             "id": b_id,
             "action": r#"{"type":"write_file","path":"note.txt","content":"tampered"}"#,
         }))
@@ -1273,7 +1295,7 @@ async fn signed_agent_approval_is_single_use_and_core_stays_denied(
     db.query(
         "UPDATE agent_pending_actions SET expires_at = time::now() - 1s WHERE record::id(id) = $id",
     )
-    .bind(json!({"id": more[1]}))
+    .bind_vars(json!({"id": more[1]}))
     .await?
     .check()?;
     assert_eq!(
@@ -1293,13 +1315,16 @@ async fn current_month_usage_aggregates_work_before_and_after_first_call(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_usage_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_usage_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
 
     let empty = jarvis_usage::month_statistics(&db).await?;
@@ -1356,13 +1381,16 @@ async fn month_statistics_break_down_agents_latency_failures_and_fallbacks(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_usage_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_usage_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
 
     // A pre-telemetry row has none of the routing fields and must not break
@@ -1371,7 +1399,7 @@ async fn month_statistics_break_down_agents_latency_failures_and_fallbacks(
         "CREATE llm_usage SET id = $id, ts = time::now(), backend = 'ollama-cloud', model = 'legacy', \
          input_tokens = 1, output_tokens = 1, cache_read_tokens = 0, cache_write_tokens = 0, cost_eur = 0.0",
     )
-    .bind(json!({"id": uuid::Uuid::now_v7().to_string()}))
+    .bind_vars(json!({"id": uuid::Uuid::now_v7().to_string()}))
     .await?
     .check()?;
     let entry = |agent: Option<&str>, latency_ms, fallback_count| jarvis_usage::UsageEntry {
@@ -1524,13 +1552,16 @@ async fn memecoin_paper_routes_are_read_only_except_pause() -> Result<(), Box<dy
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let audit_db = db.clone();
     let app = build_router(state(db, None).await);
@@ -1560,7 +1591,7 @@ async fn memecoin_paper_routes_are_read_only_except_pause() -> Result<(), Box<dy
              CREATE memecoin_candidates SET id = 'c2', mint = $mint, observed_at = <datetime>'2026-11-01T00:00:00Z', strategy_version = 1;
              CREATE memecoin_candidates SET id = 'c3', mint = $mint, observed_at = <datetime>'2026-11-02T00:00:00Z', strategy_version = 1;",
         )
-        .bind(("mint", "So11111111111111111111111111111111111111112"))
+        .bind_vars(("mint", "So11111111111111111111111111111111111111112"))
         .await?
         .check()?;
     let first = json_body(call("GET", "/v1/trading/meme/candidates?limit=2").await?).await;
@@ -1606,7 +1637,7 @@ async fn memecoin_paper_routes_are_read_only_except_pause() -> Result<(), Box<dy
         .query("SELECT VALUE device_id FROM security_audit WHERE event = 'memecoin.paper.pause' AND outcome = 'paused'")
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(audited.len(), 2);
     assert!(audited.iter().all(Option::is_some));
     Ok(())
@@ -1679,13 +1710,16 @@ async fn trading_routes_serve_the_synced_portfolio_read_only(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let dir = tempfile::tempdir()?;
     let client = fake_ibkr_broker(dir.path()).await;
@@ -1844,13 +1878,16 @@ async fn memecoin_strategies_disable_at_once_and_enable_only_with_a_fresh_signat
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     // Base rules none of the seeds loosens.
     let rules = jarvis_onchain::filter::FilterRules {
@@ -1932,7 +1969,7 @@ async fn memecoin_strategies_disable_at_once_and_enable_only_with_a_fresh_signat
         let db = db.clone();
         async move {
             db.query("UPDATE devices SET platform = $platform WHERE record::id(id) = $id")
-                .bind(json!({"platform": platform, "id": device.to_string()}))
+                .bind_vars(json!({"platform": platform, "id": device.to_string()}))
                 .await?
                 .check()
         }
@@ -2076,7 +2113,7 @@ async fn memecoin_strategies_disable_at_once_and_enable_only_with_a_fresh_signat
         .query("SELECT VALUE outcome FROM (SELECT outcome, ts FROM security_audit WHERE event = 'memecoin.strategy.enable' ORDER BY ts)")
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(
         outcomes,
         [
@@ -2092,7 +2129,7 @@ async fn memecoin_strategies_disable_at_once_and_enable_only_with_a_fresh_signat
         .query("SELECT VALUE outcome FROM (SELECT outcome, ts FROM security_audit WHERE event = 'memecoin.strategy.disable' ORDER BY ts)")
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(disables, ["disabled", "not_found", "disabled"]);
 
     // Decisions are listed within bounds.
@@ -2120,13 +2157,16 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     const WALLET: &str = "6pKzXHu1bVW9QY2HzVYtBVAp8fyhv7AjSoq2N3gX2LpQ";
     const UNKNOWN: &str = "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy";
@@ -2327,7 +2367,7 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
         let db = db.clone();
         async move {
             db.query("UPDATE devices SET platform = $platform WHERE record::id(id) = $id")
-                .bind(json!({"platform": platform, "id": device.to_string()}))
+                .bind_vars(json!({"platform": platform, "id": device.to_string()}))
                 .await?
                 .check()
         }
@@ -2430,10 +2470,10 @@ async fn memecoin_copy_wallets_disable_at_once_and_enable_only_with_a_signature(
         async move {
             let outcomes: Vec<String> = db
                 .query("SELECT VALUE outcome FROM (SELECT outcome, ts FROM security_audit WHERE event = $event ORDER BY ts)")
-                .bind(("event", event))
+                .bind_vars(("event", event))
                 .await?
                 .check()?
-                .take(0)?;
+                .take_serde(0)?;
             Ok::<_, surrealdb::Error>(outcomes)
         }
     };
@@ -2519,13 +2559,16 @@ async fn roadmap_routes_validate_and_guard_revisions() -> Result<(), Box<dyn std
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let state = state(db, None).await;
     let mut listener = state
@@ -2683,13 +2726,16 @@ async fn roadmap_sync_and_link_allowlist_routes() -> Result<(), Box<dyn std::err
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     // The same database behind a router without GitHub and one with the
     // allowlist `a/b` and a token (no poller is started).
@@ -2912,13 +2958,16 @@ async fn job_routes_validate_and_guard_revisions() -> Result<(), Box<dyn std::er
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db, None).await);
     let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -3147,13 +3196,16 @@ async fn job_routes_validate_and_guard_revisions() -> Result<(), Box<dyn std::er
 async fn job_runs_write_to_their_own_conversation() -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(&env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut app_state = state(db.clone(), None).await;
     app_state.jobs = Arc::new(jarvis_api::jobs::JobsHandle::new());
@@ -3305,13 +3357,16 @@ async fn crypto_wallet_routes_validate_cap_and_refuse_key_material(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -3444,11 +3499,11 @@ async fn crypto_wallet_routes_validate_cap_and_refuse_key_material(
         .query("SELECT VALUE wallet_id FROM crypto_balances; SELECT VALUE detail FROM security_audit WHERE event = 'crypto.wallet_removed'; SELECT VALUE detail FROM security_audit WHERE string::starts_with(event, 'crypto.');")
         .await?
         .check()?;
-    let balances: Vec<String> = stored.take(0)?;
+    let balances: Vec<String> = stored.take_serde(0)?;
     assert!(balances.is_empty());
-    let removed: Vec<String> = stored.take(1)?;
+    let removed: Vec<String> = stored.take_serde(1)?;
     assert_eq!(removed, [format!("{id} evm")]);
-    let details: Vec<String> = stored.take(2)?;
+    let details: Vec<String> = stored.take_serde(2)?;
     assert_eq!(details.len(), 21);
     assert!(details
         .iter()
@@ -3469,13 +3524,16 @@ async fn crypto_refresh_values_cooldown_and_off_switch() -> Result<(), Box<dyn s
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut only_bitcoin = state(db.clone(), None).await;
     only_bitcoin.crypto = Arc::new(CryptoHandle::new(vec![Chain::Bitcoin]));
@@ -3633,13 +3691,16 @@ async fn portfolio_total_and_privacy_gate_cover_crypto_wallets(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let on = state(db.clone(), None).await;
     let mut off = on.clone();
@@ -3827,13 +3888,16 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
     let pass = env::var("JARVIS_SURREAL_TEST_PASS")?;
     let db = Surreal::new::<Ws>(&endpoint).await?;
     db.signin(Root {
-        username: &user,
-        password: &pass,
+        username: user.clone(),
+        password: pass.clone(),
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let state = state(db.clone(), None).await;
     let hub = state.realtime.clone();
@@ -3931,7 +3995,9 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
              created_by = 'jarvis', revision = 1, created_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE",
         )
-        .bind(json!({"id": id, "user": user, "text": fact, "sensitivity": sensitivity, "at": at}))
+        .bind_vars(
+            json!({"id": id, "user": user, "text": fact, "sensitivity": sensitivity, "at": at}),
+        )
         .await?
         .check()?;
     }
@@ -4169,9 +4235,9 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
         )
         .await?
         .check()?;
-    let kept: Vec<String> = stored.take(0)?;
+    let kept: Vec<String> = stored.take_serde(0)?;
     assert_eq!(kept, [theirs]);
-    let audited: Vec<String> = stored.take(1)?;
+    let audited: Vec<String> = stored.take_serde(1)?;
     assert_eq!(
         audited,
         [
@@ -4181,7 +4247,7 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
         ]
     );
     // Each refused write is audited by its kind only, with no id or text.
-    let refused: Vec<String> = stored.take(2)?;
+    let refused: Vec<String> = stored.take_serde(2)?;
     assert_eq!(
         refused,
         [
@@ -4196,7 +4262,7 @@ async fn memory_routes_page_edit_and_delete_the_owners_facts(
             "not_found",
         ]
     );
-    let with_detail: Vec<String> = stored.take(3)?;
+    let with_detail: Vec<String> = stored.take_serde(3)?;
     assert!(with_detail.is_empty());
 
     // The owner's apps heard each committed change once, by id and revision.
@@ -4234,13 +4300,16 @@ async fn signed_budget_change_never_leaves_more_than_the_signed_budget_live(
 
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("core")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let dir = tempfile::tempdir()?;
     let budget_file = dir.path().join("budget.json");

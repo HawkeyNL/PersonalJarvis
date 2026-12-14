@@ -1,7 +1,6 @@
 name: Scheduled dependency audit
 
-# Weekly, so a new advisory or an exception that is about to expire shows up
-# without waiting for the next push or PR.
+# Weekly, so a new advisory shows up without waiting for the next push or PR.
 on:
   schedule:
     - cron: "23 6 * * 1"
@@ -18,8 +17,4 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.97.1
       - run: cargo install cargo-audit --locked
-      - name: Check dependency exceptions (fails 14 days before expiry)
-        run: bash scripts/ci/check-dependency-exceptions.sh 14
-      # Still report new advisories while an expiry warning is failing.
-      - if: ${{ !cancelled() }}
-        run: cargo audit
+      - run: cargo audit

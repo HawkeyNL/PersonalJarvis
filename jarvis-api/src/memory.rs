@@ -11,6 +11,7 @@
 //! prompt or request read with [`CLOUD_MAX_SENSITIVITY`]. Only the owner's
 //! own apps show them, on the Memory page.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -391,10 +392,10 @@ async fn get(db: &Database, user: &str, id: &str) -> Result<Option<Fact>> {
         .query(format!(
             "SELECT {FIELDS} FROM memories WHERE user_id = $user AND record::id(id) = $id LIMIT 1"
         ))
-        .bind(json!({ "user": user, "id": id }))
+        .bind_vars(json!({ "user": user, "id": id }))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(found.into_iter().next())
 }
 
@@ -403,10 +404,10 @@ async fn by_key(db: &Database, user: &str, key: &str) -> Result<Option<Fact>> {
         .query(format!(
             "SELECT {FIELDS} FROM memories WHERE user_id = $user AND key = $key LIMIT 1"
         ))
-        .bind(json!({ "user": user, "key": key }))
+        .bind_vars(json!({ "user": user, "key": key }))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(found.into_iter().next())
 }
 
@@ -449,10 +450,10 @@ pub async fn list(
             "SELECT {FIELDS} FROM memories WHERE user_id = $user AND sensitivity <= $max \
              {after}ORDER BY updated_at DESC, id DESC LIMIT {limit}"
         ))
-        .bind(bindings)
+        .bind_vars(bindings)
         .await?
         .check()?
-        .take(0)?)
+        .take_serde(0)?)
 }
 
 /// How many facts `user` keeps with a score of `min_sensitivity` or more.
@@ -463,10 +464,10 @@ pub async fn count(db: &Database, user: &str, min_sensitivity: u8) -> Result<usi
             "RETURN array::len((SELECT VALUE id FROM memories \
              WHERE user_id = $user AND sensitivity >= $min));",
         )
-        .bind(json!({ "user": user, "min": min_sensitivity }))
+        .bind_vars(json!({ "user": user, "min": min_sensitivity }))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     count.ok_or(MemoryError::InvalidData)
 }
 
@@ -524,10 +525,10 @@ pub async fn matching(
              AND (source_conversation_id = NONE OR source_conversation_id NOTINSIDE $locked) \
              ORDER BY updated_at DESC, id DESC LIMIT {limit} TIMEOUT 2s"
         ))
-        .bind(bindings)
+        .bind_vars(bindings)
         .await?
         .check()?
-        .take(1)?;
+        .take_serde(1)?;
     // The query already bounds the score; never trust it alone.
     facts.retain(|fact| fact.sensitivity <= max_sensitivity);
     facts.truncate(limit);
@@ -677,16 +678,16 @@ pub async fn create(
              SELECT {FIELDS} FROM memories WHERE user_id = $user AND key = $key; \
              COMMIT TRANSACTION;",
         ))
-        .bind(bindings)
+        .bind_vars(bindings)
         .await?;
     let Ok(mut response) = response.check() else {
         // Explain the refusal from the state after it.
         let count: Vec<String> = db
             .query("SELECT VALUE record::id(id) FROM memories WHERE user_id = $user")
-            .bind(json!({ "user": user }))
+            .bind_vars(json!({ "user": user }))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         return Err(if count.len() >= MAX_FACTS {
             MemoryError::Full
         } else {
@@ -694,13 +695,10 @@ pub async fn create(
         });
     };
     // The last two statements: whether it bumped, and the row.
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(MemoryError::InvalidData)?;
+    let last = response.before_commit().ok_or(MemoryError::InvalidData)?;
     let before = last.checked_sub(1).ok_or(MemoryError::InvalidData)?;
-    let bumped: Option<bool> = response.take(before)?;
-    let saved: Vec<Fact> = response.take(last)?;
+    let bumped: Option<bool> = response.take_serde(before)?;
+    let saved: Vec<Fact> = response.take_serde(last)?;
     match (saved.into_iter().next(), bumped) {
         (Some(fact), Some(bumped)) => Ok((fact, bumped)),
         _ => Err(MemoryError::InvalidData),
@@ -736,7 +734,7 @@ pub async fn update(
              RETURN (SELECT {FIELDS} FROM $done); \
              COMMIT TRANSACTION;",
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "user": user,
             "id": id,
             "expected": expected,
@@ -761,11 +759,8 @@ pub async fn update(
     };
     // The row as committed, so the caller's event and audit never depend on
     // a second read.
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(MemoryError::InvalidData)?;
-    let done: Vec<Fact> = response.take(last)?;
+    let last = response.before_commit().ok_or(MemoryError::InvalidData)?;
+    let done: Vec<Fact> = response.take_serde(last)?;
     done.into_iter().next().ok_or(MemoryError::InvalidData)
 }
 
@@ -786,7 +781,7 @@ pub async fn delete(db: &Database, user: &str, id: &str, expected: Option<u64>) 
              IF array::len($gone) != 1 {{ THROW 'fact unavailable'; }}; \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({ "user": user, "id": id, "expected": expected }))
+        .bind_vars(json!({ "user": user, "id": id, "expected": expected }))
         .await?;
     if response.check().is_err() {
         return Err(match get(db, user, id).await? {
@@ -1122,13 +1117,16 @@ mod tests {
     async fn database() -> std::result::Result<Database, Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("memory_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("memory_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }
@@ -1330,7 +1328,7 @@ mod tests {
                key = string::lowercase($r.text), sensitivity = 5, created_by = 'jarvis', \
                revision = 1, created_at = time::now(), updated_at = time::now() RETURN NONE; };",
         )
-        .bind(json!({ "rows": rows }))
+        .bind_vars(json!({ "rows": rows }))
         .await?
         .check()?;
         // Two at once for the last place: exactly one fits.
