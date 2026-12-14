@@ -1179,7 +1179,8 @@ fn migrate_update(target: Option<String>, yes: bool, presentation: &Presentation
         trusted_updater_command()?.args(["--stage", &tag]),
         &format!("an update or backup is running; rerun sudo jarvis update --migrate {tag}"),
     )?;
-    println!("{}", migration_notice(&tag));
+    let engine = staged_engine_switch(&Path::new(RELEASES_ROOT).join(&tag))?;
+    println!("{}", migration_notice(&tag, engine.as_deref()));
     if !yes {
         confirm_typed(&format!("Type {tag} to start the migration:"), &tag)?;
     }
@@ -1242,15 +1243,57 @@ fn migration_target(summary: &UpdateSummary) -> Result<String> {
     }
 }
 
-fn migration_notice(tag: &str) -> String {
-    format!(
-        "{tag} changes the database schema. Migrating will:\n\
-         - stop Jarvis Core and SurrealDB; connected clients disconnect until Core is ready again;\n\
-         - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
-         - activate {tag}, which migrates the database on first start;\n\
-         - on failure, restore the snapshot and restart the previous release.\n\
-         After a successful migration, a binary-only rollback across the schema change is refused."
+fn migration_notice(tag: &str, engine: Option<&str>) -> String {
+    match engine {
+        None => format!(
+            "{tag} changes the database schema. Migrating will:\n\
+             - stop Jarvis Core and SurrealDB; connected clients disconnect until Core is ready again;\n\
+             - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
+             - activate {tag}, which migrates the database on first start;\n\
+             - on failure, restore the snapshot and restart the previous release.\n\
+             After a successful migration, a binary-only rollback across the schema change is refused."
+        ),
+        Some(image) => format!(
+            "{tag} changes the database schema and converts the database to a new SurrealDB engine ({image}). Migrating will:\n\
+             - stop Jarvis Core, its brokers and SurrealDB; connected clients disconnect until Core is ready again;\n\
+             - write a cold database snapshot to /var/backups/jarvis-migrations;\n\
+             - copy the data into a new database store for the new engine and check it;\n\
+             - switch SurrealDB to the new image, then activate {tag};\n\
+             - on any failure before the migration commits, restore the snapshot, the previous SurrealDB image and the previous release.\n\
+             This takes longer than a schema-only migration. Afterwards, a binary-only rollback across the switch is refused."
+        ),
+    }
+}
+
+/// The SurrealDB image a staged release switches to (schema migration
+/// contract version 2), so the owner confirms the right text. Anything but
+/// an integer version 1, or 2 with a pinned official image, is refused: the
+/// candidate's own updater validates and performs the switch.
+fn staged_engine_switch(release: &Path) -> Result<Option<String>> {
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(release.join("release.json")).context("read staged release manifest")?,
     )
+    .context("parse staged release manifest")?;
+    let migration = &manifest["schema_migration"];
+    match migration["version"].as_u64() {
+        Some(1) => Ok(None),
+        Some(2) => {
+            let image = migration["engine"]["to_image"].as_str().unwrap_or_default();
+            let pinned = image
+                .strip_prefix("surrealdb/surrealdb@sha256:")
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                });
+            if !pinned {
+                bail!("staged release declares an engine switch without a pinned SurrealDB image");
+            }
+            Ok(Some(image.to_owned()))
+        }
+        _ => bail!("staged release declares an unknown schema migration"),
+    }
 }
 
 /// The candidate updater runs as root, so it must be the exact staged file:

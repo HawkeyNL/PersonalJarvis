@@ -121,30 +121,51 @@ valid_component_version() {
 }
 
 schema_fingerprint() {
-    jq -er '.schema_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$1"
+    jq -er "$migration_jq"'.schema_sha256 | select(sha256_hex)' "$1"
 }
+
+# Shared manifest predicates. Regexes anchor with \A and \z: `$` also
+# matches before a trailing newline. Versions compare as JSON text, so only
+# the integers 1 and 2 qualify (not 2.0 or "2").
+# Schema migration contract version 2 also switches the database engine:
+# `engine` names exactly the SurrealDB image the data comes from and the one
+# it is converted to, as immutable digests of the official image, for a
+# target in the closed range 27-30.
+readonly migration_jq='
+def sha256_hex: type == "string" and test("\\A[0-9a-f]{64}\\z");
+def surrealdb_digest: type == "string" and test("\\Asurrealdb/surrealdb@sha256:[0-9a-f]{64}\\z");
+def version_is($v): (.version | tojson) == $v;
+def engine_valid: (.engine | type) == "object" and (.engine | keys) == ["from_image", "to_image"] and
+    (.engine.from_image | surrealdb_digest) and (.engine.to_image | surrealdb_digest) and .engine.from_image != .engine.to_image;
+def engine_target: (.target | tojson) as $t | ["27", "28", "29", "30"] | index($t) != null;'
 
 # Classify a manifest's schema against the active release: unchanged,
 # migration required, unsupported transition, or unknown (fields missing).
+# Any other contract version is an unsupported transition, so an updater
+# never stages or installs a migration kind it does not know.
 schema_transition() {
     local manifest=$1
     [[ -s $manifest && -n $current_schema_sha256 ]] || { printf 'unknown'; return 0; }
-    jq -r --arg current "$current_schema_sha256" '
-        if (.schema_sha256 | type) != "string" or (.schema_sha256 | test("^[0-9a-f]{64}$") | not) then "unknown"
+    jq -r --arg current "$current_schema_sha256" "$migration_jq"'
+        if (.schema_sha256 | sha256_hex | not) then "unknown"
         elif .schema_sha256 == $current then "unchanged"
-        elif (.schema_migration | type) == "object" and .schema_migration.version == 1 and
+        elif (.schema_migration | type) == "object" and
+            (.schema_migration | version_is("1") or (version_is("2") and engine_valid)) and
             (.schema_migration.from_sha256 | type) == "array" and
             (.schema_migration.from_sha256 | index($current) != null) then "migration required"
         else "unsupported transition" end
     ' "$manifest" 2>/dev/null || printf 'unknown'
 }
 
-# The one migration contract this updater supports. --stage and
+# The migration contracts this updater can stage: version 1 (schema only)
+# and version 2 (schema 27-30 with a database engine switch). --stage and
 # --migrate-staged share it, so staging never accepts a candidate that the
-# migration would refuse after the owner confirmed it.
+# migration would refuse after the owner confirmed it. Version 2 is migrated
+# only by the candidate's own updater (see --migrate-staged).
 candidate_migration_supported() {
-    jq -e --arg previous "$current_schema_sha256" '
-        .schema_migration.version == 1 and (.schema_migration.target == 8 or .schema_migration.target == 9 or .schema_migration.target == 10 or .schema_migration.target == 11 or .schema_migration.target == 12 or .schema_migration.target == 13 or .schema_migration.target == 14 or .schema_migration.target == 15 or .schema_migration.target == 16 or .schema_migration.target == 17 or .schema_migration.target == 18 or .schema_migration.target == 19 or .schema_migration.target == 20 or .schema_migration.target == 21 or .schema_migration.target == 22 or .schema_migration.target == 23 or .schema_migration.target == 24 or .schema_migration.target == 25 or .schema_migration.target == 26) and
+    jq -e --arg previous "$current_schema_sha256" "$migration_jq"'
+        ((.schema_migration | version_is("2") and engine_target and engine_valid) or
+        ((.schema_migration | version_is("1")) and (.schema_migration.target == 8 or .schema_migration.target == 9 or .schema_migration.target == 10 or .schema_migration.target == 11 or .schema_migration.target == 12 or .schema_migration.target == 13 or .schema_migration.target == 14 or .schema_migration.target == 15 or .schema_migration.target == 16 or .schema_migration.target == 17 or .schema_migration.target == 18 or .schema_migration.target == 19 or .schema_migration.target == 20 or .schema_migration.target == 21 or .schema_migration.target == 22 or .schema_migration.target == 23 or .schema_migration.target == 24 or .schema_migration.target == 25 or .schema_migration.target == 26))) and
         (.schema_migration.from_sha256 | type == "array") and
         (.schema_migration.from_sha256 | index($previous) != null) and
         .tooling.systemd_units == 1 and .tooling.local_devices == 1
@@ -369,7 +390,7 @@ migrate_legacy_release_verification() {
     [[ -f $release/release.json && ! -L $release/release.json ]] || \
         fail "legacy release manifest is unsafe: $expected_tag"
     jq -e --arg tag "$expected_tag" \
-        '.tag == $tag and (.schema_sha256 | strings | test("^[0-9a-f]{64}$"))' \
+        "$migration_jq"'.tag == $tag and (.schema_sha256 | sha256_hex)' \
         "$release/release.json" >/dev/null || fail "legacy release manifest is invalid: $expected_tag"
     for executable in jarvis-api jarvis-agent-bundle jarvis-config-broker jarvis-codex-broker jarvis update-core-release; do
         [[ -f $release/$executable && ! -L $release/$executable && -x $release/$executable ]] || \
@@ -1154,6 +1175,10 @@ if [[ $mode == migrate_staged ]]; then
     candidate="$releases_dir/$requested_tag"
     [[ $requested_tag != "$current_tag" ]] || fail "migration requires a different candidate release"
     candidate_migration_supported "$candidate/release.json" || fail "candidate does not authorize this exact schema transition"
+    # This updater can stage an engine switch (version 2) but not perform it:
+    # refuse before the cold snapshot stops anything.
+    jq -e "$migration_jq"'.schema_migration | version_is("1")' "$candidate/release.json" >/dev/null || \
+        fail "$requested_tag switches the database engine, which this updater cannot do; nothing was stopped"
     schema_backup_helper="$candidate/schema-backup"
     [[ -f $schema_backup_helper && ! -L $schema_backup_helper && -x $schema_backup_helper ]] || fail "verified schema backup helper is missing"
     [[ $(awk '$2 == "schema-backup" { n++ } END { print n+0 }' "$candidate/artifact-binaries.sha256") == 1 ]] || fail "schema backup helper is not checksum-bound"
