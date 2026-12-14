@@ -574,6 +574,7 @@ async fn apply_through_six(db: &Database) -> Result<(), StoreError> {
 
 /// Database test fixtures. SurrealDB 4 refuses `USE` of a namespace or
 /// database that was never defined, so fixtures define theirs first.
+#[doc(hidden)]
 pub mod testing {
     use super::Database;
 
