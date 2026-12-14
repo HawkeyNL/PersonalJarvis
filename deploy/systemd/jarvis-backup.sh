@@ -404,8 +404,9 @@ table_counts() {
 # wildcard field definitions the live database reports (INFO FOR TABLE prints
 # the same text as the export) to DEFINE FIELD OVERWRITE, only in the table
 # structure sections (before each "-- TABLE DATA:"). Each must occur there
-# exactly once and nothing else may change; otherwise fail closed. Sets
-# $normalized_fields.
+# exactly once and nothing else may change; otherwise fail closed. SurrealDB 4
+# exports every field definition with OVERWRITE already: such a line counts as
+# its occurrence and stays as it is. Sets $normalized_fields.
 normalize_export() {
     local run=$1 table size
     : > "$run/wildcard-fields"
@@ -418,31 +419,42 @@ normalize_export() {
     normalized_fields=$(wc -l < "$run/wildcard-fields")
     (( normalized_fields > 0 )) || return 0
     size=$(stat -c %s "$run/export.surql")
-    LC_ALL=C awk -v defs="$run/wildcard-fields" '
-        BEGIN { while ((getline line < defs) > 0) { want[line ";"] = 1; total++ } }
+    LC_ALL=C awk -v defs="$run/wildcard-fields" -v rewritten="$run/wildcard-rewritten" '
+        BEGIN {
+            while ((getline line < defs) > 0) {
+                rest = substr(line, 14)
+                plain[line ";"] = rest
+                overwrite["DEFINE FIELD OVERWRITE " rest ";"] = rest
+                want[rest] = 1
+            }
+        }
         /^-- TABLE DATA: / { data = 1 }
         /^-- TABLE: / { data = 0 }
-        !data && ($0 in want) { seen[$0]++; sub(/^DEFINE FIELD /, "DEFINE FIELD OVERWRITE "); done++ }
+        !data && ($0 in overwrite) { seen[overwrite[$0]]++ }
+        !data && ($0 in plain) { seen[plain[$0]]++; sub(/^DEFINE FIELD /, "DEFINE FIELD OVERWRITE "); done++ }
         { print }
-        END { for (d in want) if (seen[d] != 1) exit 1; exit (done != total) }
+        END { print done + 0 > rewritten; for (d in want) if (seen[d] != 1) exit 1 }
     ' "$run/export.surql" > "$run/export.normalized" \
         || fail 'export field definitions do not match the live schema; not normalizing'
+    normalized_fields=$(< "$run/wildcard-rewritten")
+    [[ $normalized_fields =~ ^[0-9]+$ ]] || fail 'export normalization did not count its changes'
     (( $(stat -c %s "$run/export.normalized") == size + 10 * normalized_fields )) \
         || fail 'export normalization changed more than the field definitions'
     mv -f -- "$run/export.normalized" "$run/export.surql"
     log "normalized $normalized_fields wildcard field definitions for import"
 }
 
-# SurrealDB 2.x import failure messages (surrealdb-core 2.6.5 err/mod.rs and
-# the SDK's HTTP import), most specific first, as "class|ERE".
+# SurrealDB import failure messages (surrealdb-core 2.6.5 err/mod.rs, 4.1
+# err/wire_snapshot.txt and the HTTP import), most specific first, as
+# "class|ERE".
 readonly import_error_classes=(
     'parse error|Parse error|not parsed fully|-->[[:space:]]*\[[0-9]+:[0-9]+\]'
     'unique index conflict|already contains'
     'duplicate record or definition|already exists'
     'memory or size limit|memory threshold|too large'
     'timeout|exceeded the timeout'
-    'failed transaction|due to a (failed|cancelled) transaction|read or write conflict'
-    'schema check|but expected a|must conform to'
+    'failed transaction|due to a (failed|cancelled) transaction|read or write conflict|can be retried'
+    'schema check|but expected a|must conform to|Couldn.t coerce|no such field exists'
     'missing definition|does not exist'
     'permission denied|permission|not allowed'
     'thrown error|An error occurred:'

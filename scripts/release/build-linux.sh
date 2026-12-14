@@ -261,6 +261,8 @@ install -m 0755 deploy/systemd/jarvis-backup.sh "$temporary_release/jarvis-backu
 install -m 0755 deploy/systemd/jarvis-housekeeping.sh "$temporary_release/jarvis-housekeeping"
 install -m 0755 deploy/systemd/manage-systemd-units.sh "$temporary_release/manage-systemd-units"
 install -m 0755 deploy/systemd/schema-backup.sh "$temporary_release/schema-backup"
+install -m 0755 deploy/systemd/surrealdb-engine-migrate.sh "$temporary_release/surrealdb-engine-migrate"
+install -m 0644 deploy/surrealdb/docker-compose.yml "$temporary_release/surrealdb-compose.yml"
 install -m 0755 deploy/systemd/verify-home-node.sh "$temporary_release/verify-home-node"
 install -m 0755 deploy/systemd/install-home-node-core.sh "$temporary_release/install-home-node-core"
 install -m 0644 deploy/systemd/laya-offline.py "$temporary_release/laya-offline.py"
@@ -297,34 +299,26 @@ while IFS= read -r schema; do
   sha256sum "schema/surreal/$schema"
 done < <(find schema/surreal -type f -name '*.surql' -printf '%P\n' | LC_ALL=C sort) > "$schema_manifest"
 schema_sha256=$(sha256sum "$schema_manifest" | awk '{print $1}')
-# The manifest below targets the newest schema; adding one means raising
-# `target` and adding the previous one to `from_sha256`.
+# Schema 27 comes with the switch from SurrealDB 2.6 (RocksDB) to 4.1
+# (SurrealKV): migration contract version 2. It converts only from schema 26
+# as released (v0.0.100; 0010 changed since, so the hash cannot be recomputed
+# from these files), and only between these two official images.
 schema_target=27
+legacy_schema_sha256=c34ac9af02996e18e585de7d2210fcb80a1c2af9290871a5e4650547348342a2
+engine_from_image=surrealdb/surrealdb@sha256:d653f6c8a89e81f865ee31cd2f587c50f50ace922175e04150b1e385d2f86011
+engine_to_image=surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e
+grep -qxF "    image: \${SURREALDB_IMAGE:?set an immutable SurrealDB image digest}" deploy/surrealdb/docker-compose.yml || {
+  echo "production compose file does not take its image from SURREALDB_IMAGE" >&2
+  exit 1
+}
+grep -qxF "readonly pinned_image='$engine_to_image'" deploy/surrealdb/initialize-production-surrealdb.sh || {
+  echo "fresh installs must pin the engine switch target image" >&2
+  exit 1
+}
 if [ "$(wc -l < "$schema_manifest")" -ne "$schema_target" ]; then
   echo "schema_migration target $schema_target does not match the schema files" >&2
   exit 1
 fi
-schema_six_sha256=$(head -n 6 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_seven_sha256=$(head -n 7 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_eight_sha256=$(head -n 8 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_nine_sha256=$(head -n 9 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_ten_sha256=$(head -n 10 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_eleven_sha256=$(head -n 11 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twelve_sha256=$(head -n 12 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_thirteen_sha256=$(head -n 13 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_fourteen_sha256=$(head -n 14 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_fifteen_sha256=$(head -n 15 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_sixteen_sha256=$(head -n 16 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_seventeen_sha256=$(head -n 17 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_eighteen_sha256=$(head -n 18 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_nineteen_sha256=$(head -n 19 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twenty_sha256=$(head -n 20 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twentyone_sha256=$(head -n 21 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twentytwo_sha256=$(head -n 22 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twentythree_sha256=$(head -n 23 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twentyfour_sha256=$(head -n 24 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_twentyfive_sha256=$(head -n 25 "$schema_manifest" | sha256sum | awk '{print $1}')
-schema_previous_sha256=$(head -n $((schema_target - 1)) "$schema_manifest" | sha256sum | awk '{print $1}')
 jq -n \
   --arg tag "$release_tag" \
   --arg revision "$release_revision" \
@@ -332,8 +326,8 @@ jq -n \
   --arg core_version "$core_version" \
   --arg cli_version "$cli_version" \
   --arg core_admin_version "$core_admin_version" \
-  --arg schema_six "$schema_six_sha256" --arg schema_seven "$schema_seven_sha256" --arg schema_eight "$schema_eight_sha256" --arg schema_nine "$schema_nine_sha256" --arg schema_ten "$schema_ten_sha256" --arg schema_eleven "$schema_eleven_sha256" --arg schema_twelve "$schema_twelve_sha256" --arg schema_thirteen "$schema_thirteen_sha256" --arg schema_fourteen "$schema_fourteen_sha256" --arg schema_fifteen "$schema_fifteen_sha256" --arg schema_sixteen "$schema_sixteen_sha256" --arg schema_seventeen "$schema_seventeen_sha256" --arg schema_eighteen "$schema_eighteen_sha256" --arg schema_nineteen "$schema_nineteen_sha256" --arg schema_twenty "$schema_twenty_sha256" --arg schema_twentyone "$schema_twentyone_sha256" --arg schema_twentytwo "$schema_twentytwo_sha256" --arg schema_twentythree "$schema_twentythree_sha256" --arg schema_twentyfour "$schema_twentyfour_sha256" --arg schema_twentyfive "$schema_twentyfive_sha256" --arg schema_previous "$schema_previous_sha256" --argjson schema_target "$schema_target" \
-  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$schema_six, $schema_seven, $schema_eight, $schema_nine, $schema_ten, $schema_eleven, $schema_twelve, $schema_thirteen, $schema_fourteen, $schema_fifteen, $schema_sixteen, $schema_seventeen, $schema_eighteen, $schema_nineteen, $schema_twenty, $schema_twentyone, $schema_twentytwo, $schema_twentythree, $schema_twentyfour, $schema_twentyfive, $schema_previous]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
+  --arg legacy_schema "$legacy_schema_sha256" --arg engine_from "$engine_from_image" --arg engine_to "$engine_to_image" --argjson schema_target "$schema_target" \
+  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 2, target: $schema_target, from_sha256: [$legacy_schema], engine: {from_image: $engine_from, to_image: $engine_to}}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
   > "$temporary_release/release.json"
 
 (
@@ -342,7 +336,7 @@ jq -n \
     jarvis jarvis-core-admin jarvis-core-admin.desktop jarvis-core-admin.png \
     jarvis-core-admin.version update-core-release jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping \
     com.hawkeynl.jarvis.devices.policy \
-    manage-systemd-units jarvis-model-policy-storage schema-backup verify-home-node install-home-node-core ui.sh laya-offline.py provision-laya \
+    manage-systemd-units jarvis-model-policy-storage schema-backup surrealdb-engine-migrate surrealdb-compose.yml verify-home-node install-home-node-core ui.sh laya-offline.py provision-laya \
     pricing-registry.json core.env.template \
     install-agent-bundle \
     private-agent-poll jarvis-private-update systemd-*.service systemd-*.timer systemd-*.socket \

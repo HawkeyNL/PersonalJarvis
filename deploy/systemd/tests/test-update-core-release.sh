@@ -1037,9 +1037,26 @@ done
 # immutable digests of the official SurrealDB image.
 old_engine_image=surrealdb/surrealdb@sha256:$(printf 'd%.0s' {1..64})
 new_engine_image=surrealdb/surrealdb@sha256:$(printf 'e%.0s' {1..64})
+cat > "$fixture_dir/engine-helper-stub" <<'EOF'
+#!/usr/bin/env bash
+# Stub of surrealdb-engine-migrate: logs its calls and simulates the switch on
+# the schema fixture; JARVIS_ENGINE_STUB_FAIL names the step that fails.
+set -euo pipefail
+printf 'engine %s\n' "$*" >> "$JARVIS_UPDATER_FIXTURE/systemctl.log"
+[[ ${JARVIS_ENGINE_STUB_FAIL:-} != "$1" ]] || { echo "stub: $1 failed" >&2; exit 1; }
+case $1 in
+    switch)
+        printf 'switched\n' > "$JARVIS_UPDATER_FIXTURE/engine-switched"
+        printf 'converted database\n' > "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT" ;;
+    restore) rm -f -- "$JARVIS_UPDATER_FIXTURE/engine-switched" ;;
+esac
+EOF
 prepare_engine_candidate() {
     local tag=$1 filter=${2:-.} asset="$fixture_dir/asset/jarvis-core-$1"
     prepare_migration_candidate "$tag" "$same_migrations"
+    install -m 0755 "$fixture_dir/engine-helper-stub" "$asset/surrealdb-engine-migrate"
+    install -m 0644 "$repo_dir/deploy/surrealdb/docker-compose.yml" "$asset/surrealdb-compose.yml"
+    (cd "$asset" && sha256sum surrealdb-engine-migrate surrealdb-compose.yml >> artifact-binaries.sha256)
     jq --arg from "$old_engine_image" --arg to "$new_engine_image" \
         ".schema_migration |= (.version = 2 | .target = 27 | .engine = {from_image: \$from, to_image: \$to}) | $filter" \
         "$asset/release.json" > "$fixture_dir/migration-manifest"
@@ -1110,25 +1127,88 @@ prepare_engine_candidate v10.1.1 '.schema_migration.target = 30'
 run_updater --stage v10.1.1
 rm -rf -- /opt/jarvis/releases/v10.1.1
 
-# A well-formed one stages without touching services; this updater then
-# refuses to perform the engine switch before anything is stopped.
+# A well-formed one stages without touching services.
 prepare_engine_candidate v10.1.1
 : > "$fixture_dir/systemctl.log"
 run_updater --stage v10.1.1
 grep -Eqx '[0-9a-f]{64}  jarvis-core-v10.1.1-linux-x86_64.tar.gz' /opt/jarvis/releases/v10.1.1/release.verification
-printf 'old database\n' > "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
-snapshots_before=$(find "$JARVIS_SCHEMA_FIXTURE_ROOT" -path '*/migration-backups/*' | wc -l)
-# --migrate-staged relays its stderr through stdout.
-if run_updater --migrate-staged v10.1.1 >"$fixture_dir/engine-migrate.err" 2>&1; then
-    echo 'this updater performed an engine migration' >&2; exit 1
-fi
-grep -Fq 'v10.1.1 switches the database engine, which this updater cannot do; nothing was stopped' "$fixture_dir/engine-migrate.err"
-[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v10.1.0 ]]
-cmp <(printf 'old database\n') "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
-[[ $(find "$JARVIS_SCHEMA_FIXTURE_ROOT" -path '*/migration-backups/*' | wc -l) == "$snapshots_before" ]]
 if grep -Evq '^(is-active|is-enabled)( |$)' "$fixture_dir/systemctl.log"; then
-    echo 'engine migration refusal changed service state' >&2; exit 1
+    echo 'staging an engine switch changed service state' >&2; exit 1
 fi
+
+# --migrate-staged performs it with the candidate's helper. Every failure
+# before commit restores the snapshot, configuration and release by itself.
+engine_migrate() { # expected outcome, then optional environment assignments
+    local expected=$1 status=0
+    shift
+    printf 'old database\n' > "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
+    rm -f -- "$fixture_dir/migrated-once" "$fixture_dir/readyz-failed-once" "$fixture_dir/engine-switched"
+    # Before activation no candidate Core starts: the old Core that comes
+    # back must not simulate the candidate's schema migration.
+    if [[ $expected == fail-early ]]; then touch "$fixture_dir/migrated-once"; expected=fail; fi
+    : > "$fixture_dir/systemctl.log"
+    # --migrate-staged relays its stderr through stdout.
+    ( (( $# == 0 )) || export "$@"; run_updater --migrate-staged v10.1.1 ) \
+        >"$fixture_dir/engine-migrate.log" 2>&1 || status=$?
+    if [[ $expected == fail ]]; then
+        [[ $status != 0 ]] || { echo "engine switch unexpectedly succeeded: $*" >&2; exit 1; }
+        [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v10.1.0 ]]
+        cmp <(printf 'old database\n') "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
+        [[ ! -e $fixture_dir/engine-switched ]]
+    else
+        [[ $status == 0 ]] || { cat "$fixture_dir/engine-migrate.log" >&2; exit 1; }
+    fi
+}
+# Preflight runs before anything stops.
+engine_migrate fail-early JARVIS_ENGINE_STUB_FAIL=preflight
+grep -Fq 'engine switch preflight failed; nothing was stopped' "$fixture_dir/engine-migrate.log"
+if grep -Evq '^(is-active|is-enabled|engine preflight)( |$)' "$fixture_dir/systemctl.log"; then
+    echo 'a failed engine preflight changed service state' >&2; exit 1
+fi
+# Conversion or switch failures after the snapshot: restored before activation.
+for step in convert switch; do
+    engine_migrate fail-early JARVIS_ENGINE_STUB_FAIL="$step"
+    grep -Fq 'engine switch failed; previous database, SurrealDB image and release restored' "$fixture_dir/engine-migrate.log"
+    grep -Fxq 'stop jarvis-config-broker.service jarvis-codex-broker.service' "$fixture_dir/systemctl.log"
+    grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
+    grep -Fxq 'start jarvis-core.service' "$fixture_dir/systemctl.log"
+done
+# A candidate that fails readiness after the switch: the release transaction
+# restores the engine configuration, the snapshot and the previous release.
+engine_migrate fail JARVIS_UPDATER_READYZ_FAIL=true
+grep -Fq 'migration activation failed' "$fixture_dir/engine-migrate.log"
+grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
+grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
+# A unit install that fails after the switch on a host whose units cannot be
+# verified (here: the PolicyKit directory is not a directory, so the install
+# refuses before it writes anything and the previous units fail their check):
+# the engine and data go back, but nothing is started.
+mv "$fixture_dir/polkit" "$fixture_dir/polkit.saved"
+printf 'not a directory\n' > "$fixture_dir/polkit"
+engine_migrate fail
+grep -Fq 'unsafe PolicyKit directory' "$fixture_dir/engine-migrate.log"
+grep -Fq 'managed unit installation failed' "$fixture_dir/engine-migrate.log"
+grep -Fq 'previous units could not be verified; services remain stopped' "$fixture_dir/engine-migrate.log"
+grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
+grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
+if grep -Exq 'start jarvis-(core|surrealdb|config-broker)\.service' "$fixture_dir/systemctl.log"; then
+    echo 'services started on unverified units' >&2; exit 1
+fi
+rm -f -- "$fixture_dir/polkit"
+mv "$fixture_dir/polkit.saved" "$fixture_dir/polkit"
+# Success: preflight, snapshot, clients stopped, convert, switch, activate,
+# commit. Nothing is restored afterwards and there is no engine rollback.
+engine_migrate ok
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v10.1.1 ]]
+cmp <(printf 'candidate database\n') "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
+[[ -e $fixture_dir/engine-switched ]]
+[[ $(grep -E '^engine ' "$fixture_dir/systemctl.log" | cut -d' ' -f2) == $'preflight\nconvert\nswitch' ]]
+grep -Eq "^engine convert txn\.[A-Za-z0-9]{8} $old_engine_image $new_engine_image$" "$fixture_dir/systemctl.log"
+grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} $old_engine_image $new_engine_image /opt/jarvis/releases/v10.1.1/surrealdb-compose.yml$" "$fixture_dir/systemctl.log"
+find "$JARVIS_SCHEMA_FIXTURE_ROOT/migration-backups" -name committed | grep -q .
+seed_active_release v10.1.0 "$same_migrations"
+prepare_engine_candidate v10.1.1
+run_updater --stage v10.1.1
 # The unit manager checks the declaration on its own, too.
 engine_release=/opt/jarvis/releases/v10.1.1
 "$engine_release/manage-systemd-units" validate-artifacts "$engine_release"
