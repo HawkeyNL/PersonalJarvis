@@ -33,7 +33,9 @@ install -m 0600 /dev/null "$state/etc/surrealdb.env"
 printf 'SURREALDB_IMAGE=%s\nSURREAL_ROOT_USER=root\nSURREAL_ROOT_PASSWORD=%s\n' "$from" "$root_pass" > "$state/etc/surrealdb.env"
 install -m 0600 /dev/null "$state/etc/surrealdb-core-provisioned"
 printf 'namespace=jarvis\ndatabase=core\nusername=core\n' > "$state/etc/surrealdb-core-provisioned"
-sed 's|start surrealkv:/data/jarvis.db|start rocksdb:/data/jarvis.db|' "$repo/deploy/surrealdb/docker-compose.yml" > "$state/opt/docker-compose.yml"
+sed -e 's|start surrealkv:/data/jarvis.db|start rocksdb:/data/jarvis.db|' -e 's|# SurrealKV needs a writable|# RocksDB needs a writable|' \
+    "$repo/deploy/surrealdb/docker-compose.yml" > "$state/opt/docker-compose.yml"
+[[ $(sha256sum < "$state/opt/docker-compose.yml") == '1bef60621e7f18599a8ccc2e91357080df14999e599099c466a067fd247c4ba3  -' ]]
 install -m 0644 "$repo/deploy/surrealdb/docker-compose.yml" "$fixture/surrealdb-compose.yml"
 
 start_db() { # name image store
@@ -92,6 +94,12 @@ CREATE device_keys SET id = 'k-1', device_id = 'd-1', algorithm = 'ed25519', pub
 CREATE coding_sessions SET id = 'c-1', user_id = 'u-1', repository = 'r', base_revision = 'abc', objective = 'o', state = 'active', checkpoint = { step: 3, files: ['a.rs'], nested: { k: 'v', deep: { x: 1.5 } } }, owner_constraints = ['x'], created_at = time::now(), updated_at = time::now();
 UPSERT ibkr_portfolio:current SET id = 'current', as_of = time::now(), base_currency = 'EUR', net_liquidation = '2500.5', cash = '-1000', skipped_count = 2, skipped_positions = [{ symbol: 'AAPL', currency: 'USD' }, { symbol: 'NOCUR' }];
 CREATE crypto_wallets SET id = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b', kind = 'evm', address = '0xabababababababababababababababababababab', chains = ['ethereum', 'base'], created_at = time::now();
+CREATE roadmaps SET id = '0190a1b2-0000-7000-8000-000000000001', title = 'Plan', description = NONE, phases = ['Now', 'Next'], revision = 1, created_at = time::now(), updated_at = time::now();
+CREATE roadmap_items SET id = '0190a1b2-0000-7000-8000-000000000002', roadmap_id = '0190a1b2-0000-7000-8000-000000000001', title = 'Item', status = 'planned', phase = 'Now', position = 0, depends_on = ['0190a1b2-0000-7000-8000-000000000009'], links = [{ kind: 'url', url: 'https://example.com/x' }], created_at = time::now(), updated_at = time::now();
+CREATE roadmap_changes SET id = '0190a1b2-0000-7000-8000-000000000003', roadmap_id = '0190a1b2-0000-7000-8000-000000000001', revision = 2, at = time::now(), author = 'owner', device_id = '0190a1b2-0000-7000-8000-000000000004', action = 'item_updated', item_id = '0190a1b2-0000-7000-8000-000000000002', title = 'Item', fields = ['status'], from_status = 'planned', to_status = 'ready';
+CREATE roadmap_proposals SET id = '0190a1b2-0000-7000-8000-000000000005', roadmap_id = '0190a1b2-0000-7000-8000-000000000001', base_revision = 1, ops = ['{"op":"update_item"}'], rationale = 'Merged.', status = 'pending', created_at = time::now(), expires_at = time::now() + 14d;
+CREATE scheduled_job_runs SET id = '0190a1b2-0000-7000-8000-000000000006', job_id = '0190a1b2-0000-7000-8000-000000000007', kind = 'dependency_review', slot_at = d'2026-11-09T06:00:00Z', trigger = 'schedule', status = 'ok', priorities = [{ ref: 'a1', rank: 1, reason: 'r' }], started_at = time::now(), finished_at = time::now();
+CREATE chat_messages SET id = 'm-1', conversation_id = 'conv-1', user_id = 'u-1', role = 'user', content = 'Photo', attachments = ['0190a1b2-0000-7000-8000-000000000008'], created_at = time::now();
 CREATE holdings SET id = 'h-1', user_id = 'u-1', symbol = 'VWRL', quantity = '12345678901234.123456789012', avg_cost = '0.000000000000000001', currency = 'EUR', created_at = time::now(), updated_at = time::now();
 SQL
 before=$(counts root "$root_pass")
@@ -147,6 +155,19 @@ for fault in bad-export kill-import drop-row; do
 done
 
 bash "$engine" convert "$id" "$from" "$to"
+if JARVIS_ENGINE_TEST_FAULT=stop-between-renames bash "$engine" switch "$id" "$from" "$to" "$fixture/surrealdb-compose.yml" 2>/dev/null; then
+    echo 'switch survived its own kill' >&2; exit 1
+fi
+[[ ! -e $state/surrealdb && -d $state/.surrealdb-rocksdb-$id && -d $state/.surrealdb-engine-$id ]]
+grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
+[[ $(sha256sum < "$state/opt/docker-compose.yml") == '1bef60621e7f18599a8ccc2e91357080df14999e599099c466a067fd247c4ba3  -' ]]
+# No database container to stop here: the live one keeps running for later checks.
+FIXTURE_CONTAINER="jarvis-engine-absent-$suffix" bash "$engine" restore "$id"
+[[ $(tree) == "$live" && ! -e $state/.surrealdb-rocksdb-$id && ! -e $state/.surrealdb-engine-$id && ! -e $state/.surrealdb-converted-$id ]]
+grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
+[[ -z $(compgen -G "$state/etc/.surrealdb.env.*") && -z $(compgen -G "$state/etc/surrealdb.env.v2-$id*") ]]
+
+bash "$engine" convert "$id" "$from" "$to"
 [[ $(tree) == "$live" ]]
 bash "$engine" switch "$id" "$from" "$to" "$fixture/surrealdb-compose.yml"
 grep -qxF "SURREALDB_IMAGE=$to" "$state/etc/surrealdb.env"
@@ -162,6 +183,16 @@ start_db "$new_name" "$to" surrealkv
 [[ $(counts root "$root_pass") == "$before" ]]
 echo 'SELECT VALUE checkpoint.nested.deep.x FROM coding_sessions;' | sql core core-fixture-pw | jq -e '.[0].result == [1.5]' >/dev/null
 echo 'SELECT VALUE array::len(skipped_positions) FROM ibkr_portfolio;' | sql core core-fixture-pw | jq -e '.[0].result == [2]' >/dev/null
+sql core core-fixture-pw <<'SQL' | jq -e '[.[].result] == [[2], [1], [1], [1], [1], [1], [1], [2]]' >/dev/null
+SELECT VALUE array::len(phases) FROM roadmaps;
+SELECT VALUE array::len(depends_on) FROM roadmap_items;
+SELECT VALUE array::len(links) FROM roadmap_items;
+SELECT VALUE array::len(fields) FROM roadmap_changes;
+SELECT VALUE array::len(ops) FROM roadmap_proposals;
+SELECT VALUE array::len(priorities) FROM scheduled_job_runs;
+SELECT VALUE array::len(attachments) FROM chat_messages;
+SELECT VALUE array::len(chains) FROM crypto_wallets;
+SQL
 echo 'SELECT VALUE type::is_bytes(public_key) FROM device_keys;' | sql core core-fixture-pw | jq -e '.[0].result == [true]' >/dev/null
 sql core core-fixture-pw < "$repo/schema/surreal/0027_usage_routing.surql" | ok 0027
 echo 'SELECT VALUE version FROM schema_version:baseline;' | sql core core-fixture-pw | jq -e '.[0].result == [27]' >/dev/null

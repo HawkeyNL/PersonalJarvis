@@ -20,6 +20,7 @@ schema_backup_id=
 schema_backup_helper=
 engine_helper=
 engine_restored=false
+release_restored=false
 codex_broker_was_active=false
 laya_socket_was_active=false
 laya_service_was_active=false
@@ -1116,6 +1117,7 @@ activate_managed_release() {
         echo "jarvis updater: CRITICAL: automatic release/unit restoration failed; recovery files retained at $backup" >&2
         return 1
     fi
+    release_restored=true
     rm -rf -- "$backup"
     return 1
 }
@@ -1263,7 +1265,8 @@ if [[ $mode == migrate_staged ]]; then
         # A check before the unit install refused the candidate: the previous
         # release is still current, but the engine was already switched.
         engine_abort || fail "CRITICAL: activation failed and the engine switch restore failed; snapshot $schema_backup_id retained"
-    elif [[ -n $engine_helper ]]; then
+    elif [[ -n $engine_helper && $release_restored == true ]]; then
+        # Only after a complete restore: the brokers never meet a half-restored engine.
         engine_start_clients
     fi
     fail "migration activation failed; inspect recovery outcome before retrying"

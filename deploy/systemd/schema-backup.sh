@@ -111,12 +111,15 @@ case ${1:-} in
         safe_dir "$database"
         [[ ! -e $root/.surrealdb-failed-$2 ]] || fail 'recovery already started; preserve both trees for operator inspection'
         replacement=$(mktemp -d "$root/.surrealdb-restore.XXXXXXXX")
+        # A copy that failed partway is removed; once in place it is the database.
+        trap '[[ -z ${replacement:-} ]] || rm -rf -- "$replacement"' EXIT
         cp -a --reflink=auto -- "$transaction/database/." "$replacement/" || fail 'recovery copy failed; live tree unchanged'
         chmod 0700 "$replacement"
         diff -qr -- "$replacement" "$transaction/database" >/dev/null || fail 'recovery copy verification failed'
         sync -f "$replacement"
         mv -T -- "$database" "$root/.surrealdb-failed-$2"
         mv -T -- "$replacement" "$database"
+        replacement=
         sync -f "$root"
         echo 'jarvis schema backup: previous database restored; failed candidate data retained privately' >&2
         ;;

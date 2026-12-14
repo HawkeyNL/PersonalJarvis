@@ -1179,6 +1179,17 @@ engine_migrate fail JARVIS_UPDATER_READYZ_FAIL=true
 grep -Fq 'migration activation failed' "$fixture_dir/engine-migrate.log"
 grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
 grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
+# A unit install that fails after the switch (here: the device policy cannot
+# be written): the engine is switched back and the old services start again.
+mv "$fixture_dir/polkit" "$fixture_dir/polkit.saved"
+printf 'not a directory\n' > "$fixture_dir/polkit"
+engine_migrate fail
+grep -Fq 'managed unit installation failed' "$fixture_dir/engine-migrate.log"
+grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
+grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
+grep -Fxq 'start jarvis-core.service' "$fixture_dir/systemctl.log"
+rm -f -- "$fixture_dir/polkit"
+mv "$fixture_dir/polkit.saved" "$fixture_dir/polkit"
 # Success: preflight, snapshot, clients stopped, convert, switch, activate,
 # commit. Nothing is restored afterwards and there is no engine rollback.
 engine_migrate ok
