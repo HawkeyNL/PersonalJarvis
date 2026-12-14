@@ -1090,9 +1090,18 @@ activate_managed_release() {
     chmod 0700 "$backup"
     if ! "$unit_manager" validate-release "$release" || \
         ! "$unit_manager" install "$release" "$backup"; then
-        if [[ -n $engine_helper ]]; then
+        if [[ -n $engine_helper ]] && "$unit_manager" check-installed "$previous" >/dev/null 2>&1; then
             # The engine was switched before activation: switch it back.
             engine_abort || echo "jarvis updater: CRITICAL: engine switch restore failed; snapshot $schema_backup_id retained" >&2
+        elif [[ -n $engine_helper ]]; then
+            # The previous units are not intact: put the engine and data back,
+            # but start nothing on units that cannot be verified.
+            engine_restored=true
+            if "$engine_helper" restore "$schema_backup_id" && "$schema_backup_helper" restore "$schema_backup_id"; then
+                echo "jarvis updater: CRITICAL: previous engine and data restored, but the previous units could not be verified; services remain stopped" >&2
+            else
+                echo "jarvis updater: CRITICAL: engine switch restore failed; snapshot $schema_backup_id retained; services remain stopped" >&2
+            fi
         elif [[ -n $schema_backup_id ]]; then
             # Core was stopped before the cold snapshot. No candidate process
             # has started yet; restore original service availability.

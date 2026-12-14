@@ -1179,15 +1179,21 @@ engine_migrate fail JARVIS_UPDATER_READYZ_FAIL=true
 grep -Fq 'migration activation failed' "$fixture_dir/engine-migrate.log"
 grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
 grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
-# A unit install that fails after the switch (here: the device policy cannot
-# be written): the engine is switched back and the old services start again.
+# A unit install that fails after the switch on a host whose units cannot be
+# verified (here: the PolicyKit directory is not a directory, so the install
+# refuses before it writes anything and the previous units fail their check):
+# the engine and data go back, but nothing is started.
 mv "$fixture_dir/polkit" "$fixture_dir/polkit.saved"
 printf 'not a directory\n' > "$fixture_dir/polkit"
 engine_migrate fail
+grep -Fq 'unsafe PolicyKit directory' "$fixture_dir/engine-migrate.log"
 grep -Fq 'managed unit installation failed' "$fixture_dir/engine-migrate.log"
+grep -Fq 'previous units could not be verified; services remain stopped' "$fixture_dir/engine-migrate.log"
 grep -Eq "^engine switch txn\.[A-Za-z0-9]{8} " "$fixture_dir/systemctl.log"
 grep -Eq "^engine restore txn\.[A-Za-z0-9]{8}$" "$fixture_dir/systemctl.log"
-grep -Fxq 'start jarvis-core.service' "$fixture_dir/systemctl.log"
+if grep -Exq 'start jarvis-(core|surrealdb|config-broker)\.service' "$fixture_dir/systemctl.log"; then
+    echo 'services started on unverified units' >&2; exit 1
+fi
 rm -f -- "$fixture_dir/polkit"
 mv "$fixture_dir/polkit.saved" "$fixture_dir/polkit"
 # Success: preflight, snapshot, clients stopped, convert, switch, activate,

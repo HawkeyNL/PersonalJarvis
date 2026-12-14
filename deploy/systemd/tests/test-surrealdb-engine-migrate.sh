@@ -161,11 +161,15 @@ fi
 [[ ! -e $state/surrealdb && -d $state/.surrealdb-rocksdb-$id && -d $state/.surrealdb-engine-$id ]]
 grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
 [[ $(sha256sum < "$state/opt/docker-compose.yml") == '1bef60621e7f18599a8ccc2e91357080df14999e599099c466a067fd247c4ba3  -' ]]
-# No database container to stop here: the live one keeps running for later checks.
+# schema-backup create already stopped the database container; restore runs
+# twice, as an owner would after a stop.
+FIXTURE_CONTAINER="jarvis-engine-absent-$suffix" bash "$engine" restore "$id"
 FIXTURE_CONTAINER="jarvis-engine-absent-$suffix" bash "$engine" restore "$id"
 [[ $(tree) == "$live" && ! -e $state/.surrealdb-rocksdb-$id && ! -e $state/.surrealdb-engine-$id && ! -e $state/.surrealdb-converted-$id ]]
 grep -qxF "SURREALDB_IMAGE=$from" "$state/etc/surrealdb.env"
+[[ $(sha256sum < "$state/opt/docker-compose.yml") == '1bef60621e7f18599a8ccc2e91357080df14999e599099c466a067fd247c4ba3  -' ]]
 [[ -z $(compgen -G "$state/etc/.surrealdb.env.*") && -z $(compgen -G "$state/etc/surrealdb.env.v2-$id*") ]]
+[[ -z $(compgen -G "$state/opt/docker-compose.yml.*") ]]
 
 bash "$engine" convert "$id" "$from" "$to"
 [[ $(tree) == "$live" ]]

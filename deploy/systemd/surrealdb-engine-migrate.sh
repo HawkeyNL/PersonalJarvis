@@ -223,16 +223,18 @@ run_container() { # name image data-mount extra-mount store
 # Run a long client call while watching free space on the filesystem of DIR
 # (the root filesystem is shared with other services): below the floor the
 # container is killed and the conversion fails, and its cleanup frees the
-# space again. Standard output is discarded; standard error goes to ERR.
+# space again. Standard output is discarded; standard error goes to ERR, or
+# stays where it is when ERR is empty.
 watched() { # dir container err command...
     local dir=$1 container=$2 err=$3 pid free
     shift 3
-    "$@" >/dev/null 2>"$err" &
+    if [[ -n $err ]]; then "$@" >/dev/null 2>"$err" & else "$@" >/dev/null & fi
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         free=$(kib_free "$dir") || free=
         if [[ ! $free =~ ^[0-9]+$ ]] || (( free < space_floor_kib )); then
             timeout --kill-after=10 60 docker kill "$container" >/dev/null 2>&1 || true
+            kill "$pid" 2>/dev/null || true
             wait "$pid" || true
             fail "free space on $dir fell below $(( space_floor_kib / 1024 )) MiB; stopped $container"
         fi
@@ -334,7 +336,7 @@ convert() {
             fail "table $table still has a length-bounded array field"
         fi
     done <<< "$tables"
-    watched "$convert_work" "jarvis-engine-from-$suffix" /dev/stderr \
+    watched "$convert_work" "jarvis-engine-from-$suffix" '' \
         timeout --kill-after=30 "$limit" docker exec "jarvis-engine-from-$suffix" /surreal export --v3 --log error \
         --endpoint http://127.0.0.1:8000 --namespace "$namespace" --database "$db_name" /out/export.surql || \
         fail 'export from the old engine failed'
@@ -347,10 +349,10 @@ convert() {
     export_size=$(kib_used "$convert_work/out/export.surql")
     [[ $export_size =~ ^[0-9]+$ ]] || fail 'could not measure the export'
     if [[ $(stat -c %d -- "$convert_work") == "$(stat -c %d -- "$root")" ]]; then
-        need_space "$root" $(( 2 * (export_size * 11 / 10 + 65536) ))
+        need_space "$root" $(( 2 * (export_size * 11 / 10 + 65536) + space_floor_kib ))
     else
-        need_space "$convert_work" $(( export_size * 11 / 10 + 65536 ))
-        need_space "$root" $(( export_size * 11 / 10 + 65536 ))
+        need_space "$convert_work" $(( export_size * 11 / 10 + 65536 + space_floor_kib ))
+        need_space "$root" $(( export_size * 11 / 10 + 65536 + space_floor_kib ))
     fi
     # Exactly one line changes, and only by the FLEXIBLE keyword; otherwise
     # the export is not the one this release was tested with.
@@ -446,6 +448,9 @@ restore() {
     check_txn "$txn"
     old_tree="$root/.surrealdb-rocksdb-$txn"
     failed="$root/.surrealdb-converted-$txn"
+    # The saved copies stay after a successful switch: putting them back
+    # then would point the old engine at the only, converted store.
+    [[ ! -e $backups/$txn/committed ]] || fail 'this switch was committed; restoring the old engine is refused'
     systemctl stop jarvis-core.service jarvis-surrealdb.service || fail 'could not stop Core and SurrealDB'
     running=$(compose ps --status running -q) || fail 'cannot query the database container'
     [[ -z $running ]] || fail 'the database container is still running'

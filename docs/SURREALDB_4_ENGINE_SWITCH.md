@@ -103,22 +103,30 @@ that has no `committed` file, and the release that was being installed
 readlink -f /opt/jarvis/current
 ```
 
-**It points at `vNEW`.** The updater was killed after activation started.
-Check whether Core is healthy on the new engine:
+**It points at `vNEW`.** The updater was killed after activation started,
+or while it was restoring. Recover forward only if all of these hold: the
+switch is still in place (the moved RocksDB tree and both saved copies
+exist), the running database is the 4.1.0 image, and Core is ready.
 
 ```bash
+sudo test -d /var/lib/jarvis/.surrealdb-rocksdb-txn.XXXXXXXX
+sudo test -f /etc/jarvis/surrealdb.env.v2-txn.XXXXXXXX
+sudo test -f /opt/jarvis/surrealdb/docker-compose.yml.v2-txn.XXXXXXXX
+sudo docker ps --filter label=com.docker.compose.project=jarvis-surrealdb --format '{{.Image}}'
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-If that succeeds, the switch itself completed: recover forward by committing
-the snapshot, and keep the retained trees until Core has run well for a
-while.
+The image must be the `to_image` digest in `/opt/jarvis/releases/vNEW/release.json`.
+A killed restore can leave `vNEW` active on the old engine and data, and
+Core may still report ready; committing then would lock in the wrong engine.
+If every check passes, commit the snapshot and keep the retained trees until
+Core has run well for a while:
 
 ```bash
 sudo /opt/jarvis/releases/vNEW/schema-backup commit txn.XXXXXXXX
 ```
 
-If Core is not ready, going back is not automated: stop `jarvis-core`, keep
+If any check fails, going back is not automated: stop `jarvis-core`, keep
 every tree and do not delete anything.
 
 **It points at `vOLD`.** Put the old engine back:
@@ -131,12 +139,19 @@ sudo /opt/jarvis/releases/vOLD/manage-systemd-units check-installed /opt/jarvis/
 
 The first command stops Core and SurrealDB, puts the previous env and compose
 file back and then renames the untouched RocksDB tree back, also after a
-switch that stopped between its two renames. You can run it again if it
-stops. The second command puts the snapshot back as the live database as
-well; it is a second copy of the same data. It refuses a second run once it
-has started (it leaves `/var/lib/jarvis/.surrealdb-failed-<txn>`): then keep
-both trees. If it fails for lack of space and the first command succeeded,
-the renamed RocksDB tree is the original data and you may go on.
+switch that stopped between its two renames. It refuses a committed switch.
+You can usually run it again if it stops. It refuses when a stop left both
+the database directory and `.surrealdb-converted-<txn>` (the boot recreates
+an empty database directory): the original tree is then still safe at
+`.surrealdb-rocksdb-<txn>`; keep every tree and inspect them. The second
+command puts the snapshot back as the live database as well; it is a second
+copy of the same data. If the updater was killed while it took the snapshot
+(the transaction has no `complete` file), the live tree was never touched:
+skip this command. It refuses a second run once it has started (it leaves
+`/var/lib/jarvis/.surrealdb-failed-<txn>`), and a stop between its own two
+renames needs the same inspection: keep both trees. If it fails for lack of
+space and the first command succeeded, the renamed RocksDB tree is the
+original data and you may go on.
 
 The third command checks the systemd units. If the updater was killed after
 it installed the new release's units but before it switched `current`, they
