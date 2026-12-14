@@ -55,7 +55,7 @@ for migration in "${migrations[@]}"; do
     if ! out=$("$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
         --auth-level root --namespace jarvis --database core < "$migration" 2>&1); then
         echo "applying ${migration##*/} failed:" >&2
-        head -c 4000 <<< "$out" >&2
+        grep -vE '^[[:space:]]*(\[\]|\[NONE\])?[[:space:]]*$' <<< "$out" | head -c 4000 >&2
         exit 1
     fi
 done
