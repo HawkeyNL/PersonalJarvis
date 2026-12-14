@@ -51,9 +51,12 @@ SQL
 owner=0190f0aa-0000-7000-8000-00000000a001
 migrations=("$repo"/schema/surreal/[0-9]*.surql)
 # One file at a time, so a failure names its migration and shows the error.
+# The 4.x `surreal sql` client runs each statement on its own and refuses
+# BEGIN/COMMIT; Core applies the migrations as transactions, a fresh fixture
+# does not need them.
 for migration in "${migrations[@]}"; do
-    if ! out=$("$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
-        --auth-level root --namespace jarvis --database core < "$migration" 2>&1); then
+    if ! out=$(grep -vxE '(BEGIN|COMMIT) TRANSACTION;' "$migration" | "$real_docker" exec -i "$name" /surreal sql \
+        --hide-welcome --endpoint ws://127.0.0.1:8000 --auth-level root --namespace jarvis --database core 2>&1); then
         echo "applying ${migration##*/} failed:" >&2
         grep -vE '^[[:space:]]*(\[\]|\[NONE\])?[[:space:]]*$' <<< "$out" | head -c 4000 >&2
         exit 1
