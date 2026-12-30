@@ -27,7 +27,7 @@ DEFINE FIELD IF NOT EXISTS sandbox_created_at ON coding_runs TYPE option<datetim
 DEFINE FIELD IF NOT EXISTS sandbox_cleanup_status ON coding_runs TYPE option<string>;
 -- The resume checkpoint is a structured object. A SCHEMAFULL table strips
 -- undeclared nested keys, which stored every checkpoint as {} and denied
--- every resume.
-DEFINE FIELD OVERWRITE checkpoint ON coding_sessions FLEXIBLE TYPE option<object>;
+-- every resume. FLEXIBLE follows the type: SurrealDB 4 rejects it before.
+DEFINE FIELD OVERWRITE checkpoint ON coding_sessions TYPE option<object> FLEXIBLE;
 UPDATE schema_version:baseline SET version = 10, applied_at = time::now();
 COMMIT TRANSACTION;

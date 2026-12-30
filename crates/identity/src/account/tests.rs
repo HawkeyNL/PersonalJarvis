@@ -1,5 +1,6 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
 
 const PASSWORD: &str = "fixture account password never used in production";
@@ -16,13 +17,16 @@ async fn first_account_is_atomic_expiring_and_cannot_be_reopened(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("activation_fixture_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("activation_fixture_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     assert!(bootstrap_available(&db).await?);
     let key = SigningKey::from_bytes(&rand::random());
@@ -109,13 +113,16 @@ async fn signed_account_changes_enforce_password_and_revoke_sessions(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("account_fixture_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("account_fixture_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let owner = create_user(&db, "fixture owner").await?;
@@ -254,15 +261,15 @@ async fn password_change_after_bootstrap_replaces_the_bootstrap_verifier(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!(
-        "password_change_fixture_{}",
-        Uuid::now_v7().simple()
-    ))
-    .use_db("fixture")
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("password_change_fixture_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
     .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let key = SigningKey::from_bytes(&rand::random());
@@ -294,9 +301,9 @@ async fn password_change_after_bootstrap_replaces_the_bootstrap_verifier(
 
     let rows: Option<i64> = db
         .query("RETURN array::len(SELECT id FROM account_passwords WHERE user_id = $user)")
-        .bind(("user", owner.id.to_string()))
+        .bind_vars(("user", owner.id.to_string()))
         .await?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(rows, Some(1));
     let login_as = |password: &str| {
         let db = &db;
@@ -324,13 +331,16 @@ async fn password_change_after_bootstrap_replaces_the_bootstrap_verifier(
 async fn fixture_db(prefix: &str) -> Result<Database, Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("{prefix}_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("{prefix}_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     Ok(db)
 }
@@ -459,13 +469,16 @@ async fn password_recovery_needs_signature_and_root_confirmation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("recovery_fixture_{}", Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("recovery_fixture_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let key = SigningKey::from_bytes(&rand::random());
     let hash = |password: &str| {
@@ -650,7 +663,7 @@ async fn password_recovery_needs_signature_and_root_confirmation(
     let verifiers: Option<i64> = db
         .query("RETURN array::len(SELECT id FROM account_recoveries WHERE verifier IS NOT NONE)")
         .await?
-        .take(0)?;
+        .take_serde(0)?;
     assert_eq!(verifiers, Some(0));
     assert!(login_as(PASSWORD).await.is_err());
     login_as(recovered).await?;
@@ -684,7 +697,7 @@ async fn password_recovery_needs_signature_and_root_confirmation(
                 "RETURN array::len(SELECT id FROM account_recoveries WHERE verifier IS NOT NONE)",
             )
             .await?
-            .take(0)?;
+            .take_serde(0)?;
         Ok::<_, Box<dyn std::error::Error>>(count)
     };
 
@@ -700,7 +713,7 @@ async fn password_recovery_needs_signature_and_root_confirmation(
     db.query(
         "UPDATE account_recoveries SET expires_at = time::now() - 1s WHERE record::id(id) = $id",
     )
-    .bind(("id", expired.to_string()))
+    .bind_vars(("id", expired.to_string()))
     .await?
     .check()?;
     assert!(pending_recoveries(&db, owner.id).await?.is_empty());
@@ -710,8 +723,8 @@ async fn password_recovery_needs_signature_and_root_confirmation(
     // The cooldown is enforced again at confirmation.
     let stale = fresh(device.id, key.clone()).await?;
     db.query("CREATE account_recoveries SET id = 'recent', user_id = $user, device_id = $device, slot = 'recent', verifier = NONE, status = 'confirmed', created_at = time::now(), expires_at = time::now(), resolved_at = time::now()")
-        .bind(("user", owner.id.to_string()))
-        .bind(("device", device.id.to_string()))
+        .bind_vars(("user", owner.id.to_string()))
+        .bind_vars(("device", device.id.to_string()))
         .await?
         .check()?;
     assert!(confirm_recovery(&db, owner.id, stale).await.is_err());
@@ -807,7 +820,7 @@ async fn only_a_live_revoke_claim_reports_the_last_approver(
         db.query(format!(
             "UPDATE account_actions SET {state} WHERE record::id(id) = $id"
         ))
-        .bind(("id", request.request_id.to_string()))
+        .bind_vars(("id", request.request_id.to_string()))
         .await?
         .check()?;
         assert!(
@@ -816,7 +829,7 @@ async fn only_a_live_revoke_claim_reports_the_last_approver(
         );
     }
     db.query("DELETE account_actions WHERE record::id(id) = $id")
-        .bind(("id", request.request_id.to_string()))
+        .bind_vars(("id", request.request_id.to_string()))
         .await?
         .check()?;
     assert!(matches!(refusal().await, IdentityError::AuthFailed));
@@ -897,7 +910,7 @@ async fn age_anchor(
     db.query(format!(
         "UPDATE sessions SET password_verified_at = time::now() - {age} WHERE record::id(id) = $id"
     ))
-    .bind(("id", session.session.id.to_string()))
+    .bind_vars(("id", session.session.id.to_string()))
     .await?
     .check()?;
     Ok(())
@@ -979,7 +992,7 @@ async fn biometric_renewal_needs_a_live_password_login_of_at_most_30_days(
     // (write skew) carries the old revision and cannot anchor renewal.
     sign_in(&db, &phone, Some(PASSWORD)).await?;
     db.query("UPDATE account_passwords SET revision = 'rotated' WHERE user_id = $user")
-        .bind(("user", owner.to_string()))
+        .bind_vars(("user", owner.to_string()))
         .await?
         .check()?;
     assert!(matches!(

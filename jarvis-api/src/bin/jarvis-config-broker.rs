@@ -4,6 +4,7 @@
 //! reaching this socket, because every request is independently device-signed,
 //! bound to the exact file version and consumed once here.
 
+use jarvis_store::serde_bridge::BindExt;
 use std::{
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -428,7 +429,7 @@ fn atomic_root_write_like(
 
 async fn audit(db: &jarvis_store::Database, request: &SignedRequest, outcome: &str) {
     let _ = db.query("CREATE security_audit SET id = $id, ts = time::now(), device_id = $device_id, event = 'privileged_config', outcome = $outcome, detail = $detail RETURN NONE")
-        .bind(json!({"id": uuid::Uuid::now_v7().to_string(), "device_id": request.device_id.to_string(), "outcome": outcome, "detail": request.operation.action()})).await;
+        .bind_vars(json!({"id": uuid::Uuid::now_v7().to_string(), "device_id": request.device_id.to_string(), "outcome": outcome, "detail": request.operation.action()})).await;
 }
 
 #[cfg(test)]

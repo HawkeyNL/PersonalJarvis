@@ -46,7 +46,7 @@ mkdir -p "$tmp/data"
 
 install -o root -g root -m 0600 /dev/null "$env_file"
 cat > "$env_file" <<EOF
-SURREALDB_IMAGE=surrealdb/surrealdb@sha256:d653f6c8a89e81f865ee31cd2f587c50f50ace922175e04150b1e385d2f86011
+SURREALDB_IMAGE=surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e
 SURREAL_ROOT_USER=root
 SURREAL_ROOT_PASSWORD=$test_root_password
 EOF

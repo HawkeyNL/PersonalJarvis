@@ -4,6 +4,7 @@
 //! concrete proposals but never acts; carrying one out goes through the approval
 //! gate, and the Core + `Jarvis.md` stay owner-only, manual.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::sync::atomic::Ordering;
 
 use axum::{extract::State, http::StatusCode, Json};
@@ -63,8 +64,8 @@ pub(crate) async fn system_brain_set(
     let user_id = authed.user.id.to_string();
     state.db.query(
         "UPSERT $record SET id = $id, user_id = $user_id, provider = $provider, model = $model, updated_at = time::now() RETURN NONE",
-    ).bind(("record", surrealdb::RecordId::from_table_key("owner_brain_preferences", user_id.as_str())))
-        .bind(json!({"id": user_id, "user_id": user_id, "provider": req.provider, "model": req.model})).await
+    ).bind_vars(("record", surrealdb::types::RecordId::new("owner_brain_preferences", user_id.as_str())))
+        .bind_vars(json!({"id": user_id, "user_id": user_id, "provider": req.provider, "model": req.model})).await
         .map_err(|_| internal_error())?
         .check()
         .map_err(|_| internal_error())?;
@@ -131,10 +132,10 @@ pub(crate) async fn brain_preference(db: &jarvis_store::Database, user_id: Uuid)
         .query(
             "SELECT provider, model FROM owner_brain_preferences WHERE user_id = $user_id LIMIT 1",
         )
-        .bind(json!({"user_id": user_id.to_string()}))
+        .bind_vars(json!({"user_id": user_id.to_string()}))
         .await
         .ok()
-        .and_then(|mut response| response.take(0).ok())
+        .and_then(|mut response| response.take_serde(0).ok())
         .flatten();
     match row {
         Some(BrainPreferenceRow {

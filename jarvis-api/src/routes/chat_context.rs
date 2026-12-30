@@ -1,4 +1,5 @@
 //! Canonical context for asynchronous runs. Client replicas are not history authority.
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::collections::{HashMap, HashSet};
 
 use jarvis_client_core::realtime::CanonicalMessage;
@@ -119,12 +120,12 @@ pub(crate) async fn local_only(
              WHERE conversation_id = $conversation AND user_id = $user \
              AND model != NONE AND string::starts_with(model, $local) LIMIT 1",
         )
-        .bind(
+        .bind_vars(
             json!({"conversation": conversation.to_string(), "user": user.to_string(),
             "local": LOCAL_MODEL_PREFIX}),
         )
         .await?
-        .take::<Vec<String>>(0)
+        .take_serde::<Vec<String>>(0)
     })
     .await;
     match found {
@@ -265,17 +266,17 @@ pub(super) async fn load(
          WHERE record::id(id) = $conversation AND user_id = $user \
          AND history_summary != NONE AND summary_untrusted != false LIMIT 1;",
         untrusted.join(" OR ")
-    )).bind(json!({"conversation": newest.conversation_id.to_string(), "user": user.to_string(),
+    )).bind_vars(json!({"conversation": newest.conversation_id.to_string(), "user": user.to_string(),
         "limit": MAX_CONTEXT_ROWS, "recall": RECALL_MODEL_PREFIX,
         "local_recall": LOCAL_RECALL_MODEL_PREFIX, "job": crate::jobs::chat::NOTICE_MODEL}))
         .await.map_err(|_| ())?;
-    let rows: Vec<Row> = response.take(0).map_err(|_| ())?;
-    let recall_rows: Vec<String> = response.take(1).map_err(|_| ())?;
+    let rows: Vec<Row> = response.take_serde(0).map_err(|_| ())?;
+    let recall_rows: Vec<String> = response.take_serde(1).map_err(|_| ())?;
     let recalled = !recall_rows.is_empty();
     // An unreadable answer counts as tainted: the turn goes on, nothing is
     // saved from it.
-    let untrusted_rows: Result<Vec<String>, _> = response.take(2);
-    let untrusted_summary: Result<Vec<String>, _> = response.take(3);
+    let untrusted_rows: Result<Vec<String>, _> = response.take_serde(2);
+    let untrusted_summary: Result<Vec<String>, _> = response.take_serde(3);
     let tainted = match (untrusted_rows, untrusted_summary) {
         (Ok(rows), Ok(summary)) => recalled || !rows.is_empty() || !summary.is_empty(),
         _ => {
@@ -400,12 +401,12 @@ async fn live_photos(
             "SELECT VALUE record::id(id) FROM chat_photos WHERE record::id(id) IN $ids \
              AND conversation_id = $conversation AND user_id = $user",
         )
-        .bind(
+        .bind_vars(
             json!({"ids": ids, "conversation": conversation.to_string(), "user": user.to_string()}),
         )
         .await
         .map_err(|_| ())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| ())?;
     Ok(live.iter().filter_map(|id| id.parse().ok()).collect())
 }

@@ -1,5 +1,6 @@
 use super::*;
 use jarvis_client_core::account::{account_approval_message, AccountApproval};
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use sha2::{Digest, Sha256};
 
 /// The Argon2 admission pools (`PasswordService::shared` and `pre_auth`) are
@@ -18,13 +19,16 @@ async fn first_activation_requires_local_network_code_and_password_atomically(
     let _argon2 = argon2_guard().await;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("bootstrap_http_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("bootstrap_http_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut fixture = state(db.clone(), None).await;
     let now = std::time::SystemTime::now()
@@ -218,13 +222,16 @@ async fn pairing_needs_a_password_once_the_owner_can_set_one(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("pairing_push_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("pairing_push_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut fixture = state(db.clone(), None).await;
     let (notifier, mut publishes) = ntfy_mock().await?;
@@ -293,13 +300,16 @@ async fn pairing_records_validated_candidate_details_for_the_approver(
     let _argon2 = argon2_guard().await;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("pairing_details_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("pairing_details_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let mut fixture = state(db.clone(), None).await;
     let (notifier, mut publishes) = ntfy_mock().await?;
@@ -513,13 +523,16 @@ async fn password_activation_requires_signed_approval_and_invalidates_live_sessi
     let _argon2 = argon2_guard().await;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("account_http_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("account_http_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let fixture = state(db.clone(), None).await;
     let hub = fixture.realtime.clone();
@@ -564,13 +577,16 @@ async fn desktop_devices_cannot_approve_setting_a_password(
     let _argon2 = argon2_guard().await;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("account_desktop_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("account_desktop_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let key = SigningKey::from_bytes(&rand::random());
@@ -578,7 +594,7 @@ async fn desktop_devices_cannot_approve_setting_a_password(
     let auth = jarvis_identity::authenticate(&db, &token).await?;
     for platform in ["linux", "windows"] {
         db.query("UPDATE devices SET platform = $platform")
-            .bind(("platform", platform))
+            .bind_vars(("platform", platform))
             .await?
             .check()?;
         let prepared = request(
@@ -611,13 +627,16 @@ async fn password_reset_waits_for_local_confirmation_after_signing(
     };
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("recovery_http_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("recovery_http_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let key = SigningKey::from_bytes(&rand::random());
@@ -699,15 +718,15 @@ async fn password_reset_waits_for_local_confirmation_after_signing(
 async fn last_approver_revoke_request_is_a_conflict() -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!(
-        "last_approver_http_{}",
-        uuid::Uuid::now_v7().simple()
-    ))
-    .use_db("fixture")
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("last_approver_http_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
     .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
@@ -731,13 +750,16 @@ async fn passwordless_login_renews_only_after_a_password_login(
     let _argon2 = argon2_guard().await;
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
-        username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
     })
     .await?;
-    db.use_ns(format!("renewal_http_{}", uuid::Uuid::now_v7().simple()))
-        .use_db("fixture")
-        .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("renewal_http_{}", uuid::Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
     jarvis_store::apply_baseline_schema(&db).await?;
     let app = build_router(state(db.clone(), None).await);
     let password = "disposable renewal fixture password";
@@ -792,7 +814,7 @@ async fn passwordless_login_renews_only_after_a_password_login(
         .query("SELECT VALUE outcome FROM security_audit WHERE event = 'auth.login' AND outcome = 'renewed'")
         .await?
         .check()?;
-    let renewed: Vec<String> = renewed.take(0)?;
+    let renewed: Vec<String> = renewed.take_serde(0)?;
     assert_eq!(renewed, ["renewed"]);
     Ok(())
 }

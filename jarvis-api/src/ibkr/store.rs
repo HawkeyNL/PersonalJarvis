@@ -4,6 +4,7 @@
 //! row here is an order, a mandate or a limit. Amounts cross this boundary
 //! as `Decimal` and are stored as strings.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::str::FromStr;
 
 use rust_decimal::Decimal;
@@ -156,7 +157,7 @@ pub async fn write_snapshot(db: &Database, portfolio: &Portfolio) -> Result<()> 
          DELETE ibkr_portfolio_history WHERE t < time::now() - {HISTORY_DAYS}d RETURN NONE; \
          COMMIT TRANSACTION;"
     ))
-    .bind(json!({
+    .bind_vars(json!({
         "positions": portfolio.positions.iter().map(position_row).collect::<Vec<_>>(),
         "as_of": rfc3339(portfolio.as_of)?,
         "base": BASE_CURRENCY,
@@ -166,9 +167,9 @@ pub async fn write_snapshot(db: &Database, portfolio: &Portfolio) -> Result<()> 
         "skipped": portfolio.skipped,
         "day_key": day,
     }))
-    .bind((
+    .bind_vars((
         "day",
-        surrealdb::RecordId::from_table_key("ibkr_portfolio_history", day),
+        surrealdb::types::RecordId::new("ibkr_portfolio_history", day),
     ))
     .await?
     .check()?;
@@ -225,7 +226,7 @@ pub async fn load_portfolio(db: &Database) -> Result<Option<Portfolio>> {
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
@@ -293,7 +294,7 @@ pub async fn last_sync_at(db: &Database) -> Result<Option<OffsetDateTime>> {
         .query("SELECT as_of FROM ibkr_portfolio:current")
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(rows.into_iter().next().map(|row| row.as_of))
 }
 
@@ -309,11 +310,11 @@ pub async fn load_history(
              SELECT t, value FROM ibkr_portfolio_history WHERE t >= <datetime>$since \
              ORDER BY t LIMIT {MAX_HISTORY_POINTS}"
         ))
-        .bind(json!({"since": rfc3339(since)?}))
+        .bind_vars(json!({"since": rfc3339(since)?}))
         .await?
         .check()?;
-    let as_of: Vec<AsOfRow> = response.take(0)?;
-    let points: Vec<PointRow> = response.take(1)?;
+    let as_of: Vec<AsOfRow> = response.take_serde(0)?;
+    let points: Vec<PointRow> = response.take_serde(1)?;
     let Some(as_of) = as_of.into_iter().next() else {
         return Ok(None);
     };
@@ -333,10 +334,10 @@ pub async fn load_history(
 pub async fn held_instrument(db: &Database, conid: i64) -> Result<Option<Instrument>> {
     let rows: Vec<Instrument> = db
         .query("SELECT symbol, name, currency FROM ibkr_positions WHERE conid = $conid LIMIT 1")
-        .bind(json!({"conid": conid}))
+        .bind_vars(json!({"conid": conid}))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(rows.into_iter().next())
 }
 
@@ -374,13 +375,16 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("ibkr_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("ibkr_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
 

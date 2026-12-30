@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Actual RocksDB cold-copy recovery in an isolated disposable container.
+# Actual SurrealKV cold-copy recovery in an isolated disposable container.
 set -euo pipefail
 [[ $EUID == 0 && ${GITHUB_ACTIONS:-} == true ]] || { echo 'CI root fixture only' >&2; exit 1; }
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -16,8 +16,8 @@ chmod 0700 "$fixture/state" "$fixture/state/surrealdb"
 "$real_docker" run -d --name "$name" --network none --user 0:0 \
     --cap-drop ALL --security-opt no-new-privileges:true \
     -e SURREAL_USER=root -e SURREAL_PASS=disposable-cold-fixture-password \
-    -v "$fixture/state/surrealdb:/data" surrealdb/surrealdb:v2.6.5 \
-    start --bind 127.0.0.1:8000 rocksdb:/data/jarvis.db >/dev/null
+    -v "$fixture/state/surrealdb:/data" surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e \
+    start --bind 127.0.0.1:8000 surrealkv:/data/jarvis.db >/dev/null
 ready() {
     for attempt in $(seq 1 30); do
         if "$real_docker" exec "$name" /surreal isready --endpoint http://127.0.0.1:8000 >/dev/null 2>&1; then return; fi
@@ -61,4 +61,4 @@ bash "$helper" restore "$id"
 ready
 result=$(printf 'SELECT * FROM marker;\n' | sql)
 jq -e 'length == 1 and (.[0] | length) == 1 and .[0][0].version == 6 and .[0][0].content == "canonical fixture"' <<< "$result" >/dev/null
-echo 'Real SurrealDB RocksDB cold snapshot restores previous data and removes candidate-only state'
+echo 'Real SurrealDB SurrealKV cold snapshot restores previous data and removes candidate-only state'

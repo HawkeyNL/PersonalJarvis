@@ -1,6 +1,8 @@
 # SurrealDB 3 migration plan (2.6.5 → 3.3.x)
 
-Status: **plan only.** No code, schema, CI or deployment change is part of
+Status: **superseded.** Core moved to SurrealDB 4.1.0 instead; see
+[SURREALDB_4_ENGINE_SWITCH.md](SURREALDB_4_ENGINE_SWITCH.md) for what was
+built. Kept for its background. Originally: **plan only.** No code, schema, CI or deployment change is part of
 this document. It was written against `origin/main` at `76668a7` (Core
 v0.0.49) on 2026-10-04.
 

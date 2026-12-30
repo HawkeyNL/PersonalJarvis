@@ -4,6 +4,7 @@
 //! returned, so such text is not passed on again (only one step deep).
 //! With memory on, the owner's saved notes that hold every keyword come
 //! along, fenced the same way; strict ones only when the caller allows them.
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -157,14 +158,14 @@ async fn find(
     }
     let rows: Vec<Row> = db
         .query(query(terms.len(), with_local_only))
-        .bind(bind)
+        .bind_vars(bind)
         .await
         .map_err(|_| ())?
         // Every statement or none: a failed `LET $locked` must never leave
         // the search to run without it.
         .check()
         .map_err(|_| ())?
-        .take(1)
+        .take_serde(1)
         .map_err(|_| ())?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -180,10 +181,10 @@ async fn find(
             "SELECT record::id(id) AS id, title FROM conversations \
              WHERE record::id(id) IN $ids AND user_id = $user",
         )
-        .bind(json!({"ids": ids, "user": user.to_string()}))
+        .bind_vars(json!({"ids": ids, "user": user.to_string()}))
         .await
         .map_err(|_| ())?
-        .take(0)
+        .take_serde(0)
         .map_err(|_| ())?;
     let titles: HashMap<String, String> = titles.into_iter().map(|t| (t.id, t.title)).collect();
     let live = rows
@@ -468,13 +469,16 @@ mod tests {
         use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("chat_search_{}", Uuid::now_v7().simple()))
-            .use_db("fixture")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("chat_search_{}", Uuid::now_v7().simple()),
+            "fixture",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let owner = Uuid::now_v7();
         let stranger = Uuid::now_v7();

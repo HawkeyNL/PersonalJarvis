@@ -17,7 +17,7 @@ struct BootstrapBindings {
 struct ApprovalBindings {
     #[serde(flatten)]
     fields: serde_json::Value,
-    password_record: surrealdb::RecordId,
+    password_record: surrealdb::types::RecordId,
 }
 
 /// Called only after the API verifies a locally provisioned activation code
@@ -328,7 +328,7 @@ pub async fn approve_action(
             fields: json!({"id":id.to_string(), "user":user.to_string(), "device":device.to_string(),
             "action":action.as_str(), "target":challenge.target.to_string(),
             "approver_platforms":APPROVER_PLATFORMS}),
-            password_record: surrealdb::RecordId::from_table_key(
+            password_record: surrealdb::types::RecordId::new(
                 "account_passwords",
                 user.to_string(),
             ),

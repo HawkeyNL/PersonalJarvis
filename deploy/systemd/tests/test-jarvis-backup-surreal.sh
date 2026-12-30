@@ -19,8 +19,8 @@ cleanup() {
     rm -rf -- "$fixture"
 }
 trap cleanup EXIT
-"$real_docker" pull -q surrealdb/surrealdb:v2.6.5 >/dev/null
-image=$("$real_docker" image inspect --format '{{index .RepoDigests 0}}' surrealdb/surrealdb:v2.6.5)
+"$real_docker" pull -q surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e >/dev/null
+image=$("$real_docker" image inspect --format '{{index .RepoDigests 0}}' surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e)
 [[ $image =~ ^surrealdb/surrealdb@sha256:[0-9a-f]{64}$ ]]
 "$real_docker" run -d --name "$name" --network none --user 0:0 \
     --cap-drop ALL --security-opt no-new-privileges:true \
@@ -31,6 +31,9 @@ for attempt in $(seq 1 30); do
     (( attempt < 30 )) || { echo 'fixture database did not become ready' >&2; exit 1; }
     sleep 1
 done
+# SurrealDB 4 does not create a namespace or database on first use.
+printf 'DEFINE NAMESPACE jarvis; USE NS jarvis; DEFINE DATABASE core;\n' | "$real_docker" exec -i "$name" /surreal sql \
+    --hide-welcome --endpoint ws://127.0.0.1:8000 --auth-level root >/dev/null
 "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
     --auth-level root --namespace jarvis --database core >/dev/null <<'SQL'
 DEFINE TABLE device SCHEMAFULL;
@@ -47,8 +50,18 @@ SQL
 # with rows written the way Core writes them.
 owner=0190f0aa-0000-7000-8000-00000000a001
 migrations=("$repo"/schema/surreal/[0-9]*.surql)
-cat "${migrations[@]}" | "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
-    --auth-level root --namespace jarvis --database core >/dev/null
+# One file at a time, so a failure names its migration and shows the error.
+# The 4.x `surreal sql` client answers COMMIT with "Cannot COMMIT without
+# starting a transaction"; Core applies the migrations as transactions, a
+# fresh fixture does not need them.
+for migration in "${migrations[@]}"; do
+    if ! out=$(grep -vxE '(BEGIN|COMMIT) TRANSACTION;' "$migration" | "$real_docker" exec -i "$name" /surreal sql \
+        --hide-welcome --endpoint ws://127.0.0.1:8000 --auth-level root --namespace jarvis --database core 2>&1); then
+        echo "applying ${migration##*/} failed:" >&2
+        grep -vE '^[[:space:]]*(\[\]|\[NONE\])?[[:space:]]*$' <<< "$out" | head -c 4000 >&2
+        exit 1
+    fi
+done
 "$real_docker" exec -i "$name" /surreal sql --hide-welcome --endpoint ws://127.0.0.1:8000 \
     --auth-level root --namespace jarvis --database core >/dev/null <<SQL
 CREATE users SET id = '$owner', display_name = 'Jarvis owner', status = 'active', created_at = time::now(), updated_at = time::now();
@@ -125,15 +138,16 @@ jq -e '[.tables[] | {(.table): .restored}] | add
     | .conversation == 3 and .device == 2 and .empty_table == 0 and .schema_version == 1
       and .users == 1 and .account_passwords == 1 and .devices == 1 and .device_keys == 1' <<< "$manifest" >/dev/null
 jq -e '[.tables[] | select(.restored != .live_before)] == []' <<< "$manifest" >/dev/null
-# Array fields (roadmaps.phases and others) need their `x[*]` definitions
-# rewritten to OVERWRITE; the archived export is the normalized one.
-jq -e '.normalized_field_definitions >= 3' <<< "$manifest" >/dev/null
+# SurrealDB 4 exports every field definition with OVERWRITE, the array
+# fields' `x[*]` definitions included, so nothing needs normalizing and the
+# disposable restore above imported the export as it is.
+jq -e '.normalized_field_definitions == 0' <<< "$manifest" >/dev/null
 export_hash=$(gpg --batch --quiet --homedir "$fixture/keys" -d "$fixture/open/surrealdb.surql.zst.gpg" 2>/dev/null \
     | zstd -dq | sha256sum | cut -d' ' -f1)
 [[ $export_hash == "$(jq -r .export_sha256 <<< "$manifest")" ]]
-overwrites=$(gpg --batch --quiet --homedir "$fixture/keys" -d "$fixture/open/surrealdb.surql.zst.gpg" 2>/dev/null \
-    | zstd -dq | grep -c '^DEFINE FIELD OVERWRITE ')
-[[ $overwrites == "$(jq -r .normalized_field_definitions <<< "$manifest")" ]]
+elements=$(gpg --batch --quiet --homedir "$fixture/keys" -d "$fixture/open/surrealdb.surql.zst.gpg" 2>/dev/null \
+    | zstd -dq | grep -cE '^DEFINE FIELD OVERWRITE phases(\[\*\]|\.\*) ON roadmaps ')
+[[ $elements == 1 ]]
 
 # A concurrent run is refused without touching the archive.
 before=$(sha256sum "$archive")

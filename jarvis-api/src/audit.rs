@@ -5,6 +5,7 @@
 //! includes rows written by the Codex and config brokers.
 
 use axum::{extract::State, Json};
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
@@ -39,7 +40,7 @@ pub(crate) async fn record_agent_audit(
          action_type = $action_type, detail = $detail, risk_class = $risk_class, \
          outcome = $outcome, note = $note RETURN NONE",
         )
-        .bind(json!({
+        .bind_vars(json!({
             "id": Uuid::now_v7().to_string(), "device_id": device_id.to_string(),
             "action_type": action_type, "detail": detail, "risk_class": risk_class,
             "outcome": outcome, "note": note,
@@ -73,7 +74,7 @@ pub(crate) async fn record_security_event_db(
             "CREATE security_audit SET id = $id, ts = time::now(), device_id = $device_id, \
          event = $event, outcome = $outcome, detail = $detail RETURN NONE",
         )
-        .bind(json!({
+        .bind_vars(json!({
             "id": Uuid::now_v7().to_string(),
             "device_id": device_id.map(|id| id.to_string()), "event": event,
             "outcome": outcome, "detail": detail,
@@ -168,7 +169,7 @@ pub async fn prune_security_audit(db: &jarvis_store::Database) -> Result<usize, 
     let mut total = 0;
     for _ in 0..RETENTION_MAX_BATCHES {
         let mut response = db.query(query.as_str()).await?.check()?;
-        let deleted: Option<usize> = response.take(2)?;
+        let deleted: Option<usize> = response.take_serde(2)?;
         let deleted = deleted.unwrap_or(0);
         total += deleted;
         if deleted < RETENTION_BATCH {
@@ -277,7 +278,7 @@ pub(crate) async fn security_audit_log(
     let mut response = match state.db.query(
         "SELECT device_id, event, outcome, detail, ts FROM security_audit ORDER BY ts DESC LIMIT 100",
     ).await { Ok(response) => response, Err(error) => { tracing::warn!(%error, "failed to read security audit"); return Json(json!({"entries": []})); } };
-    let rows: Vec<SecurityRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<SecurityRow> = response.take_serde(0).unwrap_or_default();
     Json(json!({"entries": rows.into_iter().map(|row| json!({
         "device_id": row.device_id, "event": row.event, "outcome": row.outcome,
         "detail": row.detail, "ts": row.ts.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
@@ -298,7 +299,7 @@ pub(crate) async fn agent_audit_log(_authed: Authed, State(state): State<AppStat
     let mut response = match state.db.query(
         "SELECT action_type, risk_class, outcome, note, ts FROM agent_audit ORDER BY ts DESC LIMIT 50",
     ).await { Ok(response) => response, Err(error) => { tracing::warn!(%error, "failed to read agent audit"); return Json(json!({"enabled": state.agent_enabled, "entries": []})); } };
-    let rows: Vec<AgentRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<AgentRow> = response.take_serde(0).unwrap_or_default();
     Json(
         json!({"enabled": state.agent_enabled, "entries": rows.into_iter().map(|row| json!({
         "action": row.action_type, "risk": row.risk_class, "outcome": row.outcome,
@@ -329,9 +330,8 @@ mod tests {
     }
 
     #[test]
-    fn retention_query_parses() {
+    fn retention_query_is_bounded() {
         let query = prune_query();
         assert!(query.contains("180d LIMIT 5000"));
-        surrealdb::syn::parse(&query).unwrap();
     }
 }

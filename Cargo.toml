@@ -45,10 +45,11 @@ axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["trace", "cors"] }
 
 # database
-# SurrealDB 2.6 is deliberately pinned to the server major/minor used by the
-# Home Node.  We only enable the websocket client transport: the database stays
-# a separate, private service and is never embedded in the Core process.
-surrealdb = { version = "2.6.5", default-features = false, features = ["protocol-ws", "rustls"] }
+# The SDK is pinned to the exact SurrealDB server release of the Home Node.
+# Only the websocket client transport is enabled: the database stays a
+# separate, private service on loopback (plain ws, no TLS stack) and is never
+# embedded in the Core process. Queries go through jarvis_store::serde_bridge.
+surrealdb = { version = "=4.1.0", default-features = false, features = ["protocol-ws"] }
 
 # serde
 serde = { version = "1", features = ["derive"] }

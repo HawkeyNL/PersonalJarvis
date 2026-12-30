@@ -6,6 +6,7 @@
 //! a task-scoped Codex credential provider; until then valid requests are
 //! audited and denied rather than falling back to a host Codex process.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -118,10 +119,10 @@ struct DurableSandboxOwnership<'a> {
 impl SandboxOwnershipRecorder for DurableSandboxOwnership<'_> {
     async fn created(&self, handle: &SandboxHandle) -> Result<(), CodingRunError> {
         let mut response = self.db.query("UPDATE coding_runs SET sandbox_provider='opensandbox',sandbox_id=$sandbox,sandbox_state='active',sandbox_created_at=time::now(),sandbox_cleanup_status=NONE,status='running',updated_at=time::now() WHERE record::id(id)=$run AND status='preparing' AND sandbox_id=NONE RETURN record::id(id) AS id")
-            .bind(json!({"run":self.run_id.to_string(),"sandbox":handle.provider_id}))
+            .bind_vars(json!({"run":self.run_id.to_string(),"sandbox":handle.provider_id}))
             .await.map_err(|_|CodingRunError::SandboxFailed)?;
         let rows: Vec<serde_json::Value> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|_| CodingRunError::SandboxFailed)?;
         if rows.len() != 1 {
             return Err(CodingRunError::SandboxFailed);
@@ -140,10 +141,10 @@ impl SandboxOwnershipRecorder for DurableSandboxOwnership<'_> {
             "cleanup_failed"
         };
         let mut response = self.db.query("UPDATE coding_runs SET sandbox_state=$state,sandbox_cleanup_status=$state,updated_at=time::now() WHERE record::id(id)=$run AND sandbox_id=$sandbox RETURN record::id(id) AS id")
-            .bind(json!({"run":self.run_id.to_string(),"sandbox":handle.provider_id,"state":state}))
+            .bind_vars(json!({"run":self.run_id.to_string(),"sandbox":handle.provider_id,"state":state}))
             .await.map_err(|_|CodingRunError::SandboxFailed)?;
         let rows: Vec<serde_json::Value> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|_| CodingRunError::SandboxFailed)?;
         if rows.len() != 1 {
             return Err(CodingRunError::SandboxFailed);
@@ -305,7 +306,7 @@ async fn reconcile_owned_sandboxes(state: &BrokerState) -> anyhow::Result<()> {
         // the crash window before sandbox_id could be persisted.
         manager.terminate(item.handle.clone()).await?;
         let _ = state.db.query("UPDATE coding_runs SET sandbox_provider='opensandbox',sandbox_id=$sandbox,sandbox_state='orphan_recovered',sandbox_cleanup_status='terminated',updated_at=time::now() WHERE record::id(id)=$run AND coding_session_id=$coding_session_key AND (sandbox_id=NONE OR sandbox_id=$sandbox) RETURN NONE")
-            .bind(json!({"run":item.handle.task_id.to_string(),"coding_session_key":item.coding_session_id.to_string(),"sandbox":item.handle.provider_id})).await?.check()?;
+            .bind_vars(json!({"run":item.handle.task_id.to_string(),"coding_session_key":item.coding_session_id.to_string(),"sandbox":item.handle.provider_id})).await?.check()?;
         audit(
             &state.db,
             None,
@@ -324,7 +325,7 @@ async fn reconcile_owned_sandboxes(state: &BrokerState) -> anyhow::Result<()> {
     }
     let mut response = state.db.query("SELECT record::id(id) AS run_id,reservation_id,user_id,status,sandbox_id,sandbox_state FROM coding_runs WHERE status IN ['queued','preparing','running','cancelling'] OR sandbox_state IN ['active','termination_requested','cleanup_failed'] LIMIT 1000")
         .await?.check()?;
-    let rows: Vec<serde_json::Value> = response.take(0)?;
+    let rows: Vec<serde_json::Value> = response.take_serde(0)?;
     if rows.len() == 1000 {
         bail!("Codex recovery scan exceeded bound");
     }
@@ -365,12 +366,12 @@ async fn reconcile_owned_sandboxes(state: &BrokerState) -> anyhow::Result<()> {
                 .await?;
         if matches!(status, "queued" | "preparing" | "running" | "cancelling") {
             state.db.query("UPDATE coding_runs SET status='failed',failure_category='broker_restarted',reservation_status='released',sandbox_state='terminated',sandbox_cleanup_status='terminated',updated_at=time::now(),completed_at=time::now() WHERE record::id(id)=$run AND status IN ['queued','preparing','running','cancelling'] RETURN NONE")
-                .bind(json!({"run":run_id.to_string()})).await?.check()?;
+                .bind_vars(json!({"run":run_id.to_string()})).await?.check()?;
         } else {
             // A terminal run whose cleanup record never landed: the manager
             // scan above proved its workload is gone.
             state.db.query("UPDATE coding_runs SET sandbox_state='terminated',sandbox_cleanup_status='terminated',reservation_status='released',updated_at=time::now() WHERE record::id(id)=$run AND sandbox_state IN ['active','termination_requested','cleanup_failed'] RETURN NONE")
-                .bind(json!({"run":run_id.to_string()})).await?.check()?;
+                .bind_vars(json!({"run":run_id.to_string()})).await?.check()?;
         }
     }
     // A broker can die after the conditional lease but before CREATE
@@ -378,7 +379,7 @@ async fn reconcile_owned_sandboxes(state: &BrokerState) -> anyhow::Result<()> {
     // only after the manager metadata scan proved no unowned workload remains.
     let mut leases = state.db.query("SELECT record::id(id) AS reservation_id,run_id FROM coding_reservations WHERE status='leased' LIMIT 1000")
         .await?.check()?;
-    let leases: Vec<serde_json::Value> = leases.take(0)?;
+    let leases: Vec<serde_json::Value> = leases.take_serde(0)?;
     if leases.len() == 1000 {
         bail!("Codex reservation recovery scan exceeded bound");
     }
@@ -399,10 +400,10 @@ async fn reconcile_owned_sandboxes(state: &BrokerState) -> anyhow::Result<()> {
         let mut present = state
             .db
             .query("SELECT status,sandbox_state FROM coding_runs WHERE record::id(id)=$run LIMIT 1")
-            .bind(json!({"run":run_id.to_string()}))
+            .bind_vars(json!({"run":run_id.to_string()}))
             .await?
             .check()?;
-        let rows: Vec<serde_json::Value> = present.take(0)?;
+        let rows: Vec<serde_json::Value> = present.take_serde(0)?;
         if rows.is_empty() {
             let _ = coding_reservations::finish(&state.db, reservation_id, run_id, false).await?;
             audit(
@@ -666,7 +667,7 @@ async fn admit_prepared_run(
     }
     let snapshot_sha = snapshot.sha256_hex();
     let created = state.db.query("CREATE coding_runs SET id=$run,request_id=$request,coding_session_id=$coding_session_key,user_id=$user,device_id=$device,repository_id=$repository_id,repository_owner=$repository_owner,repository_name=$repository_name,base_sha=$base,snapshot_sha256=$snapshot,reservation_id=$reservation,reservation_units=1,reservation_status='active',status='queued',summary=NONE,failure_category=NONE,artifacts=[],compute_class='subscription',sandbox_provider=NONE,sandbox_id=NONE,sandbox_state='not_created',sandbox_created_at=NONE,sandbox_cleanup_status=NONE,created_at=time::now(),updated_at=time::now(),completed_at=NONE RETURN NONE")
-        .bind(json!({
+        .bind_vars(json!({
             "run":run_id.to_string(),"request":signed.request_id.to_string(),
             "coding_session_key":claims.coding_session_id.to_string(),"user":signed.user_id.to_string(),
             "device":signed.device_id.to_string(),"repository_id":claims.repository.id,
@@ -733,10 +734,10 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         run_id,
     };
     let started = state.db.query("UPDATE coding_runs SET status='preparing',updated_at=time::now() WHERE record::id(id)=$run AND status='queued' RETURN record::id(id) AS id")
-        .bind(json!({"run":run_id.to_string()})).await;
+        .bind_vars(json!({"run":run_id.to_string()})).await;
     let started = started
         .ok()
-        .and_then(|mut result| result.take::<Vec<serde_json::Value>>(0).ok())
+        .and_then(|mut result| result.take_serde::<Vec<serde_json::Value>>(0).ok())
         .is_some_and(|rows| !rows.is_empty());
     if !started {
         state.authority.revoke_run(run_id, false);
@@ -800,7 +801,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         state.cleanup_healthy.store(false, Ordering::SeqCst);
         state.authority.revoke_run(run_id, false);
         let _ = state.db.query("UPDATE coding_runs SET failure_category='cleanup_required',updated_at=time::now() WHERE record::id(id)=$run AND status IN ['preparing','running','cancelling'] RETURN NONE")
-            .bind(json!({"run":run_id.to_string()})).await;
+            .bind_vars(json!({"run":run_id.to_string()})).await;
         state
             .active
             .lock()
@@ -860,8 +861,8 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
             // checkpoint has been stored. A concurrent cancellation may still
             // win the final transition; its run remains cancelled.
             let checkpoint_saved = state.db.query("UPDATE coding_sessions SET checkpoint=$checkpoint,state='suspended',updated_at=time::now() WHERE record::id(id)=$coding_session_key AND user_id=$user RETURN record::id(id) AS id")
-                .bind(json!({"checkpoint":checkpoint,"coding_session_key":result.coding_session_id.to_string(),"user":signed.user_id.to_string()}))
-                .await.ok().and_then(|mut response| response.take::<Vec<serde_json::Value>>(0).ok())
+                .bind_vars(json!({"checkpoint":checkpoint,"coding_session_key":result.coding_session_id.to_string(),"user":signed.user_id.to_string()}))
+                .await.ok().and_then(|mut response| response.take_serde::<Vec<serde_json::Value>>(0).ok())
                 .is_some_and(|rows| !rows.is_empty());
             let completed = if checkpoint_saved {
                 mark_run_finished(
@@ -929,7 +930,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         }
     }
     let _ = state.db.query("UPDATE coding_runs SET status='cancelled',failure_category='owner_cancelled',reservation_status='released',updated_at=time::now(),completed_at=time::now() WHERE record::id(id)=$run AND status='cancelling' RETURN NONE")
-        .bind(json!({"run":run_id.to_string()})).await;
+        .bind_vars(json!({"run":run_id.to_string()})).await;
     state.authority.revoke_run(run_id, false);
     let reservation_id = match &signed.operation {
         CodingOperation::StartCodingRun {
@@ -948,7 +949,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         Ok(true)
     ) {
         let _ = state.db.query("UPDATE coding_runs SET reservation_status='released' WHERE record::id(id)=$run AND reservation_status='active' RETURN NONE")
-            .bind(json!({"run":run_id.to_string()})).await;
+            .bind_vars(json!({"run":run_id.to_string()})).await;
     }
     state
         .active
@@ -1071,9 +1072,9 @@ async fn mark_run_finished(
     artifacts: &[String],
 ) -> anyhow::Result<bool> {
     let mut response = db.query("UPDATE coding_runs SET status=$status,summary=$summary,failure_category=$failure,artifacts=$artifacts,updated_at=time::now(),completed_at=time::now() WHERE record::id(id)=$run AND status IN ['queued','preparing','running','cancelling'] AND ($status!='completed' OR status='running') AND ($status='cancelled' OR status!='cancelling') RETURN record::id(id) AS id")
-        .bind(json!({"status":status,"summary":summary,"failure":failure,"artifacts":artifacts,"run":run_id.to_string()}))
+        .bind_vars(json!({"status":status,"summary":summary,"failure":failure,"artifacts":artifacts,"run":run_id.to_string()}))
         .await?.check()?;
-    let rows: Vec<serde_json::Value> = response.take(0)?;
+    let rows: Vec<serde_json::Value> = response.take_serde(0)?;
     Ok(!rows.is_empty())
 }
 
@@ -1084,9 +1085,9 @@ async fn run_status(
 ) -> anyhow::Result<String> {
     let mut response = db
         .query("SELECT status FROM coding_runs WHERE record::id(id)=$run AND user_id=$user LIMIT 1")
-        .bind(json!({"run":run_id.to_string(),"user":user_id.to_string()}))
+        .bind_vars(json!({"run":run_id.to_string(),"user":user_id.to_string()}))
         .await?;
-    let rows: Vec<serde_json::Value> = response.take(0)?;
+    let rows: Vec<serde_json::Value> = response.take_serde(0)?;
     rows.into_iter()
         .next()
         .and_then(|row| {
@@ -1117,8 +1118,8 @@ async fn cancel_run(
         .cloned()
         .context("run no longer active")?;
     let mut result = state.db.query("UPDATE coding_runs SET status='cancelling',updated_at=time::now() WHERE record::id(id)=$run AND user_id=$user AND status IN ['queued','preparing','running'] RETURN record::id(id) AS id")
-        .bind(json!({"run":run_id.to_string(),"user":user_id.to_string()})).await?;
-    let changed: Vec<serde_json::Value> = result.take(0)?;
+        .bind_vars(json!({"run":run_id.to_string(),"user":user_id.to_string()})).await?;
+    let changed: Vec<serde_json::Value> = result.take_serde(0)?;
     if changed.is_empty() && status != "cancelling" {
         bail!("coding run cannot be cancelled");
     }
@@ -1166,9 +1167,9 @@ async fn prepare_signed_run(
         };
     let mut result = db
         .query("SELECT repository,base_revision,objective,owner_constraints,state,checkpoint FROM coding_sessions WHERE record::id(id)=$id AND user_id=$user LIMIT 1")
-        .bind(json!({"id":session_id.to_string(),"user":signed.user_id.to_string()}))
+        .bind_vars(json!({"id":session_id.to_string(),"user":signed.user_id.to_string()}))
         .await?;
-    let rows: Vec<serde_json::Value> = result.take(0)?;
+    let rows: Vec<serde_json::Value> = result.take_serde(0)?;
     let row = rows
         .into_iter()
         .next()
@@ -1296,7 +1297,7 @@ async fn audit(
     detail: &str,
 ) {
     let _ = db.query("CREATE security_audit SET id=$id,ts=time::now(),device_id=$device_id,event='codex_broker',outcome=$outcome,detail=$detail RETURN NONE")
-        .bind(json!({"id":uuid::Uuid::now_v7().to_string(),"device_id":device_id.map(|id| id.to_string()),"outcome":outcome,"detail":detail})).await;
+        .bind_vars(json!({"id":uuid::Uuid::now_v7().to_string(),"device_id":device_id.map(|id| id.to_string()),"outcome":outcome,"detail":detail})).await;
 }
 
 #[cfg(test)]
@@ -1418,13 +1419,16 @@ mod tests {
     async fn disposable_db(prefix: &str) -> anyhow::Result<jarvis_store::Database> {
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("{prefix}_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("test")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("{prefix}_{}", uuid::Uuid::now_v7().simple()),
+            "test",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }
@@ -1479,10 +1483,10 @@ mod tests {
     ) -> anyhow::Result<String> {
         let mut response = db
             .query("SELECT status FROM coding_reservations WHERE record::id(id)=$id LIMIT 1")
-            .bind(json!({"id":reservation.to_string()}))
+            .bind_vars(json!({"id":reservation.to_string()}))
             .await?
             .check()?;
-        let rows: Vec<serde_json::Value> = response.take(0)?;
+        let rows: Vec<serde_json::Value> = response.take_serde(0)?;
         rows.first()
             .and_then(|row| row["status"].as_str())
             .map(str::to_owned)
@@ -1495,10 +1499,10 @@ mod tests {
     ) -> anyhow::Result<Option<serde_json::Value>> {
         let mut response = db
             .query("SELECT status,sandbox_state,reservation_status,failure_category FROM coding_runs WHERE record::id(id)=$run LIMIT 1")
-            .bind(json!({"run":run.to_string()}))
+            .bind_vars(json!({"run":run.to_string()}))
             .await?
             .check()?;
-        let rows: Vec<serde_json::Value> = response.take(0)?;
+        let rows: Vec<serde_json::Value> = response.take_serde(0)?;
         Ok(rows.into_iter().next())
     }
 
@@ -1853,7 +1857,7 @@ mod tests {
             "NONE"
         };
         db.query(format!("CREATE coding_runs SET id=$run,request_id=$request,coding_session_id=$coding_session_key,user_id=$user,device_id=$device,repository_id='fixture',repository_owner='Example',repository_name='Repo',base_sha=$base,snapshot_sha256=NONE,reservation_id=$reservation,reservation_units=1,reservation_status='active',status=$status,summary=NONE,failure_category=NONE,artifacts=[],compute_class='subscription',{sandbox},sandbox_state=$sandbox_state,sandbox_created_at=NONE,sandbox_cleanup_status=NONE,created_at=time::now(),updated_at=time::now(),completed_at={completed_at} RETURN NONE"))
-            .bind(json!({"run":run.to_string(),"request":uuid::Uuid::now_v7().to_string(),"coding_session_key":session.to_string(),"user":user.to_string(),"device":uuid::Uuid::now_v7().to_string(),"base":BASE_SHA,"reservation":reservation.to_string(),"status":status,"sandbox":sandbox_id,"sandbox_state":sandbox_state}))
+            .bind_vars(json!({"run":run.to_string(),"request":uuid::Uuid::now_v7().to_string(),"coding_session_key":session.to_string(),"user":user.to_string(),"device":uuid::Uuid::now_v7().to_string(),"base":BASE_SHA,"reservation":reservation.to_string(),"status":status,"sandbox":sandbox_id,"sandbox_state":sandbox_state}))
             .await?
             .check()?;
         Ok(())
@@ -2122,7 +2126,7 @@ mod tests {
         state: &str,
     ) -> anyhow::Result<()> {
         db.query("CREATE coding_sessions SET id=$id,user_id=$user,repository='Example/Repo',base_revision=$base,objective='Fix the bounded parser',owner_constraints=[],state=$state,checkpoint=NONE,created_at=time::now(),updated_at=time::now() RETURN NONE")
-            .bind(json!({"id":session.to_string(),"user":user.to_string(),"base":BASE_SHA,"state":state}))
+            .bind_vars(json!({"id":session.to_string(),"user":user.to_string(),"base":BASE_SHA,"state":state}))
             .await?
             .check()?;
         Ok(())
@@ -2240,10 +2244,10 @@ mod tests {
         let mut session = fixture
             .db
             .query("SELECT state,checkpoint FROM coding_sessions WHERE record::id(id)=$id LIMIT 1")
-            .bind(json!({"id":fixture.session.to_string()}))
+            .bind_vars(json!({"id":fixture.session.to_string()}))
             .await?
             .check()?;
-        let session: Vec<serde_json::Value> = session.take(0)?;
+        let session: Vec<serde_json::Value> = session.take_serde(0)?;
         assert_eq!(session[0]["state"], "suspended");
         assert_eq!(session[0]["checkpoint"]["summary"], "Reviewed fixture");
         let result = read_artifact(
@@ -2582,7 +2586,7 @@ mod tests {
         let (db, user, session, reservation) =
             reservation_fixture("codex_reservation_expired").await?;
         db.query("UPDATE coding_reservations SET expires_at=time::now()-1s WHERE record::id(id)=$id RETURN NONE")
-            .bind(json!({"id":reservation.to_string()}))
+            .bind_vars(json!({"id":reservation.to_string()}))
             .await?
             .check()?;
         assert!(coding_reservations::lease(
@@ -2822,7 +2826,7 @@ mod tests {
             .await?
             .context("reservation lease failed")?;
         db.query("CREATE coding_runs SET id=$run,request_id=$request,coding_session_id=$coding_session_key,user_id=$user,device_id=$device,repository_id='fixture',repository_owner='Example',repository_name='Repo',base_sha=$base,snapshot_sha256=NONE,reservation_id=$reservation,reservation_units=1,reservation_status='active',status='running',summary=NONE,failure_category=NONE,artifacts=[],compute_class='subscription',sandbox_provider='opensandbox',sandbox_id='stale-owned',sandbox_state='active',sandbox_created_at=time::now(),sandbox_cleanup_status=NONE,created_at=time::now(),updated_at=time::now(),completed_at=NONE RETURN NONE")
-            .bind(json!({"run":run.to_string(),"request":uuid::Uuid::now_v7().to_string(),"coding_session_key":session.to_string(),"user":user.to_string(),"device":uuid::Uuid::now_v7().to_string(),"base":"a".repeat(40),"reservation":reservation.to_string()}))
+            .bind_vars(json!({"run":run.to_string(),"request":uuid::Uuid::now_v7().to_string(),"coding_session_key":session.to_string(),"user":user.to_string(),"device":uuid::Uuid::now_v7().to_string(),"base":"a".repeat(40),"reservation":reservation.to_string()}))
             .await?.check()?;
         let items: ManagerItems = Arc::new(Mutex::new(vec![
             json!({"id":"stale-owned","metadata":{"jarvis.profile":"codex","jarvis.run_id":run.to_string(),"jarvis.session_id":session.to_string()}}),
@@ -2870,17 +2874,17 @@ mod tests {
         assert_eq!(items.lock().unwrap().len(), 3);
         let mut blocked = db
             .query("SELECT status FROM coding_reservations WHERE record::id(id)=$id LIMIT 1")
-            .bind(json!({"id":reservation.to_string()}))
+            .bind_vars(json!({"id":reservation.to_string()}))
             .await?
             .check()?;
-        let blocked: Vec<serde_json::Value> = blocked.take(0)?;
+        let blocked: Vec<serde_json::Value> = blocked.take_serde(0)?;
         assert_eq!(blocked[0]["status"], "leased");
         let mut stale = db
             .query("SELECT status,sandbox_state FROM coding_runs WHERE record::id(id)=$run LIMIT 1")
-            .bind(json!({"run":run.to_string()}))
+            .bind_vars(json!({"run":run.to_string()}))
             .await?
             .check()?;
-        let stale: Vec<serde_json::Value> = stale.take(0)?;
+        let stale: Vec<serde_json::Value> = stale.take_serde(0)?;
         assert_eq!(stale[0]["status"], "running");
         assert_eq!(stale[0]["sandbox_state"], "active");
         reject_delete.store(false, Ordering::SeqCst);
@@ -2891,15 +2895,15 @@ mod tests {
         assert_eq!(remaining[0]["id"], "unrelated");
         let mut rows = db
             .query("SELECT status,sandbox_state FROM coding_runs WHERE record::id(id)=$run LIMIT 1")
-            .bind(json!({"run":run.to_string()}))
+            .bind_vars(json!({"run":run.to_string()}))
             .await?
             .check()?;
-        let rows: Vec<serde_json::Value> = rows.take(0)?;
+        let rows: Vec<serde_json::Value> = rows.take_serde(0)?;
         assert_eq!(rows[0]["status"], "failed");
         assert_eq!(rows[0]["sandbox_state"], "terminated");
         let mut lease = db.query("SELECT status,api_spend_cents FROM coding_reservations WHERE record::id(id)=$id LIMIT 1")
-            .bind(json!({"id":reservation.to_string()})).await?.check()?;
-        let lease: Vec<serde_json::Value> = lease.take(0)?;
+            .bind_vars(json!({"id":reservation.to_string()})).await?.check()?;
+        let lease: Vec<serde_json::Value> = lease.take_serde(0)?;
         assert_eq!(lease[0]["status"], "released");
         assert_eq!(lease[0]["api_spend_cents"], 0);
         server.abort();

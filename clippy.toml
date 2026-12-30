@@ -1,0 +1,7 @@
+# The SurrealDB SDK binds and decodes its own value types. Core's bindings and
+# rows are serde types, and binding `serde_json::Value` directly compiles but
+# turns JSON null into NULL instead of NONE. Go through jarvis_store::serde_bridge.
+disallowed-methods = [
+    { path = "surrealdb::method::Query::bind", reason = "use jarvis_store::serde_bridge::BindExt::bind_vars" },
+    { path = "surrealdb::IndexedResults::take", reason = "use jarvis_store::serde_bridge::TakeExt::take_serde" },
+]

@@ -3084,6 +3084,7 @@ mod tests {
     use super::profile::tests::{fixture, fixture_json, MINT_A, MINT_B};
     use super::store::StrategyFamily;
     use super::*;
+    use jarvis_store::serde_bridge::TakeExt;
 
     fn d(value: &str) -> Decimal {
         Decimal::from_str(value).unwrap()
@@ -3726,13 +3727,16 @@ mod tests {
         use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
         let db = Surreal::new::<Ws>(std::env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &std::env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &std::env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: std::env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: std::env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("{prefix}_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("{prefix}_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }
@@ -4133,7 +4137,7 @@ mod tests {
 
     async fn trend_versions(db: &Database) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         let query = "SELECT VALUE version FROM memecoin_strategy_versions WHERE family = 'trend'";
-        Ok(db.query(query).await?.check()?.take(0)?)
+        Ok(db.query(query).await?.check()?.take_serde(0)?)
     }
 
     #[tokio::test]
@@ -4254,7 +4258,7 @@ mod tests {
             .query("SELECT volume_1h_usd, buys_1h, sells_1h FROM memecoin_observations")
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         assert_eq!(rows.len(), 14);
         for row in rows {
             assert_eq!(
@@ -5067,7 +5071,7 @@ mod tests {
             .query("SELECT event, outcome, detail, ts FROM security_audit ORDER BY ts")
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         let audited: Vec<(&str, &str, &str)> = audited
             .iter()
             .filter_map(|row| {

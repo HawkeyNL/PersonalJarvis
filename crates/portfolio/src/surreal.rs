@@ -1,3 +1,4 @@
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use std::str::FromStr;
 
 use serde::de::DeserializeOwned;
@@ -49,11 +50,11 @@ async fn one<T: DeserializeOwned>(
     query: &str,
     bindings: serde_json::Value,
 ) -> Result<Option<T>, PortfolioError> {
-    let mut response = db.query(query).bind(bindings).await.map_err(|error| {
+    let mut response = db.query(query).bind_vars(bindings).await.map_err(|error| {
         tracing::warn!(%error, "failed to query SurrealDB holding");
         PortfolioError::DatabaseSurreal
     })?;
-    response.take(0).map_err(|error| {
+    response.take_serde(0).map_err(|error| {
         tracing::warn!(%error, "failed to decode SurrealDB holding");
         PortfolioError::DatabaseSurreal
     })
@@ -74,7 +75,7 @@ pub async fn add_holding(
     let response = db.query(
         "CREATE holdings SET id = $id, user_id = $user_id, symbol = $symbol, quantity = $quantity, \
          avg_cost = $avg_cost, currency = $currency, created_at = time::now(), updated_at = time::now() RETURN NONE",
-    ).bind(json!({
+    ).bind_vars(json!({
         "id": id.to_string(), "user_id": user_id.to_string(), "symbol": symbol,
         "quantity": quantity.to_string(), "avg_cost": avg_cost.to_string(), "currency": currency,
     })).await.map_err(|error| {
@@ -94,11 +95,11 @@ pub async fn list_holdings(db: &Database, user_id: Uuid) -> Result<Vec<Holding>,
         .query(format!(
             "SELECT {FIELDS} FROM holdings WHERE user_id = $user_id ORDER BY symbol"
         ))
-        .bind(json!({"user_id": user_id.to_string()}))
+        .bind_vars(json!({"user_id": user_id.to_string()}))
         .await
         .map_err(|_| PortfolioError::DatabaseSurreal)?;
     let rows: Vec<StoredHolding> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|_| PortfolioError::DatabaseSurreal)?;
     rows.into_iter().map(TryInto::try_into).collect()
 }
@@ -121,7 +122,7 @@ pub async fn delete_holding(
     // The owner-scoped condition is repeated in the deletion itself. If a
     // concurrent delete wins, this remains a safe idempotent success.
     db.query("DELETE holdings WHERE record::id(id) = $id AND user_id = $user_id RETURN NONE")
-        .bind(bindings)
+        .bind_vars(bindings)
         .await
         .map_err(|_| PortfolioError::DatabaseSurreal)?
         .check()
@@ -148,16 +149,16 @@ mod tests {
         let namespace = format!("jarvis_portfolio_{}", Uuid::now_v7().simple());
         let db = Surreal::new::<Ws>(&endpoint).await?;
         db.signin(Root {
-            username: &username,
-            password: &password,
+            username: username.clone(),
+            password: password.clone(),
         })
         .await?;
-        db.use_ns(&namespace).use_db("core").await?;
+        jarvis_store::testing::use_scratch(&db, &namespace, "core").await?;
         jarvis_store::apply_baseline_schema(&db).await?;
 
         let user_id = Uuid::now_v7();
         db.query("CREATE users SET id = $id, display_name = 'tester', status = 'active', created_at = time::now(), updated_at = time::now()")
-            .bind(json!({"id": user_id.to_string()})).await?.check()?;
+            .bind_vars(json!({"id": user_id.to_string()})).await?.check()?;
         let holding = add_holding(
             &db,
             user_id,

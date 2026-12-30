@@ -51,7 +51,7 @@ stop_database() {
 # keeping the failed tree, so twice the database size must fit.
 require_snapshot_space() {
     local needed available required copies=1
-    # The database is still live here; du may race RocksDB file churn.
+    # The database is still live here; du may race the engine's file churn.
     needed=$(du -skx -- "$database" 2>/dev/null | awk '{print $1}') || true
     available=$(df -Pk -- "$backups" | awk 'NR == 2 {print $4}') || true
     [[ $needed =~ ^[0-9]+$ && $available =~ ^[0-9]+$ ]] || fail 'could not measure snapshot space; services were not stopped'
@@ -65,7 +65,7 @@ validate_tree() {
     safe_dir "$tree"
     bad=$(find "$tree" -xdev ! -type f ! -type d -print -quit)
     [[ -z $bad ]] || fail 'database snapshot contains a link or special file'
-    # RocksDB filenames are not user input. Reject ambiguous checksum paths.
+    # Engine (RocksDB or SurrealKV) filenames are not user input. Reject ambiguous checksum paths.
     while IFS= read -r -d '' name; do
         [[ $name =~ ^[A-Za-z0-9._/-]+$ && $name != *'/../'* ]] || fail 'unsafe database filename'
     done < <(cd "$tree" && find . -xdev -type f -print0)
@@ -111,12 +111,15 @@ case ${1:-} in
         safe_dir "$database"
         [[ ! -e $root/.surrealdb-failed-$2 ]] || fail 'recovery already started; preserve both trees for operator inspection'
         replacement=$(mktemp -d "$root/.surrealdb-restore.XXXXXXXX")
+        # A copy that failed partway is removed; once in place it is the database.
+        trap '[[ -z ${replacement:-} ]] || rm -rf -- "$replacement"' EXIT
         cp -a --reflink=auto -- "$transaction/database/." "$replacement/" || fail 'recovery copy failed; live tree unchanged'
         chmod 0700 "$replacement"
         diff -qr -- "$replacement" "$transaction/database" >/dev/null || fail 'recovery copy verification failed'
         sync -f "$replacement"
         mv -T -- "$database" "$root/.surrealdb-failed-$2"
         mv -T -- "$replacement" "$database"
+        replacement=
         sync -f "$root"
         echo 'jarvis schema backup: previous database restored; failed candidate data retained privately' >&2
         ;;

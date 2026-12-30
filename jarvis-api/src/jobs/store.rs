@@ -8,6 +8,7 @@
 //! in between wins and the runner reloads. All values are bound parameters;
 //! only constants are formatted into queries.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use jiff::tz::TimeZone;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -41,8 +42,8 @@ const JOB_FIELDS: &str = "record::id(id) AS id, kind, cadence, weekday, month_da
 const RUN_FIELDS: &str = "record::id(id) AS id, job_id, kind, slot_at, trigger, status, \
      error_code, summary, summary_source, priorities, started_at, finished_at";
 
-async fn run(db: &Database, query: &str, bindings: Value) -> Result<surrealdb::Response> {
-    Ok(db.query(query).bind(bindings).await?.check()?)
+async fn run(db: &Database, query: &str, bindings: Value) -> Result<surrealdb::IndexedResults> {
+    Ok(db.query(query).bind_vars(bindings).await?.check()?)
 }
 
 /// Serialises job creation, so the room checks and the write cannot
@@ -62,7 +63,7 @@ const SET_LAST_SLOT: &str =
     "last_slot_at = IF $last_slot_at = NONE THEN NONE ELSE <datetime>$last_slot_at END";
 
 async fn rows<T: DeserializeOwned>(db: &Database, query: &str, bindings: Value) -> Result<Vec<T>> {
-    Ok(run(db, query, bindings).await?.take(0)?)
+    Ok(run(db, query, bindings).await?.take_serde(0)?)
 }
 
 /// Every job, oldest first.
@@ -228,7 +229,7 @@ async fn write(db: &Database, job: &Job) -> Result<()> {
     });
     let mut last = None;
     for _ in 0..2 {
-        let response = db.query(query.as_str()).bind(bindings.clone()).await?;
+        let response = db.query(query.as_str()).bind_vars(bindings.clone()).await?;
         // A lost guard conflict fails the statements too (not the query).
         let Err(error) = response.check() else {
             return Ok(());
@@ -293,7 +294,7 @@ pub async fn update(
         }),
     )
     .await?
-    .take(1)?;
+    .take_serde(1)?;
     if updated.is_empty() {
         return Err(match get(db, id).await? {
             None => JobError::NotFound,
@@ -314,7 +315,7 @@ pub async fn delete(db: &Database, id: &str, expected: u64) -> Result<()> {
              DELETE scheduled_job_runs WHERE job_id = $id RETURN NONE; \
              COMMIT TRANSACTION;",
         )
-        .bind(json!({"id": id, "expected": expected}))
+        .bind_vars(json!({"id": id, "expected": expected}))
         .await?;
     let Err(error) = response.check() else {
         return Ok(());
@@ -358,11 +359,8 @@ pub async fn record_outcome(db: &Database, job_id: &str, failed: bool) -> Result
         json!({"id": job_id, "failed": failed, "max": MAX_FAILURES}),
     )
     .await?;
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(JobError::InvalidData)?;
-    let paused: Vec<String> = response.take(last)?;
+    let last = response.before_commit().ok_or(JobError::InvalidData)?;
+    let paused: Vec<String> = response.take_serde(last)?;
     Ok(!paused.is_empty())
 }
 
@@ -383,11 +381,8 @@ pub async fn delete_expired(db: &Database) -> Result<Vec<String>> {
         json!({}),
     )
     .await?;
-    let last = response
-        .num_statements()
-        .checked_sub(1)
-        .ok_or(JobError::InvalidData)?;
-    Ok(response.take(last)?)
+    let last = response.before_commit().ok_or(JobError::InvalidData)?;
+    Ok(response.take_serde(last)?)
 }
 
 /// Write the row of a run before it starts, or a `missed` row, and return
@@ -437,7 +432,7 @@ pub async fn start_run(
                RETURN NONE; \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "id": run_id,
             "job_id": job.id,
             "revision": job.revision,
@@ -671,8 +666,8 @@ pub async fn get_run(db: &Database, run_id: &str) -> Result<Option<(Run, Option<
         json!({"id": run_id}),
     )
     .await?;
-    let found: Vec<Run> = response.take(0)?;
-    let facts: Vec<Option<String>> = response.take(1)?;
+    let found: Vec<Run> = response.take_serde(0)?;
+    let facts: Vec<Option<String>> = response.take_serde(1)?;
     let Some(found) = found.into_iter().next() else {
         return Ok(None);
     };
@@ -695,7 +690,7 @@ pub async fn prune(db: &Database) -> Result<usize> {
     );
     let mut total = 0;
     for _ in 0..PRUNE_MAX_BATCHES {
-        let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take(2)?;
+        let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(2)?;
         let deleted = deleted.unwrap_or(0);
         total += deleted;
         if deleted < PRUNE_BATCH {
@@ -717,13 +712,16 @@ mod tests {
     async fn database() -> std::result::Result<Database, Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("jobs_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("jobs_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }
@@ -1148,12 +1146,12 @@ mod tests {
         let other = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         other
             .signin(Root {
-                username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-                password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+                username: env::var("JARVIS_SURREAL_TEST_USER")?,
+                password: env::var("JARVIS_SURREAL_TEST_PASS")?,
             })
             .await?;
-        let ns: Option<String> = db.query("RETURN session::ns()").await?.take(0)?;
-        other.use_ns(ns.ok_or("namespace")?).use_db("core").await?;
+        let ns: Option<String> = db.query("RETURN session::ns()").await?.take_serde(0)?;
+        jarvis_store::testing::use_scratch(&other, ns.ok_or("namespace")?, "core").await?;
         let overlap = |guard: bool| {
             let txn = |conn: &Database, row: &str| {
                 let query = format!(

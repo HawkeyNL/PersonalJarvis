@@ -6,6 +6,7 @@
 //! session. This preserves the SQL implementation's one-use challenge rule
 //! without relying on a read-then-write race.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
 use sha2::Digest;
@@ -40,10 +41,12 @@ async fn one<T: DeserializeOwned, B: Serialize + 'static>(
 ) -> Result<Option<T>, IdentityError> {
     let mut response = db
         .query(query)
-        .bind(bindings)
+        .bind_vars(bindings)
         .await
         .map_err(|_| IdentityError::DatabaseSurreal)?;
-    response.take(0).map_err(|_| IdentityError::DatabaseSurreal)
+    response
+        .take_serde(0)
+        .map_err(|_| IdentityError::DatabaseSurreal)
 }
 
 async fn many<T: DeserializeOwned, B: Serialize + 'static>(
@@ -53,10 +56,12 @@ async fn many<T: DeserializeOwned, B: Serialize + 'static>(
 ) -> Result<Vec<T>, IdentityError> {
     let mut response = db
         .query(query)
-        .bind(bindings)
+        .bind_vars(bindings)
         .await
         .map_err(|_| IdentityError::DatabaseSurreal)?;
-    response.take(0).map_err(|_| IdentityError::DatabaseSurreal)
+    response
+        .take_serde(0)
+        .map_err(|_| IdentityError::DatabaseSurreal)
 }
 
 async fn execute<B: Serialize + 'static>(
@@ -65,7 +70,7 @@ async fn execute<B: Serialize + 'static>(
     bindings: B,
 ) -> Result<(), IdentityError> {
     db.query(query)
-        .bind(bindings)
+        .bind_vars(bindings)
         .await
         .map_err(|_| IdentityError::DatabaseSurreal)?
         .check()
@@ -197,7 +202,7 @@ pub async fn bootstrap_register_first_device(
     }
     let claim = db
         .query("CREATE ONLY bootstrap_state:owner SET id = 'owner', claimed_at = time::now(), device_id = $device_id")
-        .bind(json!({ "device_id": "bootstrap-claimed" }))
+        .bind_vars(json!({ "device_id": "bootstrap-claimed" }))
         .await
         .map_err(|_| IdentityError::AuthFailed)?;
     claim.check().map_err(|_| IdentityError::AuthFailed)?;
@@ -444,7 +449,7 @@ async fn activate_pairing_request(
              UPDATE device_pairing_requests SET activated_device_id = $device_id WHERE record::id(id) = $id; \
              COMMIT TRANSACTION;",
         )
-        .bind(DeviceKeyBindings {
+        .bind_vars(DeviceKeyBindings {
             device_id: device_id.to_string(),
             user_id: user_id.to_string(),
             name: request.candidate_name,
@@ -453,7 +458,7 @@ async fn activate_pairing_request(
             algorithm: "ed25519".to_string(),
             public_key: request.candidate_public_key,
         })
-        .bind(PairingActivationBindings {
+        .bind_vars(PairingActivationBindings {
             id: id.to_string(),
             approver_device_id: approver_device_id.map(|id| id.to_string()),
             fingerprint: request.candidate_fingerprint,
@@ -510,7 +515,7 @@ pub async fn register_device(
                 public_key = <bytes>$public_key, created_at = time::now(), revoked_at = NONE; \
              COMMIT TRANSACTION;",
         )
-        .bind(DeviceKeyBindings {
+        .bind_vars(DeviceKeyBindings {
             device_id: device_id.to_string(),
             user_id: user_id.to_string(),
             name: name.to_string(),
@@ -561,7 +566,7 @@ pub async fn revoke_device(db: &Database, device_id: Uuid) -> Result<(), Identit
              resolved_at = time::now() WHERE device_id = $id AND status = 'pending' RETURN NONE; \
              COMMIT TRANSACTION;",
         )
-        .bind(json!({ "id": device_id.to_string() }))
+        .bind_vars(json!({ "id": device_id.to_string() }))
         .await
         .map_err(|_| IdentityError::DatabaseSurreal)?;
     response
@@ -743,7 +748,7 @@ pub async fn prune_expired_auth_state(db: &Database) -> Result<usize, IdentityEr
                 .map_err(|_| IdentityError::DatabaseSurreal)?
                 .check()
                 .map_err(|_| IdentityError::DatabaseSurreal)?
-                .take(2)
+                .take_serde(2)
                 .map_err(|_| IdentityError::DatabaseSurreal)?;
             let deleted = deleted.unwrap_or(0);
             total += deleted;
@@ -1383,10 +1388,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renewal_query_parses() {
+    fn renewal_query_uses_the_30_day_window() {
         let query = renewal_query();
         assert!(query.contains("time::now() - 30d"));
-        surrealdb::syn::parse(&query).unwrap();
     }
 
     #[test]
@@ -1429,11 +1433,11 @@ mod tests {
         let namespace = format!("jarvis_test_{}", Uuid::now_v7().simple());
         let db = Surreal::new::<Ws>(&endpoint).await?;
         db.signin(Root {
-            username: &username,
-            password: &password,
+            username: username.clone(),
+            password: password.clone(),
         })
         .await?;
-        db.use_ns(&namespace).use_db("core").await?;
+        jarvis_store::testing::use_scratch(&db, &namespace, "core").await?;
         jarvis_store::apply_baseline_schema(&db).await?;
 
         let owner = create_user(&db, "Gus").await?;
@@ -1481,9 +1485,9 @@ mod tests {
         // of one session all pass even though their refreshes race.
         let touched: Vec<serde_json::Value> = db
             .query("SELECT VALUE last_used_at FROM sessions WHERE record::id(id) = $id")
-            .bind(json!({ "id": authed.session_id.to_string() }))
+            .bind_vars(json!({ "id": authed.session_id.to_string() }))
             .await?
-            .take(0)?;
+            .take_serde(0)?;
         assert!(matches!(touched.as_slice(), [value] if !value.is_null()));
         let parallel = tokio::join!(
             authenticate(&db, &result.token),
@@ -1601,10 +1605,10 @@ mod tests {
              nonce = <bytes>'n', status = 'pending', approved_by_device_id = NONE, \
              created_at = time::now() - 1h, expires_at = time::now() - 1h, resolved_at = NONE;",
         )
-        .bind(("stale", stale.to_string()))
-        .bind(("recent", recent.to_string()))
-        .bind(("user", owner.id.to_string()))
-        .bind(("device", approver.id.to_string()))
+        .bind_vars(("stale", stale.to_string()))
+        .bind_vars(("recent", recent.to_string()))
+        .bind_vars(("user", owner.id.to_string()))
+        .bind_vars(("device", approver.id.to_string()))
         .await?
         .check()?;
         assert_eq!(status(stale).await?.as_deref(), Some("expired"));
@@ -1817,11 +1821,11 @@ mod tests {
         let namespace = format!("jarvis_test_{}", Uuid::now_v7().simple());
         let db = Surreal::new::<Ws>(&endpoint).await?;
         db.signin(Root {
-            username: &username,
-            password: &password,
+            username: username.clone(),
+            password: password.clone(),
         })
         .await?;
-        db.use_ns(&namespace).use_db("core").await?;
+        jarvis_store::testing::use_scratch(&db, &namespace, "core").await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         let count = |table: &'static str| {
             let db = db.clone();
@@ -1829,7 +1833,7 @@ mod tests {
                 let rows: Option<usize> = db
                     .query(format!("RETURN count(SELECT id FROM {table})"))
                     .await?
-                    .take(0)?;
+                    .take_serde(0)?;
                 Ok::<usize, surrealdb::Error>(rows.unwrap_or(0))
             }
         };
@@ -1866,8 +1870,8 @@ mod tests {
              approved_by_device_id = NONE, activated_device_id = NONE, \
              candidate_ip = '192.0.2.9', candidate_user_agent = 'ua'; };",
         )
-        .bind(("device", device.id.to_string()))
-        .bind(("user", owner.id.to_string()))
+        .bind_vars(("device", device.id.to_string()))
+        .bind_vars(("user", owner.id.to_string()))
         .await?
         .check()?;
         // Three rows deleted, one approved row cleared of candidate details.
@@ -1880,8 +1884,8 @@ mod tests {
                  WHERE candidate_ip = NONE AND candidate_user_agent = NONE;",
             )
             .await?;
-        let all: Vec<String> = kept.take(0)?;
-        let cleared: Vec<String> = kept.take(1)?;
+        let all: Vec<String> = kept.take_serde(0)?;
+        let cleared: Vec<String> = kept.take_serde(1)?;
         assert_eq!(all, vec!["approved".to_string()]);
         assert_eq!(cleared, all);
         assert_eq!(prune_expired_auth_state(&db).await?, 0);

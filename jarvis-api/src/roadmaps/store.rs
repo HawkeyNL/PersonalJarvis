@@ -8,6 +8,7 @@
 //! transaction) and reports [`RoadmapError::Conflict`]. All values are bound
 //! parameters; only constants are formatted into queries.
 
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,12 +49,12 @@ const CREATE_ITEMS: &str = "FOR $item IN $creates { CREATE roadmap_items SET id 
      position = $item.position, notes = $item.notes, depends_on = $item.depends_on, \
      links = $item.links, created_at = time::now(), updated_at = time::now() RETURN NONE; };";
 
-async fn run(db: &Database, query: &str, bindings: Value) -> Result<surrealdb::Response> {
-    Ok(db.query(query).bind(bindings).await?.check()?)
+async fn run(db: &Database, query: &str, bindings: Value) -> Result<surrealdb::IndexedResults> {
+    Ok(db.query(query).bind_vars(bindings).await?.check()?)
 }
 
 async fn rows<T: DeserializeOwned>(db: &Database, query: &str, bindings: Value) -> Result<Vec<T>> {
-    Ok(run(db, query, bindings).await?.take(0)?)
+    Ok(run(db, query, bindings).await?.take_serde(0)?)
 }
 
 fn changes_json(changes: &[Change]) -> Result<Value> {
@@ -146,7 +147,7 @@ pub async fn create(
              {WRITE_CHANGES} \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "id": id,
             "title": input.title,
             "description": input.description,
@@ -236,7 +237,7 @@ async fn commit(
                {{ THROW 'proposal unavailable'; }}; \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "id": id,
             "expected": expected,
             "revision": expected + 1,
@@ -564,7 +565,7 @@ pub async fn create_proposal(
                expires_at = time::now() + {PROPOSAL_TTL_DAYS}d RETURN NONE; \
              COMMIT TRANSACTION;"
         ))
-        .bind(json!({
+        .bind_vars(json!({
             "id": id,
             "pid": proposal_id,
             "base_revision": base_revision,
@@ -689,7 +690,7 @@ pub async fn prune(db: &Database) -> Result<usize> {
              DELETE $ids RETURN NONE; RETURN array::len($ids);"
         );
         for _ in 0..PRUNE_MAX_BATCHES {
-            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take(2)?;
+            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(2)?;
             let deleted = deleted.unwrap_or(0);
             total += deleted;
             if deleted < PRUNE_BATCH {
@@ -712,13 +713,16 @@ mod tests {
     async fn database() -> std::result::Result<Database, Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
-            username: &env::var("JARVIS_SURREAL_TEST_USER")?,
-            password: &env::var("JARVIS_SURREAL_TEST_PASS")?,
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
         })
         .await?;
-        db.use_ns(format!("roadmaps_{}", uuid::Uuid::now_v7().simple()))
-            .use_db("core")
-            .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("roadmaps_{}", uuid::Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
         jarvis_store::apply_baseline_schema(&db).await?;
         Ok(db)
     }

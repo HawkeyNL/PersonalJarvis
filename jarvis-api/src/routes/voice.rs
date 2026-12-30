@@ -4,6 +4,7 @@
 //! Embeddings are stored as little-endian f32 blobs in `voice_profiles`.
 
 use axum::{extract::State, http::StatusCode, Json};
+use jarvis_store::serde_bridge::{BindExt, TakeExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -67,7 +68,7 @@ pub(crate) async fn voice_status(
     let mut response = state
         .db
         .query("SELECT user_id FROM voice_profiles WHERE user_id = $user_id LIMIT 1")
-        .bind(json!({"user_id": authed.user.id.to_string()}))
+        .bind_vars(json!({"user_id": authed.user.id.to_string()}))
         .await
         .map_err(|_| {
             (
@@ -75,7 +76,7 @@ pub(crate) async fn voice_status(
                 Json(json!({"error":"internal error"})),
             )
         })?;
-    let exists: Option<serde_json::Value> = response.take(0).map_err(|_| {
+    let exists: Option<serde_json::Value> = response.take_serde(0).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"internal error"})),
@@ -99,7 +100,7 @@ pub(crate) async fn voice_enroll(
     state.db.query(
         "UPSERT voice_profiles SET user_id = $user_id, embedding = <bytes>$embedding, dims = $dims, \
          engine = $engine, created_at = time::now(), updated_at = time::now() RETURN NONE",
-    ).bind(VoiceBindings { user_id: authed.user.id.to_string(), embedding: bytes,
+    ).bind_vars(VoiceBindings { user_id: authed.user.id.to_string(), embedding: bytes,
         dims: embedding.len() as i64, engine: state.speech.label().to_string() }).await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?;
     Ok(Json(
@@ -120,7 +121,7 @@ pub(crate) async fn voice_verify(
     let mut response = state
         .db
         .query("SELECT embedding FROM voice_profiles WHERE user_id = $user_id LIMIT 1")
-        .bind(json!({"user_id": authed.user.id.to_string()}))
+        .bind_vars(json!({"user_id": authed.user.id.to_string()}))
         .await
         .map_err(|_| {
             (
@@ -128,7 +129,7 @@ pub(crate) async fn voice_verify(
                 Json(json!({"error":"internal error"})),
             )
         })?;
-    let stored: Option<VoiceRow> = response.take(0).map_err(|_| {
+    let stored: Option<VoiceRow> = response.take_serde(0).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"internal error"})),

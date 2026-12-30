@@ -7,6 +7,8 @@ bash deploy/systemd/tests/test-model-routing-cli.sh
 sudo bash deploy/systemd/tests/test-device-policy-release.sh
 sudo bash deploy/systemd/tests/test-schema-backup.sh
 sudo env GITHUB_ACTIONS=true bash deploy/systemd/tests/test-schema-backup-surreal.sh
+sudo env GITHUB_ACTIONS=true bash deploy/systemd/tests/test-surrealdb-engine-migrate.sh
+shellcheck -x deploy/systemd/surrealdb-engine-migrate.sh deploy/systemd/tests/test-surrealdb-engine-migrate.sh
 bash deploy/systemd/tests/test-jarvis-backup.sh
 sudo env GITHUB_ACTIONS=true bash deploy/systemd/tests/test-jarvis-backup-surreal.sh
 shellcheck -x deploy/systemd/jarvis-backup.sh deploy/systemd/tests/test-jarvis-backup.sh deploy/systemd/tests/test-jarvis-backup-surreal.sh

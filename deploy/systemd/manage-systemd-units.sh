@@ -405,6 +405,19 @@ validate_artifacts() {
         (( (8#$mode & 0022) == 0 )) || fail "schema backup helper permissions are unsafe"
         matches=$(awk '$2 == "schema-backup" {n++} END {print n+0}' "$release/artifact-binaries.sha256")
         [[ $matches == 1 ]] || fail "schema backup helper is not uniquely checksum-bound"
+        # An engine switch also ships its converter and the new compose file.
+        if jq -e '(.schema_migration.version | tojson) == "2"' "$release/release.json" >/dev/null; then
+            [[ -f $release/surrealdb-engine-migrate && ! -L $release/surrealdb-engine-migrate && -x $release/surrealdb-engine-migrate ]] ||
+                fail "engine migration helper is missing or unsafe"
+            [[ -f $release/surrealdb-compose.yml && ! -L $release/surrealdb-compose.yml ]] || fail "SurrealDB compose file is missing or unsafe"
+            local engine_entry
+            for engine_entry in surrealdb-engine-migrate surrealdb-compose.yml; do
+                mode=$(stat -c '%a' "$release/$engine_entry")
+                (( (8#$mode & 0022) == 0 )) || fail "$engine_entry permissions are unsafe"
+                matches=$(awk -v f="$engine_entry" '$2 == f {n++} END {print n+0}' "$release/artifact-binaries.sha256")
+                [[ $matches == 1 ]] || fail "$engine_entry is not uniquely checksum-bound"
+            done
+        fi
     fi
     [[ -f $release/manage-systemd-units && ! -L $release/manage-systemd-units && -x $release/manage-systemd-units ]] ||
         fail "managed-systemd helper is missing or unsafe"
@@ -476,6 +489,10 @@ validate_release() {
     fi
     if jq -e 'has("schema_migration")' "$release/release.json" >/dev/null; then
         [[ $(stat -c '%u:%g' "$release/schema-backup") == 0:0 ]] || fail "schema backup helper is not root-owned"
+        if jq -e '(.schema_migration.version | tojson) == "2"' "$release/release.json" >/dev/null; then
+            [[ $(stat -c '%u:%g' "$release/surrealdb-engine-migrate") == 0:0 && \
+                $(stat -c '%u:%g' "$release/surrealdb-compose.yml") == 0:0 ]] || fail "engine switch files are not root-owned"
+        fi
     fi
     [[ $(capability "$release") == 1 ]] || return 0
     entry=$(find "$release" -maxdepth 1 -type f -name 'systemd-*' \

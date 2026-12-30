@@ -6,7 +6,7 @@ set -euo pipefail
 
 readonly config_dir=/etc/jarvis
 readonly env_file="$config_dir/surrealdb.env"
-readonly pinned_image='surrealdb/surrealdb@sha256:d653f6c8a89e81f865ee31cd2f587c50f50ace922175e04150b1e385d2f86011'
+readonly pinned_image='surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e'
 
 fail() { echo "SurrealDB bootstrap: $*" >&2; exit 1; }
 
