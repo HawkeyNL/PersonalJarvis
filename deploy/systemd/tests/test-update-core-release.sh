@@ -140,10 +140,16 @@ case "$url" in
         cp "$JARVIS_UPDATER_FIXTURE/${url##*/}" "$output"
         ;;
     http://127.0.0.1:8080/readyz)
-        if [[ ${JARVIS_UPDATER_READYZ_FAIL:-false} == true && \
-            ! -e $JARVIS_UPDATER_FIXTURE/readyz-failed-once ]]; then
-            : > "$JARVIS_UPDATER_FIXTURE/readyz-failed-once"
-            exit 1
+        # A failed readiness exhausts one full wait (12 polls); the restore
+        # that follows then finds the previous release ready.
+        if [[ ${JARVIS_UPDATER_READYZ_FAIL:-false} == true ]]; then
+            marker=$JARVIS_UPDATER_FIXTURE/readyz-failed-once
+            failures=$(cat "$marker" 2>/dev/null || echo 0)
+            if ((failures < 12)); then
+                echo $((failures + 1)) > "$marker"
+                echo "curl: (7) Failed to connect to 127.0.0.1 port 8080" >&2
+                exit 7
+            fi
         fi
         exit 0
         ;;
@@ -154,6 +160,10 @@ case "$url" in
 esac
 EOF
 chmod 0755 "$fake_bin/curl"
+
+# Readiness and stop retries wait between attempts; the fixture does not.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$fake_bin/sleep"
+chmod 0755 "$fake_bin/sleep"
 
 write_release() {
     local root=$1
@@ -717,9 +727,16 @@ tar -C "$fixture_dir/asset" -czf "$fixture_dir/jarvis-core-v4.0.1-linux-x86_64.t
 cp /usr/local/sbin/jarvis "$fixture_dir/admin-before-readiness-failure"
 cp /usr/local/libexec/jarvis/update-core-release "$fixture_dir/updater-before-readiness-failure"
 rm -f -- "$fixture_dir/readyz-failed-once"
-if JARVIS_UPDATER_READYZ_FAIL=true run_updater; then
+if JARVIS_UPDATER_READYZ_FAIL=true run_updater 2>"$fixture_dir/readiness-failure.err"; then
     echo "update with failed readiness unexpectedly succeeded" >&2
     exit 1
+fi
+# Start-up polls stay quiet: one notice after the third failure, then the
+# final error; never one curl line per attempt.
+[[ $(grep -c 'Core is not ready yet' "$fixture_dir/readiness-failure.err") == 1 ]]
+grep -Fq 'Core did not become ready' "$fixture_dir/readiness-failure.err"
+if grep -q '^curl:' "$fixture_dir/readiness-failure.err"; then
+    echo "readiness polling printed raw curl errors" >&2; exit 1
 fi
 [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v4.0.0 ]]
 [[ -e /opt/jarvis/releases/v4.0.1 ]]
