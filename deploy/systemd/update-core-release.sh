@@ -300,7 +300,10 @@ esac
 
 # Optional private-repository access is supplied through a root-only curl netrc
 # file, never through the unit, process environment, or an argument.
-curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60)
+# A transfer is aborted when it stalls (under 16 KiB/s for 60 s), not merely
+# because it is slow: a fixed 60 s cap failed real ~47 MB archive downloads on
+# a slow GitHub path. The overall cap still bounds a trickling transfer.
+curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --speed-limit 16384 --speed-time 60 --max-time 1800)
 if [[ -n $github_curl_netrc ]]; then
     [[ -f $github_curl_netrc ]] || fail "configured curl netrc does not exist"
     [[ $(stat -c '%U:%a' "$github_curl_netrc") == root:600 ]] || \

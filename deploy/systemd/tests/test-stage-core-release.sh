@@ -18,12 +18,14 @@ trap cleanup EXIT
 cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+all_args="$*"
 output=
 for arg in "$@"; do [[ $arg == https://* ]] && url=$arg; done
 while (($#)); do
     case "$1" in -o) output=$2; shift 2 ;; *) shift ;; esac
 done
 [[ -n ${output:-} && -n ${url:-} ]] || exit 1
+[[ $url == *.tar.gz ]] && printf '%s\n' "$all_args" > "$JARVIS_STAGE_FIXTURE/archive-curl-args"
 cp "$JARVIS_STAGE_FIXTURE/${url##*/}" "$output"
 EOF
 chmod 0755 "$fake_bin/curl"
@@ -124,6 +126,8 @@ run_stage() {
 install -d -o root -g root -m 0755 /opt/jarvis/releases
 write_asset v1.2.3 v1.2.3
 run_stage v1.2.3
+# Archive downloads abort on a stall, not after a fixed short wall-clock cap.
+grep -Fq -- '--speed-limit 16384 --speed-time 60 --max-time 1800' "$fixture/archive-curl-args"
 [[ -x /opt/jarvis/releases/v1.2.3/jarvis-api ]]
 [[ -x /opt/jarvis/releases/v1.2.3/jarvis ]]
 [[ -x /opt/jarvis/releases/v1.2.3/jarvis-core-admin ]]

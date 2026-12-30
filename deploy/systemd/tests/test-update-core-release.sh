@@ -108,6 +108,7 @@ cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+all_args="$*"
 output=
 url=
 while (($#)); do
@@ -135,6 +136,7 @@ case "$url" in
         cp "$JARVIS_UPDATER_FIXTURE/${url##*/}" "$output"
         ;;
     *.tar.gz)
+        printf '%s\n' "$all_args" > "$JARVIS_UPDATER_FIXTURE/archive-curl-args"
         cp "$JARVIS_UPDATER_FIXTURE/${url##*/}" "$output"
         ;;
     http://127.0.0.1:8080/readyz)
@@ -483,6 +485,9 @@ prepare_migration_candidate() {
 seed_active_release v0.8.0 "$same_migrations" false
 prepare_candidate v0.8.1 "$same_migrations"
 run_updater --version v0.8.1
+# Archive downloads abort on a stall, not after a fixed short wall-clock cap.
+grep -Fq -- '--speed-limit 16384 --speed-time 60 --max-time 1800' \
+    "$fixture_dir/archive-curl-args"
 for unit in jarvis-core.service jarvis-config-broker.service jarvis-codex-broker.service \
     jarvis-codex.service jarvis-opensandbox.service jarvis-surrealdb.service \
     jarvis-updater.service jarvis-updater.timer \

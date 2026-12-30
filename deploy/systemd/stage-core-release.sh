@@ -55,7 +55,9 @@ install -d -o root -g root -m 0755 "$releases_dir"
 [[ ! -e $releases_dir/$tag ]] || fail "release already staged: $tag"
 
 netrc=${JARVIS_RELEASE_CURL_NETRC:-}
-curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120)
+# Abort a stalled transfer (under 16 KiB/s for 60 s), not a merely slow one;
+# the overall cap still bounds a trickling transfer.
+curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --speed-limit 16384 --speed-time 60 --max-time 1800)
 if [[ -n $netrc ]]; then
     [[ -f $netrc && ! -L $netrc ]] || fail "release netrc is not a regular file"
     [[ $(stat -c '%U:%G:%a' "$netrc") == root:root:600 ]] || fail "release netrc must be root:root mode 0600"
