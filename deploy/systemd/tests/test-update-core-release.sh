@@ -71,6 +71,15 @@ if [[ ${JARVIS_LAYA_STATE_FIXTURE:-false} == true || ${JARVIS_CLAUDE_STATE_FIXTU
                 if ! grep -q '^\[Install\]' "$unit_file"; then echo static; exit 0; fi
                 echo disabled; exit 1 ;;
             stop)
+                # Simulates a stop that fails N times before it works.
+                if [[ $unit == jarvis-claude.service ]]; then
+                    stops=$(cat "$JARVIS_UPDATER_FIXTURE/stop-failures" 2>/dev/null || echo 0)
+                    if ((stops < ${JARVIS_UPDATER_STOP_FAILS:-0})); then
+                        echo $((stops + 1)) > "$JARVIS_UPDATER_FIXTURE/stop-failures"
+                        echo "Job for $unit failed." >&2
+                        exit 1
+                    fi
+                fi
                 rm -f -- "$state.active"
                 [[ $unit != *.socket ]] || rm -f -- "$JARVIS_UPDATER_FIXTURE/$base.service.active"
                 exit 0 ;;
@@ -108,6 +117,7 @@ cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+all_args="$*"
 output=
 url=
 while (($#)); do
@@ -135,13 +145,20 @@ case "$url" in
         cp "$JARVIS_UPDATER_FIXTURE/${url##*/}" "$output"
         ;;
     *.tar.gz)
+        printf '%s\n' "$all_args" > "$JARVIS_UPDATER_FIXTURE/archive-curl-args"
         cp "$JARVIS_UPDATER_FIXTURE/${url##*/}" "$output"
         ;;
     http://127.0.0.1:8080/readyz)
-        if [[ ${JARVIS_UPDATER_READYZ_FAIL:-false} == true && \
-            ! -e $JARVIS_UPDATER_FIXTURE/readyz-failed-once ]]; then
-            : > "$JARVIS_UPDATER_FIXTURE/readyz-failed-once"
-            exit 1
+        # A failed readiness exhausts one full wait (12 polls); the restore
+        # that follows then finds the previous release ready.
+        if [[ ${JARVIS_UPDATER_READYZ_FAIL:-false} == true ]]; then
+            marker=$JARVIS_UPDATER_FIXTURE/readyz-failed-once
+            failures=$(cat "$marker" 2>/dev/null || echo 0)
+            if ((failures < 12)); then
+                echo $((failures + 1)) > "$marker"
+                echo "curl: (7) Failed to connect to 127.0.0.1 port 8080" >&2
+                exit 7
+            fi
         fi
         exit 0
         ;;
@@ -152,6 +169,10 @@ case "$url" in
 esac
 EOF
 chmod 0755 "$fake_bin/curl"
+
+# Readiness and stop retries wait between attempts; the fixture does not.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$fake_bin/sleep"
+chmod 0755 "$fake_bin/sleep"
 
 write_release() {
     local root=$1
@@ -452,6 +473,7 @@ run_updater() {
         JARVIS_SYSTEMD_TEST_MODE=true \
         JARVIS_UPDATER_READYZ_FAIL="${JARVIS_UPDATER_READYZ_FAIL:-false}" \
         JARVIS_UPDATER_SYSTEMCTL_FAIL_ONCE="${JARVIS_UPDATER_SYSTEMCTL_FAIL_ONCE:-}" \
+        JARVIS_UPDATER_STOP_FAILS="${JARVIS_UPDATER_STOP_FAILS:-0}" \
         JARVIS_LAYA_STATE_FIXTURE="${JARVIS_LAYA_STATE_FIXTURE:-false}" \
         bash "${JARVIS_UPDATER_UNDER_TEST:-$updater}" "$@"
 }
@@ -483,6 +505,9 @@ prepare_migration_candidate() {
 seed_active_release v0.8.0 "$same_migrations" false
 prepare_candidate v0.8.1 "$same_migrations"
 run_updater --version v0.8.1
+# Archive downloads abort on a stall, not after a fixed short wall-clock cap.
+grep -Fq -- '--speed-limit 16384 --speed-time 60 --max-time 1800' \
+    "$fixture_dir/archive-curl-args"
 for unit in jarvis-core.service jarvis-config-broker.service jarvis-codex-broker.service \
     jarvis-codex.service jarvis-opensandbox.service jarvis-surrealdb.service \
     jarvis-updater.service jarvis-updater.timer \
@@ -712,9 +737,16 @@ tar -C "$fixture_dir/asset" -czf "$fixture_dir/jarvis-core-v4.0.1-linux-x86_64.t
 cp /usr/local/sbin/jarvis "$fixture_dir/admin-before-readiness-failure"
 cp /usr/local/libexec/jarvis/update-core-release "$fixture_dir/updater-before-readiness-failure"
 rm -f -- "$fixture_dir/readyz-failed-once"
-if JARVIS_UPDATER_READYZ_FAIL=true run_updater; then
+if JARVIS_UPDATER_READYZ_FAIL=true run_updater 2>"$fixture_dir/readiness-failure.err"; then
     echo "update with failed readiness unexpectedly succeeded" >&2
     exit 1
+fi
+# Start-up polls stay quiet: one notice after the third failure, then the
+# final error; never one curl line per attempt.
+[[ $(grep -c 'Core is not ready yet' "$fixture_dir/readiness-failure.err") == 1 ]]
+grep -Fq 'Core did not become ready' "$fixture_dir/readiness-failure.err"
+if grep -q '^curl:' "$fixture_dir/readiness-failure.err"; then
+    echo "readiness polling printed raw curl errors" >&2; exit 1
 fi
 [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v4.0.0 ]]
 [[ -e /opt/jarvis/releases/v4.0.1 ]]
@@ -1285,6 +1317,26 @@ for mode in disabled inactive socket_only active; do
     [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.1 ]]
     assert_claude_state "$expected"
 done
+# A stop of the running worker that fails twice is retried quietly; one that
+# fails three times is reported once and the activation is restored.
+active_claude='socket.active service.active socket.enabled '
+set_claude_state socket.active service.active socket.enabled
+prepare_candidate v12.0.5 "$same_migrations" 12.0.5 12.0.5 12.0.5 true '' false true
+rm -f -- "$fixture_dir/stop-failures"
+JARVIS_UPDATER_STOP_FAILS=2 run_updater 2>"$fixture_dir/stop-retry.err"
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.5 ]]
+assert_claude_state "$active_claude"
+if grep -q 'could not stop' "$fixture_dir/stop-retry.err"; then
+    echo "a stop that recovered was reported" >&2; exit 1
+fi
+prepare_candidate v12.0.6 "$same_migrations" 12.0.6 12.0.6 12.0.6 true '' false true
+rm -f -- "$fixture_dir/stop-failures"
+if JARVIS_UPDATER_STOP_FAILS=3 run_updater 2>"$fixture_dir/stop-fail.err"; then
+    echo "activation with a failing worker stop unexpectedly succeeded" >&2; exit 1
+fi
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.5 ]]
+assert_claude_state "$active_claude"
+[[ $(grep -c 'could not stop jarvis-claude.service' "$fixture_dir/stop-fail.err") == 1 ]]
 # Regression (v0.0.38 -> v0.0.40 on the Home Node): the first release that
 # installs jarvis-claude.service (no [Install] section) turns it from
 # not-found into "static". That is not an owner opt-in and must not fail

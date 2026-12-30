@@ -300,7 +300,10 @@ esac
 
 # Optional private-repository access is supplied through a root-only curl netrc
 # file, never through the unit, process environment, or an argument.
-curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60)
+# A transfer is aborted when it stalls (under 16 KiB/s for 60 s), not merely
+# because it is slow: a fixed 60 s cap failed real ~47 MB archive downloads on
+# a slow GitHub path. The overall cap still bounds a trickling transfer.
+curl_args=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --speed-limit 16384 --speed-time 60 --max-time 1800)
 if [[ -n $github_curl_netrc ]]; then
     [[ -f $github_curl_netrc ]] || fail "configured curl netrc does not exist"
     [[ $(stat -c '%U:%a' "$github_curl_netrc") == root:600 ]] || \
@@ -767,6 +770,33 @@ capture_laya_runtime_state() {
     return 0
 }
 
+# Stops a unit without systemd's notice that its socket is still active, which
+# is intended here. A real failure is retried and reported after 3 attempts.
+stop_unit() {
+    local unit=$1 attempt error
+    for attempt in 1 2 3; do
+        error=$(systemctl stop "$unit" 2>&1) && return 0
+        ((attempt < 3)) && sleep 1
+    done
+    printf 'jarvis updater: could not stop %s: %s\n' "$unit" "$error" >&2
+    return 1
+}
+
+# Polls Core's TCP readiness quietly while it starts (12 attempts, 5 s apart).
+# Refused connections are expected during start-up, so nothing is printed
+# until the third failed attempt.
+wait_core_ready() {
+    local attempt error
+    for attempt in {1..12}; do
+        error=$(curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
+            http://127.0.0.1:8080/readyz 2>&1 >/dev/null) && return 0
+        ((attempt == 3)) && printf 'jarvis updater: Core is not ready yet, still waiting (%s)\n' "$error" >&2
+        ((attempt < 12)) && sleep 5
+    done
+    printf 'jarvis updater: Core did not become ready: %s\n' "$error" >&2
+    return 1
+}
+
 capture_claude_runtime_state() {
     claude_socket_was_active=false
     claude_service_was_active=false
@@ -784,14 +814,14 @@ restore_claude_runtime_state() {
     # Account opt-in is separate from release activation. Preserve active and
     # enabled state independently; do not warm a socket-only owner choice.
     if [[ $claude_service_was_active == true ]]; then
-        systemctl stop jarvis-claude.service || return 1
+        stop_unit jarvis-claude.service || return 1
         systemctl restart jarvis-claude.socket || return 1
         systemctl start jarvis-claude.service || return 1
     elif [[ $claude_socket_was_active == true ]]; then
         systemctl stop jarvis-claude.service >/dev/null 2>&1 || true
         systemctl restart jarvis-claude.socket || return 1
         if systemctl is-active --quiet jarvis-claude.service; then
-            systemctl stop jarvis-claude.service || return 1
+            stop_unit jarvis-claude.service || return 1
         fi
     else
         systemctl stop jarvis-claude.service >/dev/null 2>&1 || true
@@ -838,7 +868,7 @@ restore_laya_runtime_state() {
     # No enable/disable operation belongs to a release update. Capture the
     # owner's preference separately from active state and fail if it drifted.
     if [[ $laya_service_was_active == true ]]; then
-        systemctl stop jarvis-laya.service || return 1
+        stop_unit jarvis-laya.service || return 1
         if [[ $laya_socket_was_active == true ]]; then
             systemctl restart jarvis-laya.socket || return 1
         else
@@ -850,7 +880,7 @@ restore_laya_runtime_state() {
         systemctl restart jarvis-laya.socket || return 1
         # A socket-only owner choice must not be promoted to resident service.
         if systemctl is-active --quiet jarvis-laya.service; then
-            systemctl stop jarvis-laya.service || return 1
+            stop_unit jarvis-laya.service || return 1
         fi
     else
         # Stopping an absent optional unit is harmless, including rollback to
@@ -898,9 +928,7 @@ restart_managed_services() {
     restore_claude_runtime_state || return 1
     restart_codex_chat_worker
     systemctl start jarvis-core.service || return 1
-    curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-        --retry 11 --retry-delay 5 --retry-connrefused \
-        http://127.0.0.1:8080/readyz >/dev/null || return 1
+    wait_core_ready || return 1
     core_socket_ready || return 1
     systemctl try-restart jarvis-updater.timer >/dev/null 2>&1 || true
     systemctl try-restart jarvis-private-agent-updater.timer >/dev/null 2>&1 || true
@@ -931,9 +959,7 @@ restore_release_transaction() {
     restore_claude_runtime_state || return 1
     restart_codex_chat_worker
     systemctl start jarvis-core.service >/dev/null 2>&1 || return 1
-    curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-        --retry 11 --retry-delay 5 --retry-connrefused \
-        http://127.0.0.1:8080/readyz >/dev/null || return 1
+    wait_core_ready || return 1
 }
 
 # Adds the settings the candidate knows and core.env lacks, as commented, off
@@ -1135,7 +1161,7 @@ rollback() {
     rm -f -- "$temporary_link"
     ln -s "$releases_dir/$previous" "$temporary_link"
     mv -Tf "$temporary_link" "$current_link"
-    if systemctl restart jarvis-core.service && curl --fail --silent --show-error --connect-timeout 2 --max-time 5 --retry 11 --retry-delay 5 --retry-connrefused http://127.0.0.1:8080/readyz >/dev/null && \
+    if systemctl restart jarvis-core.service && wait_core_ready && \
         install_versioned_tooling "$releases_dir/$previous"; then
         restart_brokers
         echo "jarvis updater: rolled back to $previous"
@@ -1506,9 +1532,7 @@ temporary_link=/opt/jarvis/.current.new
 rm -f -- "$temporary_link"
 ln -s "$releases_dir/$tag" "$temporary_link"
 mv -Tf "$temporary_link" "$current_link"
-if systemctl restart jarvis-core.service && \
-    curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-        --retry 11 --retry-delay 5 --retry-connrefused http://127.0.0.1:8080/readyz >/dev/null && \
+if systemctl restart jarvis-core.service && wait_core_ready && \
     install_versioned_tooling "$releases_dir/$tag"; then
     restart_brokers
     echo "jarvis updater: activated legacy-format release $tag"
