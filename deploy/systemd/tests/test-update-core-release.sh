@@ -71,6 +71,15 @@ if [[ ${JARVIS_LAYA_STATE_FIXTURE:-false} == true || ${JARVIS_CLAUDE_STATE_FIXTU
                 if ! grep -q '^\[Install\]' "$unit_file"; then echo static; exit 0; fi
                 echo disabled; exit 1 ;;
             stop)
+                # Simulates a stop that fails N times before it works.
+                if [[ $unit == jarvis-claude.service ]]; then
+                    stops=$(cat "$JARVIS_UPDATER_FIXTURE/stop-failures" 2>/dev/null || echo 0)
+                    if ((stops < ${JARVIS_UPDATER_STOP_FAILS:-0})); then
+                        echo $((stops + 1)) > "$JARVIS_UPDATER_FIXTURE/stop-failures"
+                        echo "Job for $unit failed." >&2
+                        exit 1
+                    fi
+                fi
                 rm -f -- "$state.active"
                 [[ $unit != *.socket ]] || rm -f -- "$JARVIS_UPDATER_FIXTURE/$base.service.active"
                 exit 0 ;;
@@ -464,6 +473,7 @@ run_updater() {
         JARVIS_SYSTEMD_TEST_MODE=true \
         JARVIS_UPDATER_READYZ_FAIL="${JARVIS_UPDATER_READYZ_FAIL:-false}" \
         JARVIS_UPDATER_SYSTEMCTL_FAIL_ONCE="${JARVIS_UPDATER_SYSTEMCTL_FAIL_ONCE:-}" \
+        JARVIS_UPDATER_STOP_FAILS="${JARVIS_UPDATER_STOP_FAILS:-0}" \
         JARVIS_LAYA_STATE_FIXTURE="${JARVIS_LAYA_STATE_FIXTURE:-false}" \
         bash "${JARVIS_UPDATER_UNDER_TEST:-$updater}" "$@"
 }
@@ -1307,6 +1317,26 @@ for mode in disabled inactive socket_only active; do
     [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.1 ]]
     assert_claude_state "$expected"
 done
+# A stop of the running worker that fails twice is retried quietly; one that
+# fails three times is reported once and the activation is restored.
+active_claude='socket.active service.active socket.enabled '
+set_claude_state socket.active service.active socket.enabled
+prepare_candidate v12.0.5 "$same_migrations" 12.0.5 12.0.5 12.0.5 true '' false true
+rm -f -- "$fixture_dir/stop-failures"
+JARVIS_UPDATER_STOP_FAILS=2 run_updater 2>"$fixture_dir/stop-retry.err"
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.5 ]]
+assert_claude_state "$active_claude"
+if grep -q 'could not stop' "$fixture_dir/stop-retry.err"; then
+    echo "a stop that recovered was reported" >&2; exit 1
+fi
+prepare_candidate v12.0.6 "$same_migrations" 12.0.6 12.0.6 12.0.6 true '' false true
+rm -f -- "$fixture_dir/stop-failures"
+if JARVIS_UPDATER_STOP_FAILS=3 run_updater 2>"$fixture_dir/stop-fail.err"; then
+    echo "activation with a failing worker stop unexpectedly succeeded" >&2; exit 1
+fi
+[[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v12.0.5 ]]
+assert_claude_state "$active_claude"
+[[ $(grep -c 'could not stop jarvis-claude.service' "$fixture_dir/stop-fail.err") == 1 ]]
 # Regression (v0.0.38 -> v0.0.40 on the Home Node): the first release that
 # installs jarvis-claude.service (no [Install] section) turns it from
 # not-found into "static". That is not an owner opt-in and must not fail
