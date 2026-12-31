@@ -1,0 +1,1034 @@
+//! The broker's durable state in its systemd `StateDirectory=` (0700, owned
+//! by the broker's own uid; Core can neither read nor write it).
+//!
+//! `state.json` holds the halt switch, one mandate per strategy and the
+//! single-use approval markers. Every change is one atomic write (temp file,
+//! fsync, rename, fsync of the directory), so an approval's marker and the
+//! change it allows land together or not at all. `ledger.json` is the trade
+//! ledger, which only carries its schema version until orders exist.
+//!
+//! Fail closed: a missing, unreadable, oversized, foreign-owned or corrupt
+//! file is set aside (`<name>.corrupt`) and the broker starts halted with no
+//! mandates. Approvals issued before that fresh start are refused, so losing
+//! the markers cannot make a used approval valid again.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+use jarvis_copier_risk::{Environment, Mandate};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    signed::{Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest},
+    BrokerError, HaltReply, StrategyId, StrategyStatus, MAX_STRATEGIES,
+};
+
+pub const STATE_FILE: &str = "state.json";
+pub const LEDGER_FILE: &str = "ledger.json";
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
+/// Approvals live at most five minutes; markers are kept far longer.
+pub const MARKER_TTL_MS: u64 = 30 * 86_400_000;
+pub const MAX_MARKERS: usize = 4096;
+/// Longest mandate lifetime the broker accepts from a signed approval.
+pub const MAX_MANDATE_LIFETIME_MS: u64 = 30 * 86_400_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    pub schema_version: u32,
+    pub halt: Halt,
+    pub strategies: BTreeMap<StrategyId, StrategyRecord>,
+    pub replay: Replay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Halt {
+    pub halted: bool,
+    /// Unix milliseconds of the last halt or resume. Part of the halt hash,
+    /// so a resume approval cannot lift a later halt.
+    pub since_ms: u64,
+    pub flatten_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyRecord {
+    pub mandate: Mandate,
+    pub enabled: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replay {
+    /// Approvals issued before this instant are refused: the markers before
+    /// it are unknown.
+    pub since_ms: u64,
+    /// Used request ids and when they were used.
+    pub used: BTreeMap<Uuid, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    schema_version: u32,
+}
+
+impl State {
+    fn fresh(now_ms: u64) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            halt: Halt {
+                halted: true,
+                since_ms: now_ms,
+                flatten_pending: false,
+            },
+            strategies: BTreeMap::new(),
+            replay: Replay {
+                since_ms: now_ms,
+                used: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION
+            && self.strategies.len() <= MAX_STRATEGIES
+            && self.replay.used.len() <= MAX_MARKERS
+            && self
+                .strategies
+                .values()
+                .all(|record| record.mandate.validate().is_ok())
+    }
+
+    pub fn halt_sha256(&self) -> [u8; 32] {
+        sha256_json(&self.halt)
+    }
+}
+
+/// Hash of a strategy's record, or of nothing for an unknown strategy.
+pub fn record_sha256(record: Option<&StrategyRecord>) -> [u8; 32] {
+    match record {
+        Some(record) => sha256_json(record),
+        None => Sha256::digest(b"").into(),
+    }
+}
+
+fn sha256_json(value: &impl Serialize) -> [u8; 32] {
+    // Serializing these plain structs cannot fail.
+    Sha256::digest(serde_json::to_vec(value).unwrap_or_default()).into()
+}
+
+pub fn now_ms(now: OffsetDateTime) -> u64 {
+    u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+}
+
+pub struct Store {
+    dir: PathBuf,
+    state: State,
+    reset: bool,
+}
+
+impl Store {
+    /// Load the state, or start fresh and halted. Fails only when the
+    /// directory itself is unsafe or a fresh state cannot be written.
+    pub fn open(dir: &Path, owner_uid: u32, now: OffsetDateTime) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != owner_uid || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "state directory must be a 0700 directory owned by the broker",
+            ));
+        }
+        remove_stale_temp_files(dir);
+        let now_ms = now_ms(now);
+        let mut reset = false;
+        match load::<Ledger>(dir, LEDGER_FILE, owner_uid) {
+            Some(ledger) if ledger.schema_version == SCHEMA_VERSION => {}
+            _ => {
+                reset = true;
+                let fresh = Ledger {
+                    schema_version: SCHEMA_VERSION,
+                };
+                write_atomic(dir, LEDGER_FILE, &serde_json::to_vec(&fresh)?)?;
+            }
+        }
+        let state = match load::<State>(dir, STATE_FILE, owner_uid) {
+            Some(state) if state.is_valid() && !reset => state,
+            _ => {
+                reset = true;
+                let fresh = State::fresh(now_ms);
+                write_atomic(dir, STATE_FILE, &serde_json::to_vec(&fresh)?)?;
+                fresh
+            }
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            state,
+            reset,
+        })
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The state was reset at start.
+    pub fn was_reset(&self) -> bool {
+        self.reset
+    }
+
+    /// Always accepted. The halt holds in memory even when the write fails.
+    pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> Result<HaltReply, BrokerError> {
+        self.state.halt = Halt {
+            halted: true,
+            since_ms: now_ms(now),
+            flatten_pending: self.state.halt.flatten_pending || flatten,
+        };
+        self.commit(self.state.clone())?;
+        Ok(self.halt_reply())
+    }
+
+    pub fn resume(
+        &mut self,
+        signed: &SignedRequest<ResumeGrant>,
+        keys: Option<&PinnedKeys>,
+        now: OffsetDateTime,
+    ) -> Result<HaltReply, BrokerError> {
+        signed.verify(keys.ok_or(BrokerError::DeviceNotTrusted)?, now)?;
+        if signed.expected_state()? != self.state.halt_sha256() {
+            return Err(BrokerError::StateChanged);
+        }
+        let mut next = self.state.clone();
+        consume(&mut next, signed, now)?;
+        next.halt = Halt {
+            halted: false,
+            since_ms: now_ms(now),
+            flatten_pending: false,
+        };
+        self.commit(next)?;
+        Ok(self.halt_reply())
+    }
+
+    /// Enable or replace a strategy's mandate. A production mandate needs
+    /// `production_enabled` (live switched on and a live client built).
+    pub fn set_mandate(
+        &mut self,
+        signed: &SignedRequest<MandateGrant>,
+        keys: Option<&PinnedKeys>,
+        production_enabled: bool,
+        now: OffsetDateTime,
+    ) -> Result<StrategyStatus, BrokerError> {
+        signed.verify(keys.ok_or(BrokerError::DeviceNotTrusted)?, now)?;
+        let MandateGrant {
+            strategy_id,
+            mandate,
+            ..
+        } = &signed.operation;
+        let now_ms = now_ms(now);
+        if mandate.validate().is_err()
+            || mandate.expires_at_ms <= now_ms
+            || mandate.expires_at_ms - now_ms > MAX_MANDATE_LIFETIME_MS
+        {
+            return Err(BrokerError::InvalidMandate);
+        }
+        if mandate.environment == Environment::Production && !production_enabled {
+            return Err(BrokerError::EnvironmentNotEnabled);
+        }
+        let current = self.state.strategies.get(strategy_id);
+        if signed.expected_state()? != record_sha256(current) {
+            return Err(BrokerError::StateChanged);
+        }
+        if current.is_none() && self.state.strategies.len() >= MAX_STRATEGIES {
+            return Err(BrokerError::TooManyStrategies);
+        }
+        let mut next = self.state.clone();
+        consume(&mut next, signed, now)?;
+        let record = StrategyRecord {
+            mandate: mandate.clone(),
+            enabled: true,
+            updated_at_ms: now_ms,
+        };
+        next.strategies.insert(strategy_id.clone(), record);
+        self.commit(next)?;
+        self.strategy_status(strategy_id)
+    }
+
+    /// Replace a mandate with one whose every limit is equal or stricter.
+    pub fn tighten(
+        &mut self,
+        strategy_id: &StrategyId,
+        mandate: &Mandate,
+        now: OffsetDateTime,
+    ) -> Result<StrategyStatus, BrokerError> {
+        let current = self
+            .state
+            .strategies
+            .get(strategy_id)
+            .ok_or(BrokerError::UnknownStrategy)?;
+        mandate
+            .validate()
+            .map_err(|_| BrokerError::InvalidMandate)?;
+        check_tighter(&current.mandate, mandate).map_err(|_| BrokerError::NotTighter)?;
+        let record = StrategyRecord {
+            mandate: mandate.clone(),
+            enabled: current.enabled,
+            updated_at_ms: now_ms(now),
+        };
+        let mut next = self.state.clone();
+        next.strategies.insert(strategy_id.clone(), record);
+        self.commit(next)?;
+        self.strategy_status(strategy_id)
+    }
+
+    /// Only a newly signed mandate enables the strategy again.
+    pub fn disable(
+        &mut self,
+        strategy_id: &StrategyId,
+        now: OffsetDateTime,
+    ) -> Result<StrategyStatus, BrokerError> {
+        let mut next = self.state.clone();
+        let record = next
+            .strategies
+            .get_mut(strategy_id)
+            .ok_or(BrokerError::UnknownStrategy)?;
+        record.enabled = false;
+        record.updated_at_ms = now_ms(now);
+        self.commit(next)?;
+        self.strategy_status(strategy_id)
+    }
+
+    pub fn strategies(&self) -> Vec<StrategyStatus> {
+        self.state
+            .strategies
+            .iter()
+            .map(|(id, record)| status_of(id, record))
+            .collect()
+    }
+
+    fn strategy_status(&self, id: &StrategyId) -> Result<StrategyStatus, BrokerError> {
+        let record = self
+            .state
+            .strategies
+            .get(id)
+            .ok_or(BrokerError::UnknownStrategy)?;
+        Ok(status_of(id, record))
+    }
+
+    fn halt_reply(&self) -> HaltReply {
+        HaltReply {
+            halted: self.state.halt.halted,
+            flatten_pending: self.state.halt.flatten_pending,
+        }
+    }
+
+    fn commit(&mut self, next: State) -> Result<(), BrokerError> {
+        let bytes = serde_json::to_vec(&next).map_err(|_| BrokerError::StateUnavailable)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(BrokerError::StateUnavailable);
+        }
+        write_atomic(&self.dir, STATE_FILE, &bytes).map_err(|error| {
+            tracing::error!(%error, "copier broker state write failed");
+            BrokerError::StateUnavailable
+        })?;
+        self.state = next;
+        Ok(())
+    }
+}
+
+fn status_of(id: &StrategyId, record: &StrategyRecord) -> StrategyStatus {
+    StrategyStatus {
+        id: id.clone(),
+        enabled: record.enabled,
+        environment: record.mandate.environment,
+        expires_at_ms: record.mandate.expires_at_ms,
+        mandate_sha256: hex::encode(record_sha256(Some(record))),
+    }
+}
+
+/// Record the approval as used in `next`, pruning markers past their TTL.
+fn consume<G: Grant>(
+    next: &mut State,
+    signed: &SignedRequest<G>,
+    now: OffsetDateTime,
+) -> Result<(), BrokerError> {
+    if now_ms(signed.issued_at) < next.replay.since_ms {
+        return Err(BrokerError::ApprovalReplayed);
+    }
+    let now_ms = now_ms(now);
+    let used = &mut next.replay.used;
+    used.retain(|_, at| now_ms.saturating_sub(*at) < MARKER_TTL_MS);
+    if used.contains_key(&signed.request_id) {
+        return Err(BrokerError::ApprovalReplayed);
+    }
+    if used.len() >= MAX_MARKERS {
+        return Err(BrokerError::StateUnavailable);
+    }
+    used.insert(signed.request_id, now_ms);
+    Ok(())
+}
+
+/// `Ok` when every limit of `new` is equal to or stricter than in
+/// `current`; otherwise the first looser field. The destructuring has no
+/// `..`, so a new mandate field cannot be added without a rule here.
+pub fn check_tighter(current: &Mandate, new: &Mandate) -> Result<(), &'static str> {
+    let Mandate {
+        environment,
+        expires_at_ms,
+        instruments,
+        risk_per_trade_pct,
+        daily_loss_pct,
+        weekly_loss_pct,
+        max_open_positions,
+        max_trades_per_day,
+        max_leverage,
+        sl_min_distance_pct,
+        sl_max_distance_pct,
+        tp_max_distance_pct,
+        max_signal_age_ms,
+        max_entry_deviation_bps,
+        slippage_bps,
+        maintenance_margin_pct,
+        cooldown_after_losses,
+        cooldown_ms,
+        strategy,
+    } = new;
+    let c = current;
+    let rules = [
+        (*environment == c.environment, "environment"),
+        (*expires_at_ms <= c.expires_at_ms, "expires_at_ms"),
+        (
+            instruments.iter().all(|s| c.instruments.contains(s)),
+            "instruments",
+        ),
+        (
+            *risk_per_trade_pct <= c.risk_per_trade_pct,
+            "risk_per_trade_pct",
+        ),
+        (*daily_loss_pct <= c.daily_loss_pct, "daily_loss_pct"),
+        (*weekly_loss_pct <= c.weekly_loss_pct, "weekly_loss_pct"),
+        (
+            *max_open_positions <= c.max_open_positions,
+            "max_open_positions",
+        ),
+        (
+            *max_trades_per_day <= c.max_trades_per_day,
+            "max_trades_per_day",
+        ),
+        (*max_leverage <= c.max_leverage, "max_leverage"),
+        // A narrower stop band: a closer minimum would size larger positions.
+        (
+            *sl_min_distance_pct >= c.sl_min_distance_pct,
+            "sl_min_distance_pct",
+        ),
+        (
+            *sl_max_distance_pct <= c.sl_max_distance_pct,
+            "sl_max_distance_pct",
+        ),
+        (
+            *tp_max_distance_pct <= c.tp_max_distance_pct,
+            "tp_max_distance_pct",
+        ),
+        (
+            *max_signal_age_ms <= c.max_signal_age_ms,
+            "max_signal_age_ms",
+        ),
+        (
+            *max_entry_deviation_bps <= c.max_entry_deviation_bps,
+            "max_entry_deviation_bps",
+        ),
+        // Both the entry price cap (lower is stricter) and the stop-fill
+        // budget used for sizing (higher is stricter): only equal is safe.
+        (*slippage_bps == c.slippage_bps, "slippage_bps"),
+        // A higher assumed maintenance margin picks lower leverage.
+        (
+            *maintenance_margin_pct >= c.maintenance_margin_pct,
+            "maintenance_margin_pct",
+        ),
+        (
+            *cooldown_after_losses <= c.cooldown_after_losses,
+            "cooldown_after_losses",
+        ),
+        (*cooldown_ms >= c.cooldown_ms, "cooldown_ms"),
+        // Entry and exit behaviour, not a limit: changing it needs a signature.
+        (*strategy == c.strategy, "strategy"),
+    ];
+    match rules.into_iter().find(|(ok, _)| !ok) {
+        Some((_, field)) => Err(field),
+        None => Ok(()),
+    }
+}
+
+/// `None` for a missing file and for anything unsafe or unparsable, which
+/// is then set aside as `<name>.corrupt`.
+fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T> {
+    let path = dir.join(name);
+    let read = || -> io::Result<T> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != owner_uid
+            || meta.mode() & 0o077 != 0
+            || meta.len() > MAX_STATE_BYTES
+        {
+            return Err(io::Error::other("unsafe state file"));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::other("state file too large"));
+        }
+        serde_json::from_slice(&raw).map_err(io::Error::other)
+    };
+    match read() {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::error!(%error, file = name, "copier broker state rejected; starting halted");
+            let _ = fs::rename(&path, dir.join(format!("{name}.corrupt")));
+            None
+        }
+    }
+}
+
+/// Temp file in the same directory, fsync, rename over `name`, fsync the
+/// directory: readers see the old or the new content, never a mix.
+pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let temp = dir.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, dir.join(name))?;
+        fs::File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Leftovers of a write interrupted by a crash.
+fn remove_stale_temp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signed::tests::{device, mandate_grant, resign, sign, NO_STATE};
+    use rust_decimal::Decimal;
+    use std::os::unix::fs::PermissionsExt;
+
+    const DAY_MS: u64 = 86_400_000;
+
+    fn dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+    }
+
+    fn open(dir: &Path) -> Store {
+        Store::open(dir, uid(), now()).unwrap()
+    }
+
+    fn id(name: &str) -> StrategyId {
+        StrategyId::try_from(name.to_string()).unwrap()
+    }
+
+    fn resume_grant(store: &Store) -> ResumeGrant {
+        ResumeGrant {
+            expected_state_sha256: hex::encode(store.state().halt_sha256()),
+        }
+    }
+
+    #[test]
+    fn first_start_is_halted_and_written() {
+        let dir = dir();
+        let store = open(dir.path());
+        assert!(store.state().halt.halted);
+        assert!(store.was_reset());
+        assert!(store.state().strategies.is_empty());
+        for name in [STATE_FILE, LEDGER_FILE] {
+            let meta = fs::metadata(dir.path().join(name)).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600, "{name}");
+        }
+        let again = open(dir.path());
+        assert!(!again.was_reset());
+        assert_eq!(again.state(), store.state());
+    }
+
+    #[test]
+    fn corrupt_or_unsafe_state_starts_halted_without_mandates() {
+        let (key, device_id, keys) = device();
+        let prepare = || {
+            let dir = dir();
+            let mut store = open(dir.path());
+            let grant = mandate_grant(
+                "alpha",
+                Environment::Simulation,
+                now_ms(now()) + DAY_MS,
+                NO_STATE,
+            );
+            store
+                .set_mandate(
+                    &sign(&key, device_id, grant, now()),
+                    Some(&keys),
+                    false,
+                    now(),
+                )
+                .unwrap();
+            let resume = sign(&key, device_id, resume_grant(&store), now());
+            store.resume(&resume, Some(&keys), now()).unwrap();
+            assert!(!store.state().halt.halted);
+            dir
+        };
+        type Corrupt = fn(&Path);
+        let corruptions: [(&str, Corrupt); 6] = [
+            ("truncated", |p| {
+                fs::write(p.join(STATE_FILE), b"{\"schema_version\":1").unwrap()
+            }),
+            ("garbage", |p| {
+                fs::write(p.join(STATE_FILE), b"\xff\xfe").unwrap()
+            }),
+            ("schema", |p| {
+                let raw = fs::read_to_string(p.join(STATE_FILE)).unwrap();
+                fs::write(
+                    p.join(STATE_FILE),
+                    raw.replace("\"schema_version\":1", "\"schema_version\":2"),
+                )
+                .unwrap();
+            }),
+            ("mode", |p| {
+                fs::set_permissions(p.join(STATE_FILE), fs::Permissions::from_mode(0o644)).unwrap()
+            }),
+            ("symlink", |p| {
+                fs::rename(p.join(STATE_FILE), p.join("real.json")).unwrap();
+                std::os::unix::fs::symlink(p.join("real.json"), p.join(STATE_FILE)).unwrap();
+            }),
+            ("ledger", |p| fs::write(p.join(LEDGER_FILE), b"[]").unwrap()),
+        ];
+        for (what, corrupt) in corruptions {
+            let dir = prepare();
+            corrupt(dir.path());
+            let store = open(dir.path());
+            assert!(store.state().halt.halted, "{what}");
+            assert!(store.state().strategies.is_empty(), "{what}");
+            assert!(store.was_reset(), "{what}");
+        }
+        // An oversized file is not even read.
+        let dir = prepare();
+        let file = fs::File::create(dir.path().join(STATE_FILE)).unwrap();
+        file.set_len(MAX_STATE_BYTES + 1).unwrap();
+        assert!(open(dir.path()).state().halt.halted);
+        assert!(dir.path().join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn unsafe_state_directory_is_fatal() {
+        let dir = dir();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(Store::open(dir.path(), uid(), now()).is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Store::open(dir.path(), uid().wrapping_add(1), now()).is_err());
+        assert!(Store::open(&dir.path().join("missing"), uid(), now()).is_err());
+        assert!(!dir.path().join(STATE_FILE).exists());
+    }
+
+    #[test]
+    fn atomic_write_replaces_whole_files_and_leaves_no_temp() {
+        let dir = dir();
+        write_atomic(dir.path(), "x.json", b"old").unwrap();
+        write_atomic(dir.path(), "x.json", b"new").unwrap();
+        assert_eq!(fs::read(dir.path().join("x.json")).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["x.json"]);
+        // A stale temp file from a crash is removed at the next start.
+        fs::write(dir.path().join(".state.json.1.tmp"), b"partial").unwrap();
+        open(dir.path());
+        assert!(!dir.path().join(".state.json.1.tmp").exists());
+        // A failed write keeps the old file.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = write_atomic(dir.path(), "x.json", b"newer");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if uid() != 0 {
+            assert!(failed.is_err());
+            assert_eq!(fs::read(dir.path().join("x.json")).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn halt_persists_and_records_flatten() {
+        let dir = dir();
+        let mut store = open(dir.path());
+        let reply = store.halt(true, now()).unwrap();
+        assert!(reply.halted && reply.flatten_pending);
+        let reloaded = open(dir.path());
+        assert!(reloaded.state().halt.flatten_pending);
+        // A later halt without flatten keeps the pending flatten.
+        let mut store = reloaded;
+        assert!(store.halt(false, now()).unwrap().flatten_pending);
+    }
+
+    #[test]
+    fn signed_resume_is_single_use_and_bound_to_the_halt_it_lifts() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let resume = sign(&key, device_id, resume_grant(&store), now());
+        assert_eq!(
+            store.resume(&resume, None, now()),
+            Err(BrokerError::DeviceNotTrusted)
+        );
+        assert!(!store.resume(&resume, Some(&keys), now()).unwrap().halted);
+
+        // Replayed after a new halt with the same hash input is refused by
+        // the marker; a stale hash is refused before that.
+        store.halt(false, now()).unwrap();
+        assert_eq!(
+            store.resume(&resume, Some(&keys), now()),
+            Err(BrokerError::ApprovalReplayed)
+        );
+        store
+            .halt(false, now() + time::Duration::seconds(1))
+            .unwrap();
+        let stale = sign(
+            &key,
+            device_id,
+            ResumeGrant {
+                expected_state_sha256: NO_STATE.into(),
+            },
+            now(),
+        );
+        assert_eq!(
+            store.resume(&stale, Some(&keys), now()),
+            Err(BrokerError::StateChanged)
+        );
+        assert!(store.state().halt.halted);
+        // The marker survives a restart: the same request id signed for the
+        // current halt is still refused.
+        let mut store = open(dir.path());
+        let mut replay = resume.clone();
+        replay.operation = resume_grant(&store);
+        resign(&key, &mut replay);
+        assert_eq!(
+            store.resume(&replay, Some(&keys), now()),
+            Err(BrokerError::ApprovalReplayed)
+        );
+    }
+
+    #[test]
+    fn markers_survive_restart_and_reset_refuses_older_approvals() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let expires = now_ms(now()) + DAY_MS;
+        let mut store = open(dir.path());
+        let grant = mandate_grant("alpha", Environment::Simulation, expires, NO_STATE);
+        let signed = sign(&key, device_id, grant, now());
+        store
+            .set_mandate(&signed, Some(&keys), false, now())
+            .unwrap();
+        // Same approval again after a restart (state hash put back by hand
+        // would still hit the marker).
+        let mut store = open(dir.path());
+        assert!(store.state().replay.used.contains_key(&signed.request_id));
+        assert_eq!(
+            store.set_mandate(&signed, Some(&keys), false, now()),
+            Err(BrokerError::StateChanged)
+        );
+        // After a reset the marker is gone, but the approval predates the
+        // fresh marker store and is refused.
+        fs::write(dir.path().join(STATE_FILE), b"corrupt").unwrap();
+        let later = now() + time::Duration::seconds(10);
+        let mut store = Store::open(dir.path(), uid(), later).unwrap();
+        assert_eq!(
+            store.set_mandate(
+                &signed,
+                Some(&keys),
+                false,
+                now() + time::Duration::seconds(20)
+            ),
+            Err(BrokerError::ApprovalReplayed)
+        );
+        // A marker older than the TTL is pruned on the next use.
+        let mut state = store.state().clone();
+        state.replay.used.insert(Uuid::now_v7(), 1);
+        store.commit(state).unwrap();
+        let fresh = sign(&key, device_id, resume_grant(&store), later);
+        store.resume(&fresh, Some(&keys), later).unwrap();
+        assert_eq!(store.state().replay.used.len(), 1);
+    }
+
+    #[test]
+    fn set_mandate_checks_environment_expiry_and_limits() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let expires = now_ms(now()) + DAY_MS;
+        let set = |store: &mut Store, grant: MandateGrant, live: bool| {
+            store.set_mandate(
+                &sign(&key, device_id, grant, now()),
+                Some(&keys),
+                live,
+                now(),
+            )
+        };
+
+        let live = mandate_grant("alpha", Environment::Production, expires, NO_STATE);
+        assert_eq!(
+            set(&mut store, live.clone(), false),
+            Err(BrokerError::EnvironmentNotEnabled)
+        );
+        let status = set(&mut store, live, true).unwrap();
+        assert_eq!(status.environment, Environment::Production);
+        assert!(status.enabled);
+
+        for bad in [now_ms(now()), now_ms(now()) + MAX_MANDATE_LIFETIME_MS + 1] {
+            let grant = mandate_grant("beta", Environment::Simulation, bad, NO_STATE);
+            assert_eq!(
+                set(&mut store, grant, false),
+                Err(BrokerError::InvalidMandate)
+            );
+        }
+        let mut invalid = mandate_grant("beta", Environment::Simulation, expires, NO_STATE);
+        invalid.mandate.max_leverage = 0;
+        assert_eq!(
+            set(&mut store, invalid, false),
+            Err(BrokerError::InvalidMandate)
+        );
+
+        // Replacing needs the current record's hash.
+        let stale = mandate_grant("alpha", Environment::Simulation, expires, NO_STATE);
+        assert_eq!(
+            set(&mut store, stale, false),
+            Err(BrokerError::StateChanged)
+        );
+        let current = store.strategies()[0].mandate_sha256.clone();
+        let replace = mandate_grant("alpha", Environment::Simulation, expires, &current);
+        assert_eq!(
+            set(&mut store, replace, false).unwrap().environment,
+            Environment::Simulation
+        );
+
+        for n in 1..MAX_STRATEGIES {
+            let grant = mandate_grant(&format!("s{n}"), Environment::Simulation, expires, NO_STATE);
+            set(&mut store, grant, false).unwrap();
+        }
+        let full = mandate_grant("one-more", Environment::Simulation, expires, NO_STATE);
+        assert_eq!(
+            set(&mut store, full, false),
+            Err(BrokerError::TooManyStrategies)
+        );
+    }
+
+    #[test]
+    fn disable_and_tighten_need_a_known_strategy() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let expires = now_ms(now()) + DAY_MS;
+        let grant = mandate_grant("alpha", Environment::Simulation, expires, NO_STATE);
+        let mandate = grant.mandate.clone();
+        assert_eq!(
+            store.disable(&id("alpha"), now()),
+            Err(BrokerError::UnknownStrategy)
+        );
+        assert_eq!(
+            store.tighten(&id("alpha"), &mandate, now()),
+            Err(BrokerError::UnknownStrategy)
+        );
+        store
+            .set_mandate(
+                &sign(&key, device_id, grant, now()),
+                Some(&keys),
+                false,
+                now(),
+            )
+            .unwrap();
+
+        let mut tighter = mandate.clone();
+        tighter.max_leverage = 2;
+        assert!(
+            store
+                .tighten(&id("alpha"), &tighter, now())
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            store.state().strategies[&id("alpha")].mandate.max_leverage,
+            2
+        );
+        assert_eq!(
+            store.tighten(&id("alpha"), &mandate, now()),
+            Err(BrokerError::NotTighter)
+        );
+        assert!(!store.disable(&id("alpha"), now()).unwrap().enabled);
+        // Tightening a disabled strategy keeps it disabled.
+        assert!(
+            !store
+                .tighten(&id("alpha"), &tighter, now())
+                .unwrap()
+                .enabled
+        );
+        assert!(!open(dir.path()).strategies()[0].enabled);
+    }
+
+    #[test]
+    fn tighten_comparator_per_field() {
+        let base = Mandate::with_defaults(
+            Environment::Simulation,
+            2_000,
+            vec!["BTCUSDT".into(), "ETHUSDT".into()],
+        );
+        assert_eq!(check_tighter(&base, &base), Ok(()));
+        let d = |v: i64, scale: u32| Decimal::new(v, scale);
+        type Change = fn(&mut Mandate);
+        // (field, stricter change, looser change)
+        let cases: [(&str, Change, Change); 19] = [
+            (
+                "environment",
+                |_| {},
+                |m| m.environment = Environment::Production,
+            ),
+            (
+                "expires_at_ms",
+                |m| m.expires_at_ms = 1_000,
+                |m| m.expires_at_ms = 3_000,
+            ),
+            (
+                "instruments",
+                |m| m.instruments = vec!["ETHUSDT".into()],
+                |m| m.instruments.push("SOLUSDT".into()),
+            ),
+            (
+                "risk_per_trade_pct",
+                |m| m.risk_per_trade_pct = Decimal::new(5, 1),
+                |m| m.risk_per_trade_pct = Decimal::TWO,
+            ),
+            (
+                "daily_loss_pct",
+                |m| m.daily_loss_pct = Decimal::TWO,
+                |m| m.daily_loss_pct = Decimal::from(4),
+            ),
+            (
+                "weekly_loss_pct",
+                |m| m.weekly_loss_pct = Decimal::from(5),
+                |m| m.weekly_loss_pct = Decimal::TEN,
+            ),
+            (
+                "max_open_positions",
+                |m| m.max_open_positions = 1,
+                |m| m.max_open_positions = 4,
+            ),
+            (
+                "max_trades_per_day",
+                |m| m.max_trades_per_day = 5,
+                |m| m.max_trades_per_day = 11,
+            ),
+            (
+                "max_leverage",
+                |m| m.max_leverage = 3,
+                |m| m.max_leverage = 6,
+            ),
+            (
+                "sl_min_distance_pct",
+                |m| m.sl_min_distance_pct = Decimal::new(5, 1),
+                |m| m.sl_min_distance_pct = Decimal::new(1, 1),
+            ),
+            (
+                "sl_max_distance_pct",
+                |m| m.sl_max_distance_pct = Decimal::from(5),
+                |m| m.sl_max_distance_pct = Decimal::from(11),
+            ),
+            (
+                "tp_max_distance_pct",
+                |m| m.tp_max_distance_pct = Decimal::from(20),
+                |m| m.tp_max_distance_pct = Decimal::from(60),
+            ),
+            (
+                "max_signal_age_ms",
+                |m| m.max_signal_age_ms = 30_000,
+                |m| m.max_signal_age_ms = 61_000,
+            ),
+            (
+                "max_entry_deviation_bps",
+                |m| m.max_entry_deviation_bps = 10,
+                |m| m.max_entry_deviation_bps = 51,
+            ),
+            ("slippage_bps", |_| {}, |m| m.slippage_bps = 20),
+            (
+                "maintenance_margin_pct",
+                |m| m.maintenance_margin_pct = Decimal::from(5),
+                |m| m.maintenance_margin_pct = Decimal::TWO,
+            ),
+            (
+                "cooldown_after_losses",
+                |m| m.cooldown_after_losses = 2,
+                |m| m.cooldown_after_losses = 4,
+            ),
+            (
+                "cooldown_ms",
+                |m| m.cooldown_ms = 8 * 3_600_000,
+                |m| m.cooldown_ms = 3_600_000,
+            ),
+            (
+                "strategy",
+                |_| {},
+                |m| m.strategy.tp1_moves_sl_to_entry = false,
+            ),
+        ];
+        for (field, stricter, looser) in cases {
+            let mut m = base.clone();
+            stricter(&mut m);
+            assert_eq!(check_tighter(&base, &m), Ok(()), "{field} stricter");
+            let mut m = base.clone();
+            looser(&mut m);
+            assert_eq!(check_tighter(&base, &m), Err(field), "{field} looser");
+        }
+        // Slippage is refused in both directions; equal decimals of another
+        // scale count as equal.
+        let mut m = base.clone();
+        m.slippage_bps = 40;
+        assert_eq!(check_tighter(&base, &m), Err("slippage_bps"));
+        let mut m = base.clone();
+        m.risk_per_trade_pct = d(100, 2);
+        assert_eq!(check_tighter(&base, &m), Ok(()));
+    }
+}

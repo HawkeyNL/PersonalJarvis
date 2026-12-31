@@ -126,6 +126,11 @@ jobs:
           cargo build --locked -p jarvis-ibkr --bin jarvis-ibkr-broker
           sudo env GITHUB_ACTIONS=true JARVIS_IBKR_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-ibkr-broker" \
             bash deploy/systemd/tests/test-ibkr-broker-systemd.sh
+      - name: Copier broker under real systemd
+        run: |
+          cargo build --locked -p jarvis-copier-broker --bin jarvis-copier-broker
+          sudo env GITHUB_ACTIONS=true JARVIS_COPIER_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-copier-broker" \
+            bash deploy/systemd/tests/test-copier-broker-systemd.sh
       - name: Page reader under real systemd
         run: |
           cargo build --locked -p jarvis-page-reader --bin jarvis-page-reader
