@@ -28,6 +28,7 @@ members = [
     "crates/onchain",
     "crates/market-data",
     "crates/signal-template",
+    "crates/weex",
 ]
 # The Tauri client crate builds via its own tooling (npm run tauri ...) and is
 # intentionally excluded so backend CI (clippy -D warnings) stays fast and the
