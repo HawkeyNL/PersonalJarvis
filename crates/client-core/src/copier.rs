@@ -55,11 +55,9 @@ impl<O: CopierOperation> CopierApproval<O> {
 
     pub fn message(&self) -> Result<Vec<u8>, &'static str> {
         self.operation.validate()?;
-        let state: [u8; 32] = hex::decode(self.operation.expected_state_sha256())
-            .map_err(|_| "invalid state hash")?
-            .try_into()
-            .map_err(|_| "invalid state hash")?;
-        let nonce = hex::decode(&self.nonce_hex).map_err(|_| "invalid nonce")?;
+        let state =
+            lower_hex32(self.operation.expected_state_sha256()).ok_or("invalid state hash")?;
+        let nonce = lower_hex32(&self.nonce_hex).ok_or("invalid nonce")?;
         approval_message(
             O::ACTION,
             &Sha256::digest(self.canonical_payload()?).into(),
@@ -76,7 +74,7 @@ impl<O: CopierOperation> CopierApproval<O> {
     /// Produce only the narrow signed request, never arbitrary signed JSON.
     pub fn signed_request(&self, signature_hex: &str) -> Result<serde_json::Value, &'static str> {
         self.message()?;
-        if !is_hex_of_len(signature_hex, ED25519_SIGNATURE_HEX_LEN) {
+        if !is_lower_hex(signature_hex, ED25519_SIGNATURE_HEX_LEN) {
             return Err("invalid signature");
         }
         let rfc3339 = |at| seconds(at)?.format(&Rfc3339).map_err(|_| "invalid time");
@@ -88,6 +86,19 @@ impl<O: CopierOperation> CopierApproval<O> {
             "operation": self.operation, "signature_hex": signature_hex,
         }))
     }
+}
+
+/// Lowercase only: hashes are also compared as text, and one spelling keeps
+/// the signed bytes the same on every client.
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    is_hex_of_len(value, len) && !value.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn lower_hex32(value: &str) -> Option<[u8; 32]> {
+    if !is_lower_hex(value, 64) {
+        return None;
+    }
+    hex::decode(value).ok()?.try_into().ok()
 }
 
 fn seconds(at: i64) -> Result<OffsetDateTime, &'static str> {
@@ -113,7 +124,25 @@ impl CopierOperation for MandateOperation {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
+        // The broker's `StrategyId` and WEEX symbol rules. It refuses anything
+        // else, so the owner should not be asked to sign it.
+        if !(1..=64).contains(&self.strategy_id.len())
+            || !self
+                .strategy_id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        {
+            return Err("invalid strategy id");
+        }
         let m = &self.mandate;
+        if !m.instruments.iter().all(|symbol| {
+            (1..=32).contains(&symbol.len())
+                && symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }) {
+            return Err("invalid mandate instrument");
+        }
         let decimals = [
             &m.risk_per_trade_pct,
             &m.daily_loss_pct,
@@ -165,6 +194,24 @@ pub struct ConfigOperation {
     pub expected_state_sha256: String,
 }
 
+impl ConfigOperation {
+    /// Hashes `config` itself: pass the exact bytes the owner reviewed, so a
+    /// hash from elsewhere is never signed for them.
+    pub fn new(
+        channel_id: String,
+        version: u32,
+        config: &[u8],
+        expected_state_sha256: String,
+    ) -> Self {
+        Self {
+            channel_id,
+            version,
+            config_sha256: hex::encode(Sha256::digest(config)),
+            expected_state_sha256,
+        }
+    }
+}
+
 impl CopierOperation for ConfigOperation {
     const ACTION: &'static str = "copier.approve_config";
 
@@ -176,7 +223,7 @@ impl CopierOperation for ConfigOperation {
         if !(1..=20).contains(&self.channel_id.len())
             || !self.channel_id.bytes().all(|b| b.is_ascii_digit())
             || self.version == 0
-            || !is_hex_of_len(&self.config_sha256, 64)
+            || !is_lower_hex(&self.config_sha256, 64)
         {
             return Err("invalid config operation");
         }
@@ -313,7 +360,13 @@ mod tests {
         let request = approval.signed_request(&"ab".repeat(64)).unwrap();
         assert_eq!(request["issued_at"], "1970-01-01T00:00:01Z");
         assert_eq!(request["expires_at"], "1970-01-01T00:02:01Z");
-        for bad in ["", "ab", &"zz".repeat(64), &"ab".repeat(65)] {
+        for bad in [
+            "",
+            "ab",
+            &"zz".repeat(64),
+            &"AB".repeat(64),
+            &"ab".repeat(65),
+        ] {
             assert!(approval.signed_request(bad).is_err());
         }
         let mut long = approval;
@@ -350,9 +403,41 @@ mod tests {
     }
 
     #[test]
+    fn mandate_names_follow_the_broker_rules() {
+        let approval = check::<MandateOperation>(MANDATE_PAYLOAD, MANDATE_MESSAGE_SHA256);
+        for bad in ["", "Alpha", "a b", "a/b", "\u{e4}", &"a".repeat(65)] {
+            let mut changed = approval.clone();
+            changed.operation.strategy_id = bad.into();
+            assert_eq!(changed.message(), Err("invalid strategy id"), "{bad:?}");
+        }
+        // The last one has a Cyrillic letter that looks like a B.
+        for bad in ["", "btcusdt", "BTC-USDT", &"A".repeat(33), "\u{412}TCUSDT"] {
+            let mut changed = approval.clone();
+            changed.operation.mandate.instruments[1] = bad.into();
+            assert_eq!(
+                changed.message(),
+                Err("invalid mandate instrument"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_operation_hashes_the_given_bytes() {
+        let operation =
+            |config: &[u8]| ConfigOperation::new("1".into(), 1, config, NO_STATE.into());
+        assert_eq!(operation(b"").config_sha256, NO_STATE);
+        assert_ne!(operation(b"{}"), operation(b"{ }"));
+        assert!(approval(operation(b"{}")).message().is_ok());
+    }
+
+    #[test]
     fn malformed_operations_are_refused() {
         type Change = fn(&mut CopierConfigApproval);
-        let changes: [Change; 7] = [
+        let changes: [Change; 10] = [
+            |a| a.operation.config_sha256.make_ascii_uppercase(),
+            |a| a.operation.expected_state_sha256.make_ascii_uppercase(),
+            |a| a.nonce_hex = "AB".repeat(32),
             |a| a.operation.channel_id = String::new(),
             |a| a.operation.channel_id = "12a".into(),
             |a| a.operation.channel_id = "1".repeat(21),
