@@ -439,6 +439,10 @@ pub struct TradeStatus {
     pub stop_loss: Decimal,
     /// Set while the stop-loss is being moved there.
     pub moving_stop_to: Option<Decimal>,
+    /// Take-profit levels of the signal, reached or not.
+    pub take_profits: Vec<Decimal>,
+    /// Isolated leverage set for the trade; `None` when it was not recorded.
+    pub leverage: Option<u32>,
     pub opened_at_ms: u64,
     pub closed_at_ms: Option<u64>,
     /// Realised PnL in USDT after fees, once closed.

@@ -77,6 +77,8 @@ pub struct CopiedTrade {
     pub taker_fee: Decimal,
     pub phase: TradePhase,
     pub legs: Vec<Leg>,
+    #[serde(default)]
+    pub leverage: Option<u32>,
     /// Resting entries are no longer wanted.
     #[serde(default)]
     pub cancel_entries: bool,
@@ -362,6 +364,8 @@ impl CopiedTrade {
             entry: self.entry().round_dp(10),
             stop_loss: self.stop_loss,
             moving_stop_to: self.new_stop,
+            take_profits: self.tps.clone(),
+            leverage: self.leverage,
             opened_at_ms: self.opened_at_ms,
             closed_at_ms: self.closed_at_ms,
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),

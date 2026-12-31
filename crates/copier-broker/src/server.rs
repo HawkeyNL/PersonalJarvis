@@ -41,13 +41,13 @@ const MAX_CONNECTIONS: usize = 8;
 const ROOT_CONNECTIONS: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Order requests in flight or waiting for each other. Half of Core's connections, so
-/// slow orders never keep Core from sending a Halt.
+/// Order requests in flight or waiting for each other. Half of Core's
+/// connections, so slow orders never keep Core from sending a Halt.
 const MAX_ORDERS: usize = 4;
 /// One state change: a verify and one fsynced write.
 const EXECUTE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a caller waits for an order request. The orders are not interrupted by
-/// this: the sequence runs on and its trade shows in Status.
+/// How long a caller waits for an order request. The orders are not
+/// interrupted by this: the sequence runs on and its trade shows in Status.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(45);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const ROOT_UID: u32 = 0;

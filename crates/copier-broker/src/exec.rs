@@ -462,6 +462,7 @@ impl Trader<'_> {
                     avg_price: None,
                 })
                 .collect(),
+            leverage: Some(plan.leverage),
             cancel_entries: false,
             exits: Vec::new(),
             followups: Vec::new(),

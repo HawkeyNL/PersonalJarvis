@@ -65,6 +65,8 @@ struct Fake {
     unprotected: bool,
     /// State-changing calls, in order.
     log: Vec<String>,
+    /// Bodies of the conditional orders sent.
+    conditionals: Vec<Value>,
     next_id: u64,
 }
 
@@ -343,6 +345,7 @@ impl Fake {
                     self.rate_limits -= 1;
                     return (429, String::new());
                 }
+                self.conditionals.push(body.clone());
                 let quantity = d(body["quantity"].as_str().unwrap());
                 let (symbol, side) = (
                     body["symbol"].as_str().unwrap(),
@@ -1681,6 +1684,40 @@ async fn a_partial_close_that_fails_is_not_sent_again() {
         assert_eq!((trade.remaining, rig.count("POST order")), (opened, 2));
         assert!(trade.status().protected && trade.phase == TradePhase::Open);
     }
+}
+
+/// Take-profits are not resized, so together they exceed what a partial close
+/// leaves. What the broker can guarantee is that each one names the position
+/// side it closes. That WEEX then closes at most the open quantity is an
+/// assumption, which `Fake::reduce` models; the simulation has to confirm it.
+#[tokio::test]
+async fn take_profits_larger_than_the_rest_only_close() {
+    let rig = Rig::new(|_| {}).await;
+    let trade = rig.accepted(&market("1")).await;
+    assert_eq!(trade.take_profits, [d("51000"), d("52000")]);
+    assert_eq!(trade.leverage, Some(rig.fake().leverage));
+    let most = Action::ClosePartial(d("80"));
+    assert_eq!(rig.applied(&reply("2", most)).await, []);
+    let left = rig.trade().remaining;
+    let sent = rig.fake().conditionals.clone();
+    let targets = sent.iter().filter(|o| o["planType"] == "TAKE_PROFIT");
+    let first = targets.clone().next().unwrap();
+    assert!(d(first["quantity"].as_str().unwrap()) > left);
+    for order in targets {
+        assert_eq!(order["positionSide"], "LONG");
+        assert_eq!(order["symbol"], "BTCUSDT");
+    }
+
+    // The first one closes the rest; the broker then removes the other.
+    rig.fake().hit_take_profit();
+    assert!(rig.fake().positions.is_empty());
+    let trade = rig.until_closed().await;
+    assert_eq!(trade.issue, None);
+    assert!(trade.realized_pnl.unwrap() > Decimal::ZERO);
+    let fake = rig.fake();
+    assert!(fake.positions.is_empty());
+    // Nothing is left that could still trigger.
+    assert!(fake.algos.is_empty());
 }
 
 #[tokio::test]
