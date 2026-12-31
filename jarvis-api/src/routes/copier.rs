@@ -216,7 +216,11 @@ pub(crate) async fn guild_channels(
 /// `approval_valid` is checked again on every call: hash and signature,
 /// against the device's current key.
 async fn channel_row(state: &AppState, channel: &store::Channel) -> Result<Value, Failure> {
-    let latest = bounded(store::versions(&state.db, &channel.id, 1), store_failure).await?;
+    let latest = bounded(
+        store::versions(&state.db, &channel.id, None, 1),
+        store_failure,
+    )
+    .await?;
     let valid = match channel.active_version {
         None => false,
         Some(version) => {
@@ -301,7 +305,7 @@ pub(crate) async fn channel(
         None => None,
         Some(version) => Some(value(&document(version).await?.config)?),
     };
-    let listed = store::versions(&state.db, &id, VERSIONS_LISTED);
+    let listed = store::versions(&state.db, &id, channel.active_version, VERSIONS_LISTED);
     let mut versions = Vec::with_capacity(VERSIONS_LISTED);
     for listed in bounded(listed, store_failure).await? {
         let config = document(listed.version).await?.config;

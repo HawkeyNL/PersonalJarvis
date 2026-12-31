@@ -3,7 +3,7 @@
 
 use super::*;
 use jarvis_api::copier::config::{ApprovalError, ApprovedConfig, ExitConfig};
-use jarvis_api::copier::{ingest::IngestClient, Copier};
+use jarvis_api::copier::{ingest::IngestClient, store, Copier};
 use jarvis_client_core::copier::{ConfigOperation, CopierConfigApproval};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -314,6 +314,25 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         json!([{"field": "symbols.simulation.XAUUSD", "from": "XAUTUSDT", "to": "XAUUSDT"}])
     );
     assert_eq!(detail["versions"][1]["diff"], json!([]));
+
+    // The active version stays in the list when many newer drafts exist.
+    for _ in 0..20 {
+        let draft = store::Draft {
+            channel_id: "11".into(),
+            guild_id: "1".into(),
+            name: "signals".into(),
+            parent_version: Some(1),
+            author: store::Author::Jarvis,
+            config: stored[1].config.clone(),
+            changed_by: "test".into(),
+        };
+        store::insert_version(&db, &draft).await?;
+    }
+    let (_, detail) = get("/channels/11").await;
+    assert_eq!(detail["channel"]["latest_version"], 22);
+    let listed = detail["versions"].as_array().unwrap().iter();
+    let listed: Vec<_> = listed.map(|v| v["version"].as_u64().unwrap()).collect();
+    assert_eq!(listed, (4..=22).rev().chain([1]).collect::<Vec<_>>());
 
     // Stopped without a signature, and the used approval does not start it.
     let stop = ("DELETE", "/channels/11");
