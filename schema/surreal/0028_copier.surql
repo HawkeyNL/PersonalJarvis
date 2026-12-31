@@ -1,7 +1,7 @@
 BEGIN TRANSACTION;
 -- Signal copier: channels, their owner-approved configs, and what became of
--- each signal. No row holds message text: ids, times, the typed parse result
--- and reason codes only. No row is a mandate or a limit either; those live
+-- each signal: ids, times, the typed parse result and reason codes. Core
+-- never writes message text. No row is a mandate or a limit either; those live
 -- in the copier broker. Additive: new, empty tables only.
 
 -- One followed channel. `active_version` is the approved config that takes
@@ -14,6 +14,11 @@ DEFINE FIELD active_version ON copier_channels TYPE option<int> ASSERT $value = 
 DEFINE FIELD changed_at ON copier_channels TYPE datetime;
 DEFINE FIELD changed_by ON copier_channels TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 64;
 DEFINE INDEX IF NOT EXISTS copier_channels_id ON copier_channels FIELDS id UNIQUE;
+
+-- One row, `copier_guards:create`, that every new config version writes first
+-- in its transaction, so two at once conflict and the channel limit holds.
+DEFINE TABLE IF NOT EXISTS copier_guards SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD touched_at ON copier_guards TYPE datetime;
 
 -- Immutable config versions, keyed `<channel>:<version>`. A draft changes
 -- nothing until an approval activates it.
@@ -42,8 +47,10 @@ DEFINE INDEX IF NOT EXISTS copier_approvals_id ON copier_approvals FIELDS id UNI
 DEFINE INDEX IF NOT EXISTS copier_approvals_channel ON copier_approvals FIELDS channel_id;
 
 -- One message of an allowlisted author, keyed by message id. `outcome` is
--- the typed parse result as JSON, never the text. `dispatched` is true once
--- a dispatch row exists; it only picks the retention.
+-- the typed parse result as JSON. `seq`, `instance_id` and the first entry
+-- result survive every edit; `edit_outcome` is the newest result that did not
+-- replace `outcome`. `dispatched` is true once a dispatch row exists; it only
+-- picks the retention.
 DEFINE TABLE IF NOT EXISTS copier_signals SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_signals TYPE string ASSERT record::id($value) = /^[0-9]{1,20}$/;
 DEFINE FIELD channel_id ON copier_signals TYPE string ASSERT $value = /^[0-9]{1,20}$/;
@@ -56,7 +63,8 @@ DEFINE FIELD received_at ON copier_signals TYPE datetime;
 DEFINE FIELD backfilled ON copier_signals TYPE bool;
 DEFINE FIELD kind ON copier_signals TYPE string ASSERT $value IN ['entry', 'followup', 'skipped'];
 DEFINE FIELD signal_like ON copier_signals TYPE bool;
-DEFINE FIELD outcome ON copier_signals TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
+DEFINE FIELD outcome ON copier_signals TYPE string ASSERT string::len($value) <= 4096;
+DEFINE FIELD edit_outcome ON copier_signals TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
 DEFINE FIELD reason ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
 DEFINE FIELD target_message_id ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[0-9]{1,20}$/;
 DEFINE FIELD config_version ON copier_signals TYPE int ASSERT $value >= 1;

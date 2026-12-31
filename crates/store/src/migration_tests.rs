@@ -1217,7 +1217,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     let channel = "CREATE copier_channels SET id = '11', guild_id = '1', name = 'Signals', changed_at = time::now(), changed_by = 'owner';";
     let config = format!("CREATE copier_configs SET id = '11:2', channel_id = '11', version = 2, parent_version = 1, author = 'jarvis', config = '{{}}', config_sha256 = '{sha}', created_at = time::now();");
     let approval = format!("CREATE copier_approvals SET id = '{r}', channel_id = '11', version = 2, config_sha256 = '{sha}', signed = '{{}}', approved_at = time::now();");
-    let copier_signal = format!("CREATE copier_signals SET id = '21', channel_id = '11', author_id = '31', seq = 0, instance_id = '{r}', posted_at = time::now(), received_at = time::now(), backfilled = false, kind = 'skipped', signal_like = false, reason = 'no_match', config_version = 2;");
+    let copier_signal = format!("CREATE copier_signals SET id = '21', channel_id = '11', author_id = '31', seq = 0, instance_id = '{r}', posted_at = time::now(), received_at = time::now(), backfilled = false, kind = 'skipped', signal_like = false, outcome = '{{}}', reason = 'no_match', config_version = 2;");
     let dispatch = "CREATE copier_dispatches SET id = 'simulation:21-e1700000000000', message_id = '21', channel_id = '11', environment = 'simulation', result = 'opened', t_sent = time::now(), updated_at = time::now();";
     let cursor = format!("CREATE copier_cursor SET id = 'ingest', instance_id = '{r}', seq = 0, updated_at = time::now();");
     for good in [
@@ -1260,10 +1260,12 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_signal.replace("'skipped'", "'ignored'"),
         other_signal.replace("'no_match'", "'Buy gold now!'"),
         other_signal.replace("kind =", "text = 'Buy gold now!', kind ="),
+        other_signal.replace("'{}'", &format!("'{}'", "x".repeat(4097))),
         other_signal.replace(
             "kind =",
-            &format!("outcome = '{}', kind =", "x".repeat(4097)),
+            &format!("edit_outcome = '{}', kind =", "x".repeat(4097)),
         ),
+        other_signal.replace("outcome = '{}', ", ""),
         other_dispatch.replace("simulation:22", "live:22"),
         other_dispatch.replace("simulation:22", "simulation:22-x1"),
         other_dispatch.replace("'opened'", "'It was opened'"),
