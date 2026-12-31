@@ -37,7 +37,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     let mut result = db.query("SELECT version FROM schema_version:baseline; SELECT VALUE display_name FROM users:fixture;").await?.check()?;
     let version: Option<SchemaVersion> = result.take_serde(0)?;
     let names: Vec<String> = result.take_serde(1)?;
-    assert_eq!(version.unwrap().version, 27);
+    assert_eq!(version.unwrap().version, 28);
     assert_eq!(names, ["Migration fixture"]);
     // Cold on-disk rollback is tested against RocksDB by the deployment
     // fixture; WebSocket connections intentionally do not implement exports.
@@ -58,7 +58,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take_serde(0)?;
-    assert_eq!(from_eleven.unwrap().version, 27);
+    assert_eq!(from_eleven.unwrap().version, 28);
     crate::testing::use_scratch_db(&db, "from_twelve").await?;
     apply_through_twelve(&db).await?;
     // A v12 pairing row has none of the new optional fields and stays valid.
@@ -70,7 +70,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twelve_version: Option<SchemaVersion> = from_twelve.take_serde(0)?;
-    assert_eq!(from_twelve_version.unwrap().version, 27);
+    assert_eq!(from_twelve_version.unwrap().version, 28);
     let legacy_has_no_ip: Vec<bool> = from_twelve.take_serde(1)?;
     assert_eq!(legacy_has_no_ip, [true]);
     // The database bounds the new fields even if Core validation regressed.
@@ -99,7 +99,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let migrated_version: Option<SchemaVersion> = migrated.take_serde(0)?;
-    assert_eq!(migrated_version.unwrap().version, 27);
+    assert_eq!(migrated_version.unwrap().version, 28);
     let legacy: Vec<String> = migrated.take_serde(1)?;
     assert_eq!(legacy, ["password-set"]);
     db.query("CREATE account_actions SET id = 'reset', user_id = 'fixture', device_id = 'e', action = 'password-reset', target = 'fixture', nonce = <bytes>'n', verifier = NONE, created_at = time::now(), expires_at = time::now() + 5m, consumed_at = NONE;")
@@ -148,7 +148,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take_serde(0)?;
-    assert_eq!(from_thirteen.unwrap().version, 27);
+    assert_eq!(from_thirteen.unwrap().version, 28);
     // The paper tables enforce their shape even if Core validation regressed.
     let (mint, other) = (
         "So11111111111111111111111111111111111111112",
@@ -201,7 +201,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take_serde(0)?;
-    assert_eq!(from_fourteen.unwrap().version, 27);
+    assert_eq!(from_fourteen.unwrap().version, 28);
     // The IBKR read model enforces its shape even if Core validation regressed.
     let position = |id: &str, extra: &str| {
         format!("CREATE ibkr_positions SET id = '{id}', conid = {id}, symbol = 'VWCE', asset_class = 'STK', currency = 'EUR', quantity = '12.5', avg_cost = '101.25', last_price = '120', market_value = '1500', unrealized_pnl = '-3.5'{extra};")
@@ -246,7 +246,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_fifteen_version: Option<SchemaVersion> = from_fifteen.take_serde(0)?;
-    assert_eq!(from_fifteen_version.unwrap().version, 27);
+    assert_eq!(from_fifteen_version.unwrap().version, 28);
     let legacy_has_no_anchor: Vec<bool> = from_fifteen.take_serde(1)?;
     assert_eq!(legacy_has_no_anchor, [true]);
     db.query(session(
@@ -283,7 +283,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_sixteen_version: Option<SchemaVersion> = from_sixteen.take_serde(0)?;
-    assert_eq!(from_sixteen_version.unwrap().version, 27);
+    assert_eq!(from_sixteen_version.unwrap().version, 28);
     let legacy_has_no_lineage: Vec<bool> = from_sixteen.take_serde(1)?;
     assert_eq!(legacy_has_no_lineage, [true]);
     // Legacy rows still pass every rule when they are written again.
@@ -385,7 +385,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_seventeen_version: Option<SchemaVersion> = from_seventeen.take_serde(0)?;
-    assert_eq!(from_seventeen_version.unwrap().version, 27);
+    assert_eq!(from_seventeen_version.unwrap().version, 28);
     let kept: Vec<String> = from_seventeen.take_serde(1)?;
     assert_eq!(kept, ["momentum-a"]);
     // The roadmap tables enforce their shape even if Core validation regressed.
@@ -526,7 +526,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_eighteen_version: Option<SchemaVersion> = from_eighteen.take_serde(0)?;
-    assert_eq!(from_eighteen_version.unwrap().version, 27);
+    assert_eq!(from_eighteen_version.unwrap().version, 28);
     let kept: Vec<String> = from_eighteen.take_serde(1)?;
     assert_eq!(kept, [r]);
     // The job tables enforce their shape even if Core validation regressed.
@@ -629,7 +629,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_nineteen_version: Option<SchemaVersion> = from_nineteen.take_serde(0)?;
-    assert_eq!(from_nineteen_version.unwrap().version, 27);
+    assert_eq!(from_nineteen_version.unwrap().version, 28);
     let legacy_has_no_attachments: Vec<bool> = from_nineteen.take_serde(1)?;
     assert_eq!(legacy_has_no_attachments, [true]);
     db.query(message(i, &format!(", attachments = ['{r}', '{d}']")))
@@ -680,7 +680,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twenty_version: Option<SchemaVersion> = from_twenty.take_serde(0)?;
-    assert_eq!(from_twenty_version.unwrap().version, 27);
+    assert_eq!(from_twenty_version.unwrap().version, 28);
     #[derive(serde::Deserialize)]
     struct TableInfo {
         indexes: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
@@ -777,7 +777,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentyone_version: Option<SchemaVersion> = from_twentyone.take_serde(0)?;
-    assert_eq!(from_twentyone_version.unwrap().version, 27);
+    assert_eq!(from_twentyone_version.unwrap().version, 28);
     let kinds: Vec<String> = from_twentyone.take_serde(1)?;
     assert_eq!(kinds, ["dependency_review", "prompt"]);
     db.query("UPDATE scheduled_jobs SET at_minute = 0; UPDATE scheduled_job_runs SET summary = 'Kept.', summary_source = 'deterministic';")
@@ -815,7 +815,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take_serde(0)?;
-    assert_eq!(from_twentytwo.unwrap().version, 27);
+    assert_eq!(from_twentytwo.unwrap().version, 28);
     // The wallet tables enforce their shape even if Core validation regressed.
     let evm = format!("0x{}", "ab".repeat(20));
     let wallet = |id: &str, extra: &str| {
@@ -886,7 +886,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentythree_version: Option<SchemaVersion> = from_twentythree.take_serde(0)?;
-    assert_eq!(from_twentythree_version.unwrap().version, 27);
+    assert_eq!(from_twentythree_version.unwrap().version, 28);
     let legacy: Vec<(String, bool, bool, bool)> = from_twentythree.take_serde(1)?;
     assert_eq!(legacy, [("Old chat".to_owned(), true, true, true)]);
     // The database caps the summary even if Core's cap regressed.
@@ -928,7 +928,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentyfour_version: Option<SchemaVersion> = from_twentyfour.take_serde(0)?;
-    assert_eq!(from_twentyfour_version.unwrap().version, 27);
+    assert_eq!(from_twentyfour_version.unwrap().version, 28);
     let legacy: Vec<String> = from_twentyfour.take_serde(1)?;
     assert_eq!(legacy, ["Kept."]);
     // The memory table enforces its shape even if Core validation regressed.
@@ -1007,7 +1007,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?;
     let from_twentyfive_version: Option<SchemaVersion> = from_twentyfive.take_serde(0)?;
-    assert_eq!(from_twentyfive_version.unwrap().version, 27);
+    assert_eq!(from_twentyfive_version.unwrap().version, 28);
     let legacy_has_no_activity: Vec<bool> = from_twentyfive.take_serde(1)?;
     assert_eq!(legacy_has_no_activity, [true]);
     let legacy_has_no_creator: Vec<bool> = from_twentyfive.take_serde(2)?;
@@ -1198,6 +1198,79 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     assert_eq!(wallets, [other, mint]);
     let signals: Option<i64> = kept.take_serde((1, "count"))?;
     assert_eq!(signals, Some(12));
+    crate::testing::use_scratch_db(&db, "from_twentyseven").await?;
+    apply_through_twentyseven(&db).await?;
+    db.query("CREATE users:fixture SET id = 'fixture', display_name = 'Migration fixture', status = 'active', created_at = time::now(), updated_at = time::now();")
+        .await?.check()?;
+    migrate!(db);
+    migrate!(db); // Idempotent.
+    let mut from_twentyseven = db
+        .query("SELECT version FROM schema_version:baseline; SELECT VALUE display_name FROM users:fixture;")
+        .await?
+        .check()?;
+    let from_twentyseven_version: Option<SchemaVersion> = from_twentyseven.take_serde(0)?;
+    assert_eq!(from_twentyseven_version.unwrap().version, 28);
+    let kept: Vec<String> = from_twentyseven.take_serde(1)?;
+    assert_eq!(kept, ["Migration fixture"]);
+    // The copier tables enforce their shape even if Core validation regressed.
+    let sha = "a".repeat(64);
+    let channel = "CREATE copier_channels SET id = '11', guild_id = '1', name = 'Signals', changed_at = time::now(), changed_by = 'owner';";
+    let config = format!("CREATE copier_configs SET id = '11:2', channel_id = '11', version = 2, parent_version = 1, author = 'jarvis', config = '{{}}', config_sha256 = '{sha}', created_at = time::now();");
+    let approval = format!("CREATE copier_approvals SET id = '{r}', channel_id = '11', version = 2, config_sha256 = '{sha}', signed = '{{}}', approved_at = time::now();");
+    let copier_signal = format!("CREATE copier_signals SET id = '21', channel_id = '11', author_id = '31', seq = 0, instance_id = '{r}', posted_at = time::now(), received_at = time::now(), backfilled = false, kind = 'skipped', signal_like = false, reason = 'no_match', config_version = 2;");
+    let dispatch = "CREATE copier_dispatches SET id = 'simulation:21-e1700000000000', message_id = '21', channel_id = '11', environment = 'simulation', result = 'opened', t_sent = time::now(), updated_at = time::now();";
+    let cursor = format!("CREATE copier_cursor SET id = 'ingest', instance_id = '{r}', seq = 0, updated_at = time::now();");
+    for good in [
+        channel,
+        &config,
+        &approval,
+        &copier_signal,
+        dispatch,
+        &cursor,
+    ] {
+        db.query(good).await?.check()?;
+    }
+    let undispatched: Vec<bool> = db
+        .query("SELECT VALUE dispatched FROM copier_signals")
+        .await?
+        .check()?
+        .take_serde(0)?;
+    assert_eq!(undispatched, [false]);
+    // Each case breaks exactly one rule.
+    let other_signal = copier_signal.replace("'21'", "'22'");
+    let other_dispatch = dispatch.replace("simulation:21-e1700000000000", "simulation:22");
+    for bad in [
+        channel.replace("'11'", "'general'"),
+        channel
+            .replace("'11'", "'12'")
+            .replace("'Signals'", &format!("'{}'", "n".repeat(101))),
+        config.replace("'11:2'", "'11:3'"), // The same version twice.
+        config
+            .replace("'11:2'", "'11:3'")
+            .replace(" version = 2", " version = 3")
+            .replace("parent_version = 1", "parent_version = 3"),
+        config
+            .replace("'11:2'", "'11:3'")
+            .replace(" version = 2", " version = 3")
+            .replace("'jarvis'", "'claude'"),
+        approval.clone(), // The same request twice.
+        approval.replace(r, "not-a-uuid"),
+        copier_signal.clone(),
+        other_signal.replace("'31'", "'someone'"),
+        other_signal.replace("'skipped'", "'ignored'"),
+        other_signal.replace("'no_match'", "'Buy gold now!'"),
+        other_signal.replace("kind =", "text = 'Buy gold now!', kind ="),
+        other_signal.replace(
+            "kind =",
+            &format!("outcome = '{}', kind =", "x".repeat(4097)),
+        ),
+        other_dispatch.replace("simulation:22", "live:22"),
+        other_dispatch.replace("simulation:22", "simulation:22-x1"),
+        other_dispatch.replace("'opened'", "'It was opened'"),
+        cursor.replace("'ingest'", "'other'"),
+    ] {
+        assert!(db.query(&bad).await?.check().is_err(), "{bad}");
+    }
     // A fresh database goes straight to the current schema.
     crate::testing::use_scratch_db(&db, "fresh").await?;
     migrate!(db);
@@ -1206,7 +1279,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         .await?
         .check()?
         .take_serde(0)?;
-    assert_eq!(fresh.unwrap().version, 27);
+    assert_eq!(fresh.unwrap().version, 28);
     // 0027 keeps the routing fields Core writes on every usage row.
     let routed: Option<String> = db
         .query("CREATE llm_usage SET id = 'u1', ts = time::now(), backend = 'b', model = 'm', input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, cost_eur = 0.0, requested_route = 'r', actual_provider = 'p', cost_estimate_classification = 'c'; SELECT VALUE actual_provider FROM llm_usage;")

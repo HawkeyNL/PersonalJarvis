@@ -1,0 +1,95 @@
+BEGIN TRANSACTION;
+-- Signal copier: channels, their owner-approved configs, and what became of
+-- each signal. No row holds message text: ids, times, the typed parse result
+-- and reason codes only. No row is a mandate or a limit either; those live
+-- in the copier broker. Additive: new, empty tables only.
+
+-- One followed channel. `active_version` is the approved config that takes
+-- entries, or NONE when the channel takes none.
+DEFINE TABLE IF NOT EXISTS copier_channels SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_channels TYPE string ASSERT record::id($value) = /^[0-9]{1,20}$/;
+DEFINE FIELD guild_id ON copier_channels TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD name ON copier_channels TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 100;
+DEFINE FIELD active_version ON copier_channels TYPE option<int> ASSERT $value = NONE OR $value >= 1;
+DEFINE FIELD changed_at ON copier_channels TYPE datetime;
+DEFINE FIELD changed_by ON copier_channels TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 64;
+DEFINE INDEX IF NOT EXISTS copier_channels_id ON copier_channels FIELDS id UNIQUE;
+
+-- Immutable config versions, keyed `<channel>:<version>`. A draft changes
+-- nothing until an approval activates it.
+DEFINE TABLE IF NOT EXISTS copier_configs SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_configs TYPE string ASSERT record::id($value) = /^[0-9]{1,20}:[0-9]{1,9}$/;
+DEFINE FIELD channel_id ON copier_configs TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD version ON copier_configs TYPE int ASSERT $value >= 1;
+DEFINE FIELD parent_version ON copier_configs TYPE option<int> ASSERT $value = NONE OR ($value >= 1 AND $value < version);
+DEFINE FIELD author ON copier_configs TYPE string ASSERT $value IN ['owner', 'jarvis'];
+DEFINE FIELD config ON copier_configs TYPE string ASSERT string::len($value) >= 2 AND string::len($value) <= 81920;
+DEFINE FIELD config_sha256 ON copier_configs TYPE string ASSERT $value = /^[0-9a-f]{64}$/;
+DEFINE FIELD created_at ON copier_configs TYPE datetime;
+DEFINE INDEX IF NOT EXISTS copier_configs_channel_version ON copier_configs FIELDS channel_id, version UNIQUE;
+
+-- Owner approvals, append-only and keyed by request id, so each is used at
+-- most once. `signed` is the whole signed request: Core verifies it again
+-- whenever it loads the config.
+DEFINE TABLE IF NOT EXISTS copier_approvals SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_approvals TYPE string ASSERT record::id($value) = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+DEFINE FIELD channel_id ON copier_approvals TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD version ON copier_approvals TYPE int ASSERT $value >= 1;
+DEFINE FIELD config_sha256 ON copier_approvals TYPE string ASSERT $value = /^[0-9a-f]{64}$/;
+DEFINE FIELD signed ON copier_approvals TYPE string ASSERT string::len($value) >= 2 AND string::len($value) <= 4096;
+DEFINE FIELD approved_at ON copier_approvals TYPE datetime;
+DEFINE INDEX IF NOT EXISTS copier_approvals_id ON copier_approvals FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS copier_approvals_channel ON copier_approvals FIELDS channel_id;
+
+-- One message of an allowlisted author, keyed by message id. `outcome` is
+-- the typed parse result as JSON, never the text. `dispatched` is true once
+-- a dispatch row exists; it only picks the retention.
+DEFINE TABLE IF NOT EXISTS copier_signals SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_signals TYPE string ASSERT record::id($value) = /^[0-9]{1,20}$/;
+DEFINE FIELD channel_id ON copier_signals TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD author_id ON copier_signals TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD seq ON copier_signals TYPE int ASSERT $value >= 0;
+DEFINE FIELD instance_id ON copier_signals TYPE string ASSERT $value = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+DEFINE FIELD posted_at ON copier_signals TYPE datetime;
+DEFINE FIELD edited_at ON copier_signals TYPE option<datetime>;
+DEFINE FIELD received_at ON copier_signals TYPE datetime;
+DEFINE FIELD backfilled ON copier_signals TYPE bool;
+DEFINE FIELD kind ON copier_signals TYPE string ASSERT $value IN ['entry', 'followup', 'skipped'];
+DEFINE FIELD signal_like ON copier_signals TYPE bool;
+DEFINE FIELD outcome ON copier_signals TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
+DEFINE FIELD reason ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD target_message_id ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[0-9]{1,20}$/;
+DEFINE FIELD config_version ON copier_signals TYPE int ASSERT $value >= 1;
+DEFINE FIELD dispatched ON copier_signals TYPE bool DEFAULT false;
+DEFINE INDEX IF NOT EXISTS copier_signals_id ON copier_signals FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS copier_signals_author_posted ON copier_signals FIELDS channel_id, author_id, posted_at;
+DEFINE INDEX IF NOT EXISTS copier_signals_posted ON copier_signals FIELDS posted_at;
+
+-- One request to the copier broker and its answer, keyed
+-- `<environment>:<message id>`, with `-e<ms>` for an edit and `-d` for a
+-- delete. `trade` is the broker's typed trade status as JSON.
+DEFINE TABLE IF NOT EXISTS copier_dispatches SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_dispatches TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
+DEFINE FIELD message_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD channel_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD environment ON copier_dispatches TYPE string ASSERT $value IN ['simulation', 'production'];
+DEFINE FIELD result ON copier_dispatches TYPE string ASSERT $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD reason ON copier_dispatches TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD trade ON copier_dispatches TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
+DEFINE FIELD t_sent ON copier_dispatches TYPE datetime;
+DEFINE FIELD t_reply ON copier_dispatches TYPE option<datetime>;
+DEFINE FIELD updated_at ON copier_dispatches TYPE datetime;
+DEFINE INDEX IF NOT EXISTS copier_dispatches_id ON copier_dispatches FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS copier_dispatches_message ON copier_dispatches FIELDS message_id;
+DEFINE INDEX IF NOT EXISTS copier_dispatches_environment_sent ON copier_dispatches FIELDS environment, t_sent;
+
+-- How far Core has handled the ingest stream: one row, `ingest`.
+DEFINE TABLE IF NOT EXISTS copier_cursor SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_cursor TYPE string ASSERT record::id($value) = 'ingest';
+DEFINE FIELD instance_id ON copier_cursor TYPE string ASSERT $value = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+DEFINE FIELD seq ON copier_cursor TYPE int ASSERT $value >= 0;
+DEFINE FIELD last_gap_seq ON copier_cursor TYPE option<int> ASSERT $value = NONE OR $value >= 0;
+DEFINE FIELD updated_at ON copier_cursor TYPE datetime;
+
+UPDATE schema_version:baseline SET version = 28, applied_at = time::now();
+COMMIT TRANSACTION;

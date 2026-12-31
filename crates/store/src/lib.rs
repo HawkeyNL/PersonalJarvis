@@ -117,13 +117,13 @@ async fn schema_version(db: &Database) -> Result<Option<SchemaVersion>, StoreErr
 /// - avoid `DEFINE INDEX OVERWRITE` on a populated table.
 pub async fn apply_baseline_schema(db: &Database) -> Result<(), StoreError> {
     let current = schema_version(db).await?;
-    if current.is_some_and(|v| v.version == 27) {
+    if current.is_some_and(|v| v.version == 28) {
         return Ok(());
     }
-    apply_through_twentysix(db).await?;
+    apply_through_twentyseven(db).await?;
     migration(
         db,
-        include_str!("../../../schema/surreal/0027_usage_routing.surql"),
+        include_str!("../../../schema/surreal/0028_copier.surql"),
     )
     .await?;
     Ok(())
@@ -157,6 +157,20 @@ async fn migration(db: &Database, script: &str) -> Result<(), StoreError> {
         }
     }
     unreachable!("the last attempt always returns")
+}
+
+async fn apply_through_twentyseven(db: &Database) -> Result<(), StoreError> {
+    let current = schema_version(db).await?;
+    if current.is_some_and(|v| v.version == 27) {
+        return Ok(());
+    }
+    apply_through_twentysix(db).await?;
+    migration(
+        db,
+        include_str!("../../../schema/surreal/0027_usage_routing.surql"),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn apply_through_twentysix(db: &Database) -> Result<(), StoreError> {
