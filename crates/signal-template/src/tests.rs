@@ -547,6 +547,19 @@ fn patterns_matching_empty_string_are_rejected() {
 }
 
 #[test]
+fn a_pattern_that_can_match_without_text_is_refused() {
+    // None of the first three matches "" itself.
+    for pattern in [r"\b", r"\b(?:gold)?", r"(?:gold)?\b", "(?:gold)*", ""] {
+        let mut v = style_a();
+        v["entry_patterns"][0] = json!(pattern);
+        assert!(
+            matches!(compile_err(&v), TemplateError::MatchesEmpty),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
 fn followups_must_match_the_whole_message() {
     let mut v = style_a();
     v["followups"] = json!([{ "actions": ["close_all"], "pattern": "close" }]);

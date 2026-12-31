@@ -240,6 +240,9 @@ pub struct AppState {
     pub memecoin: Arc<crate::memecoin::PaperHandle>,
     /// The single slot and caps of automatic web search runs.
     pub auto_research: Arc<crate::auto_research::RunCaps>,
+    /// Signal copier setup; `None` (its routes answer 501) unless
+    /// `JARVIS_SIGNAL_INGEST_SOCKET` is set and the ingest's account exists.
+    pub copier: Option<Arc<crate::copier::Copier>>,
     /// Reads the one page a chat turn links to; `None` unless
     /// `JARVIS_WEB_FETCH_ENABLED=true` and the reader's account exists.
     pub page_reader: Option<Arc<crate::page_read::PageReader>>,

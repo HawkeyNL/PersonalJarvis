@@ -261,7 +261,9 @@ pub struct Dispatch {
 
 /// How far the ingest stream has been handled, and its last gap. The start of
 /// an ingest instance, also the first one, counts as a gap with `seq` 0. Save
-/// a gap before handling what follows it.
+/// a gap before handling what follows it. A gap in one channel counts for all
+/// of them, which only refuses more. When a channel is added to the ingest,
+/// also again, Core has to save a gap itself: the ingest reports none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub instance_id: Uuid,
@@ -383,14 +385,14 @@ pub async fn insert_version(db: &Database, draft: &Draft) -> Result<u32> {
     version.ok_or(CopierStoreError::InvalidData)
 }
 
-/// Every version of a channel, newest first, without the documents.
-pub async fn versions(db: &Database, channel_id: &str) -> Result<Vec<Version>> {
+/// The newest versions of a channel, newest first, without the documents.
+pub async fn versions(db: &Database, channel_id: &str, limit: usize) -> Result<Vec<Version>> {
     rows(
         db,
         &format!(
             "SELECT version, parent_version, author, config_sha256, created_at \
              FROM copier_configs WHERE channel_id = $channel \
-             ORDER BY version DESC LIMIT {MAX_VERSIONS}"
+             ORDER BY version DESC LIMIT {limit}"
         ),
         json!({"channel": channel_id}),
     )
@@ -496,7 +498,8 @@ pub async fn active_config(db: &Database, channel_id: &str) -> Result<Option<Act
 }
 
 /// Store what became of a message. The first write fixes the row; the same
-/// event again changes nothing. A newer edit
+/// event again changes nothing, except that a live copy clears `backfilled`. A
+/// newer edit
 /// - keeps `seq` and `instance_id`, so it cannot pass the gap rule;
 /// - never clears `signal_like`, so later follow-ups still see the message;
 /// - replaces `outcome` only when that was no entry and the edit is one;
@@ -518,7 +521,7 @@ pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()
     run(
         db,
         "BEGIN TRANSACTION; \
-         LET $old = (SELECT kind, edited_at FROM $rid)[0]; \
+         LET $old = (SELECT kind, edited_at, backfilled FROM $rid)[0]; \
          LET $edited = IF $s.edited_at = NONE THEN NONE ELSE <datetime>$s.edited_at END; \
          IF $old = NONE { \
            CREATE $rid SET id = $s.id, channel_id = $s.channel_id, author_id = $s.author_id, \
@@ -538,6 +541,8 @@ pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()
              UPDATE $rid SET edited_at = $edited, edit_outcome = $outcome, \
                signal_like = signal_like OR $s.signal_like RETURN NONE; \
            }; \
+         } ELSE IF $edited = $old.edited_at AND $old.backfilled AND !$s.backfilled { \
+           UPDATE $rid SET backfilled = false RETURN NONE; \
          }; \
          COMMIT TRANSACTION;",
         RecordId::new("copier_signals", signal.id.clone()),
@@ -556,18 +561,26 @@ pub async fn signal(db: &Database, message_id: &str) -> Result<Option<StoredSign
     .await
 }
 
-/// The same author's last signal-like message in the channel before `at`, or
-/// `None` when there is none or something may be missing since it was posted:
-/// the stored cursor has to be of the same ingest instance, with its last gap
-/// before the message. An older message is never the answer instead. An edit
-/// never removes one. The caller decides whether it may be the target of a
-/// follow-up.
+/// What a follow-up without a reply may belong to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousSignal {
+    Found(Box<StoredSignal>),
+    None,
+    /// There is one, but something may be missing since it was posted.
+    Gap,
+}
+
+/// The same author's last signal-like message in the channel before `at`. It
+/// counts only when the stored cursor is of the same ingest instance, with its
+/// last gap before the message; without a cursor nothing counts. An older
+/// message is never the answer instead. An edit never removes one. The caller
+/// decides whether it may be the target of a follow-up.
 pub async fn previous_signal_like(
     db: &Database,
     channel_id: &str,
     author_id: &str,
     at: OffsetDateTime,
-) -> Result<Option<StoredSignal>> {
+) -> Result<PreviousSignal> {
     let found: Vec<StoredSignal> = rows(
         db,
         &format!(
@@ -580,12 +593,14 @@ pub async fn previous_signal_like(
     )
     .await?;
     let Some(previous) = found.into_iter().next() else {
-        return Ok(None);
+        return Ok(PreviousSignal::None);
     };
-    let cursor = cursor(db).await?;
-    Ok(cursor
-        .is_some_and(|cursor| cursor.no_gap_since(&previous.signal))
-        .then_some(previous))
+    Ok(match cursor(db).await? {
+        Some(cursor) if cursor.no_gap_since(&previous.signal) => {
+            PreviousSignal::Found(Box::new(previous))
+        }
+        _ => PreviousSignal::Gap,
+    })
 }
 
 /// Signals posted before `before`, newest first, at most [`MAX_LIST`].
@@ -837,7 +852,7 @@ mod tests {
             ..draft("11", "[2]")
         };
         assert_eq!(insert_version(&db, &second).await?, 2);
-        let listed = versions(&db, "11").await?;
+        let listed = versions(&db, "11", MAX_VERSIONS).await?;
         assert_eq!(
             listed
                 .iter()
@@ -956,8 +971,8 @@ mod tests {
         assert_eq!(signal(&db, "22").await?.as_ref(), Some(&followup));
         assert_eq!(signal(&db, "404").await?, None);
         assert_eq!(
-            previous_signal_like(&db, "11", "31", now).await?.as_ref(),
-            Some(&entry)
+            previous_signal_like(&db, "11", "31", now).await?,
+            PreviousSignal::Found(Box::new(entry.clone()))
         );
         // The gap rule: a gap in the stream, one after the message was
         // posted, or another ingest instance leaves no target.
@@ -976,11 +991,20 @@ mod tests {
             },
         ] {
             save_cursor(&db, &gap).await?;
-            assert_eq!(previous_signal_like(&db, "11", "31", now).await?, None);
+            assert_eq!(
+                previous_signal_like(&db, "11", "31", now).await?,
+                PreviousSignal::Gap
+            );
         }
         save_cursor(&db, &at).await?;
-        assert_eq!(previous_signal_like(&db, "11", "31", ago(2)).await?, None);
-        assert_eq!(previous_signal_like(&db, "11", "32", now).await?, None);
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", ago(2)).await?,
+            PreviousSignal::None
+        );
+        assert_eq!(
+            previous_signal_like(&db, "11", "32", now).await?,
+            PreviousSignal::None
+        );
         assert_eq!(signals(&db, now, 1).await?, std::slice::from_ref(&followup));
         assert_eq!(
             signals(&db, ago(1), 10).await?,
@@ -1055,14 +1079,22 @@ mod tests {
             last_gap_seq: 6,
             last_gap_at: now - Duration::hours(1),
         };
-        save_cursor(&db, &at).await?;
         record_signal(&db, &original).await?;
+        // Without a cursor nothing is known to be complete.
+        let later = now + Duration::hours(1);
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", later).await?,
+            PreviousSignal::Gap
+        );
+        save_cursor(&db, &at).await?;
         record_signal(&db, &edit("1", 2, no_match(), false)).await?;
         let mut expected = stored(&original, SignalKind::Entry);
         expected.signal.edited_at = Some(now + Duration::minutes(2));
         expected.edit_outcome = Some(json_of(&no_match()));
-        let previous = previous_signal_like(&db, "11", "31", now + Duration::hours(1)).await?;
-        assert_eq!(previous.as_ref(), Some(&expected));
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", later).await?,
+            PreviousSignal::Found(Box::new(expected.clone()))
+        );
         // The original event or an older edit again changes nothing.
         record_signal(&db, &original).await?;
         record_signal(&db, &edit("1", 1, entry_outcome(1), true)).await?;
@@ -1073,7 +1105,6 @@ mod tests {
         expected.edit_outcome = Some(json_of(&entry_outcome(2500)));
         assert_eq!(signal(&db, "1").await?.as_ref(), Some(&expected));
 
-        // Edited into an entry, then away again: the entry stays.
         // An entry is signal-like whatever the caller says.
         let mut unmarked = signal_row("3", now);
         unmarked.signal_like = false;
@@ -1082,6 +1113,24 @@ mod tests {
             .await?
             .is_some_and(|s| s.signal.signal_like));
 
+        // A live copy of the same event, and only that, clears `backfilled`.
+        let mut copy = signal_row("4", now);
+        copy.backfilled = true;
+        record_signal(&db, &copy).await?;
+        let mut other = edit("4", 1, entry_outcome(2400), true);
+        record_signal(&db, &other).await?;
+        copy.backfilled = false;
+        record_signal(&db, &copy).await?;
+        assert!(signal(&db, "4").await?.is_some_and(|s| s.signal.backfilled));
+        record_signal(&db, &other).await?;
+        let live = signal(&db, "4").await?.ok_or("no signal")?;
+        assert!(!live.signal.backfilled);
+        assert_eq!(live.signal.seq, 7);
+        other.backfilled = true;
+        record_signal(&db, &other).await?;
+        assert_eq!(signal(&db, "4").await?, Some(live));
+
+        // Edited into an entry, then away again: the entry stays.
         let mut chatter = signal_row("2", now);
         chatter.outcome = no_match();
         chatter.signal_like = false;

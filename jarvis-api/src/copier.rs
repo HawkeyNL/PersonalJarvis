@@ -1,5 +1,115 @@
 //! Signal copier in Core: which channels are followed, with which
 //! owner-approved config, and what became of each signal. Core holds no
 //! exchange key and no limit; the copier broker does.
+//!
+//! Message text is third-party data. It passes through to the owner's preview
+//! and is never stored, logged or put in an error.
 
+pub mod config;
+pub mod ingest;
+pub mod preview;
 pub mod store;
+
+use std::ffi::CStr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Semaphore;
+
+use config::Config;
+use ingest::{History, IngestClient, IngestError};
+use preview::PreviewRow;
+
+/// The ingest's service account (`User=` of `jarvis-signal-ingest.service`).
+const INGEST_USER: &CStr = c"jarvis-ingest";
+
+/// For the parsing of one replay, which cannot be cancelled. With the history
+/// before it, it stays below the app's 60 s.
+const REPLAY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Core's side of the copier. Absent unless `JARVIS_SIGNAL_INGEST_SOCKET` is
+/// set; every copier route then answers 501.
+pub struct Copier {
+    pub ingest: IngestClient,
+    /// One history scan at a time: each may hold several megabytes and uses
+    /// the owner's Discord rate limit.
+    scans: Arc<Semaphore>,
+}
+
+/// Why the copier stays off although a socket is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    SocketPathInvalid,
+    AccountMissing,
+    AccountUnsafe,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SocketPathInvalid => "the signal ingest socket path is not absolute",
+            Self::AccountMissing => "signal ingest account jarvis-ingest is missing",
+            Self::AccountUnsafe => "signal ingest account must not be root or Core's own user",
+        })
+    }
+}
+
+impl Copier {
+    pub fn new(ingest: IngestClient) -> Self {
+        Self {
+            ingest,
+            scans: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// `None` when no socket is configured. Refuses an ingest account that is
+    /// root or Core's own user: then any Core-owned socket would pass the uid
+    /// check.
+    pub fn configured(socket: &str) -> Result<Option<Self>, Refused> {
+        let socket = socket.trim();
+        if socket.is_empty() {
+            return Ok(None);
+        }
+        if !Path::new(socket).is_absolute() {
+            return Err(Refused::SocketPathInvalid);
+        }
+        let (uid, _) = crate::peer::lookup_user(INGEST_USER).ok_or(Refused::AccountMissing)?;
+        // SAFETY: geteuid has no preconditions.
+        if uid == 0 || uid == unsafe { libc::geteuid() } {
+            return Err(Refused::AccountUnsafe);
+        }
+        Ok(Some(Self::new(IngestClient::new(socket, uid))))
+    }
+
+    /// The channel's messages of the last `days` days, newest first.
+    pub async fn history(&self, channel_id: &str, days: u32) -> Result<History, IngestError> {
+        let _scan = self.scans.try_acquire().map_err(|_| IngestError::Busy)?;
+        self.ingest.history(channel_id, days).await
+    }
+
+    /// What `config` would have made of those messages, and whether they are
+    /// complete. Nothing is stored.
+    pub async fn preview(
+        &self,
+        channel_id: &str,
+        days: u32,
+        config: Config,
+    ) -> Result<(Vec<PreviewRow>, bool), IngestError> {
+        let scan = self
+            .scans
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IngestError::Busy)?;
+        let history = self.ingest.history(channel_id, days).await?;
+        tokio::task::spawn_blocking(move || {
+            // Held until the work ends, also when the caller has gone.
+            let _scan = scan;
+            let deadline = Instant::now() + REPLAY_DEADLINE;
+            let (rows, finished) = preview::replay(config.template(), history.messages, deadline);
+            (rows, history.complete && finished)
+        })
+        .await
+        .map_err(|_| IngestError::Unavailable)
+    }
+}
