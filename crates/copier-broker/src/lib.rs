@@ -208,6 +208,9 @@ pub enum BrokerRequest {
     SetMandate {
         signed: SignedRequest<MandateGrant>,
     },
+    /// Lower limits, for new entries. Resting entries on an instrument that
+    /// is no longer allowed, or of a mandate that ends, are cancelled; other
+    /// tighter limits do not touch what is already open or resting.
     Tighten {
         strategy_id: StrategyId,
         mandate: Mandate,
@@ -393,8 +396,12 @@ pub enum TradeIssue {
     /// covers the position.
     TakeProfitMissing,
     /// The position is larger than what the copier's known orders bought, so
-    /// it holds someone else's quantity or that of an unexplained order. The broker keeps the stop-loss in place but
-    /// never closes such a position; the owner must.
+    /// it holds someone else's quantity or that of an unexplained order. The
+    /// broker keeps the stop-loss in place but never closes such a position;
+    /// the owner must, and a flatten waits for that. A purchase and a sale by
+    /// the owner between two looks also end here: the sale counts as ours,
+    /// so what is left counts as theirs. Only when the exits cannot be read
+    /// may a close include such a quantity unnoticed.
     ForeignQuantity,
     /// No confirmed stop-loss. The broker is closing the position, unless it
     /// also holds foreign quantity.

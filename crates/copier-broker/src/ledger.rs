@@ -308,7 +308,9 @@ impl CopiedTrade {
     /// Exit quantity found in `orders` (at most what was filled) and the PnL
     /// of that quantity after taker fees on both sides. Funding is not in
     /// it: WEEX reports that elsewhere. Exits from before the first entry
-    /// belong to an earlier trade. Numbers that overflow count as not found.
+    /// belong to an earlier trade. An order listed twice counts once, with
+    /// the largest quantity reported. Numbers that overflow count as not
+    /// found.
     pub fn realized(&self, orders: &[Order]) -> (Decimal, Decimal) {
         self.realized_checked(orders).unwrap_or_default()
     }
@@ -327,6 +329,8 @@ impl CopiedTrade {
                     && (order.time == 0 || order.time >= opened)
             })
             .collect();
+        exits.sort_by_key(|order| (order.order_id, std::cmp::Reverse(order.executed_qty)));
+        exits.dedup_by_key(|order| order.order_id);
         exits.sort_by_key(|order| order.time);
         let (mut quantity, mut pnl) = (Decimal::ZERO, Decimal::ZERO);
         for order in exits {

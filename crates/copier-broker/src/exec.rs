@@ -74,6 +74,8 @@ const MAX_FOLLOWUPS: usize = 20;
 /// position has no confirmed stop-loss.
 const MAX_RATE_WAIT: Duration = Duration::from_secs(10);
 const MAX_RATE_WAITS: u32 = 3;
+/// Longest pause of the entry cancels, whatever WEEX asks for.
+const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(600);
 
 /// Waiting times; tests shorten them.
 #[derive(Debug, Clone, Copy)]
@@ -202,13 +204,26 @@ impl Desk {
 
     /// Calls `cancel` every tick, or when woken, until [`Self::stop`]. Apart
     /// from [`Self::watch`], so a halt never waits for a pass or an Open that
-    /// is busy with another trade or waits for WEEX.
-    pub async fn watch_entries<F: Future<Output = ()>>(&self, cancel: impl Fn() -> F) {
+    /// is busy with another trade or waits for WEEX. When `cancel` returns a
+    /// wait, WEEX limits our calls: nothing wakes the next round before that
+    /// is over, so this never prolongs a ban while a stop-loss waits for it.
+    pub async fn watch_entries<F: Future<Output = Option<Duration>>>(
+        &self,
+        cancel: impl Fn() -> F,
+    ) {
         while !self.stopping.load(Ordering::SeqCst) {
-            cancel().await;
-            tokio::select! {
-                () = tokio::time::sleep(self.timing.tick) => {}
-                () = self.wake_entries.notified() => {}
+            let limited = cancel().await;
+            let sleep = tokio::time::sleep(limited.unwrap_or(self.timing.tick));
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    () = self.wake_entries.notified() => {
+                        if limited.is_none() || self.stopping.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -323,12 +338,15 @@ impl Trader<'_> {
     }
 
     /// Resting entry orders stay only while a new entry would be allowed: a
-    /// fill after a halt or past the mandate would be an unauthorised entry.
-    fn may_rest(&self, strategy_id: &StrategyId) -> bool {
+    /// fill after a halt or outside the mandate would be an unauthorised
+    /// entry. Of the mandate only its end and its instruments count here: a
+    /// tighter limit applies to new entries, because one that already rests
+    /// was sized and budgeted under the limits of its time.
+    fn may_rest(&self, trade: &CopiedTrade) -> bool {
         !self.desk.halted.load(Ordering::SeqCst)
-            && self
-                .mandate(strategy_id)
-                .is_some_and(|mandate| clock_ms() < mandate.expires_at_ms)
+            && self.mandate(&trade.strategy_id).is_some_and(|mandate| {
+                clock_ms() < mandate.expires_at_ms && mandate.instruments.contains(&trade.symbol)
+            })
     }
 
     // ---- ledger ----
@@ -971,21 +989,25 @@ impl Trader<'_> {
     /// Cancel resting entries that a halt, a flatten or the mandate no longer
     /// allows, for all trades, without reading WEEX first and without waiting
     /// for a sequence in flight: neither may keep an entry open. The next
-    /// pass reads the outcome.
-    pub async fn cancel_unwanted_entries(&self) {
+    /// pass reads the outcome. Ends at the first rate limit and returns how
+    /// long WEEX wants us to wait.
+    pub async fn cancel_unwanted_entries(&self) -> Option<Duration> {
         let flatten = flatten_since(self.store, self.desk).is_some();
         let trades = self.desk.ledger().ledger().trades.clone();
         for trade in trades.iter().filter(|trade| trade.has_pending()) {
             let unwanted = flatten
                 || trade.phase == TradePhase::Closing
                 || trade.cancel_entries
-                || !self.may_rest(&trade.strategy_id);
+                || !self.may_rest(trade);
             if unwanted {
-                if let Err(error) = self.cancel_entries(trade).await {
-                    tracing::warn!(%error, "entries not cancelled");
+                match self.cancel_entries(trade).await {
+                    Ok(None) => {}
+                    Ok(limited) => return limited,
+                    Err(error) => tracing::warn!(%error, "entries not cancelled"),
                 }
             }
         }
+        None
     }
 
     async fn check_weekly_limit(&self) -> Result<(), WeexError> {
@@ -1044,7 +1066,7 @@ impl Trader<'_> {
                 .map_or(0, |since| clock_ms().saturating_sub(since));
             if exits.0 < trade.filled() && absent < millis(self.desk.timing.gone) {
                 // Possibly just not listed yet.
-                if !self.may_rest(&trade.strategy_id) || trade.phase == TradePhase::Closing {
+                if !self.may_rest(trade) || trade.phase == TradePhase::Closing {
                     self.cancel_entries(trade).await?;
                 }
                 return Ok(false);
@@ -1061,9 +1083,8 @@ impl Trader<'_> {
             false
         };
 
-        let cancel = trade.phase == TradePhase::Closing
-            || trade.cancel_entries
-            || !self.may_rest(&trade.strategy_id);
+        let cancel =
+            trade.phase == TradePhase::Closing || trade.cancel_entries || !self.may_rest(trade);
         if cancel && trade.has_pending() {
             self.cancel_entries(trade).await?;
             // It may have filled up to the cancel.
@@ -1321,8 +1342,9 @@ impl Trader<'_> {
     }
 
     /// Cancel every entry order that can still fill. A failed cancel shows
-    /// when the order is read next, and is then repeated.
-    async fn cancel_entries(&self, trade: &CopiedTrade) -> Result<(), WeexError> {
+    /// when the order is read next, and is then repeated. At a rate limit it
+    /// stops and returns the wait: more calls would only prolong it.
+    async fn cancel_entries(&self, trade: &CopiedTrade) -> Result<Option<Duration>, WeexError> {
         for leg in &trade.legs {
             let target = match (leg.state, leg.order_id) {
                 (LegState::Live, Some(id)) => CancelTarget::OrderId(id),
@@ -1333,9 +1355,13 @@ impl Trader<'_> {
             };
             if let Err(error) = self.client.cancel_order(&target).await {
                 tracing::warn!(%error, "entry cancel not confirmed");
+                if let WeexError::RateLimited { retry_after_secs } = error {
+                    let wait = Duration::from_secs(retry_after_secs.unwrap_or(1).max(1));
+                    return Ok(Some(wait.min(MAX_CANCEL_PAUSE)));
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     // ---- protection ----
@@ -1586,6 +1612,12 @@ impl Trader<'_> {
     /// unknown outcome is safe: it names one position and can only close it.
     /// What already left the position by its exits is not ours any more: if
     /// it is still as large, the owner added to it, and nothing is closed.
+    ///
+    /// Deliberate exception to "never closes the owner's quantity": when the
+    /// exits cannot be read, the close goes on with the quantity in the
+    /// ledger. A flatten must not wait for a history that stays unreadable,
+    /// and only an unseen exit plus a purchase of the owner that hides it
+    /// would make it close too much.
     async fn close(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
         let Some(position_id) = trade.position_id else {
             return Ok(false);

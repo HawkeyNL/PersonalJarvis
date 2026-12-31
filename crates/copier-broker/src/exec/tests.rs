@@ -64,6 +64,8 @@ struct Fake {
     hide_positions: bool,
     /// Next stop-loss orders answered with a rate limit.
     rate_limits: u32,
+    /// Next entry cancels answered with a rate limit.
+    cancel_limits: u32,
     /// Stop-loss orders cancelled while their side had a position.
     stops_lost: u32,
     /// A stop was cancelled while the others did not cover the position.
@@ -364,6 +366,10 @@ impl Fake {
                     json!([{"success": true, "orderId": self.next_id}]).to_string(),
                 )
             }
+            ("DELETE", "order") if self.cancel_limits > 0 => {
+                self.cancel_limits -= 1;
+                (429, String::new())
+            }
             ("DELETE", "order") => {
                 let by_client = param("origClientOrderId");
                 let found = self
@@ -639,9 +645,13 @@ impl Rig {
 
     /// The open trade's whole position is covered by listed stops.
     fn assert_covered(&self) {
+        self.assert_covered_while(TradePhase::Open);
+    }
+
+    fn assert_covered_while(&self, phase: TradePhase) {
         let (trade, fake) = (self.trade(), self.fake());
         let size: Decimal = fake.positions.iter().map(|p| p.2).sum();
-        assert_eq!((trade.phase, trade.remaining), (TradePhase::Open, size));
+        assert_eq!((trade.phase, trade.remaining), (phase, size));
         assert!(
             size > Decimal::ZERO && trade.status().protected,
             "{trade:?}"
@@ -1275,6 +1285,139 @@ async fn a_flatten_after_downtime_leaves_what_the_owner_added() {
     assert!(trade.status().protected);
 }
 
+#[tokio::test]
+async fn an_exit_that_is_listed_twice_counts_once() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = (rig.trade().filled() / Decimal::TWO).round_dp(4);
+    rig.fake().reduce(half, "");
+    let copy = rig.fake().orders.last().unwrap().clone();
+    // An older report of the same order, first in the list.
+    let mut early = copy.clone();
+    early["executedQty"] = json!("0.0001");
+    rig.fake().orders.insert(0, early);
+    rig.fake().orders.push(copy);
+    rig.passes(2).await;
+    let trade = rig.trade();
+    let symbol = Symbol::new("BTCUSDT").unwrap();
+    assert_eq!(rig.trader().exits(&trade, &symbol).await.unwrap().0, half);
+    rig.halt(true);
+    let trade = rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty() && trade.issue.is_none());
+}
+
+#[tokio::test]
+async fn a_close_goes_on_when_the_exits_cannot_be_read() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().fail = vec!["order/history"];
+    rig.halt(true);
+    rig.passes(3).await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST closePositions"), 1);
+    // Its result is only booked once they can be.
+    assert!(rig.trade().is_open());
+    rig.fake().fail.clear();
+    assert_eq!(rig.until_closed().await.issue, None);
+}
+
+#[tokio::test]
+async fn a_missing_stop_does_not_close_what_the_owner_added() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = (rig.trade().filled() / Decimal::TWO).round_dp(4);
+    rig.fake().reduce(half, "");
+    rig.fake().position("BTCUSDT", "LONG", half);
+    rig.fake().algos.clear();
+    rig.fake().reject_stops = true;
+    rig.passes(20).await;
+    assert_eq!(rig.count("POST closePositions"), 0);
+    assert_eq!(rig.fake().positions.len(), 1);
+    assert_eq!(rig.disabled_reason(), Some(AutoDisable::StopFailed));
+    let trade = rig.trade();
+    assert_eq!(trade.issue, Some(TradeIssue::StopMissing));
+    assert!(trade.is_mixed() && !trade.status().protected);
+}
+
+#[tokio::test]
+async fn a_close_counts_entries_that_may_have_filled_as_ours() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let size = rig.trade().legs[0].quantity;
+    rig.fake().fill_order(0, size);
+    // No report of the fill, but the exits are readable.
+    rig.fake().fail = vec!["order", "openOrders"];
+    rig.halt(true);
+    rig.passes(3).await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST closePositions"), 1);
+
+    let mut trade = trade_of();
+    assert_eq!((most(&trade, true), most(&trade, false)), (d("0"), d("1")));
+    trade.legs[0].state = LegState::Sent;
+    assert_eq!((most(&trade, true), most(&trade, false)), (d("1"), d("1")));
+}
+
+#[tokio::test]
+async fn a_position_keeps_its_stop_past_the_deadline_for_reading_orders() {
+    for hidden in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let size = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, size);
+        for i in 0..2 {
+            rig.fake().orders[i]["status"] = json!("CANCELED");
+        }
+        rig.fake().orders[0]["executedQty"] = json!("0");
+        rig.fake().hide_positions = hidden;
+        rig.passes(1).await;
+        rig.fake().fail = vec!["order", "order/history", "openOrders"];
+        for _ in 0..3 {
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+        }
+        assert_eq!(rig.trade().issue, Some(TradeIssue::OrderUnresolved));
+        assert_eq!(rig.disabled_reason(), Some(AutoDisable::OrderUnresolved));
+        assert_eq!(rig.count("POST closePositions"), 0);
+        assert!(rig.trade().is_open() && rig.fake().stops_lost == 0);
+
+        rig.fake().fail.clear();
+        rig.fake().hide_positions = false;
+        rig.fake().orders[0]["executedQty"] = json!(size.to_string());
+        rig.passes(5).await;
+        rig.assert_covered();
+        rig.halt(true);
+        if hidden {
+            rig.until_closed().await;
+            assert!(rig.fake().positions.is_empty() && rig.fake().algos.is_empty());
+        } else {
+            // What nothing explained for that long stays the owner's.
+            assert_eq!(rig.trade().issue, Some(TradeIssue::ForeignQuantity));
+            rig.passes(5).await;
+            assert_eq!(rig.count("POST closePositions"), 0);
+            rig.assert_covered_while(TradePhase::Closing);
+        }
+    }
+}
+
+#[test]
+fn a_final_order_that_reports_more_starts_its_wait_again() {
+    let mut leg = trade_of().legs.remove(0);
+    let mut report = |status: &str, executed: &str, now| {
+        let order = serde_json::from_value(json!({
+            "orderId": 1, "clientOrderId": "jc1", "symbol": "BTCUSDT", "side": "BUY",
+            "positionSide": "LONG", "status": status, "executedQty": executed,
+        }));
+        assert!(leg.update(&order.unwrap(), false, now));
+        leg.final_since_ms
+    };
+    assert_eq!(report("NEW", "0", 1), None);
+    assert_eq!(report("CANCELED", "0", 2), Some(2));
+    assert_eq!(report("CANCELED", "0", 3), Some(2));
+    assert_eq!(report("CANCELED", "0.5", 4), Some(4));
+    assert_eq!(report("CANCELED", "0.5", 5), Some(4));
+}
+
 /// Fills, exits, restarts and, with `owner`, one purchase by the owner in a
 /// random order, then a flatten. Nothing of ours may be left and no stop lost;
 /// a position with the owner's quantity is never closed.
@@ -1758,7 +1901,7 @@ async fn waking_cancels_entries_without_waiting_for_a_tick() {
     let calls = std::cell::Cell::new(0);
     let count = || {
         calls.set(calls.get() + 1);
-        std::future::ready(())
+        std::future::ready(None)
     };
     let wake = async {
         tokio::task::yield_now().await;
@@ -1777,8 +1920,8 @@ async fn waking_cancels_entries_without_waiting_for_a_tick() {
 
 #[tokio::test]
 async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
-    for tighten in [false, true] {
-        let rig = Rig::new(|_| {}).await;
+    for kind in ["halt", "disable", "tighten"] {
+        let rig = Rig::new(|m| m.instruments.push("ETHUSDT".into())).await;
         rig.accepted(&range("1")).await;
         let Rig {
             dir,
@@ -1793,7 +1936,7 @@ async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
         let now = whole_now();
         let production =
             Desk::open(dir.path(), uid, Environment::Production, &mut state, now).unwrap();
-        let mandate = state.simulation.state().strategies[&strategy()]
+        let mut mandate = state.simulation.state().strategies[&strategy()]
             .mandate
             .clone();
         let broker = Arc::new(Broker {
@@ -1817,18 +1960,22 @@ async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
         // Past the round at the start; the next one is a minute away.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(fake.lock().unwrap().orders.iter().any(Fake::is_open));
-        let request = if tighten {
-            // Disabled without a wake-up, so that only this request gives one.
-            let mut store = lock(&broker.store);
-            store.simulation.disable(&strategy(), now).unwrap();
-            BrokerRequest::Tighten {
-                strategy_id: strategy(),
-                mandate,
-            }
-        } else {
-            BrokerRequest::Disable {
+        let request = match kind {
+            "halt" => BrokerRequest::Halt {
+                flatten: false,
+                environment: None,
+            },
+            "disable" => BrokerRequest::Disable {
                 strategy_id: strategy(),
                 environment: Environment::Simulation,
+            },
+            // The instrument of the resting entries is no longer allowed.
+            _ => {
+                mandate.instruments.remove(0);
+                BrokerRequest::Tighten {
+                    strategy_id: strategy(),
+                    mandate,
+                }
             }
         };
         server::execute(&broker, request, now).unwrap();
@@ -1838,11 +1985,46 @@ async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
             }
         })
         .await
-        .expect("entries still rest");
+        .unwrap_or_else(|_| panic!("entries still rest after {kind}"));
         drop(busy);
         stop.send(()).unwrap();
         service.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn cancelling_entries_stops_at_a_rate_limit_and_waits() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    rig.halt(false);
+    rig.fake().cancel_limits = 1;
+    let trader = rig.trader();
+    let second = Some(Duration::from_secs(1));
+    assert_eq!(trader.cancel_unwanted_entries().await, second);
+    // The other entry was not tried.
+    assert_eq!(rig.count("DELETE order"), 1);
+    assert_eq!(trader.cancel_unwanted_entries().await, None);
+    assert_eq!(rig.count("DELETE order"), 3);
+
+    // Being woken does not shorten the wait; stopping does.
+    let calls = std::cell::Cell::new(0);
+    let limited = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(Some(Duration::from_secs(60)))
+    };
+    let owner = async {
+        for _ in 0..5 {
+            rig.desk.wake();
+            tokio::time::sleep(TIMING.poll).await;
+        }
+        assert_eq!(calls.get(), 1);
+        rig.desk.stop();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(rig.desk.watch_entries(limited), owner)
+    })
+    .await
+    .unwrap();
 }
 
 // ---- follow-ups ----

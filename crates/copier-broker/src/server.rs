@@ -89,16 +89,16 @@ impl Broker {
 
     /// See [`Trader::cancel_unwanted_entries`]; on a blocking thread because
     /// it waits for locks that are held during file writes.
-    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) {
+    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) -> Option<Duration> {
         let broker = self.clone();
         let done = tokio::task::spawn_blocking(move || {
-            if let Ok(trader) = broker.trader(environment) {
-                tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries());
-            }
+            let trader = broker.trader(environment).ok()?;
+            tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries())
         });
-        if let Err(error) = done.await {
+        done.await.unwrap_or_else(|error| {
             tracing::error!(%error, "cancelling unwanted entries failed");
-        }
+            None
+        })
     }
 
     /// One watchdog pass; runs on a blocking thread like every sequence.
