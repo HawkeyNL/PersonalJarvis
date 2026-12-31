@@ -2,6 +2,7 @@
 //! approval has to be, and that an approval is checked again on every load.
 
 use super::*;
+use jarvis_api::copier::config::{ApprovalError, ApprovedConfig, ExitConfig};
 use jarvis_api::copier::{ingest::IngestClient, Copier};
 use jarvis_client_core::copier::{ConfigOperation, CopierConfigApproval};
 use time::OffsetDateTime;
@@ -324,7 +325,10 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         false
     );
     let again = sign(&approval(1, &nothing), &signing);
-    assert_eq!(post("/channels/11/approve", again).await.0, StatusCode::OK);
+    assert_eq!(
+        post("/channels/11/approve", again.clone()).await.0,
+        StatusCode::OK
+    );
     let valid = || async { get("/channels").await.1["channels"][0]["approval_valid"].clone() };
     assert_eq!(valid().await, true);
 
@@ -341,6 +345,35 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     tamper("UPDATE copier_channels SET active_version = 1".into()).await?;
     assert_eq!(valid().await, true);
     let (from, to) = (&stored[0], &stored[1]);
+
+    // A trade's own version reads its follow-ups, also after a stop. A version
+    // nobody approved does not.
+    assert_eq!(call(&app, &token, stop, None).await.0, StatusCode::OK);
+    assert!(ApprovedConfig::load(&db, "11").await.unwrap().is_none());
+    let exit = |version| ExitConfig::load(&db, "11", version);
+    assert_eq!(exit(1).await.unwrap().version(), 1);
+    assert!(matches!(exit(2).await, Err(ApprovalError::Invalid)));
+    tamper("UPDATE copier_channels SET active_version = 1".into()).await?;
+    // Version 1 has two approvals. Entries need the newest, exits any.
+    let active = ApprovedConfig::load(&db, "11").await.unwrap().unwrap();
+    let posted = |seconds| OffsetDateTime::now_utc() + time::Duration::seconds(seconds);
+    assert!(active.covers(posted(6)) && !active.covers(posted(0)));
+    tamper(
+        "LET $newest = (SELECT id, approved_at FROM copier_approvals \
+           ORDER BY approved_at DESC LIMIT 1)[0].id; \
+         UPDATE $newest SET signed = '{}'"
+            .into(),
+    )
+    .await?;
+    assert_eq!(valid().await, false);
+    assert!(exit(1).await.is_ok());
+    let newest = json!({"signed": again.to_string()});
+    db.query("UPDATE copier_approvals SET signed = $signed WHERE signed = '{}'")
+        .bind_vars(newest)
+        .await?
+        .check()?;
+    assert_eq!(valid().await, true);
+
     let swap = |sha: &str| {
         format!(
             "UPDATE copier_configs SET config = (SELECT VALUE config FROM copier_configs \
@@ -349,6 +382,7 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     };
     tamper(swap(&from.config_sha256)).await?;
     assert_eq!(valid().await, false);
+    assert!(exit(1).await.is_err());
     tamper(format!(
         "{}; UPDATE copier_approvals SET config_sha256 = '{}'",
         swap(&to.config_sha256),
@@ -369,6 +403,7 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     jarvis_identity::revoke_device(&db, device_id).await?;
     let listed = call(&app, &other_token, ("GET", "/channels"), None).await.1;
     assert_eq!(listed["channels"][0]["approval_valid"], false);
+    assert!(matches!(exit(1).await, Err(ApprovalError::Denied)));
 
     // No message text anywhere in the database.
     let mut rows = db

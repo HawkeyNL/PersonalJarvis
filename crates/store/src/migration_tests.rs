@@ -1220,6 +1220,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     let copier_signal = format!("CREATE copier_signals SET id = '21', channel_id = '11', author_id = '31', seq = 0, instance_id = '{r}', posted_at = time::now(), received_at = time::now(), backfilled = false, kind = 'skipped', signal_like = false, outcome = '{{}}', reason = 'no_match', config_version = 2;");
     let dispatch = "CREATE copier_dispatches SET id = 'simulation:21-e1700000000000', message_id = '21', channel_id = '11', environment = 'simulation', result = 'opened', t_sent = time::now(), updated_at = time::now();";
     let cursor = format!("CREATE copier_cursor SET id = 'ingest', instance_id = '{r}', seq = 0, last_gap_seq = 0, last_gap_at = time::now(), updated_at = time::now();");
+    let gap = format!("CREATE copier_gaps SET id = '11', instance_id = '{r}', seq = 0, at = time::now(), updated_at = time::now();");
     for good in [
         channel,
         &config,
@@ -1227,6 +1228,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         &copier_signal,
         dispatch,
         &cursor,
+        &gap,
     ] {
         db.query(good).await?.check()?;
     }
@@ -1271,6 +1273,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_dispatch.replace("'opened'", "'It was opened'"),
         cursor.replace("'ingest'", "'other'"),
         "UPDATE copier_cursor SET last_gap_at = NONE;".into(),
+        gap.replace("'11'", "'general'"),
+        "UPDATE copier_gaps SET at = NONE;".into(),
     ] {
         assert!(db.query(&bad).await?.check().is_err(), "{bad}");
     }

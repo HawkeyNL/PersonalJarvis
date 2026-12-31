@@ -14,6 +14,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::store::{self, CopierStoreError};
+use super::CLOCK_DIFFERENCE;
 
 /// A device's clock may be this far ahead.
 const CLOCK_SKEW: Duration = Duration::seconds(30);
@@ -172,6 +173,18 @@ pub enum ApprovalError {
     Store(CopierStoreError),
 }
 
+impl ApprovalError {
+    /// The database did not answer, so this says nothing about the approval:
+    /// wait and try again. Any other error is a refusal.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable
+                | Self::Store(CopierStoreError::Database(_) | CopierStoreError::Conflict)
+        )
+    }
+}
+
 impl From<CopierStoreError> for ApprovalError {
     fn from(error: CopierStoreError) -> Self {
         Self::Store(error)
@@ -209,62 +222,65 @@ impl SignedApproval {
     }
 }
 
+/// The config of a stored version, when `signed` is the owner's approval of
+/// its exact bytes by a device that may still approve. It hashes the document
+/// itself and trusts no hash or flag from the database.
+async fn verify(
+    db: &Database,
+    stored: &store::Config,
+    signed: &SignedApproval,
+) -> Result<Config, ApprovalError> {
+    let operation = &signed.operation;
+    let hash = hex::encode(Sha256::digest(stored.config.as_bytes()));
+    if operation.channel_id != stored.channel_id
+        || operation.version != stored.version
+        || operation.config_sha256 != hash
+    {
+        return Err(ApprovalError::Invalid);
+    }
+    let message = signed.message()?;
+    let signature = hex::decode(&signed.signature_hex).map_err(|_| ApprovalError::Invalid)?;
+    identity::verify_device_signature(db, signed.user_id, signed.device_id, &message, &signature)
+        .await
+        .map_err(|error| match error {
+            IdentityError::DatabaseSurreal | IdentityError::Busy => ApprovalError::Unavailable,
+            _ => ApprovalError::Denied,
+        })?;
+    Config::parse(&stored.config).map_err(|_| ApprovalError::Config)
+}
+
+fn parse_signed(stored: &store::StoredApproval) -> Result<SignedApproval, ApprovalError> {
+    serde_json::from_str(&stored.signed).map_err(|_| ApprovalError::Invalid)
+}
+
 /// A config version whose exact bytes the owner signed, checked against the
-/// device's current key when this was made. Nothing else may take entries.
+/// device's current key when this was loaded. Nothing else may take entries.
 /// That key comes from the database, not from a pinned file: whoever can
 /// replace a device key there can approve. The broker's signed mandate, checked
 /// against pinned keys, limits what that is worth.
 pub struct ApprovedConfig {
     version: u32,
     config: Config,
+    /// The later of the signed time and the time it was stored.
+    approved_at: OffsetDateTime,
 }
 
 impl ApprovedConfig {
-    /// The only constructor. It hashes the document itself and trusts no hash
-    /// or flag from the database.
-    async fn verify(
-        db: &Database,
-        stored: &store::Config,
-        signed: &SignedApproval,
-    ) -> Result<Self, ApprovalError> {
-        let operation = &signed.operation;
-        let hash = hex::encode(Sha256::digest(stored.config.as_bytes()));
-        if operation.channel_id != stored.channel_id
-            || operation.version != stored.version
-            || operation.config_sha256 != hash
-        {
-            return Err(ApprovalError::Invalid);
-        }
-        let message = signed.message()?;
-        let signature = hex::decode(&signed.signature_hex).map_err(|_| ApprovalError::Invalid)?;
-        identity::verify_device_signature(
-            db,
-            signed.user_id,
-            signed.device_id,
-            &message,
-            &signature,
-        )
-        .await
-        .map_err(|error| match error {
-            IdentityError::DatabaseSurreal | IdentityError::Busy => ApprovalError::Unavailable,
-            _ => ApprovalError::Denied,
-        })?;
-        Ok(Self {
-            version: stored.version,
-            config: Config::parse(&stored.config).map_err(|_| ApprovalError::Config)?,
-        })
-    }
-
-    /// The channel's active config, verified again. `None` when the channel is
-    /// not active; an error means it takes no entries until it is approved
-    /// again.
+    /// The only constructor: the channel's active config, verified again.
+    /// `None` when the channel is not active. Only the approval that activated
+    /// it counts: an older one of the same version may be from before a stop.
+    /// With an error the channel takes no entries; see
+    /// [`ApprovalError::is_unavailable`].
     pub async fn load(db: &Database, channel_id: &str) -> Result<Option<Self>, ApprovalError> {
         let Some(active) = store::active_config(db, channel_id).await? else {
             return Ok(None);
         };
-        let signed: SignedApproval =
-            serde_json::from_str(&active.signed).map_err(|_| ApprovalError::Invalid)?;
-        Self::verify(db, &active.config, &signed).await.map(Some)
+        let signed = parse_signed(&active.approval)?;
+        Ok(Some(Self {
+            version: active.config.version,
+            config: verify(db, &active.config, &signed).await?,
+            approved_at: signed.issued_at.max(active.approval.approved_at),
+        }))
     }
 
     pub fn version(&self) -> u32 {
@@ -273,6 +289,58 @@ impl ApprovedConfig {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Whether a message was surely posted after the approval. An earlier one
+    /// is never an entry, however it is edited.
+    pub fn covers(&self, posted_at: OffsetDateTime) -> bool {
+        posted_at > self.approved_at + CLOCK_DIFFERENCE
+    }
+}
+
+/// The version a trade was opened with, active or not, verified again. It
+/// only reads follow-ups for that trade: it has no contracts, and an entry
+/// needs an [`ApprovedConfig`].
+pub struct ExitConfig {
+    version: u32,
+    config: Config,
+}
+
+impl ExitConfig {
+    /// Any approval of the version that still verifies will do.
+    ///
+    /// Whether follow-ups still count after the signing device was revoked is
+    /// the owner's choice, and [`verify`] here is the one place that decides
+    /// it: they do not. The trade then keeps its stop-loss and take-profits.
+    pub async fn load(
+        db: &Database,
+        channel_id: &str,
+        version: u32,
+    ) -> Result<Self, ApprovalError> {
+        let stored = store::config(db, channel_id, version)
+            .await?
+            .ok_or(CopierStoreError::NotFound)?;
+        let mut refused = ApprovalError::Invalid;
+        for approval in store::approvals(db, &stored, store::MAX_LIST).await? {
+            let verified = match parse_signed(&approval) {
+                Ok(signed) => verify(db, &stored, &signed).await,
+                Err(error) => Err(error),
+            };
+            match verified {
+                Ok(config) => return Ok(Self { version, config }),
+                Err(error @ (ApprovalError::Invalid | ApprovalError::Denied)) => refused = error,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(refused)
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn template(&self) -> &CompiledTemplate {
+        self.config.template()
     }
 }
 
@@ -297,7 +365,7 @@ pub async fn approve(
     let stored = store::config(db, channel_id, operation.version)
         .await?
         .ok_or(CopierStoreError::NotFound)?;
-    ApprovedConfig::verify(db, &stored, signed).await?;
+    verify(db, &stored, signed).await?;
     store::approve(
         db,
         &store::Approval {
@@ -426,5 +494,17 @@ pub(super) mod tests {
             ..signed
         };
         assert!(matches!(long.message(), Err(ApprovalError::Invalid)));
+    }
+
+    #[test]
+    fn a_message_counts_only_when_surely_posted_after_the_approval() {
+        let at = |seconds| OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+        let approved = ApprovedConfig {
+            version: 1,
+            config: Config::parse(&document().to_string()).unwrap(),
+            approved_at: at(1000),
+        };
+        assert!(!approved.covers(at(1005)));
+        assert!(approved.covers(at(1006)));
     }
 }
