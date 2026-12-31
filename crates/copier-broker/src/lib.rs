@@ -421,6 +421,7 @@ pub enum TradeIssue {
     /// also holds foreign quantity.
     StopMissing,
     /// The stop-loss could not be moved; the earlier one is still in place.
+    /// Stays until a later move works.
     StopMoveFailed,
     /// A partial close was not carried out. It is not sent again.
     PartialCloseFailed,
@@ -659,8 +660,10 @@ pub enum SkipReason {
     NoPosition,
     /// The position also holds quantity that is not the copier's.
     ForeignQuantity,
-    /// The trade has had too many follow-ups.
+    /// The trade has had too many follow-ups for another partial close.
     TooManyFollowups,
+    /// The same message closes the whole trade.
+    ClosingAll,
     /// A code of the risk checks, such as `risk_increasing`.
     #[serde(untagged)]
     Risk(Reject),
