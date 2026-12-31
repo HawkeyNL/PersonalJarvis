@@ -30,6 +30,18 @@ configuration. Keep changes narrow and avoid speculative infrastructure.
   mandate's fixed sweep address. Execution stays disabled by default. LLM
   output never builds, approves or encourages a transaction. This exception
   covers no other agent, venue, asset or action.
+- Owner-approved exception: copy trading of third-party trading signals onto
+  WEEX USDT-M futures, defined in a private ADR, may place and manage orders
+  without per-action approval, but only inside an unexpired copier mandate
+  signed on a pinned owner device. Runtime signal parsing is deterministic and
+  uses only a per-channel template the owner approved with a device signature;
+  an LLM may propose a template at configuration time but never parses, builds,
+  approves or encourages an order. A dedicated broker outside Core, agents and
+  sandboxes holds the exchange keys, verifies the mandate and enforces its
+  limits on every order; its key has no withdrawal or transfer permission. The
+  simulation environment is the default; live trading needs a separately signed
+  live mandate and an explicit host setting. This exception covers no other
+  agent, venue, asset or action.
 - Normal source-control and release-engineering operations in this repository
   (including editing, committing, pushing, tagging and dispatching CI/release
   workflows) are outside the Jarvis device-signing protocol. They still require
