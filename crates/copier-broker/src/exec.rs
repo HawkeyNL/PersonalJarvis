@@ -124,6 +124,7 @@ pub struct Desk {
     /// a slow trade delays the others; lock per symbol if that ever hurts.
     sequence: tokio::sync::Mutex<()>,
     wake: Notify,
+    wake_entries: Notify,
     pub timing: Timing,
 }
 
@@ -156,6 +157,7 @@ impl Desk {
             reconciled: AtomicBool::new(false),
             sequence: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
+            wake_entries: Notify::new(),
             timing: Timing::default(),
         })
     }
@@ -168,9 +170,11 @@ impl Desk {
         self.reconciled.load(Ordering::SeqCst)
     }
 
-    /// Run the watchdog now instead of at its next tick.
+    /// Run the watchdog and [`Self::watch_entries`] now instead of at their
+    /// next tick.
     pub fn wake(&self) {
         self.wake.notify_one();
+        self.wake_entries.notify_one();
     }
 
     /// No new entries and no further watchdog pass; a sequence in flight
@@ -192,6 +196,19 @@ impl Desk {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = self.wake.notified() => {}
+            }
+        }
+    }
+
+    /// Calls `cancel` every tick, or when woken, until [`Self::stop`]. Apart
+    /// from [`Self::watch`], so a halt never waits for a pass or an Open that
+    /// is busy with another trade or waits for WEEX.
+    pub async fn watch_entries<F: Future<Output = ()>>(&self, cancel: impl Fn() -> F) {
+        while !self.stopping.load(Ordering::SeqCst) {
+            cancel().await;
+            tokio::select! {
+                () = tokio::time::sleep(self.timing.tick) => {}
+                () = self.wake_entries.notified() => {}
             }
         }
     }
@@ -336,6 +353,7 @@ impl Trader<'_> {
         lock(self.store)
             .env_mut(self.desk.environment)
             .halt(false, OffsetDateTime::now_utc());
+        self.desk.wake();
     }
 
     /// Disable a strategy until the owner signs a new mandate. When that
@@ -355,6 +373,7 @@ impl Trader<'_> {
         if noted.is_err() || disabled.is_err() {
             self.halt();
         }
+        self.desk.wake();
     }
 
     // ---- open ----
@@ -456,6 +475,7 @@ impl Trader<'_> {
                     state: LegState::Planned,
                     sent_at_ms: 0,
                     created_ms: 0,
+                    final_since_ms: None,
                     unread_since_ms: None,
                     order_id: None,
                     filled: Decimal::ZERO,
@@ -831,6 +851,7 @@ impl Trader<'_> {
                         state: LegState::Sent,
                         sent_at_ms: clock_ms(),
                         created_ms: 0,
+                        final_since_ms: None,
                         unread_since_ms: None,
                         order_id: None,
                         filled: Decimal::ZERO,
@@ -918,7 +939,6 @@ impl Trader<'_> {
     /// One watchdog pass over every open trade. False when something could
     /// not be read.
     pub async fn pass(&self) -> bool {
-        self.cancel_unwanted_entries().await;
         let _sequence = self.desk.sequence.lock().await;
         let flatten = flatten_since(self.store, self.desk);
         let mut ok = true;
@@ -949,9 +969,10 @@ impl Trader<'_> {
     }
 
     /// Cancel resting entries that a halt, a flatten or the mandate no longer
-    /// allows, for all trades, before anything is read and without waiting
-    /// for a sequence in flight: neither may keep an entry open.
-    async fn cancel_unwanted_entries(&self) {
+    /// allows, for all trades, without reading WEEX first and without waiting
+    /// for a sequence in flight: neither may keep an entry open. The next
+    /// pass reads the outcome.
+    pub async fn cancel_unwanted_entries(&self) {
         let flatten = flatten_since(self.store, self.desk).is_some();
         let trades = self.desk.ledger().ledger().trades.clone();
         for trade in trades.iter().filter(|trade| trade.has_pending()) {
@@ -1137,6 +1158,7 @@ impl Trader<'_> {
         trade.own_qty = own.max(Decimal::ZERO);
         trade.held_qty = Decimal::ZERO;
         trade.count_gone();
+        trade.protected_qty = Decimal::ZERO;
         trade.position_id = None;
     }
 
@@ -1188,7 +1210,7 @@ impl Trader<'_> {
                 ended = listed.ended(leg);
             }
             let now = clock_ms();
-            if order.is_some_and(|order| leg.update(&order, ended)) {
+            if order.is_some_and(|order| leg.update(&order, ended, now)) {
                 leg.unread_since_ms = None;
                 // An immediate order cannot still be working by then.
                 overdue |= leg.immediate
@@ -1196,13 +1218,10 @@ impl Trader<'_> {
                     && now.saturating_sub(leg.sent_at_ms) >= unresolved;
                 continue;
             }
-            if !active {
-                continue;
-            }
             let since = *leg.unread_since_ms.get_or_insert(now);
             let late = now.saturating_sub(since) >= unresolved;
             overdue |= late;
-            if leg.state == LegState::Live || !matches!(listed, Some(Ok(_))) {
+            if leg.state != LegState::Sent || !matches!(listed, Some(Ok(_))) {
                 fresh = false;
             } else if late && i >= entries {
                 // A lost partial close cannot rest, so there is nothing to
@@ -1565,10 +1584,23 @@ impl Trader<'_> {
     /// Close the position by symbol and position id and wait until it is no
     /// longer listed. Its stop-loss stays until then. Repeating this after an
     /// unknown outcome is safe: it names one position and can only close it.
+    /// What already left the position by its exits is not ours any more: if
+    /// it is still as large, the owner added to it, and nothing is closed.
     async fn close(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
         let Some(position_id) = trade.position_id else {
             return Ok(false);
         };
+        match self.exits(trade, symbol).await {
+            Ok((exited, _)) => {
+                let left = (trade.filled() - exited).max(Decimal::ZERO);
+                trade.own_qty = trade.own_qty.min(left);
+                if most(trade, false) < trade.remaining {
+                    // The next pass compares it with a new position list.
+                    return Ok(false);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "exits not readable before a close"),
+        }
         trade.close_attempts += 1;
         self.save(trade);
         if let Err(error) = self.client.close_position(symbol, position_id).await {
@@ -1603,8 +1635,21 @@ impl Trader<'_> {
     /// so they cannot act on a later trade, and book the result. Whatever led
     /// here, no conditional order goes while the symbol holds a position on
     /// this side: it may be ours after all, and those orders its only stop.
+    /// A late order report and a late position list can agree, so the entry
+    /// orders must have been final for [`Timing::confirm`] and are then read
+    /// once more, before the positions.
     async fn finish(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
-        self.refresh_legs(trade, symbol, false, true).await;
+        let now = clock_ms();
+        let confirm = millis(self.desk.timing.confirm);
+        let done = |leg: &&mut Leg| leg.state == LegState::Done;
+        let last = trade.legs.iter_mut().filter(done);
+        let last = last.map(|leg| *leg.final_since_ms.get_or_insert(now)).max();
+        if last.is_some_and(|since| now.saturating_sub(since) < confirm) {
+            return Ok(false);
+        }
+        if !self.refresh_legs(trade, symbol, false, true).await {
+            return Err(ENTRY_UNREADABLE);
+        }
         if trade.has_pending() || trade.own_qty > Decimal::ZERO {
             return Ok(false);
         }
@@ -1818,7 +1863,10 @@ fn is_attached_stop(trade: &CopiedTrade, order: &AlgoOrder) -> bool {
 /// Anything unclear counts as not covered; `Unactivated` too, as it may
 /// belong to an entry that has not filled. An attached stop may be listed
 /// before its entry fills, so unfilled entry quantity, also of cancelled
-/// orders, is taken off what the attached ones cover.
+/// orders, is taken off what the attached ones cover. ponytail: that can
+/// leave an attached stop next to one of ours for the same quantity. Both only
+/// reduce, but in a position that also holds the owner's quantity the surplus
+/// one can sell some of that; cancel it there if this ever happens.
 fn covered(trade: &CopiedTrade, orders: &[AlgoOrder], trigger: Decimal) -> Decimal {
     let (mut placed, mut attached) = (Decimal::ZERO, Decimal::ZERO);
     for order in orders {

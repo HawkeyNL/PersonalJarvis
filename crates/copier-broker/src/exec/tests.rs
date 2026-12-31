@@ -9,9 +9,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::{
+    creds::{self, Clients},
     ledger::ledger_file,
+    server::{self, Broker},
     signed::tests::{device, mandate_grant, sign, NO_STATE},
     signed::ResumeGrant,
+    BrokerRequest,
 };
 
 fn d(text: &str) -> Decimal {
@@ -57,6 +60,8 @@ struct Fake {
     fail: Vec<&'static str>,
     /// The stop of an entry is listed before the entry fills.
     early_stops: bool,
+    /// The position list is behind and shows none.
+    hide_positions: bool,
     /// Next stop-loss orders answered with a rate limit.
     rate_limits: u32,
     /// Stop-loss orders cancelled while their side had a position.
@@ -300,6 +305,7 @@ impl Fake {
                 let list: Vec<Value> = self
                     .positions
                     .iter()
+                    .filter(|_| !self.hide_positions)
                     .map(|p| json!({"id": p.0, "side": p.1, "size": p.2, "symbol": p.3}))
                     .collect();
                 (200, json!(list).to_string())
@@ -709,6 +715,7 @@ fn trade_of() -> CopiedTrade {
         state: LegState::Live,
         sent_at_ms: 1,
         created_ms: 0,
+        final_since_ms: None,
         unread_since_ms: None,
         order_id: Some(1),
         filled: Decimal::ZERO,
@@ -1190,6 +1197,188 @@ async fn a_cancelled_report_that_misses_the_fill_keeps_the_stop() {
 }
 
 #[tokio::test]
+async fn a_late_report_and_a_late_position_list_do_not_end_the_trade() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let size = rig.trade().legs[0].quantity;
+    let show = |late: bool| {
+        let mut fake = rig.fake();
+        fake.hide_positions = late;
+        let executed = if late { Decimal::ZERO } else { size };
+        fake.orders[0]["executedQty"] = json!(executed.to_string());
+    };
+    rig.fake().fill_order(0, size);
+    for i in 0..2 {
+        rig.fake().orders[i]["status"] = json!("CANCELED");
+    }
+    show(true);
+    rig.passes(1).await;
+    show(false);
+    rig.passes(5).await;
+    rig.assert_covered();
+    assert!(rig.enabled() && rig.trade().issue.is_none());
+}
+
+#[tokio::test]
+async fn a_final_order_that_cannot_be_read_again_keeps_the_trade() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    for i in 0..2 {
+        rig.fake().orders[i]["status"] = json!("CANCELED");
+    }
+    rig.passes(1).await;
+    assert!(rig
+        .trade()
+        .legs
+        .iter()
+        .all(|leg| leg.state == LegState::Done));
+    rig.fake().fail = vec!["order", "order/history"];
+    tokio::time::sleep(TIMING.confirm).await;
+    rig.passes(1).await;
+    assert!(rig.trade().is_open() && rig.trade().issue.is_none());
+    // Not silently for ever.
+    tokio::time::sleep(TIMING.unresolved).await;
+    rig.passes(1).await;
+    assert_eq!(rig.trade().issue, Some(TradeIssue::OrderUnresolved));
+    rig.fake().fail.clear();
+    assert_eq!(rig.until_closed().await.realized_pnl, Some(Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn an_adopted_position_starts_unprotected() {
+    let (rig, size) = refilled().await;
+    rig.fake().algos.clear();
+    rig.fake().fail = vec!["openAlgoOrders"];
+    rig.fake().ignore_close = true;
+    rig.passes(3).await;
+    let trade = rig.trade();
+    assert_eq!(
+        (trade.remaining, trade.protected_qty),
+        (size, Decimal::ZERO)
+    );
+    assert!(!trade.status().protected);
+}
+
+#[tokio::test]
+async fn a_flatten_after_downtime_leaves_what_the_owner_added() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = (rig.trade().filled() / Decimal::TWO).round_dp(4);
+    // A take-profit and a buy of the same size between two passes.
+    rig.fake().reduce(half, "");
+    rig.fake().position("BTCUSDT", "LONG", half);
+    rig.halt(true);
+    rig.passes(20).await;
+    assert_eq!(rig.count("POST closePositions"), 0);
+    let trade = rig.trade();
+    assert_eq!(trade.issue, Some(TradeIssue::ForeignQuantity));
+    assert!(trade.status().protected);
+}
+
+/// Fills, exits, restarts and, with `owner`, one purchase by the owner in a
+/// random order, then a flatten. Nothing of ours may be left and no stop lost;
+/// a position with the owner's quantity is never closed.
+async fn random_history(seed: u64, owner: bool) {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut rig = Rig::new(|_| {}).await;
+    rig.fake().bracket = next(2) == 0;
+    rig.accepted(&range("1")).await;
+    let (mut added, mut trace) = (false, Vec::new());
+    for _ in 0..10 {
+        let half = |q: Decimal| (q / Decimal::TWO).round_dp(4);
+        match next(8) {
+            0..=2 => {
+                let (i, whole) = (next(2) as usize, next(2) == 0);
+                let mut fake = rig.fake();
+                let order = fake.orders[i].clone();
+                let of = |name: &str| d(order[name].as_str().unwrap());
+                let left = of("origQty") - of("executedQty");
+                let quantity = if whole { left } else { half(left) };
+                if Fake::is_open(&order) && quantity > Decimal::ZERO {
+                    fake.fill_order(i, quantity);
+                    trace.push(format!("fill {i} {quantity}"));
+                }
+            }
+            3 | 4 if !added && !rig.fake().positions.is_empty() => {
+                let (whole, stops_go) = (next(3) == 0, next(2) == 0);
+                let mut fake = rig.fake();
+                let size = fake.positions[0].2;
+                let quantity = if whole { size } else { half(size) };
+                fake.reduce(quantity, "");
+                if fake.positions.is_empty() && stops_go {
+                    fake.algos.clear();
+                }
+                trace.push(format!("exit {quantity}"));
+            }
+            5 if owner && !added => {
+                rig.fake().position("BTCUSDT", "LONG", d("0.005"));
+                added = true;
+                trace.push("owner".into());
+            }
+            6 => {
+                (rig.store, rig.desk) = load(rig.dir.path());
+                trace.push("restart".into());
+            }
+            _ => {}
+        }
+        // The owner never acts in the same interval as something else.
+        let passes = if owner { 9 } else { next(4) as usize };
+        rig.passes(passes).await;
+        trace.push(format!("{passes} passes"));
+        if !rig.trade().is_open() {
+            break;
+        }
+    }
+    let closes = rig.count("POST closePositions");
+    rig.halt(true);
+    for _ in 0..80 {
+        if !rig.trade().is_open() {
+            break;
+        }
+        rig.passes(1).await;
+    }
+    let (trade, fake) = (rig.trade(), rig.fake());
+    let story = format!("seed {seed}: {trace:?} {trade:?} {:?}", fake.positions);
+    assert_eq!(fake.stops_lost, 0, "{story}");
+    if added {
+        let now = fake.log.iter().filter(|c| *c == "POST closePositions");
+        assert_eq!(now.count(), closes, "{story}");
+    } else {
+        assert!(!trade.is_open() && trade.issue.is_none(), "{story}");
+        assert!(
+            fake.positions.is_empty() && fake.algos.is_empty(),
+            "{story}"
+        );
+    }
+}
+
+/// More with `COPIER_SEEDS=150`.
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let set = std::env::var("COPIER_SEEDS").ok();
+    1..set.and_then(|n| n.parse().ok()).unwrap_or(default)
+}
+
+#[tokio::test]
+async fn random_histories_end_flat() {
+    for seed in seeds(16) {
+        random_history(seed, false).await;
+    }
+}
+
+#[tokio::test]
+async fn random_histories_spare_the_owner() {
+    for seed in seeds(8) {
+        random_history(seed, true).await;
+    }
+}
+
+#[tokio::test]
 async fn an_unexplained_position_keeps_its_stops_and_the_trade() {
     let rig = Rig::new(|_| {}).await;
     rig.accepted(&range("1")).await;
@@ -1343,7 +1532,7 @@ fn only_this_trades_exits_are_booked_and_nothing_overflows() {
     order.executed_qty = Some(Decimal::MAX);
     let mut leg = trade.legs[0].clone();
     leg.quantity = d("2");
-    assert!(leg.update(&order, false));
+    assert!(leg.update(&order, false, 1));
     assert_eq!((leg.filled, leg.avg_price), (d("2"), Some(d("50000"))));
 }
 
@@ -1530,18 +1719,130 @@ async fn a_close_that_keeps_failing_is_reported_and_keeps_the_stop() {
 }
 
 #[tokio::test]
-async fn a_halt_cancels_entries_while_positions_cannot_be_read() {
-    let rig = Rig::new(|_| {}).await;
-    rig.accepted(&range("1")).await;
-    rig.fake().fail = vec!["account/position/allPosition"];
-    rig.halt(false);
-    // Not even behind another sequence that is still running.
-    let busy = rig.desk.sequence.lock().await;
-    let pass = async { rig.trader().pass().await };
-    let waited = tokio::time::timeout(Duration::from_millis(300), pass).await;
-    assert!(waited.is_err());
-    assert!(!rig.fake().orders.iter().any(Fake::is_open));
-    drop(busy);
+async fn a_halt_or_disable_cancels_entries_while_a_pass_is_blocked() {
+    for halt in [true, false] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        rig.fake().fail = vec!["account/position/allPosition"];
+        // Another sequence runs for as long as this test takes.
+        let _busy = rig.desk.sequence.lock().await;
+        let trader = rig.trader();
+        let owner = async {
+            tokio::time::sleep(TIMING.max_tick * 2).await;
+            assert_eq!(rig.count("DELETE order"), 0);
+            if halt {
+                trader.halt();
+            } else {
+                trader.auto_disable(&strategy(), AutoDisable::StopFailed);
+            }
+            while rig.fake().orders.iter().any(Fake::is_open) {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = rig.desk.watch(|| trader.pass()) => {}
+                () = rig.desk.watch_entries(|| trader.cancel_unwanted_entries()) => {}
+                () = owner => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn waking_cancels_entries_without_waiting_for_a_tick() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.desk.timing.tick = Duration::from_secs(60);
+    let calls = std::cell::Cell::new(0);
+    let count = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(())
+    };
+    let wake = async {
+        tokio::task::yield_now().await;
+        rig.desk.wake();
+        while calls.get() < 2 {
+            tokio::task::yield_now().await;
+        }
+        rig.desk.stop();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(rig.desk.watch_entries(count), wake)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
+    for tighten in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let Rig {
+            dir,
+            fake,
+            store,
+            mut desk,
+            client,
+        } = rig;
+        desk.timing.tick = Duration::from_secs(60);
+        let mut state = store.into_inner().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let now = whole_now();
+        let production =
+            Desk::open(dir.path(), uid, Environment::Production, &mut state, now).unwrap();
+        let mandate = state.simulation.state().strategies[&strategy()]
+            .mandate
+            .clone();
+        let broker = Arc::new(Broker {
+            store: Mutex::new(state),
+            keys: None,
+            clients: Clients {
+                simulation: Some(client),
+                ..creds::build_clients(None, false)
+            },
+            live_enabled: false,
+            core_uid: uid,
+            simulation: desk,
+            production,
+        });
+        let busy = broker.simulation.sequence.lock().await;
+        let listener = tokio::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = tokio::spawn(server::serve(listener, broker.clone(), async {
+            let _ = stopped.await;
+        }));
+        // Past the round at the start; the next one is a minute away.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fake.lock().unwrap().orders.iter().any(Fake::is_open));
+        let request = if tighten {
+            // Disabled without a wake-up, so that only this request gives one.
+            let mut store = lock(&broker.store);
+            store.simulation.disable(&strategy(), now).unwrap();
+            BrokerRequest::Tighten {
+                strategy_id: strategy(),
+                mandate,
+            }
+        } else {
+            BrokerRequest::Disable {
+                strategy_id: strategy(),
+                environment: Environment::Simulation,
+            }
+        };
+        server::execute(&broker, request, now).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fake.lock().unwrap().orders.iter().any(Fake::is_open) {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .expect("entries still rest");
+        drop(busy);
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
+    }
 }
 
 // ---- follow-ups ----
@@ -1981,6 +2282,44 @@ async fn a_ledger_is_only_reset_behind_a_written_halt() {
     let (store, desk) = load(rig.dir.path());
     assert!(desk.halted.load(Ordering::SeqCst) && desk.ledger().was_reset());
     assert!(lock(&store).simulation.halt_state().persisted);
+}
+
+/// The first version had no follow-ups. An upgrade must not set its ledger
+/// aside while it names open trades.
+#[tokio::test]
+async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
+    let first = [
+        "strategy_id message_id posted_at_ms edited_at_ms opened_at_ms symbol side strategy",
+        "stop_loss tps risk taker_fee phase legs position_id remaining own_qty fill_since_ms",
+        "held_qty absent_since_ms excess_since_ms foreign protected_qty stop_attempts",
+        "close_attempts tp_planned_qty take_profits closed_at_ms realized_pnl issue",
+    ]
+    .join(" ");
+    let first: Vec<_> = first.split(' ').collect();
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let before = rig.trade();
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let trade = ledger["trades"][0].as_object_mut().unwrap();
+    let all = trade.len();
+    trade.retain(|name, _| first.contains(&name.as_str()));
+    assert_eq!(trade.len(), first.len());
+    assert!(all > first.len());
+    fs::write(&path, ledger.to_string()).unwrap();
+
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!rig.desk.halted.load(Ordering::SeqCst) && !rig.desk.ledger().was_reset());
+    let loaded = CopiedTrade {
+        leverage: before.leverage,
+        ..rig.trade()
+    };
+    assert_eq!(loaded, before);
+    assert!(rig.trader().pass().await);
+    assert!(rig.trade().status().protected);
+    let close = reply("2", Action::ClosePartial(d("50")));
+    assert_eq!(rig.applied(&close).await, []);
+    assert!(rig.trade().remaining < before.remaining);
 }
 
 #[tokio::test]

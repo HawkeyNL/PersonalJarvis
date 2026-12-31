@@ -87,6 +87,20 @@ impl Broker {
         })
     }
 
+    /// See [`Trader::cancel_unwanted_entries`]; on a blocking thread because
+    /// it waits for locks that are held during file writes.
+    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) {
+        let broker = self.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            if let Ok(trader) = broker.trader(environment) {
+                tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries());
+            }
+        });
+        if let Err(error) = done.await {
+            tracing::error!(%error, "cancelling unwanted entries failed");
+        }
+    }
+
     /// One watchdog pass; runs on a blocking thread like every sequence.
     async fn pass(self: &Arc<Self>, environment: Environment) -> bool {
         let broker = self.clone();
@@ -225,10 +239,15 @@ pub async fn serve(
     let slots = Slots::new();
     let mut watchdogs = tokio::task::JoinSet::new();
     for environment in [Environment::Simulation, Environment::Production] {
-        let broker = broker.clone();
+        let (watching, cancelling) = (broker.clone(), broker.clone());
         watchdogs.spawn(async move {
-            let desk = broker.desk(environment).0;
-            desk.watch(|| broker.pass(environment)).await;
+            let desk = watching.desk(environment).0;
+            desk.watch(|| watching.pass(environment)).await;
+        });
+        watchdogs.spawn(async move {
+            let desk = cancelling.desk(environment).0;
+            desk.watch_entries(|| cancelling.cancel_unwanted(environment))
+                .await;
         });
     }
     tokio::pin!(shutdown);
@@ -451,15 +470,22 @@ pub fn execute(
         BrokerRequest::Tighten {
             strategy_id,
             mandate,
-        } => encode(
-            store()
-                .env_mut(mandate.environment)
-                .tighten(&strategy_id, &mandate, now)?,
-        ),
+        } => {
+            let status =
+                store()
+                    .env_mut(mandate.environment)
+                    .tighten(&strategy_id, &mandate, now)?;
+            broker.desk(mandate.environment).0.wake();
+            encode(status)
+        }
         BrokerRequest::Disable {
             strategy_id,
             environment,
-        } => encode(store().env_mut(environment).disable(&strategy_id, now)?),
+        } => {
+            let status = store().env_mut(environment).disable(&strategy_id, now)?;
+            broker.desk(environment).0.wake();
+            encode(status)
+        }
         BrokerRequest::Open { request } => {
             let trader = broker.trader(request.environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.open(&request))?)
