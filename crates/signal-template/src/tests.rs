@@ -31,14 +31,14 @@ fn style_a() -> serde_json::Value {
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "XAUUSD": ["xauusd", "gold"], "BTCUSD": ["btcusd", "btc"] },
-        "entry_pattern": r"\b(?P<instrument>[a-z]+) (?P<side>buy|sell) (?P<entry_high>[0-9.,]+) ?- ?(?P<entry_low>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp1 (?P<tp1>[0-9.,]+))?(?: tp2 (?P<tp2>[0-9.,]+))?",
+        "entry_patterns": [r"\b(?P<instrument>[a-z]+) (?P<side>buy|sell) (?P<entry_high>[0-9.,]+) ?- ?(?P<entry_low>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp1 (?P<tp1>[0-9.,]+))?(?: tp2 (?P<tp2>[0-9.,]+))?"],
         "side_words": { "buy": ["buy"], "sell": ["sell"] },
         "followups": [
-            { "action": "move_sl_to_entry", "pattern": r"(?:move )?sl to (?:entry|be)(?: now)?|breakeven" },
-            { "action": "close_partial", "pattern": r"close (?P<percent>[0-9]+) ?%(?: here)?" },
-            { "action": "close_all", "pattern": r"close all" },
-            { "action": "update_sl", "pattern": r"new sl (?P<sl>[0-9.,]+)" },
-            { "action": "cancel", "pattern": r"cancel(?:led)?" }
+            { "actions": ["move_sl_to_entry"], "pattern": r"(?:move )?sl to (?:entry|be)(?: now)?|breakeven" },
+            { "actions": ["close_partial"], "pattern": r"close (?P<percent>[0-9]+) ?%(?: here)?" },
+            { "actions": ["close_all"], "pattern": r"close all" },
+            { "actions": ["update_sl"], "pattern": r"new sl (?P<sl>[0-9.,]+)" },
+            { "actions": ["cancel"], "pattern": r"cancel(?:led)?" }
         ],
         "decimal_separator": "."
     })
@@ -50,7 +50,7 @@ fn style_b() -> serde_json::Value {
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "BTCUSD": ["btc"], "ETHUSD": ["eth"] },
-        "entry_pattern": r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?",
+        "entry_patterns": [r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"],
         "side_words": { "buy": ["long"], "sell": ["short"] },
         "decimal_separator": "."
     })
@@ -59,9 +59,9 @@ fn style_b() -> serde_json::Value {
 /// Style B without an entry price: every signal is a market order.
 fn market() -> serde_json::Value {
     let mut v = style_b();
-    v["entry_pattern"] = json!(
+    v["entry_patterns"] = json!([
         r"(?P<side>long|short) #(?P<instrument>[a-z]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"
-    );
+    ]);
     v
 }
 
@@ -71,7 +71,7 @@ fn style_c() -> serde_json::Value {
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "XAUUSD": ["goud"] },
-        "entry_pattern": r"(?P<side>koop|verkoop) (?P<instrument>\w+) @ (?P<entry>[0-9.,]+) stop (?P<sl>[0-9.,]+) doel (?P<tp1>[0-9.,]+)",
+        "entry_patterns": [r"(?P<side>koop|verkoop) (?P<instrument>\w+) @ (?P<entry>[0-9.,]+) stop (?P<sl>[0-9.,]+) doel (?P<tp1>[0-9.,]+)"],
         "side_words": { "buy": ["koop"], "sell": ["verkoop"] },
         "decimal_separator": ","
     })
@@ -140,9 +140,9 @@ fn style_b_limit_and_market() {
 #[test]
 fn missing_entry_price_is_not_a_market_order() {
     let mut v = style_b();
-    v["entry_pattern"] = json!(
+    v["entry_patterns"] = json!([
         r"(?P<side>long|short) #(?P<instrument>[a-z]+)(?: entry (?P<entry>[0-9.,]+))? sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"
-    );
+    ]);
     let t = compile(&v);
     let m = msg("🔴 short #eth sl 3500 tp 3200");
     assert_eq!(skipped(&t, &m), SkipReason::NoMatch);
@@ -177,16 +177,19 @@ fn ambiguous_thousands_separator_is_rejected() {
 
 #[test]
 fn number_parser_is_strict() {
-    assert_eq!(parse_number("2350", '.'), Some(dec("2350")));
-    assert_eq!(parse_number("0.00012345", '.'), Some(dec("0.00012345")));
+    assert_eq!(parse_number("2350", '.', None), Some(dec("2350")));
+    assert_eq!(
+        parse_number("0.00012345", '.', None),
+        Some(dec("0.00012345"))
+    );
     for bad in [
         "", ".5", "5.", "1.2.3", "1_000", "+5", "-5", "1e5", "١٢٣", " 5",
     ] {
-        assert_eq!(parse_number(bad, '.'), None, "{bad:?}");
+        assert_eq!(parse_number(bad, '.', None), None, "{bad:?}");
     }
-    assert!(parse_number(&"9".repeat(MAX_DIGITS), '.').is_some());
-    assert_eq!(parse_number(&"9".repeat(MAX_DIGITS + 1), '.'), None);
-    assert_eq!(parse_number("1.12345678901", '.'), None);
+    assert!(parse_number(&"9".repeat(MAX_DIGITS), '.', None).is_some());
+    assert_eq!(parse_number(&"9".repeat(MAX_DIGITS + 1), '.', None), None);
+    assert_eq!(parse_number("1.12345678901", '.', None), None);
 }
 
 #[test]
@@ -259,7 +262,7 @@ fn double_signal_is_ambiguous() {
 #[test]
 fn entry_and_followup_in_one_message_is_ambiguous() {
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "close_all", "pattern": ".*close all.*" }]);
+    v["followups"] = json!([{ "actions": ["close_all"], "pattern": ".*close all.*" }]);
     let t = compile(&v);
     let m = reply("close all, XAUUSD BUY 2350-2345 SL 2338 TP1 2360");
     assert_eq!(skipped(&t, &m), SkipReason::Ambiguous);
@@ -333,41 +336,27 @@ fn other_skip_reasons() {
 fn followups() {
     let t = compile(&style_a());
     let followup = |m: &Message| match t.parse(m) {
-        Outcome::Followup {
-            action,
-            reply_to,
-            value,
-        } => {
-            assert_eq!(reply_to, "m0");
-            (action, value)
+        Outcome::Followup { reply_to, actions } => {
+            assert_eq!(reply_to.as_deref(), Some("m0"));
+            actions
         }
         other => panic!("expected a follow-up, got {other:?}"),
     };
     assert_eq!(
         followup(&reply("Move SL to BE now")),
-        (FollowupAction::MoveSlToEntry, None)
+        [Action::MoveSlToEntry]
     );
     assert_eq!(
         followup(&reply("close 50% here")),
-        (FollowupAction::ClosePartial, Some(dec("50")))
+        [Action::ClosePartial(dec("50"))]
     );
     assert_eq!(
         followup(&reply("new SL 2352.5")),
-        (FollowupAction::UpdateSl, Some(dec("2352.5")))
+        [Action::UpdateSl(dec("2352.5"))]
     );
-    assert_eq!(
-        followup(&reply("close all")),
-        (FollowupAction::CloseAll, None)
-    );
-    assert_eq!(
-        followup(&reply("cancelled")),
-        (FollowupAction::Cancel, None)
-    );
+    assert_eq!(followup(&reply("close all")), [Action::CloseAll]);
+    assert_eq!(followup(&reply("cancelled")), [Action::Cancel]);
 
-    assert_eq!(
-        skipped(&t, &msg("close all")),
-        SkipReason::FollowupWithoutReply
-    );
     assert_eq!(skipped(&t, &reply("close 150%")), SkipReason::InvalidNumber);
     assert_eq!(skipped(&t, &reply("close 0%")), SkipReason::InvalidNumber);
 }
@@ -376,8 +365,8 @@ fn followups() {
 fn two_matching_followups_are_ambiguous() {
     let mut v = style_a();
     v["followups"] = json!([
-        { "action": "close_all", "pattern": "close all" },
-        { "action": "cancel", "pattern": "close (?:all|everything)" }
+        { "actions": ["close_all"], "pattern": "close all" },
+        { "actions": ["cancel"], "pattern": "close (?:all|everything)" }
     ]);
     let t = compile(&v);
     assert_eq!(skipped(&t, &reply("close all")), SkipReason::Ambiguous);
@@ -408,8 +397,8 @@ fn replay_counts_outcomes() {
     assert_eq!(value["outcomes"][0]["outcome"]["entry"]["side"], "buy");
     assert_eq!(value["outcomes"][0]["outcome"]["entry"]["sl"], "2338");
     assert_eq!(
-        value["outcomes"][1]["outcome"]["followup"]["action"],
-        "close_partial"
+        value["outcomes"][1]["outcome"]["followup"]["actions"][0]["close_partial"],
+        "50"
     );
     assert_eq!(value["outcomes"][2]["outcome"]["skipped"], "no_match");
 }
@@ -417,11 +406,12 @@ fn replay_counts_outcomes() {
 #[test]
 fn template_validation_failures() {
     let mut v = style_a();
-    v["entry_pattern"] = json!(r"(?P<side>buy) (?P<instrument>\w+) (?P<entry>\d+)");
+    v["entry_patterns"] = json!([r"(?P<side>buy) (?P<instrument>\w+) (?P<entry>\d+)"]);
     assert!(matches!(compile_err(&v), TemplateError::MissingGroup("sl")));
 
     let mut v = style_a();
-    v["entry_pattern"] = json!(r"(?P<side>buy) (?P<instrument>\w+) sl (?P<sl>\d+) (?P<lots>\d+)");
+    v["entry_patterns"] =
+        json!([r"(?P<side>buy) (?P<instrument>\w+) sl (?P<sl>\d+) (?P<lots>\d+)"]);
     assert!(matches!(compile_err(&v), TemplateError::UnknownGroup(g) if g == "lots"));
 
     let mut v = style_a();
@@ -429,26 +419,26 @@ fn template_validation_failures() {
     assert!(matches!(compile_err(&v), TemplateError::DuplicateAlias(a) if a == "gold"));
 
     let mut v = style_a();
-    v["entry_pattern"] = json!(format!("{}(?P<sl>x)", "a".repeat(MAX_PATTERN_BYTES)));
+    v["entry_patterns"] = json!([format!("{}(?P<sl>x)", "a".repeat(MAX_PATTERN_BYTES))]);
     assert!(matches!(compile_err(&v), TemplateError::PatternTooLong));
 
     // Short source, huge program: caught by the size limit.
     let mut v = style_a();
-    v["entry_pattern"] = json!(r"(?P<side>\w{100})(?P<instrument>\w{100})(?P<sl>\w{100})");
+    v["entry_patterns"] = json!([r"(?P<side>\w{100})(?P<instrument>\w{100})(?P<sl>\w{100})"]);
     assert!(matches!(compile_err(&v), TemplateError::Regex(_)));
 
     let mut v = style_a();
-    v["entry_pattern"] = json!(
+    v["entry_patterns"] = json!([
         r"(?P<side>buy) (?P<instrument>\w+) (?P<entry>\d+)-(?P<entry_low>\d+) sl (?P<sl>\d+)"
-    );
+    ]);
     assert!(matches!(compile_err(&v), TemplateError::EntryGroups));
 
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "update_sl", "pattern": "new sl" }]);
+    v["followups"] = json!([{ "actions": ["update_sl"], "pattern": "new sl" }]);
     assert!(matches!(compile_err(&v), TemplateError::MissingGroup("sl")));
 
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "close_all", "pattern": r"close (?P<percent>\d+)" }]);
+    v["followups"] = json!([{ "actions": ["close_all"], "pattern": r"close (?P<percent>\d+)" }]);
     assert!(matches!(compile_err(&v), TemplateError::UnknownGroup(_)));
 
     let mut v = style_a();
@@ -486,7 +476,7 @@ fn template_validation_failures() {
     assert!(matches!(compile_err(&v), TemplateError::Json(_)));
 
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "open_hedge", "pattern": "hedge" }]);
+    v["followups"] = json!([{ "actions": ["open_hedge"], "pattern": "hedge" }]);
     assert!(matches!(compile_err(&v), TemplateError::Json(_)));
 
     let mut v = style_a();
@@ -527,9 +517,9 @@ fn tag_characters_and_fillers_are_stripped() {
 #[test]
 fn capture_that_is_part_of_a_longer_number_is_invalid() {
     let mut v = style_b();
-    v["entry_pattern"] = json!(
+    v["entry_patterns"] = json!([
         r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9]+(?:\.[0-9]+)?) sl (?P<sl>[0-9]+(?:\.[0-9]+)?)(?: tp (?P<tp1>[0-9]+(?:\.[0-9]+)?))?"
-    );
+    ]);
     let t = compile(&v);
     for text in [
         "long #btc entry 2000 sl 1,990 tp 2100",
@@ -548,25 +538,25 @@ fn capture_that_is_part_of_a_longer_number_is_invalid() {
 #[test]
 fn patterns_matching_empty_string_are_rejected() {
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "close_all", "pattern": "tp hit|" }]);
+    v["followups"] = json!([{ "actions": ["close_all"], "pattern": "tp hit|" }]);
     assert!(matches!(compile_err(&v), TemplateError::MatchesEmpty));
 
     let mut v = style_a();
-    v["entry_pattern"] = json!(r"(?:(?P<side>buy) (?P<instrument>[a-z]+) sl (?P<sl>[0-9]+))?");
+    v["entry_patterns"] = json!([r"(?:(?P<side>buy) (?P<instrument>[a-z]+) sl (?P<sl>[0-9]+))?"]);
     assert!(matches!(compile_err(&v), TemplateError::MatchesEmpty));
 }
 
 #[test]
 fn followups_must_match_the_whole_message() {
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "close_all", "pattern": "close" }]);
+    v["followups"] = json!([{ "actions": ["close_all"], "pattern": "close" }]);
     let t = compile(&v);
     let m = reply("I would not close here yet");
     assert_eq!(skipped(&t, &m), SkipReason::NoMatch);
     assert!(matches!(t.parse(&reply("Close")), Outcome::Followup { .. }));
 
     // A pattern that closes the wrapper's group cannot escape the anchors.
-    v["followups"] = json!([{ "action": "close_all", "pattern": "a)|(?:close" }]);
+    v["followups"] = json!([{ "actions": ["close_all"], "pattern": "a)|(?:close" }]);
     assert!(matches!(compile_err(&v), TemplateError::Regex(_)));
 }
 
@@ -601,7 +591,7 @@ fn duplicate_instrument_keys_are_rejected() {
 #[test]
 fn close_partial_requires_percent_group() {
     let mut v = style_a();
-    v["followups"] = json!([{ "action": "close_partial", "pattern": "close half" }]);
+    v["followups"] = json!([{ "actions": ["close_partial"], "pattern": "close half" }]);
     assert!(matches!(
         compile_err(&v),
         TemplateError::MissingGroup("percent")
@@ -620,4 +610,347 @@ fn lookalike_letters_and_apostrophe_separators_are_rejected() {
     ] {
         assert_eq!(skipped(&t, &msg(text)), SkipReason::InvalidNumber, "{text}");
     }
+}
+
+// Card and free-form layouts with grouped thousands, two unordered entries
+// and combined follow-ups.
+
+const N: &str = "[0-9][0-9.,]*";
+
+/// One template for a channel that posts both a card layout and a free-form
+/// layout; the ticker may be named in an opening line instead of the card.
+fn example() -> serde_json::Value {
+    let card_tp = |i: u8| format!("(?: ╰ (?P<tp{i}>{N}) ?[₮$]?)");
+    let free_tp = |i: u8| format!("(?: - (?P<tp{i}>{N}) ?[₮$]?)");
+    let card = format!(
+        r"(?:ticker:|limits on) (?P<instrument>[a-z0-9-]+) .*?direction: (?P<side>long|short)\b.*?entries: ╰ (?P<entry1>cmp|market price|{N}) ?[₮$]? ╰ (?P<entry2>{N}) ?[₮$]? .*?take profits?:{}{}?{}?{}?{}? .*?stop ?loss: (?P<sl>{N})",
+        card_tp(1),
+        card_tp(2),
+        card_tp(3),
+        card_tp(4),
+        card_tp(5)
+    );
+    let free = format!(
+        r"(?:ticker:|limits on) (?P<instrument>[a-z0-9-]+)\b.*?\b(?P<side>long|short)\b.*?\bentry:? (?:{N} ?[₮$]? \()?(?P<entry1>cmp|market price|{N})\)? ?[₮$]?.*?\bentry ?2:? (?P<entry2>{N}) ?[₮$]?.*?take profits?:?{}{}?{}?{}?{}? .*?\bsl:? (?P<sl>{N})",
+        free_tp(1),
+        free_tp(2),
+        free_tp(3),
+        free_tp(4),
+        free_tp(5)
+    );
+    json!({
+        "version": 1,
+        "authors": [AUTHOR],
+        "instruments": {
+            "BTCUSDT": ["btc", "btcusdt", "btc-usd", "bitcoin"],
+            "SOLUSDT": ["sol", "solana"]
+        },
+        "entry_patterns": [card, free],
+        "side_words": { "buy": ["long"], "sell": ["short"] },
+        "market_words": ["cmp", "market price", "market"],
+        "followups": [
+            {
+                "actions": ["close_partial", "move_sl_to_entry"],
+                "pattern": r"tp[0-9] here,? stops? to entry \(closing (?P<percent>[0-9]+) ?%\)"
+            },
+            {
+                "actions": ["close_partial", "move_sl_to_entry"],
+                "pattern": r"trim (?P<percent>[0-9]+) ?%.*\bmove sl to entry!?"
+            },
+            {
+                "actions": ["move_sl_to_entry"],
+                "pattern": r"(?:tp[0-9] here,? )?(?:sl|stops?) to entry!?"
+            },
+            { "actions": ["move_sl_to_entry"], "pattern": r"trim some\b.*" }
+        ],
+        "decimal_separator": ".",
+        "thousands_separator": ","
+    })
+}
+
+fn card(first_entry: &str, tps: &[&str]) -> String {
+    let tps: String = tps.iter().map(|tp| format!("╰ {tp} ₮\n")).collect();
+    format!(
+        "> **Ticker:** BTCUSDT\n> **Direction:** Long 🟢\n> **Leverage:** 3x to 20x\n\
+         ** 📔 Entries:**\n╰ {first_entry}\n╰ 60,400 ₮\n\
+         ** 🎯 Take Profits:**\n{tps}** 🔻 Stoploss:** 59,700 ₮"
+    )
+}
+
+#[test]
+fn card_with_two_unordered_entries_is_a_range() {
+    let t = compile(&example());
+    let i = intent(&t, &card("61,250 ₮", &["63,100.5", "64,800", "66,000"]));
+    assert_eq!(
+        i,
+        Intent {
+            instrument: "BTCUSDT".into(),
+            side: Side::Buy,
+            entry: EntryPrice::Range {
+                low: dec("60400"),
+                high: dec("61250")
+            },
+            sl: dec("59700"),
+            tps: vec![dec("63100.5"), dec("64800"), dec("66000")],
+        }
+    );
+}
+
+#[test]
+fn card_parses_two_and_three_take_profits() {
+    let t = compile(&example());
+    let two = intent(&t, &card("61,250 ₮", &["63,100", "64,800"]));
+    assert_eq!(two.tps, vec![dec("63100"), dec("64800")]);
+    let three = intent(&t, &card("61,250 ₮", &["63,100", "64,800", "66,000"]));
+    assert_eq!(three.tps.len(), 3);
+}
+
+#[test]
+fn market_word_entries() {
+    let t = compile(&example());
+    for first in ["CMP₮", "Market Price₮", "CMP", "cmp $", "61,250$"] {
+        let i = intent(&t, &card(first, &["63,100"]));
+        let expected = if first.starts_with('6') {
+            EntryPrice::Range {
+                low: dec("60400"),
+                high: dec("61250"),
+            }
+        } else {
+            EntryPrice::MarketAndLimit(dec("60400"))
+        };
+        assert_eq!(i.entry, expected, "{first}");
+    }
+
+    // A single market-word entry is a market order.
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>cmp|[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"
+    ]);
+    v["market_words"] = json!(["cmp"]);
+    let t = compile(&v);
+    assert_eq!(
+        intent(&t, "long #btc entry CMP sl 62500 tp 66000").entry,
+        EntryPrice::Market
+    );
+}
+
+#[test]
+fn market_and_limit_checks_levels_against_the_limit() {
+    let t = compile(&example());
+    // Long with the stop above the limit entry.
+    let text = card("CMP", &["63,100"]).replace("59,700", "60,500");
+    assert_eq!(skipped(&t, &msg(&text)), SkipReason::InconsistentLevels);
+}
+
+#[test]
+fn free_form_with_ticker_named_earlier() {
+    let t = compile(&example());
+    let text = "Placing limits on BTC\nShort 🔴\nEntry: 50,990$ (CMP)\nEntry2: 52,400\n\
+                Take Profit:\n- 48,800\n- 47,000\n- 45,500\nSl: 53,400$";
+    let i = intent(&t, text);
+    assert_eq!(i.instrument, "BTCUSDT");
+    assert_eq!(i.side, Side::Sell);
+    assert_eq!(i.entry, EntryPrice::MarketAndLimit(dec("52400")));
+    assert_eq!(i.sl, dec("53400"));
+    assert_eq!(i.tps, vec![dec("48800"), dec("47000"), dec("45500")]);
+
+    let text =
+        "Ticker: solana\nLong\nEntry: 142.5\nEntry 2: 139\nTake Profit:\n- 150\n- 158.25\nSl: 134";
+    let i = intent(&t, text);
+    assert_eq!(i.instrument, "SOLUSDT");
+    assert_eq!(
+        i.entry,
+        EntryPrice::Range {
+            low: dec("139"),
+            high: dec("142.5")
+        }
+    );
+}
+
+#[test]
+fn missing_second_entry_is_no_match() {
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry1>cmp|[0-9.,]+)(?: / (?P<entry2>cmp|[0-9.,]+))? sl (?P<sl>[0-9.,]+)"
+    ]);
+    v["market_words"] = json!(["cmp"]);
+    let t = compile(&v);
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry cmp sl 62500")),
+        SkipReason::NoMatch
+    );
+    assert_eq!(
+        intent(&t, "long #btc entry cmp / 63000 sl 62500").entry,
+        EntryPrice::MarketAndLimit(dec("63000"))
+    );
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry cmp / cmp sl 62500")),
+        SkipReason::InconsistentLevels
+    );
+}
+
+#[test]
+fn thousands_separator_needs_strict_groups() {
+    let p = |s| parse_number(s, '.', Some(','));
+    assert_eq!(p("48,040"), Some(dec("48040")));
+    assert_eq!(p("1,234,567.5"), Some(dec("1234567.5")));
+    assert_eq!(p("48040"), Some(dec("48040")));
+    for bad in [
+        "4,80,40",
+        "48,0400",
+        ",480",
+        "48,",
+        "048,040",
+        "1,234.5,6",
+        "1,234.56,7",
+    ] {
+        assert_eq!(p(bad), None, "{bad:?}");
+    }
+    assert_eq!(parse_number("1.234,5", ',', Some('.')), Some(dec("1234.5")));
+    assert_eq!(parse_number("48 040", '.', Some(' ')), Some(dec("48040")));
+    // Without a thousands separator grouping stays rejected.
+    assert_eq!(parse_number("48,040", '.', None), None);
+
+    let mut v = example();
+    v["thousands_separator"] = json!(".");
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::Invalid("thousands_separator")
+    ));
+}
+
+#[test]
+fn grouped_number_prefix_capture_is_still_rejected() {
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9]+).*? sl (?P<sl>[0-9][0-9.,]*)"
+    ]);
+    v["thousands_separator"] = json!(",");
+    let t = compile(&v);
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry 64,000 sl 62,500")),
+        SkipReason::InvalidNumber
+    );
+    assert_eq!(
+        intent(&t, "long #btc entry 64000 sl 62,500").sl,
+        dec("62500")
+    );
+
+    // With spaces grouping thousands, a label digit is not part of the number
+    // but a digit group is.
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9][0-9 ]*[0-9]) sl (?:[0-9]+ )?(?P<sl>[0-9]+) tp1 (?P<tp1>[0-9][0-9 ]*[0-9])"
+    ]);
+    v["thousands_separator"] = json!(" ");
+    let t = compile(&v);
+    let i = intent(&t, "long #btc entry 64 000 sl 62500 tp1 66 000");
+    assert_eq!(i.entry, EntryPrice::Limit(dec("64000")));
+    assert_eq!(i.tps, vec![dec("66000")]);
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry 64 000 sl 62 500 tp1 66 000")),
+        SkipReason::InvalidNumber
+    );
+}
+
+#[test]
+fn followup_without_reply_has_no_reply_to() {
+    let t = compile(&style_a());
+    assert_eq!(
+        t.parse(&msg("close all")),
+        Outcome::Followup {
+            reply_to: None,
+            actions: vec![Action::CloseAll]
+        }
+    );
+}
+
+#[test]
+fn combined_followup_actions() {
+    let t = compile(&example());
+    let actions = |text: &str| match t.parse(&msg(text)) {
+        Outcome::Followup { actions, .. } => actions,
+        other => panic!("expected a follow-up for {text:?}, got {other:?}"),
+    };
+    assert_eq!(
+        actions("Tp1 here, stops to entry (closing 50%)"),
+        [Action::ClosePartial(dec("50")), Action::MoveSlToEntry]
+    );
+    assert_eq!(
+        actions("Trim 75% on this one and move sl to entry"),
+        [Action::ClosePartial(dec("75")), Action::MoveSlToEntry]
+    );
+    assert_eq!(actions("Sl to entry!"), [Action::MoveSlToEntry]);
+    assert_eq!(actions("Tp1 here, stops to entry"), [Action::MoveSlToEntry]);
+    assert_eq!(actions("trim some here"), [Action::MoveSlToEntry]);
+}
+
+#[test]
+fn close_partial_without_percent_does_not_close() {
+    let mut v = style_a();
+    v["followups"] = json!([{
+        "actions": ["close_partial", "move_sl_to_entry"],
+        "pattern": r"trim (?:(?P<percent>[0-9]+) ?%|some)(?: and move sl to entry)?"
+    }]);
+    let t = compile(&v);
+    assert_eq!(
+        skipped(&t, &msg("trim some and move sl to entry")),
+        SkipReason::NoMatch
+    );
+}
+
+#[test]
+fn followup_action_lists_are_validated() {
+    let mut v = style_a();
+    v["followups"] = json!([{ "actions": [], "pattern": "close" }]);
+    assert!(matches!(compile_err(&v), TemplateError::Invalid(_)));
+
+    v["followups"] = json!([{ "actions": ["close_all", "close_all"], "pattern": "close" }]);
+    assert!(matches!(compile_err(&v), TemplateError::Invalid(_)));
+
+    v["followups"] = json!([{
+        "actions": ["close_partial", "update_sl"],
+        "pattern": r"close (?P<percent>[0-9]+)%"
+    }]);
+    assert!(matches!(compile_err(&v), TemplateError::MissingGroup("sl")));
+}
+
+#[test]
+fn entry_group_and_market_word_validation() {
+    let mut v = style_b();
+    v["entry_patterns"] =
+        json!([r"(?P<side>long) (?P<instrument>[a-z]+) (?P<entry1>[0-9]+) sl (?P<sl>[0-9]+)"]);
+    assert!(matches!(compile_err(&v), TemplateError::EntryGroups));
+
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long) (?P<instrument>[a-z]+) (?P<entry>[0-9]+) (?P<entry1>[0-9]+) (?P<entry2>[0-9]+) sl (?P<sl>[0-9]+)"
+    ]);
+    assert!(matches!(compile_err(&v), TemplateError::EntryGroups));
+
+    let mut v = style_b();
+    v["market_words"] = json!(["cmp1"]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::Invalid("market words")
+    ));
+
+    let mut v = style_b();
+    v["entry_patterns"] = json!([]);
+    assert!(matches!(compile_err(&v), TemplateError::Invalid(_)));
+}
+
+#[test]
+fn two_entry_patterns_matching_is_ambiguous() {
+    let mut v = style_b();
+    let pattern = v["entry_patterns"][0].clone();
+    v["entry_patterns"] = json!([
+        pattern,
+        r"(?P<side>long) #(?P<instrument>btc) entry (?P<entry>[0-9]+) sl (?P<sl>[0-9]+)"
+    ]);
+    let t = compile(&v);
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry 64000 sl 62500")),
+        SkipReason::Ambiguous
+    );
 }

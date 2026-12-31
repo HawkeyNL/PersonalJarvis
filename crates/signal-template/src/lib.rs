@@ -16,9 +16,70 @@
 //!   `\w` and `\s`: their Unicode case-insensitive forms quickly exceed the
 //!   regex size limit.
 //! - No pattern may match the empty string.
-//! - The entry pattern may match anywhere, but only once per message.
+//! - Entry patterns may match anywhere, but exactly one match of one entry
+//!   pattern per message is accepted. Use several entry patterns for a
+//!   channel that posts in several layouts: one regex cannot reuse a group
+//!   name across alternatives.
+//! - An entry pattern names its entry price with `entry` (one price),
+//!   `entry_low` + `entry_high` (a range), `entry1` + `entry2` (two prices in
+//!   any order, sorted into a range), or none of them (a market order). When a
+//!   pattern has entry groups, each must take part in the match; a missing
+//!   price never turns into a market order.
+//! - `entry` and `entry1`/`entry2` may capture one of the template's
+//!   `market_words` instead of a number: a single market word is a market
+//!   order, a market word next to a price is [`EntryPrice::MarketAndLimit`].
+//! - Numbers use the template's `decimal_separator` and, when set, its
+//!   `thousands_separator` in strict groups of three digits (`48,040`,
+//!   `1,234,567.5`). A capture that is only part of a longer number is
+//!   rejected.
 //! - A follow-up pattern must match the whole message: it is compiled as
-//!   `^(?:pattern)$`.
+//!   `^(?:pattern)$`. One pattern may stand for several actions, such as a
+//!   partial close plus moving the stop to entry.
+//!
+//! # Example
+//!
+//! A card-style layout with two unordered entries, one of which may be the
+//! current market price, and a variable number of take-profits:
+//!
+//! ```
+//! use jarvis_signal_template::{EntryPrice, Message, Outcome, Template};
+//!
+//! let n = "[0-9][0-9.,]*"; // one price; the engine checks it strictly
+//! let tp = |i: u8| format!("(?: ╰ (?P<tp{i}>{n}) ?[₮$]?)?");
+//! let card = format!(
+//!     "ticker: (?P<instrument>[a-z0-9-]+) .*?direction: (?P<side>long|short)\\b\
+//!      .*?entries: ╰ (?P<entry1>cmp|market price|{n}) ?[₮$]? ╰ (?P<entry2>{n}) ?[₮$]?\
+//!      .*?take profits?:{}{}{}{}{} .*?stop ?loss: (?P<sl>{n})",
+//!     tp(1), tp(2), tp(3), tp(4), tp(5),
+//! );
+//! let template = serde_json::json!({
+//!     "version": 1,
+//!     "authors": ["1001"],
+//!     "instruments": { "BTCUSDT": ["btc", "btcusdt", "btc-usd", "bitcoin"] },
+//!     "entry_patterns": [card],
+//!     "side_words": { "buy": ["long"], "sell": ["short"] },
+//!     "market_words": ["cmp", "market price"],
+//!     "decimal_separator": ".",
+//!     "thousands_separator": ","
+//! });
+//! let template = Template::compile(&template.to_string()).unwrap();
+//!
+//! let text = "> **Ticker:** BTCUSDT\n> **Direction:** Long 🟢\n\
+//!             ** Entries:**\n╰ CMP₮\n╰ 61,200 ₮\n\
+//!             ** Take Profits:**\n╰ 64,000 ₮\n╰ 66,500.5 ₮\n\
+//!             ** Stoploss:** 59,800 ₮";
+//! let message = Message {
+//!     id: "1".into(),
+//!     author_id: "1001".into(),
+//!     text: text.into(),
+//!     reply_to: None,
+//!     has_attachments: false,
+//! };
+//! let Outcome::Entry(intent) = template.parse(&message) else { panic!() };
+//! assert_eq!(intent.instrument, "BTCUSDT");
+//! assert_eq!(intent.entry, EntryPrice::MarketAndLimit("61200".parse().unwrap()));
+//! assert_eq!(intent.tps.len(), 2);
+//! ```
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -62,14 +123,17 @@ const MAX_ALIASES: usize = 20;
 const MAX_WORDS: usize = 10;
 const MAX_WORD_CHARS: usize = 32;
 const MAX_FOLLOWUPS: usize = 10;
+const MAX_ENTRY_PATTERNS: usize = 5;
 
-const ENTRY_GROUPS: [&str; 11] = [
+const ENTRY_GROUPS: [&str; 13] = [
     "side",
     "instrument",
     "sl",
     "entry",
     "entry_low",
     "entry_high",
+    "entry1",
+    "entry2",
     "tp1",
     "tp2",
     "tp3",
@@ -90,11 +154,19 @@ pub struct Template {
     /// Aliases and side words must be ASCII.
     #[serde(deserialize_with = "unique_keys")]
     pub instruments: BTreeMap<String, Vec<String>>,
-    pub entry_pattern: String,
+    /// One pattern per message layout the channel uses.
+    pub entry_patterns: Vec<String>,
     pub side_words: SideWords,
+    /// Words an entry group may capture instead of a price to mean "at the
+    /// current market price", e.g. `cmp`. ASCII, no digits.
+    #[serde(default)]
+    pub market_words: Vec<String>,
     #[serde(default)]
     pub followups: Vec<FollowupPattern>,
     pub decimal_separator: DecimalSeparator,
+    /// Off by default. Must differ from `decimal_separator`.
+    #[serde(default)]
+    pub thousands_separator: Option<ThousandsSeparator>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,7 +179,8 @@ pub struct SideWords {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FollowupPattern {
-    pub action: FollowupAction,
+    /// What the message asks for, in order; each action at most once.
+    pub actions: Vec<FollowupAction>,
     /// Must match the whole normalised message: compiled as `^(?:pattern)$`.
     pub pattern: String,
 }
@@ -130,6 +203,16 @@ pub enum DecimalSeparator {
     Dot,
     #[serde(rename = ",")]
     Comma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThousandsSeparator {
+    #[serde(rename = ",")]
+    Comma,
+    #[serde(rename = ".")]
+    Dot,
+    #[serde(rename = " ")]
+    Space,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,7 +239,9 @@ pub enum TemplateError {
     MissingGroup(&'static str),
     #[error("pattern has unknown group {0:?}")]
     UnknownGroup(String),
-    #[error("entry groups must be `entry`, both `entry_low` and `entry_high`, or none")]
+    #[error(
+        "entry groups must be `entry`, `entry_low` + `entry_high`, `entry1` + `entry2`, or none"
+    )]
     EntryGroups,
 }
 
@@ -183,7 +268,14 @@ pub enum Side {
 pub enum EntryPrice {
     Market,
     Limit(Decimal),
-    Range { low: Decimal, high: Decimal },
+    Range {
+        low: Decimal,
+        high: Decimal,
+    },
+    /// Enter part at the market price and part at a limit. The levels are
+    /// checked against the limit price only, as for [`EntryPrice::Limit`]:
+    /// the market price is unknown here.
+    MarketAndLimit(Decimal),
 }
 
 /// A parsed entry signal. Not an order: sizing and risk checks happen later.
@@ -202,28 +294,38 @@ pub enum SkipReason {
     AuthorNotAllowed,
     TooLong,
     NoMatch,
-    /// The entry pattern matched more than once, or more than one of the
-    /// entry and follow-up patterns matched.
+    /// More than one match among all entry and follow-up patterns.
     Ambiguous,
     UnknownInstrument,
     /// No pattern matched and the message carries attachments.
     ImageOnly,
     InvalidNumber,
     InconsistentLevels,
-    FollowupWithoutReply,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Entry(Intent),
-    /// Applies to the signal `reply_to` points at; linking is the caller's job.
+    /// Applies to an earlier signal. `reply_to` is set when the message
+    /// replies to one; linking it to a trade is the caller's job.
     Followup {
-        action: FollowupAction,
-        reply_to: String,
-        value: Option<Decimal>,
+        reply_to: Option<String>,
+        actions: Vec<Action>,
     },
     Skipped(SkipReason),
+}
+
+/// One parsed follow-up action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    MoveSlToEntry,
+    CloseAll,
+    /// Close this percentage of the position, `0 < percent <= 100`.
+    ClosePartial(Decimal),
+    UpdateSl(Decimal),
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -249,18 +351,21 @@ pub struct CompiledTemplate {
     aliases: HashMap<String, String>,
     /// Normalised, lower-case side word to side.
     sides: HashMap<String, Side>,
-    entry: Regex,
-    entry_kind: EntryKind,
-    followups: Vec<(FollowupAction, Regex)>,
-    separator: char,
+    entries: Vec<(Regex, EntryKind)>,
+    /// Normalised, lower-case market words.
+    market_words: Vec<String>,
+    followups: Vec<(Vec<FollowupAction>, Regex)>,
+    decimal: char,
+    thousands: Option<char>,
 }
 
-/// Which entry groups the template has; every match must fill them.
+/// Which entry groups a pattern has; every match must fill them.
 #[derive(Debug, Clone, Copy)]
 enum EntryKind {
     Market,
-    Limit,
+    Single,
     Range,
+    Pair,
 }
 
 impl Template {
@@ -327,23 +432,60 @@ impl Template {
             }
         }
 
-        let entry = build_regex(&self.entry_pattern)?;
-        check_groups(&entry, &ENTRY_GROUPS)?;
-        for required in ["side", "instrument", "sl"] {
-            if !has_group(&entry, required) {
-                return Err(TemplateError::MissingGroup(required));
-            }
+        if self.entry_patterns.is_empty() {
+            return Err(TemplateError::Invalid("entry_patterns: list is empty"));
         }
-        let entry_kind = match (
-            has_group(&entry, "entry"),
-            has_group(&entry, "entry_low"),
-            has_group(&entry, "entry_high"),
-        ) {
-            (false, false, false) => EntryKind::Market,
-            (true, false, false) => EntryKind::Limit,
-            (false, true, true) => EntryKind::Range,
-            _ => return Err(TemplateError::EntryGroups),
+        if self.entry_patterns.len() > MAX_ENTRY_PATTERNS {
+            return Err(TemplateError::TooMany("entry patterns"));
+        }
+        let mut entries = Vec::with_capacity(self.entry_patterns.len());
+        for pattern in &self.entry_patterns {
+            let regex = build_regex(pattern)?;
+            check_groups(&regex, &ENTRY_GROUPS)?;
+            for required in ["side", "instrument", "sl"] {
+                if !has_group(&regex, required) {
+                    return Err(TemplateError::MissingGroup(required));
+                }
+            }
+            let has = |name| has_group(&regex, name);
+            let kind = match (
+                has("entry"),
+                has("entry_low") || has("entry_high"),
+                has("entry1") || has("entry2"),
+            ) {
+                (false, false, false) => EntryKind::Market,
+                (true, false, false) => EntryKind::Single,
+                (false, true, false) if has("entry_low") && has("entry_high") => EntryKind::Range,
+                (false, false, true) if has("entry1") && has("entry2") => EntryKind::Pair,
+                _ => return Err(TemplateError::EntryGroups),
+            };
+            entries.push((regex, kind));
+        }
+
+        let market_words = if self.market_words.is_empty() {
+            Vec::new()
+        } else {
+            words(&self.market_words, MAX_WORDS, "market words")?
         };
+        if market_words
+            .iter()
+            .any(|w| w.bytes().any(|b| b.is_ascii_digit()))
+        {
+            return Err(TemplateError::Invalid("market words"));
+        }
+
+        let decimal = match self.decimal_separator {
+            DecimalSeparator::Dot => '.',
+            DecimalSeparator::Comma => ',',
+        };
+        let thousands = self.thousands_separator.map(|t| match t {
+            ThousandsSeparator::Comma => ',',
+            ThousandsSeparator::Dot => '.',
+            ThousandsSeparator::Space => ' ',
+        });
+        if thousands == Some(decimal) {
+            return Err(TemplateError::Invalid("thousands_separator"));
+        }
 
         if self.followups.len() > MAX_FOLLOWUPS {
             return Err(TemplateError::TooMany("followups"));
@@ -353,32 +495,40 @@ impl Template {
             // Compiling the pattern on its own first proves its groups are
             // balanced, so it cannot break out of the anchoring wrapper.
             let regex = build_regex(&followup.pattern)?;
-            let required = match followup.action {
-                FollowupAction::ClosePartial => Some("percent"),
-                FollowupAction::UpdateSl => Some("sl"),
-                _ => None,
-            };
-            check_groups(&regex, required.as_slice())?;
-            if let Some(group) = required {
+            let actions = &followup.actions;
+            if actions.is_empty() {
+                return Err(TemplateError::Invalid("followup actions: list is empty"));
+            }
+            if (1..actions.len()).any(|i| actions[..i].contains(&actions[i])) {
+                return Err(TemplateError::Invalid("followup actions: duplicate action"));
+            }
+            let required: Vec<&'static str> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    FollowupAction::ClosePartial => Some("percent"),
+                    FollowupAction::UpdateSl => Some("sl"),
+                    _ => None,
+                })
+                .collect();
+            check_groups(&regex, &required)?;
+            for group in required {
                 if !has_group(&regex, group) {
                     return Err(TemplateError::MissingGroup(group));
                 }
             }
             let anchored = build_regex(&format!("^(?:{})$", followup.pattern))?;
-            followups.push((followup.action, anchored));
+            followups.push((actions.clone(), anchored));
         }
 
         Ok(CompiledTemplate {
             authors: self.authors,
             aliases,
             sides,
-            entry,
-            entry_kind,
+            entries,
+            market_words,
             followups,
-            separator: match self.decimal_separator {
-                DecimalSeparator::Dot => '.',
-                DecimalSeparator::Comma => ',',
-            },
+            decimal,
+            thousands,
         })
     }
 }
@@ -489,26 +639,44 @@ fn normalize(text: &str) -> String {
     visible.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Parses a price or percentage strictly: ASCII digits with at most one
-/// decimal separator and no thousands separators, so `1,234.5` is rejected
-/// instead of guessed.
-fn parse_number(text: &str, separator: char) -> Option<Decimal> {
-    let (int, frac) = match text.split_once(separator) {
+/// Parses a price or percentage strictly: ASCII digits, at most one decimal
+/// separator and, only when the template sets one, a thousands separator in
+/// strict groups of three. Anything else, such as `1,234.5` without a
+/// thousands separator or `4,80,40` with one, is rejected instead of guessed.
+fn parse_number(text: &str, decimal: char, thousands: Option<char>) -> Option<Decimal> {
+    let (int, frac) = match text.split_once(decimal) {
+        Some((_, "")) => return None,
         Some((int, frac)) => (int, frac),
         None => (text, ""),
     };
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if int.is_empty()
-        || !digits(int)
-        || !digits(frac)
-        || (frac.is_empty() && text.len() != int.len())
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let int = match thousands {
+        Some(sep) if int.contains(sep) => {
+            let mut groups = int.split(sep);
+            let first = groups.next().unwrap_or_default();
+            if !digits(first) || first.len() > 3 || first.starts_with('0') {
+                return None;
+            }
+            let mut joined = first.to_owned();
+            for group in groups {
+                if group.len() != 3 || !digits(group) {
+                    return None;
+                }
+                joined.push_str(group);
+            }
+            joined
+        }
+        _ => int.to_owned(),
+    };
+    if !digits(&int)
+        || !(frac.is_empty() || digits(frac))
         || int.len() + frac.len() > MAX_DIGITS
         || frac.len() > MAX_FRACTION_DIGITS
     {
         return None;
     }
     if frac.is_empty() {
-        Decimal::from_str(int).ok()
+        Decimal::from_str(&int).ok()
     } else {
         Decimal::from_str(&format!("{int}.{frac}")).ok()
     }
@@ -553,16 +721,22 @@ impl CompiledTemplate {
 
         // Zero-length matches carry no signal and are ignored.
         let non_empty = |caps: &Captures<'_>| caps.get(0).is_some_and(|m| !m.is_empty());
-        let mut entries = self.entry.captures_iter(&text).filter(non_empty);
+        let text = text.as_str();
+        let mut entries = self.entries.iter().flat_map(|(regex, kind)| {
+            regex
+                .captures_iter(text)
+                .filter(non_empty)
+                .map(move |caps| (*kind, caps))
+        });
         let entry = entries.next();
         if entries.next().is_some() {
             return Err(SkipReason::Ambiguous);
         }
-        let mut followups = self.followups.iter().filter_map(|(action, regex)| {
+        let mut followups = self.followups.iter().filter_map(|(actions, regex)| {
             regex
-                .captures(&text)
+                .captures(text)
                 .filter(non_empty)
-                .map(|caps| (*action, caps))
+                .map(|caps| (actions, caps))
         });
         let followup = followups.next();
         if followups.next().is_some() {
@@ -571,51 +745,55 @@ impl CompiledTemplate {
 
         match (entry, followup) {
             (Some(_), Some(_)) => Err(SkipReason::Ambiguous),
-            (Some(caps), None) => self.entry(&text, &caps).map(Outcome::Entry),
-            (None, Some((action, caps))) => self.followup(message, &text, action, &caps),
+            (Some((kind, caps)), None) => self.entry(text, kind, &caps).map(Outcome::Entry),
+            (None, Some((actions, caps))) => Ok(Outcome::Followup {
+                reply_to: message.reply_to.clone(),
+                actions: self.actions(text, actions, &caps)?,
+            }),
             (None, None) if message.has_attachments => Err(SkipReason::ImageOnly),
             (None, None) => Err(SkipReason::NoMatch),
         }
     }
 
-    fn followup(
+    fn actions(
         &self,
-        message: &Message,
         text: &str,
-        action: FollowupAction,
+        actions: &[FollowupAction],
         caps: &Captures<'_>,
-    ) -> Result<Outcome, SkipReason> {
-        let reply_to = message
-            .reply_to
-            .clone()
-            .ok_or(SkipReason::FollowupWithoutReply)?;
-        let value = match action {
-            FollowupAction::ClosePartial => {
-                let percent = caps.name("percent").ok_or(SkipReason::NoMatch)?;
-                let percent = self.number(text, percent)?;
-                if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
-                    return Err(SkipReason::InvalidNumber);
-                }
-                Some(percent)
-            }
-            FollowupAction::UpdateSl => {
-                let sl = caps.name("sl").ok_or(SkipReason::NoMatch)?;
-                let sl = self.number(text, sl)?;
-                if sl <= Decimal::ZERO {
-                    return Err(SkipReason::InconsistentLevels);
-                }
-                Some(sl)
-            }
-            _ => None,
-        };
-        Ok(Outcome::Followup {
-            action,
-            reply_to,
-            value,
-        })
+    ) -> Result<Vec<Action>, SkipReason> {
+        let group = |name| caps.name(name).ok_or(SkipReason::NoMatch);
+        actions
+            .iter()
+            .map(|action| {
+                Ok(match action {
+                    FollowupAction::MoveSlToEntry => Action::MoveSlToEntry,
+                    FollowupAction::CloseAll => Action::CloseAll,
+                    FollowupAction::Cancel => Action::Cancel,
+                    FollowupAction::ClosePartial => {
+                        let percent = self.number(text, group("percent")?)?;
+                        if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
+                            return Err(SkipReason::InvalidNumber);
+                        }
+                        Action::ClosePartial(percent)
+                    }
+                    FollowupAction::UpdateSl => {
+                        let sl = self.number(text, group("sl")?)?;
+                        if sl <= Decimal::ZERO {
+                            return Err(SkipReason::InconsistentLevels);
+                        }
+                        Action::UpdateSl(sl)
+                    }
+                })
+            })
+            .collect()
     }
 
-    fn entry(&self, text: &str, caps: &Captures<'_>) -> Result<Intent, SkipReason> {
+    fn entry(
+        &self,
+        text: &str,
+        kind: EntryKind,
+        caps: &Captures<'_>,
+    ) -> Result<Intent, SkipReason> {
         let group = |name| caps.name(name).ok_or(SkipReason::NoMatch);
         let side = *self
             .sides
@@ -627,14 +805,28 @@ impl CompiledTemplate {
             .ok_or(SkipReason::UnknownInstrument)?
             .clone();
         let sl = self.number(text, group("sl")?)?;
-        // Every entry group the template has must be filled: a missing price
+        // Every entry group the pattern has must be filled: a missing price
         // never turns into a market order.
-        let entry = match self.entry_kind {
+        let entry = match kind {
             EntryKind::Market => EntryPrice::Market,
-            EntryKind::Limit => EntryPrice::Limit(self.number(text, group("entry")?)?),
+            EntryKind::Single => match self.price(text, group("entry")?)? {
+                None => EntryPrice::Market,
+                Some(price) => EntryPrice::Limit(price),
+            },
             EntryKind::Range => EntryPrice::Range {
                 low: self.number(text, group("entry_low")?)?,
                 high: self.number(text, group("entry_high")?)?,
+            },
+            EntryKind::Pair => match (
+                self.price(text, group("entry1")?)?,
+                self.price(text, group("entry2")?)?,
+            ) {
+                (Some(a), Some(b)) => EntryPrice::Range {
+                    low: a.min(b),
+                    high: a.max(b),
+                },
+                (None, Some(price)) | (Some(price), None) => EntryPrice::MarketAndLimit(price),
+                (None, None) => return Err(SkipReason::InconsistentLevels),
             },
         };
         let tps = TP_GROUPS
@@ -657,33 +849,57 @@ impl CompiledTemplate {
         }
     }
 
+    /// A captured entry price: `None` for a market word, else the number.
+    fn price(&self, text: &str, found: Match<'_>) -> Result<Option<Decimal>, SkipReason> {
+        let word = found.as_str().to_lowercase();
+        if self.market_words.contains(&word) {
+            Ok(None)
+        } else {
+            self.number(text, found).map(Some)
+        }
+    }
+
     /// Parses a captured number, refusing a capture that is only part of a
     /// longer number (`1` out of `1,990`, `19` out of `19\u{301}90`).
     fn number(&self, text: &str, found: Match<'_>) -> Result<Decimal, SkipReason> {
-        let mut before = text[..found.start()].chars().rev();
         let mut after = text[found.end()..].chars();
         let next = after.next();
         // A letter right after the capture (`19O0`, `199l`) may be a
         // look-alike digit; a label before it (`SL1990`) is fine.
-        if continues_number(before.next(), before.next())
-            || continues_number(next, after.next())
+        if continues_before(&text[..found.start()], self.thousands)
+            || continues_number(next, after.next(), self.thousands)
             || next.is_some_and(char::is_alphanumeric)
         {
             return Err(SkipReason::InvalidNumber);
         }
-        parse_number(found.as_str(), self.separator).ok_or(SkipReason::InvalidNumber)
+        parse_number(found.as_str(), self.decimal, self.thousands).ok_or(SkipReason::InvalidNumber)
     }
 }
 
 /// Whether `next`, the character beside a captured number, followed by
 /// `then`, shows the number goes on: a digit, a combining mark, or a
-/// separator (`.`, `,`, `'`, `\u{2019}`) with a digit behind it.
-fn continues_number(next: Option<char>, then: Option<char>) -> bool {
+/// separator (`.`, `,`, `'`, `\u{2019}`, or a space when spaces group
+/// thousands) with a digit behind it.
+fn continues_number(next: Option<char>, then: Option<char>, thousands: Option<char>) -> bool {
     match next {
         Some('.' | ',' | '\'' | '\u{2019}') => then.is_some_and(char::is_numeric),
+        Some(' ') => thousands == Some(' ') && then.is_some_and(char::is_numeric),
         Some(c) => c.is_numeric() || MARK.is_match(c.encode_utf8(&mut [0; 4])),
         None => false,
     }
+}
+
+/// Like [`continues_number`] for the text before a capture. With space as
+/// the thousands separator, digits before the space only continue the number
+/// when they are not the end of a label such as `TP1`.
+fn continues_before(before: &str, thousands: Option<char>) -> bool {
+    let mut rev = before.chars().rev();
+    let (next, then) = (rev.next(), rev.next());
+    if next == Some(' ') && thousands == Some(' ') {
+        let head = before[..before.len() - 1].trim_end_matches(char::is_numeric);
+        return head.len() + 1 < before.len() && !head.ends_with(char::is_alphanumeric);
+    }
+    continues_number(next, then, None)
 }
 
 /// Checks that the levels point the way the side says. Distance, risk and
@@ -691,7 +907,7 @@ fn continues_number(next: Option<char>, then: Option<char>) -> bool {
 fn levels_consistent(intent: &Intent) -> bool {
     let (low, high) = match intent.entry {
         EntryPrice::Market => (None, None),
-        EntryPrice::Limit(price) => (Some(price), Some(price)),
+        EntryPrice::Limit(price) | EntryPrice::MarketAndLimit(price) => (Some(price), Some(price)),
         EntryPrice::Range { low, high } => {
             if low >= high {
                 return false;
