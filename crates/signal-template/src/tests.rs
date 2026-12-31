@@ -1061,3 +1061,62 @@ fn market_word_inside_a_longer_word_is_not_market() {
         TemplateError::Invalid("market words")
     ));
 }
+
+#[test]
+fn tp1_hit_and_trim_some_are_actions_of_their_own() {
+    let mut v = style_a();
+    v["followups"] = json!([
+        { "actions": ["trim_some"], "pattern": "trim some" },
+        {
+            "actions": ["tp1_hit", "close_partial"],
+            "pattern": r"(?P<tp1_hit>tp1 hit)(?: close (?P<percent>[0-9]+) ?%)?"
+        }
+    ]);
+    let t = compile(&v);
+    let actions = |text| match t.parse(&msg(text)) {
+        Outcome::Followup { actions, .. } => actions,
+        other => panic!("expected a follow-up, got {other:?}"),
+    };
+    assert_eq!(actions("trim some"), [Action::TrimSome]);
+    assert_eq!(actions("tp1 hit"), [Action::Tp1Hit]);
+    assert_eq!(
+        actions("tp1 hit close 50%"),
+        [Action::Tp1Hit, Action::ClosePartial(dec("50"))]
+    );
+
+    v["followups"] = json!([{
+        "actions": ["tp1_hit", "trim_some"], "pattern": "(?P<tp1_hit>tp1 hit)|trim some"
+    }]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::MissingGroup("trim_some")
+    ));
+}
+
+#[test]
+fn actions_are_read_back_strictly() {
+    let all = [
+        Action::MoveSlToEntry,
+        Action::CloseAll,
+        Action::ClosePartial(dec("50")),
+        Action::UpdateSl(dec("2352.5")),
+        Action::Cancel,
+        Action::Tp1Hit,
+        Action::TrimSome,
+    ];
+    let text = serde_json::to_string(&all).unwrap();
+    assert_eq!(
+        text,
+        r#"["move_sl_to_entry","close_all",{"close_partial":"50"},{"update_sl":"2352.5"},"cancel","tp1_hit","trim_some"]"#
+    );
+    assert_eq!(serde_json::from_str::<Vec<Action>>(&text).unwrap(), all);
+    for bad in [
+        r#""open""#,
+        r#"{"update_sl":"1","extra":true}"#,
+        r#"{"update_sl":{"price":"1"}}"#,
+        r#"{"close_all":"50"}"#,
+        r#""close_partial""#,
+    ] {
+        assert!(serde_json::from_str::<Action>(bad).is_err(), "{bad}");
+    }
+}

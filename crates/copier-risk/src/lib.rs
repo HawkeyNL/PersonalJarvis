@@ -21,7 +21,7 @@ mod manage;
 mod tests;
 
 pub use entry::{evaluate_entry, take_profit_orders, EntryPlan, MAX_CLOCK_SKEW_MS};
-pub use manage::{evaluate_followup, flatten, Followup, FollowupPlan, ManagementStep};
+pub use manage::{evaluate_followup, flatten, FollowupPlan, ManagementStep};
 
 /// Largest mandate JSON accepted by [`Mandate::from_json`].
 pub const MAX_MANDATE_BYTES: usize = 16 * 1024;

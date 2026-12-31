@@ -209,6 +209,10 @@ pub enum FollowupAction {
     UpdateSl,
     /// Group `cancel`, required only in a multi-action pattern.
     Cancel,
+    /// Group `tp1_hit`, required only in a multi-action pattern.
+    Tp1Hit,
+    /// Group `trim_some`, required only in a multi-action pattern.
+    TrimSome,
 }
 
 impl FollowupAction {
@@ -220,6 +224,8 @@ impl FollowupAction {
             FollowupAction::ClosePartial => "percent",
             FollowupAction::UpdateSl => "sl",
             FollowupAction::Cancel => "cancel",
+            FollowupAction::Tp1Hit => "tp1_hit",
+            FollowupAction::TrimSome => "trim_some",
         }
     }
 }
@@ -345,7 +351,7 @@ pub enum Outcome {
 }
 
 /// One parsed follow-up action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     MoveSlToEntry,
@@ -354,6 +360,10 @@ pub enum Action {
     ClosePartial(Decimal),
     UpdateSl(Decimal),
     Cancel,
+    /// The message says TP1 was reached.
+    Tp1Hit,
+    /// "Trim some" without a percentage; the mandate says what that means.
+    TrimSome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -801,6 +811,8 @@ impl CompiledTemplate {
                 FollowupAction::MoveSlToEntry => Action::MoveSlToEntry,
                 FollowupAction::CloseAll => Action::CloseAll,
                 FollowupAction::Cancel => Action::Cancel,
+                FollowupAction::Tp1Hit => Action::Tp1Hit,
+                FollowupAction::TrimSome => Action::TrimSome,
                 FollowupAction::ClosePartial => {
                     let percent = self.number(text, value()?)?;
                     if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {

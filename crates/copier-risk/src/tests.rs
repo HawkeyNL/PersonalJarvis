@@ -1285,12 +1285,12 @@ fn quote(bid: &str, ask: &str) -> Quote {
     }
 }
 
-fn followup_at(trade: &Trade, actions: &[Followup], q: Quote) -> FollowupPlan {
-    evaluate_followup(&mandate(), trade, actions, &rules(), q).unwrap()
+fn followup_at(trade: &Trade, actions: &[Action], q: Quote) -> FollowupPlan {
+    evaluate_followup(&mandate().strategy, trade, actions, &rules(), q).unwrap()
 }
 
 /// Follow-ups with the bid at 50 400.
-fn followup(trade: &Trade, actions: &[Followup]) -> FollowupPlan {
+fn followup(trade: &Trade, actions: &[Action]) -> FollowupPlan {
     followup_at(trade, actions, quote("50400", "50400.1"))
 }
 
@@ -1347,10 +1347,6 @@ fn partial(qty: &str) -> ManagementStep {
     }
 }
 
-fn act(action: Action) -> Followup {
-    Followup::from(action)
-}
-
 fn steps(steps: Vec<ManagementStep>) -> FollowupPlan {
     FollowupPlan {
         steps,
@@ -1358,7 +1354,7 @@ fn steps(steps: Vec<ManagementStep>) -> FollowupPlan {
     }
 }
 
-fn skipped(followup: Followup, reason: Reject) -> FollowupPlan {
+fn skipped(followup: Action, reason: Reject) -> FollowupPlan {
     FollowupPlan {
         steps: Vec::new(),
         skipped: vec![(followup, reason)],
@@ -1369,20 +1365,20 @@ fn skipped(followup: Followup, reason: Reject) -> FollowupPlan {
 fn stop_moves_only_toward_less_risk() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[act(Action::MoveSlToEntry)]),
+        followup(&t, &[Action::MoveSlToEntry]),
         steps(vec![cancel(), move_sl("50000")])
     );
     assert_eq!(
-        followup(&t, &[act(Action::UpdateSl(d("49500")))]),
+        followup(&t, &[Action::UpdateSl(d("49500"))]),
         steps(vec![cancel(), move_sl("49500")])
     );
-    let wider = act(Action::UpdateSl(d("48500")));
+    let wider = Action::UpdateSl(d("48500"));
     assert_eq!(
         followup(&t, &[wider]),
         skipped(wider, Reject::RiskIncreasing)
     );
     assert_eq!(
-        followup(&t, &[act(Action::UpdateSl(d("49000")))]),
+        followup(&t, &[Action::UpdateSl(d("49000"))]),
         steps(Vec::new())
     );
     // Already past the entry: moving to the entry would add risk, so nothing.
@@ -1391,7 +1387,7 @@ fn stop_moves_only_toward_less_risk() {
         ..long_trade()
     };
     assert_eq!(
-        followup(&trailing, &[act(Action::MoveSlToEntry)]),
+        followup(&trailing, &[Action::MoveSlToEntry]),
         steps(Vec::new())
     );
     // Without pending entries only the stop moves; a second move in the
@@ -1401,33 +1397,27 @@ fn stop_moves_only_toward_less_risk() {
         ..long_trade()
     };
     assert_eq!(
-        followup(&filled, &[act(Action::MoveSlToEntry)]),
+        followup(&filled, &[Action::MoveSlToEntry]),
         steps(vec![move_sl("50000")])
     );
     assert_eq!(
-        followup(
-            &t,
-            &[
-                act(Action::UpdateSl(d("49500"))),
-                act(Action::MoveSlToEntry)
-            ]
-        ),
+        followup(&t, &[Action::UpdateSl(d("49500")), Action::MoveSlToEntry]),
         steps(vec![cancel(), move_sl("49500"), move_sl("50000")])
     );
 
     let s = short_trade();
     let below = quote("49600", "49600.1");
     assert_eq!(
-        followup_at(&s, &[act(Action::MoveSlToEntry)], below),
+        followup_at(&s, &[Action::MoveSlToEntry], below),
         steps(vec![cancel(), move_sl("50000")])
     );
-    let wider = act(Action::UpdateSl(d("51500")));
+    let wider = Action::UpdateSl(d("51500"));
     assert_eq!(
         followup_at(&s, &[wider], below),
         skipped(wider, Reject::RiskIncreasing)
     );
     assert_eq!(
-        followup_at(&s, &[act(Action::UpdateSl(d("50500")))], below),
+        followup_at(&s, &[Action::UpdateSl(d("50500"))], below),
         steps(vec![cancel(), move_sl("50500")])
     );
 }
@@ -1448,7 +1438,7 @@ fn every_stop_order_moves_and_is_cancelled() {
         sl_order_id: id,
     };
     assert_eq!(
-        followup(&two_stops, &[act(Action::MoveSlToEntry)]),
+        followup(&two_stops, &[Action::MoveSlToEntry]),
         steps(vec![moved(Some(501)), moved(Some(502))])
     );
     let cancel_stop = |order_id| ManagementStep::CancelConditional {
@@ -1456,7 +1446,7 @@ fn every_stop_order_moves_and_is_cancelled() {
         order_id,
     };
     assert_eq!(
-        followup(&two_stops, &[act(Action::CloseAll)]),
+        followup(&two_stops, &[Action::CloseAll]),
         steps(vec![close()[0].clone(), cancel_stop(501), cancel_stop(502)])
     );
     // No stop order id known: one full-position stop.
@@ -1466,7 +1456,7 @@ fn every_stop_order_moves_and_is_cancelled() {
         ..long_trade()
     };
     assert_eq!(
-        followup(&unknown, &[act(Action::MoveSlToEntry)]),
+        followup(&unknown, &[Action::MoveSlToEntry]),
         steps(vec![moved(None)])
     );
 }
@@ -1474,19 +1464,15 @@ fn every_stop_order_moves_and_is_cancelled() {
 #[test]
 fn stop_beyond_the_live_price_is_skipped() {
     // Long with the bid at 50 400: a stop at 50 400 or above would fire.
-    let through = act(Action::UpdateSl(d("50400")));
+    let through = Action::UpdateSl(d("50400"));
     assert_eq!(
         followup(&long_trade(), &[through]),
         skipped(through, Reject::StopBeyondMarket)
     );
     // TP1 with the price already back under the entry.
     assert_eq!(
-        followup_at(
-            &long_trade(),
-            &[Followup::Tp1Hit],
-            quote("49900", "49900.1")
-        ),
-        skipped(Followup::Tp1Hit, Reject::StopBeyondMarket)
+        followup_at(&long_trade(), &[Action::Tp1Hit], quote("49900", "49900.1")),
+        skipped(Action::Tp1Hit, Reject::StopBeyondMarket)
     );
 }
 
@@ -1494,35 +1480,32 @@ fn stop_beyond_the_live_price_is_skipped() {
 fn a_refused_stop_change_never_blocks_a_close() {
     let t = long_trade();
     for bad in [
-        act(Action::UpdateSl(d("48000"))),
-        act(Action::UpdateSl(d("50400"))),
-        act(Action::UpdateSl(Decimal::ZERO)),
-        act(Action::ClosePartial(d("150"))),
+        Action::UpdateSl(d("48000")),
+        Action::UpdateSl(d("50400")),
+        Action::UpdateSl(Decimal::ZERO),
+        Action::ClosePartial(d("150")),
     ] {
         // Refused change first: the close still happens.
-        let plan = followup(&t, &[bad, act(Action::CloseAll)]);
+        let plan = followup(&t, &[bad, Action::CloseAll]);
         assert_eq!(plan.steps, cancel_and_close(), "{bad:?}");
         assert_eq!(plan.skipped.len(), 1, "{bad:?}");
         // Close first: the batch ends there.
         assert_eq!(
-            followup(&t, &[act(Action::CloseAll), bad]),
+            followup(&t, &[Action::CloseAll, bad]),
             steps(cancel_and_close()),
             "{bad:?}"
         );
         // A partial close and a cancel go through as well.
-        let plan = followup(
-            &t,
-            &[bad, act(Action::ClosePartial(d("50"))), act(Action::Cancel)],
-        );
+        let plan = followup(&t, &[bad, Action::ClosePartial(d("50")), Action::Cancel]);
         assert_eq!(plan.steps, vec![partial("0.05"), cancel()], "{bad:?}");
     }
 }
 
 #[test]
 fn a_batch_is_checked_against_the_stop_it_already_moved() {
-    let lower = act(Action::UpdateSl(d("49800")));
+    let lower = Action::UpdateSl(d("49800"));
     assert_eq!(
-        followup(&long_trade(), &[act(Action::MoveSlToEntry), lower]),
+        followup(&long_trade(), &[Action::MoveSlToEntry, lower]),
         FollowupPlan {
             steps: vec![cancel(), move_sl("50000")],
             skipped: vec![(lower, Reject::RiskIncreasing)],
@@ -1536,10 +1519,7 @@ fn partial_closes_round_down_and_skip_dust() {
     assert_eq!(
         followup(
             &t,
-            &[
-                act(Action::ClosePartial(d("33"))),
-                act(Action::ClosePartial(d("50")))
-            ]
+            &[Action::ClosePartial(d("33")), Action::ClosePartial(d("50"))]
         ),
         steps(vec![partial("0.033"), partial("0.0335")])
     );
@@ -1547,18 +1527,18 @@ fn partial_closes_round_down_and_skip_dust() {
         quantity: d("0.0002"),
         ..long_trade()
     };
-    let dust = act(Action::ClosePartial(d("10")));
+    let dust = Action::ClosePartial(d("10"));
     assert_eq!(
         followup(&tiny, &[dust]),
         skipped(dust, Reject::SizeBelowMin)
     );
     // 100 % is a full close, pending entries and conditional orders included.
     assert_eq!(
-        followup(&t, &[act(Action::ClosePartial(d("100")))]),
+        followup(&t, &[Action::ClosePartial(d("100"))]),
         steps(cancel_and_close())
     );
     for bad in ["0", "-5", "100.1"] {
-        let bad = act(Action::ClosePartial(d(bad)));
+        let bad = Action::ClosePartial(d(bad));
         assert_eq!(followup(&t, &[bad]), skipped(bad, Reject::InvalidFollowup));
     }
 }
@@ -1567,16 +1547,16 @@ fn partial_closes_round_down_and_skip_dust() {
 fn close_all_and_cancel() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[act(Action::CloseAll), act(Action::MoveSlToEntry)]),
+        followup(&t, &[Action::CloseAll, Action::MoveSlToEntry]),
         steps(cancel_and_close())
     );
     // Cancel touches pending entries only and never closes the position.
     assert_eq!(
-        followup(&t, &[act(Action::Cancel), act(Action::Cancel)]),
+        followup(&t, &[Action::Cancel, Action::Cancel]),
         steps(vec![cancel()])
     );
     assert_eq!(
-        followup(&t, &[act(Action::Cancel), act(Action::CloseAll)]),
+        followup(&t, &[Action::Cancel, Action::CloseAll]),
         steps(cancel_and_close())
     );
 }
@@ -1593,20 +1573,17 @@ fn pending_only_trades_have_nothing_to_move_or_close() {
     assert_eq!(
         followup(
             &pending,
-            &[
-                act(Action::MoveSlToEntry),
-                act(Action::ClosePartial(d("50")))
-            ]
+            &[Action::MoveSlToEntry, Action::ClosePartial(d("50"))]
         ),
         steps(Vec::new())
     );
-    let wider = act(Action::UpdateSl(d("48000")));
+    let wider = Action::UpdateSl(d("48000"));
     assert_eq!(
         followup(&pending, &[wider]),
         skipped(wider, Reject::RiskIncreasing)
     );
     assert_eq!(
-        followup(&pending, &[act(Action::CloseAll)]),
+        followup(&pending, &[Action::CloseAll]),
         steps(vec![cancel()])
     );
 }
@@ -1615,16 +1592,16 @@ fn pending_only_trades_have_nothing_to_move_or_close() {
 fn tp1_and_trim_some_follow_the_strategy() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[Followup::Tp1Hit, Followup::TrimSome]),
+        followup(&t, &[Action::Tp1Hit, Action::TrimSome]),
         steps(vec![cancel(), move_sl("50000")])
     );
     let mut m = mandate();
     m.strategy.tp1_moves_sl_to_entry = false;
     m.strategy.trim_some = TrimSome::Ignore;
     let plan = evaluate_followup(
-        &m,
+        &m.strategy,
         &t,
-        &[Followup::Tp1Hit, Followup::TrimSome],
+        &[Action::Tp1Hit, Action::TrimSome],
         &rules(),
         quote("50400", "50400.1"),
     );
@@ -1637,9 +1614,9 @@ fn unusable_followup_inputs_are_errors() {
         symbol: Symbol::new("ETHUSDT").unwrap(),
         ..long_trade()
     };
-    let close_all = [act(Action::CloseAll)];
+    let close_all = [Action::CloseAll];
     let eval = |trade: &Trade, q: Quote| {
-        evaluate_followup(&mandate(), trade, &close_all, &rules(), q).unwrap_err()
+        evaluate_followup(&mandate().strategy, trade, &close_all, &rules(), q).unwrap_err()
     };
     assert_eq!(
         eval(&other, quote("50400", "50400.1")),

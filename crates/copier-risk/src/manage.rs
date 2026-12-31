@@ -6,25 +6,7 @@ use jarvis_weex::math::{floor_to_precision, round_stop, SymbolRules};
 use jarvis_weex::{ClientOrderId, PositionSide, Symbol};
 use rust_decimal::Decimal;
 
-use crate::{Mandate, Quote, Reject, Trade, TrimSome};
-
-/// A follow-up for one copied trade. Linking it to the right trade is the
-/// caller's job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Followup {
-    /// An action parsed from a channel message.
-    Signal(Action),
-    /// TP1 was reached, announced in the channel or filled on the exchange.
-    Tp1Hit,
-    /// "Trim some" without a percentage.
-    TrimSome,
-}
-
-impl From<Action> for Followup {
-    fn from(action: Action) -> Self {
-        Self::Signal(action)
-    }
-}
+use crate::{Quote, Reject, Strategy, Trade, TrimSome};
 
 /// One exchange operation for a copied trade.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +52,11 @@ pub struct FollowupPlan {
     pub steps: Vec<ManagementStep>,
     /// Follow-ups that were refused or could not be carried out, with the
     /// reason; the caller should notify. They never block the others.
-    pub skipped: Vec<(Followup, Reject)>,
+    pub skipped: Vec<(Action, Reject)>,
 }
 
-/// Turns follow-ups for one trade into exchange steps, in order. Nothing
+/// Turns follow-ups for one trade into exchange steps, in order. Linking
+/// them to the right trade is the caller's job. Nothing
 /// here adds risk, so follow-ups apply even when the copier is halted or the
 /// mandate expired. A refused follow-up lands in [`FollowupPlan::skipped`]
 /// and never blocks a risk-reducing one before or after it.
@@ -99,9 +82,9 @@ pub struct FollowupPlan {
 /// still refused). An error means the inputs are unusable and nothing may
 /// be done.
 pub fn evaluate_followup(
-    mandate: &Mandate,
+    strategy: &Strategy,
     trade: &Trade,
-    followups: &[Followup],
+    followups: &[Action],
     rules: &SymbolRules,
     quote: Quote,
 ) -> Result<FollowupPlan, Reject> {
@@ -114,21 +97,20 @@ pub fn evaluate_followup(
     if trade.entry <= Decimal::ZERO || trade.sl <= Decimal::ZERO || trade.quantity < Decimal::ZERO {
         return Err(Reject::InvalidState);
     }
-    let strategy = &mandate.strategy;
     let mut plan = FollowupPlan::default();
     let mut sl = trade.sl;
     let mut quantity = trade.quantity;
     let mut cancelled = false;
     for followup in followups {
         let action = match *followup {
-            Followup::Signal(action) => action,
-            Followup::Tp1Hit if strategy.tp1_moves_sl_to_entry => Action::MoveSlToEntry,
-            Followup::TrimSome if strategy.trim_some == TrimSome::MoveSlToEntry => {
+            Action::Tp1Hit if strategy.tp1_moves_sl_to_entry => Action::MoveSlToEntry,
+            Action::TrimSome if strategy.trim_some == TrimSome::MoveSlToEntry => {
                 Action::MoveSlToEntry
             }
-            Followup::Tp1Hit | Followup::TrimSome => continue,
+            action => action,
         };
         let outcome = match action {
+            Action::Tp1Hit | Action::TrimSome => Ok(None),
             Action::MoveSlToEntry => new_stop(trade, rules, quote, sl, trade.entry, false),
             Action::UpdateSl(target) => new_stop(trade, rules, quote, sl, target, true),
             Action::ClosePartial(percent) => {

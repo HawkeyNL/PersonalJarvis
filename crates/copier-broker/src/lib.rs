@@ -11,7 +11,8 @@
 //! [`BrokerRequest::Open`] turns a parsed signal into orders ([`exec`]):
 //! the broker sizes and checks it against the mandate and the live account
 //! itself, and records every trade in its own [`ledger`].
-//! [`BrokerRequest::Followup`] still answers `not_implemented`.
+//! [`BrokerRequest::Followup`] manages such a trade and can only lower its
+//! risk.
 //!
 //! Who may change what:
 //! - `Halt` needs no signature and is always accepted.
@@ -25,7 +26,7 @@
 //!   to be enabled or configured.
 
 use jarvis_copier_risk::{Environment, Mandate, Reject};
-use jarvis_signal_template::Intent;
+use jarvis_signal_template::{Action, Intent};
 use jarvis_weex::PositionSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,19 @@ impl MessageId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The id without the `-e<ms>` or `-d` that Core adds for an edit or a
+    /// deletion of the message.
+    pub fn base(&self) -> &str {
+        match self.0.rsplit_once('-') {
+            Some((base, "d")) => base,
+            Some((base, end)) => match end.strip_prefix('e') {
+                Some(ms) if !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()) => base,
+                _ => &self.0,
+            },
+            None => &self.0,
+        }
+    }
 }
 
 impl TryFrom<String> for MessageId {
@@ -136,6 +150,39 @@ pub struct OpenRequest {
     pub intent: Intent,
 }
 
+/// Actions for one copied trade, from a follow-up message or from a change
+/// of the message the trade was opened from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowupRequest {
+    pub strategy_id: StrategyId,
+    pub environment: Environment,
+    /// Id of this follow-up. It is carried out at most once.
+    pub message_id: MessageId,
+    pub posted_at_ms: u64,
+    /// The message the trade was opened from. No other trade is ever used.
+    pub target_message_id: MessageId,
+    pub link: Link,
+    /// In order; each kind of action at most once.
+    pub actions: Vec<Action>,
+}
+
+/// How a follow-up came to its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Link {
+    /// It is a reply to the target.
+    Reply,
+    /// The target is its author's last signal. The target must then be the
+    /// only open trade of the strategy.
+    LastSignal,
+    /// The target itself was edited: only `update_sl` is carried out, and
+    /// only when that lowers risk.
+    Edit,
+    /// The target itself was deleted: only `cancel` is carried out.
+    Delete,
+}
+
 /// The complete set of requests the broker serves.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -171,10 +218,9 @@ pub enum BrokerRequest {
     Open {
         request: Box<OpenRequest>,
     },
-    /// Its payload is defined with follow-up execution; this version answers
-    /// `not_implemented`.
+    /// Manage a copied trade. Safe to repeat, also after a timeout.
     Followup {
-        strategy_id: StrategyId,
+        request: Box<FollowupRequest>,
     },
 }
 
@@ -196,10 +242,11 @@ impl BrokerRequest {
     fn strategy_id(&self) -> Option<&StrategyId> {
         match self {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
-            Self::Tighten { strategy_id, .. }
-            | Self::Disable { strategy_id, .. }
-            | Self::Followup { strategy_id } => Some(strategy_id),
+            Self::Tighten { strategy_id, .. } | Self::Disable { strategy_id, .. } => {
+                Some(strategy_id)
+            }
             Self::Open { request } => Some(&request.strategy_id),
+            Self::Followup { request } => Some(&request.strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } => None,
         }
     }
@@ -234,8 +281,6 @@ pub enum BrokerError {
     Timeout,
     #[error("this caller may not send this request")]
     PeerNotAllowed,
-    #[error("not implemented yet")]
-    NotImplemented,
     #[error("invalid approval")]
     InvalidApproval,
     #[error("approval expired")]
@@ -350,6 +395,10 @@ pub enum TradeIssue {
     /// No confirmed stop-loss. The broker is closing the position, unless it
     /// also holds foreign quantity.
     StopMissing,
+    /// The stop-loss could not be moved; the earlier one is still in place.
+    StopMoveFailed,
+    /// A partial close was not carried out. It is not sent again.
+    PartialCloseFailed,
     CloseFailed,
     /// The exits were not all found; the full budgeted risk is booked as the
     /// loss.
@@ -384,6 +433,8 @@ pub struct TradeStatus {
     pub remaining: Decimal,
     pub entry: Decimal,
     pub stop_loss: Decimal,
+    /// Set while the stop-loss is being moved there.
+    pub moving_stop_to: Option<Decimal>,
     pub opened_at_ms: u64,
     pub closed_at_ms: Option<u64>,
     /// Realised PnL in USDT after fees, once closed.
@@ -476,12 +527,67 @@ fn mask(id: &str) -> String {
     }
 }
 
+/// Answer to [`BrokerRequest::Followup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum FollowupReply {
+    /// The follow-up is recorded and will not be carried out again. `trade`
+    /// shows how far it is; `skipped` lists the actions left out.
+    Applied {
+        trade: Box<TradeStatus>,
+        skipped: Vec<Skipped>,
+    },
+    /// This follow-up, or an earlier version of its text, was handled before.
+    Duplicate,
+    /// The target has no copied trade here, or it is closed or closing.
+    NoOpenTrade,
+    /// Not a reply, and the strategy has other open trades too.
+    NotUnique,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub action: Action,
+    pub reason: SkipReason,
+}
+
+/// Why an action was not carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// An edit or deletion may not cause this action.
+    NotAllowedForLink,
+    /// Nothing has filled yet, so there is nothing to protect or close.
+    NoPosition,
+    /// The position also holds quantity that is not the copier's.
+    ForeignQuantity,
+    /// The trade has had too many follow-ups.
+    TooManyFollowups,
+    /// A code of the risk checks, such as `risk_increasing`.
+    #[serde(untagged)]
+    Risk(Reject),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(json: &str) -> Result<BrokerRequest, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    #[test]
+    fn an_edited_message_keeps_its_base_id() {
+        let base = |id: &str| {
+            let id = MessageId::try_from(id.to_string()).unwrap();
+            id.base().to_string()
+        };
+        assert_eq!(base("1200"), "1200");
+        assert_eq!(base("1200-e1700000000000"), "1200");
+        assert_eq!(base("1200-d"), "1200");
+        for other in ["1200-e", "1200-ex", "1200-7", "a-b"] {
+            assert_eq!(base(other), other);
+        }
     }
 
     #[test]
@@ -518,6 +624,22 @@ mod tests {
         assert!(matches!(open(intent), Ok(BrokerRequest::Open { .. })));
         assert!(open(&intent.replace("\"sl\"", "\"leverage\":\"5\",\"sl\"")).is_err());
         assert!(open(&intent.replace("\"59800\"", "null")).is_err());
+        let followup = |link: &str, actions: &str| {
+            parse(&format!(
+                r#"{{"kind":"followup","request":{{"strategy_id":"alpha","environment":"simulation",
+                "message_id":"1201","posted_at_ms":1,"target_message_id":"1200","link":"{link}",
+                "actions":{actions}}}}}"#
+            ))
+        };
+        let actions = r#"["tp1_hit",{"close_partial":"50"},{"update_sl":"60000"}]"#;
+        for link in ["reply", "last_signal", "edit", "delete"] {
+            assert!(matches!(
+                followup(link, actions),
+                Ok(BrokerRequest::Followup { .. })
+            ));
+        }
+        assert!(followup("guess", actions).is_err());
+        assert!(followup("reply", r#"[{"close_partial":"50","of":"all"}]"#).is_err());
     }
 
     #[test]
