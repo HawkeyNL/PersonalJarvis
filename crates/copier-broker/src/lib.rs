@@ -18,7 +18,7 @@
 //!   pinned owner device ([`signed`]).
 //! - `Tighten` and `Disable` need no signature: they can only reduce risk.
 //! - Simulation and production run side by side, each with its own
-//!   credentials, mandates, halt switch and ledger ([`state`]). A production
+//!   credentials, mandates and halt switch ([`state`]). A production
 //!   mandate is accepted only when live trading is enabled on the host and
 //!   live credentials are present ([`creds`]); simulation never needs live
 //!   to be enabled or configured.

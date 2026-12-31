@@ -6,9 +6,10 @@ Wants=network-online.target
 # before its start time, so a clock that is still behind would let an older,
 # already used approval through again. Ordering only; no time-sync unit is
 # pulled in.
-# The pinned device keys are read once at start: `jarvis devices revoke`,
-# `trust` and `approve` run `systemctl try-restart` on this unit, so a key
-# change takes effect at once.
+# The pinned device keys are read once at start: `jarvis devices revoke` and
+# `trust --replace` run `systemctl try-restart` on this unit, so a removed or
+# replaced key stops verifying at once. An added key is used from the next
+# start.
 # Never enabled by an install or update. The owner enables it with
 # `systemctl enable --now`. Both LoadCredential= sources must exist, or the
 # unit fails to start: /etc/jarvis/secrets/weex-sim may be an empty directory

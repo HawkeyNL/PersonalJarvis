@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use jarvis_privileged::{
     local_devices::{DeviceRequest, RESPONSE_LIMIT, SOCKET_PATH},
@@ -16,6 +16,7 @@ use std::{
         },
     },
     path::Path,
+    process::{Command, Stdio},
     time::Duration,
 };
 use uuid::Uuid;
@@ -76,7 +77,7 @@ pub fn run(command: DeviceCommand, json: bool) -> Result<()> {
             // leave the device trusted for privileged changes.
             let untrusted = untrust(device_id)
                 .context("the trusted key entry was not removed")
-                .and_then(|()| restart_copier_broker());
+                .and_then(|()| restart_copier_broker("removed"));
             let revoked =
                 exchange(&DeviceRequest::Revoke { device_id }).and_then(|data| print(&data));
             if let (Err(_), Err(error)) = (&revoked, &untrusted) {
@@ -148,7 +149,7 @@ fn approve(request_id: Uuid, fingerprint: String) -> Result<()> {
         .map_err(anyhow::Error::from)
     });
     pinned.context("device approved but not trusted for privileged changes; run `sudo jarvis devices trust <device-id>`")?;
-    restart_copier_broker()
+    Ok(())
 }
 
 /// Core only matched the owner-supplied fingerprint; pin exactly that key.
@@ -313,7 +314,12 @@ fn trust(device_id: Option<Uuid>, replace: bool, yes: bool) -> Result<()> {
         "Trusted {} device key(s) in {TRUSTED_DEVICE_KEYS_PATH}.",
         changes.len()
     );
-    restart_copier_broker()
+    // Only a replaced key needs it: an added key is not urgent, and a
+    // restart reloads the last written state.
+    if replacing {
+        restart_copier_broker("replaced")?;
+    }
+    Ok(())
 }
 
 fn untrust(device_id: Uuid) -> Result<()> {
@@ -328,13 +334,61 @@ fn untrust(device_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// The copier broker reads the pinned keys once at start; restart it (only
-/// if it is running) so a revoked key stops verifying at once.
-fn restart_copier_broker() -> Result<()> {
-    crate::ai_accounts::run_systemctl(&["try-restart", "jarvis-copier-broker.service"]).context(
-        "the pinned device keys changed, but the copier broker did not restart; \
-         run `sudo systemctl restart jarvis-copier-broker.service`",
-    )
+const COPIER_BROKER_UNIT: &str = "jarvis-copier-broker.service";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// The copier broker reads the pinned keys once at start. After a key was
+/// removed or replaced, restart it if it is running, so the old key stops
+/// verifying at once. `try-restart` fails for a unit that is not installed,
+/// so that case is checked first.
+fn restart_copier_broker(change: &str) -> Result<()> {
+    let restart = || -> Result<()> {
+        crate::ai_accounts::validate_system_executable(SYSTEMCTL)?;
+        let systemctl = |args: &[&str]| {
+            Command::new(SYSTEMCTL)
+                .args(args)
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()
+                .context("start systemctl")
+        };
+        let shown = systemctl(&["show", "-p", "LoadState", "--value", COPIER_BROKER_UNIT])?;
+        ensure!(
+            shown.status.success(),
+            "systemctl show failed: {}",
+            reason(&shown.stderr)
+        );
+        if !unit_installed(&shown.stdout) {
+            return Ok(());
+        }
+        let restarted = systemctl(&["try-restart", COPIER_BROKER_UNIT])?;
+        ensure!(restarted.status.success(), "{}", reason(&restarted.stderr));
+        Ok(())
+    };
+    restart().with_context(|| {
+        format!(
+            "the pinned key was {change}, but restarting the copier broker failed; \
+             run `sudo systemctl restart {COPIER_BROKER_UNIT}`"
+        )
+    })
+}
+
+/// `systemctl show -p LoadState --value` prints `not-found` for a unit that
+/// is not installed.
+fn unit_installed(load_state: &[u8]) -> bool {
+    load_state.trim_ascii() == b"loaded"
+}
+
+/// First line of systemctl's stderr, printable and bounded.
+fn reason(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().next().unwrap_or("").trim();
+    let line: String = line.chars().filter(|c| !c.is_control()).take(200).collect();
+    if line.is_empty() {
+        "no reason given".into()
+    } else {
+        line
+    }
 }
 
 /// The brokers read the file as root or with group `jarvis`.
@@ -408,6 +462,25 @@ pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_installed_copier_broker_is_restarted() {
+        assert!(unit_installed(b"loaded\n"));
+        for state in [
+            &b"not-found\n"[..],
+            b"masked\n",
+            b"error\n",
+            b"",
+            b"loaded-ish\n",
+        ] {
+            assert!(!unit_installed(state), "{state:?}");
+        }
+        assert_eq!(
+            reason(b"Failed to restart: \x1b[1mdenied\nmore"),
+            "Failed to restart: [1mdenied"
+        );
+        assert_eq!(reason(b""), "no reason given");
+    }
 
     #[test]
     fn approval_pins_only_the_key_behind_the_checked_fingerprint() {
