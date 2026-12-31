@@ -66,16 +66,19 @@ impl std::error::Error for CopierStoreError {}
 
 impl From<surrealdb::Error> for CopierStoreError {
     fn from(error: surrealdb::Error) -> Self {
-        // The fixed texts this module throws inside its transactions.
-        let text = error.to_string();
-        for (thrown, mapped) in [
-            ("copier full", Self::Full),
-            ("copier not found", Self::NotFound),
-            ("copier conflict", Self::Conflict),
-            ("copier replay", Self::Replayed),
-        ] {
-            if text.contains(thrown) {
-                return mapped;
+        // The fixed texts this module throws inside its transactions. Only a
+        // thrown error counts: any other may quote stored data.
+        if error.is_thrown() {
+            let text = error.to_string();
+            for (thrown, mapped) in [
+                ("copier full", Self::Full),
+                ("copier not found", Self::NotFound),
+                ("copier conflict", Self::Conflict),
+                ("copier replay", Self::Replayed),
+            ] {
+                if text.contains(thrown) {
+                    return mapped;
+                }
             }
         }
         if matches!(
@@ -256,13 +259,31 @@ pub struct Dispatch {
     pub t_reply: Option<OffsetDateTime>,
 }
 
-/// How far the ingest stream has been handled.
+/// How far the ingest stream has been handled, and its last gap. The start of
+/// an ingest instance, also the first one, counts as a gap with `seq` 0. Save
+/// a gap before handling what follows it. A gap in one channel counts for all
+/// of them, which only refuses more. When a channel is added to the ingest,
+/// also again, Core has to save a gap itself: the ingest reports none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub instance_id: Uuid,
     pub seq: u64,
-    #[serde(default)]
-    pub last_gap_seq: Option<u64>,
+    pub last_gap_seq: u64,
+    /// When Core saw that gap.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_gap_at: OffsetDateTime,
+}
+
+impl Cursor {
+    /// The gap rule: whether nothing can be missing between `signal` and this
+    /// position. `seq` restarts at 1 with every ingest start, so it only
+    /// counts within one instance; the time catches a message that was posted
+    /// before the gap but first seen, as an edit, after it.
+    fn no_gap_since<O>(&self, signal: &Signal<O>) -> bool {
+        signal.instance_id == self.instance_id
+            && signal.seq > self.last_gap_seq
+            && signal.posted_at > self.last_gap_at
+    }
 }
 
 const CHANNEL_FIELDS: &str =
@@ -364,14 +385,14 @@ pub async fn insert_version(db: &Database, draft: &Draft) -> Result<u32> {
     version.ok_or(CopierStoreError::InvalidData)
 }
 
-/// Every version of a channel, newest first, without the documents.
-pub async fn versions(db: &Database, channel_id: &str) -> Result<Vec<Version>> {
+/// The newest versions of a channel, newest first, without the documents.
+pub async fn versions(db: &Database, channel_id: &str, limit: usize) -> Result<Vec<Version>> {
     rows(
         db,
         &format!(
             "SELECT version, parent_version, author, config_sha256, created_at \
              FROM copier_configs WHERE channel_id = $channel \
-             ORDER BY version DESC LIMIT {MAX_VERSIONS}"
+             ORDER BY version DESC LIMIT {limit}"
         ),
         json!({"channel": channel_id}),
     )
@@ -477,15 +498,18 @@ pub async fn active_config(db: &Database, channel_id: &str) -> Result<Option<Act
 }
 
 /// Store what became of a message. The first write fixes the row; the same
-/// event again changes nothing. A newer edit
+/// event again changes nothing, except that a live copy clears `backfilled`. A
+/// newer edit
 /// - keeps `seq` and `instance_id`, so it cannot pass the gap rule;
 /// - never clears `signal_like`, so later follow-ups still see the message;
 /// - replaces `outcome` only when that was no entry and the edit is one;
 ///   otherwise its result goes to `edit_outcome`.
 ///
-/// A message first seen as an edit has the `seq` of that edit, which may lie
-/// after a gap the message itself was posted before: compare `received_at`
-/// with `posted_at` before relying on `seq`.
+/// So `outcome` is the first entry the message gave, not always the one that
+/// was traded: take the details of a trade from its dispatch.
+///
+/// Two writes at once can end in [`CopierStoreError::Conflict`]: nothing was
+/// stored then, so call it again.
 pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()> {
     let kind = match signal.outcome {
         Outcome::Entry(_) => SignalKind::Entry,
@@ -497,13 +521,14 @@ pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()
     run(
         db,
         "BEGIN TRANSACTION; \
-         LET $old = (SELECT kind, edited_at FROM $rid)[0]; \
+         LET $old = (SELECT kind, edited_at, backfilled FROM $rid)[0]; \
          LET $edited = IF $s.edited_at = NONE THEN NONE ELSE <datetime>$s.edited_at END; \
          IF $old = NONE { \
            CREATE $rid SET id = $s.id, channel_id = $s.channel_id, author_id = $s.author_id, \
              seq = $s.seq, instance_id = $s.instance_id, posted_at = <datetime>$s.posted_at, \
              edited_at = $edited, received_at = <datetime>$s.received_at, \
-             backfilled = $s.backfilled, kind = $kind, signal_like = $s.signal_like, \
+             backfilled = $s.backfilled, kind = $kind, \
+             signal_like = $s.signal_like OR $kind = 'entry', \
              outcome = $outcome, reason = $s.reason, \
              target_message_id = $s.target_message_id, config_version = $s.config_version \
              RETURN NONE; \
@@ -516,6 +541,8 @@ pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()
              UPDATE $rid SET edited_at = $edited, edit_outcome = $outcome, \
                signal_like = signal_like OR $s.signal_like RETURN NONE; \
            }; \
+         } ELSE IF $edited = $old.edited_at AND $old.backfilled AND !$s.backfilled { \
+           UPDATE $rid SET backfilled = false RETURN NONE; \
          }; \
          COMMIT TRANSACTION;",
         RecordId::new("copier_signals", signal.id.clone()),
@@ -534,15 +561,26 @@ pub async fn signal(db: &Database, message_id: &str) -> Result<Option<StoredSign
     .await
 }
 
-/// The same author's last signal-like message in the channel before `at`.
-/// An edit never removes one. The caller decides whether it may be the target
-/// of a follow-up.
+/// What a follow-up without a reply may belong to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousSignal {
+    Found(Box<StoredSignal>),
+    None,
+    /// There is one, but something may be missing since it was posted.
+    Gap,
+}
+
+/// The same author's last signal-like message in the channel before `at`. It
+/// counts only when the stored cursor is of the same ingest instance, with its
+/// last gap before the message; without a cursor nothing counts. An older
+/// message is never the answer instead. An edit never removes one. The caller
+/// decides whether it may be the target of a follow-up.
 pub async fn previous_signal_like(
     db: &Database,
     channel_id: &str,
     author_id: &str,
     at: OffsetDateTime,
-) -> Result<Option<StoredSignal>> {
+) -> Result<PreviousSignal> {
     let found: Vec<StoredSignal> = rows(
         db,
         &format!(
@@ -554,7 +592,15 @@ pub async fn previous_signal_like(
         json!({"channel": channel_id, "author": author_id, "at": rfc3339(at)?}),
     )
     .await?;
-    Ok(found.into_iter().next())
+    let Some(previous) = found.into_iter().next() else {
+        return Ok(PreviousSignal::None);
+    };
+    Ok(match cursor(db).await? {
+        Some(cursor) if cursor.no_gap_since(&previous.signal) => {
+            PreviousSignal::Found(Box::new(previous))
+        }
+        _ => PreviousSignal::Gap,
+    })
 }
 
 /// Signals posted before `before`, newest first, at most [`MAX_LIST`].
@@ -575,7 +621,9 @@ pub async fn signals(
 }
 
 /// Store a dispatch, or its newer state, and mark its signal as dispatched so
-/// both are kept equally long. Record the signal first.
+/// both are kept equally long. Record the signal first. As with
+/// [`record_signal`], [`CopierStoreError::Conflict`] means nothing was stored:
+/// call it again.
 pub async fn record_dispatch(db: &Database, dispatch: &Dispatch) -> Result<()> {
     db.query(
         "BEGIN TRANSACTION; \
@@ -623,7 +671,7 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 pub async fn cursor(db: &Database) -> Result<Option<Cursor>> {
     row(
         db,
-        "SELECT instance_id, seq, last_gap_seq FROM $rid",
+        "SELECT instance_id, seq, last_gap_seq, last_gap_at FROM $rid",
         RecordId::new("copier_cursor", "ingest".to_owned()),
     )
     .await
@@ -635,7 +683,8 @@ pub async fn save_cursor(db: &Database, cursor: &Cursor) -> Result<()> {
     run(
         db,
         "UPSERT $rid SET id = 'ingest', instance_id = $c.instance_id, seq = $c.seq, \
-         last_gap_seq = $c.last_gap_seq, updated_at = time::now() RETURN NONE",
+         last_gap_seq = $c.last_gap_seq, \
+         last_gap_at = <datetime>$c.last_gap_at, updated_at = time::now() RETURN NONE",
         RecordId::new("copier_cursor", "ingest".to_owned()),
         json!({"c": cursor}),
     )
@@ -803,7 +852,7 @@ mod tests {
             ..draft("11", "[2]")
         };
         assert_eq!(insert_version(&db, &second).await?, 2);
-        let listed = versions(&db, "11").await?;
+        let listed = versions(&db, "11", MAX_VERSIONS).await?;
         assert_eq!(
             listed
                 .iter()
@@ -896,12 +945,13 @@ mod tests {
         let mut at = Cursor {
             instance_id: Uuid::from_bytes([5; 16]),
             seq: 1,
-            last_gap_seq: None,
+            last_gap_seq: 0,
+            last_gap_at: ago(3),
         };
         save_cursor(&db, &at).await?;
         assert_eq!(cursor(&db).await?, Some(at));
-        at.last_gap_seq = Some(1);
-        at.seq = 2;
+        at.last_gap_seq = 6;
+        at.seq = 8;
         save_cursor(&db, &at).await?;
         assert_eq!(cursor(&db).await?, Some(at));
 
@@ -921,11 +971,40 @@ mod tests {
         assert_eq!(signal(&db, "22").await?.as_ref(), Some(&followup));
         assert_eq!(signal(&db, "404").await?, None);
         assert_eq!(
-            previous_signal_like(&db, "11", "31", now).await?.as_ref(),
-            Some(&entry)
+            previous_signal_like(&db, "11", "31", now).await?,
+            PreviousSignal::Found(Box::new(entry.clone()))
         );
-        assert_eq!(previous_signal_like(&db, "11", "31", ago(2)).await?, None);
-        assert_eq!(previous_signal_like(&db, "11", "32", now).await?, None);
+        // The gap rule: a gap in the stream, one after the message was
+        // posted, or another ingest instance leaves no target.
+        for gap in [
+            Cursor {
+                last_gap_seq: 7,
+                ..at
+            },
+            Cursor {
+                last_gap_at: ago(2),
+                ..at
+            },
+            Cursor {
+                instance_id: Uuid::from_bytes([6; 16]),
+                ..at
+            },
+        ] {
+            save_cursor(&db, &gap).await?;
+            assert_eq!(
+                previous_signal_like(&db, "11", "31", now).await?,
+                PreviousSignal::Gap
+            );
+        }
+        save_cursor(&db, &at).await?;
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", ago(2)).await?,
+            PreviousSignal::None
+        );
+        assert_eq!(
+            previous_signal_like(&db, "11", "32", now).await?,
+            PreviousSignal::None
+        );
         assert_eq!(signals(&db, now, 1).await?, std::slice::from_ref(&followup));
         assert_eq!(
             signals(&db, ago(1), 10).await?,
@@ -994,13 +1073,28 @@ mod tests {
         let no_match = || Outcome::Skipped(SkipReason::NoMatch);
 
         let original = signal_row("1", now);
+        let at = Cursor {
+            instance_id: original.instance_id,
+            seq: 99,
+            last_gap_seq: 6,
+            last_gap_at: now - Duration::hours(1),
+        };
         record_signal(&db, &original).await?;
+        // Without a cursor nothing is known to be complete.
+        let later = now + Duration::hours(1);
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", later).await?,
+            PreviousSignal::Gap
+        );
+        save_cursor(&db, &at).await?;
         record_signal(&db, &edit("1", 2, no_match(), false)).await?;
         let mut expected = stored(&original, SignalKind::Entry);
         expected.signal.edited_at = Some(now + Duration::minutes(2));
         expected.edit_outcome = Some(json_of(&no_match()));
-        let previous = previous_signal_like(&db, "11", "31", now + Duration::hours(1)).await?;
-        assert_eq!(previous.as_ref(), Some(&expected));
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", later).await?,
+            PreviousSignal::Found(Box::new(expected.clone()))
+        );
         // The original event or an older edit again changes nothing.
         record_signal(&db, &original).await?;
         record_signal(&db, &edit("1", 1, entry_outcome(1), true)).await?;
@@ -1010,6 +1104,31 @@ mod tests {
         expected.signal.edited_at = Some(now + Duration::minutes(3));
         expected.edit_outcome = Some(json_of(&entry_outcome(2500)));
         assert_eq!(signal(&db, "1").await?.as_ref(), Some(&expected));
+
+        // An entry is signal-like whatever the caller says.
+        let mut unmarked = signal_row("3", now);
+        unmarked.signal_like = false;
+        record_signal(&db, &unmarked).await?;
+        assert!(signal(&db, "3")
+            .await?
+            .is_some_and(|s| s.signal.signal_like));
+
+        // A live copy of the same event, and only that, clears `backfilled`.
+        let mut copy = signal_row("4", now);
+        copy.backfilled = true;
+        record_signal(&db, &copy).await?;
+        let mut other = edit("4", 1, entry_outcome(2400), true);
+        record_signal(&db, &other).await?;
+        copy.backfilled = false;
+        record_signal(&db, &copy).await?;
+        assert!(signal(&db, "4").await?.is_some_and(|s| s.signal.backfilled));
+        record_signal(&db, &other).await?;
+        let live = signal(&db, "4").await?.ok_or("no signal")?;
+        assert!(!live.signal.backfilled);
+        assert_eq!(live.signal.seq, 7);
+        other.backfilled = true;
+        record_signal(&db, &other).await?;
+        assert_eq!(signal(&db, "4").await?, Some(live));
 
         // Edited into an entry, then away again: the entry stays.
         let mut chatter = signal_row("2", now);
@@ -1049,14 +1168,73 @@ mod tests {
         assert_eq!(channels(&db).await?.len(), MAX_CHANNELS);
 
         // Two approvals of what the owner saw as inactive: one wins.
-        let approval = || Approval {
+        let inactive = || Approval {
             channel_id: "100".into(),
             ..approval(1, "{}", "")
         };
-        let (a, b) = (approval(), approval());
+        let (a, b) = (inactive(), inactive());
         let (a, b) = tokio::join!(approve(&db, &a), approve(&db, &b));
         assert_eq!(u8::from(a.is_ok()) + u8::from(b.is_ok()), 1, "{a:?} {b:?}");
         assert!(matches!(a.and(b), Err(CopierStoreError::Conflict)));
+
+        // Those may have run one after the other. Here they surely overlap:
+        // another connection writes a row, waits, and commits after the real
+        // function did. It fails exactly when both wrote the same row.
+        let other = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+        other
+            .signin(Root {
+                username: env::var("JARVIS_SURREAL_TEST_USER")?,
+                password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+            })
+            .await?;
+        let ns: Option<String> = db.query("RETURN session::ns()").await?.take_serde(0)?;
+        jarvis_store::testing::use_scratch(&other, ns.ok_or("namespace")?, "core").await?;
+        let hold = |table: &str, key: &str| {
+            let (other, rid) = (other.clone(), RecordId::new(table, key));
+            let field = if table == "copier_guards" {
+                "touched_at"
+            } else {
+                "changed_at"
+            };
+            async move {
+                let query = format!(
+                    "BEGIN TRANSACTION; UPSERT $rid SET {field} = time::now() RETURN NONE; \
+                     SLEEP 2s; COMMIT TRANSACTION;"
+                );
+                run(&other, &query, rid, json!({})).await.map(drop)
+            }
+        };
+        let later = || tokio::time::sleep(std::time::Duration::from_millis(500));
+        for (key, conflicts) in [("other", false), ("create", true)] {
+            let (held, inserted) = tokio::join!(hold("copier_guards", key), async {
+                later().await;
+                insert_version(&db, &draft("101", "{}")).await
+            });
+            inserted?;
+            assert_eq!(
+                matches!(held, Err(CopierStoreError::Conflict)),
+                conflicts,
+                "{held:?}"
+            );
+            assert_eq!(held.is_err(), conflicts);
+        }
+        for (key, seen, conflicts) in [("102", "", false), ("101", "{}", true)] {
+            let approval = Approval {
+                channel_id: "101".into(),
+                ..approval(1, "{}", seen)
+            };
+            let (held, approved) = tokio::join!(hold("copier_channels", key), async {
+                later().await;
+                approve(&db, &approval).await
+            });
+            approved?;
+            assert_eq!(
+                matches!(held, Err(CopierStoreError::Conflict)),
+                conflicts,
+                "{held:?}"
+            );
+            assert_eq!(held.is_err(), conflicts);
+        }
         Ok(())
     }
 

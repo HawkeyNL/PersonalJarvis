@@ -28,7 +28,8 @@ tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: a copier config is answered with the exact bytes the owner signs.
+serde_json = { workspace = true, features = ["raw_value"] }
 # APNs only speaks HTTP/2. Cargo unifies features, so every reqwest client in
 # a build that links jarvis-api can now negotiate HTTP/2 over TLS (ALPN);
 # plain-HTTP clients stay on HTTP/1.1. A client that must keep HTTP/1.1 over
@@ -87,6 +88,8 @@ jsonwebtoken = "9.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dev-dependencies]
+# Core's copy of the ingest's wire types is tested against the real ones.
+jarvis-signal-ingest = { path = "../crates/signal-ingest" }
 # Generates a throwaway P-256 key for the APNs tests (already in the tree).
 ring = "0.17"
 async-trait = "0.1"

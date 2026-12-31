@@ -32,7 +32,6 @@ const NOT_CORE: &[(&str, &str)] = &[
     ),
     ("JARVIS_PRIVATE_AGENT_SOURCE", "private agent updater"),
     ("JARVIS_SIGNAL_INGEST_CORE_PEER", "signal ingest unit"),
-    ("JARVIS_SIGNAL_INGEST_SOCKET", "signal ingest unit"),
     ("JARVIS_UPDATE_REPOSITORY", "Core updater config"),
     ("JARVIS_UPDATE_CHANNEL", "Core updater config"),
     ("JARVIS_GITHUB_CURL_NETRC", "Core updater child environment"),

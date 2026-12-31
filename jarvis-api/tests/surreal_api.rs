@@ -29,6 +29,9 @@ mod realtime;
 #[path = "account/mod.rs"]
 mod account;
 
+#[path = "copier/mod.rs"]
+mod copier;
+
 #[path = "photos/mod.rs"]
 mod photos;
 
@@ -103,6 +106,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         notifier: Default::default(),
         memecoin: Default::default(),
         auto_research: Default::default(),
+        copier: None,
         page_reader: None,
         chat_search: None,
         chat_summary: None,
