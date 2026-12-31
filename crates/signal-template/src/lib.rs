@@ -34,7 +34,11 @@
 //!   rejected.
 //! - A follow-up pattern must match the whole message: it is compiled as
 //!   `^(?:pattern)$`. One pattern may stand for several actions, such as a
-//!   partial close plus moving the stop to entry.
+//!   partial close plus moving the stop to entry; it then needs a named group
+//!   per action (`percent`, `sl`, `move_sl_to_entry`, `close_all`, `cancel`)
+//!   and returns only the actions whose group took part.
+//! - All levels of a signal must lie within a factor of 100 of each other, so
+//!   a target list such as `110,120,130` cannot pass as one grouped number.
 //!
 //! # Example
 //!
@@ -124,6 +128,10 @@ const MAX_WORDS: usize = 10;
 const MAX_WORD_CHARS: usize = 32;
 const MAX_FOLLOWUPS: usize = 10;
 const MAX_ENTRY_PATTERNS: usize = 5;
+/// Largest allowed ratio between the highest and lowest level of a signal.
+/// Real levels sit close together; a list such as `110,120,130` read as one
+/// grouped number does not.
+const MAX_LEVEL_RATIO: u32 = 100;
 
 const ENTRY_GROUPS: [&str; 13] = [
     "side",
@@ -179,7 +187,10 @@ pub struct SideWords {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FollowupPattern {
-    /// What the message asks for, in order; each action at most once.
+    /// What the message asks for, in order; each action at most once. With
+    /// more than one action the pattern needs a named group per action (see
+    /// [`FollowupAction`]), and only actions whose group took part are
+    /// returned.
     pub actions: Vec<FollowupAction>,
     /// Must match the whole normalised message: compiled as `^(?:pattern)$`.
     pub pattern: String,
@@ -188,13 +199,29 @@ pub struct FollowupPattern {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FollowupAction {
+    /// Group `move_sl_to_entry`, required only in a multi-action pattern.
     MoveSlToEntry,
+    /// Group `close_all`, required only in a multi-action pattern.
     CloseAll,
     /// The pattern must capture `percent`.
     ClosePartial,
     /// The pattern must capture `sl`.
     UpdateSl,
+    /// Group `cancel`, required only in a multi-action pattern.
     Cancel,
+}
+
+impl FollowupAction {
+    /// The named group that carries this action's wording or value.
+    fn group(self) -> &'static str {
+        match self {
+            FollowupAction::MoveSlToEntry => "move_sl_to_entry",
+            FollowupAction::CloseAll => "close_all",
+            FollowupAction::ClosePartial => "percent",
+            FollowupAction::UpdateSl => "sl",
+            FollowupAction::Cancel => "cancel",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,10 +494,9 @@ impl Template {
         } else {
             words(&self.market_words, MAX_WORDS, "market words")?
         };
-        if market_words
-            .iter()
-            .any(|w| w.bytes().any(|b| b.is_ascii_digit()))
-        {
+        if market_words.iter().any(|w| {
+            w.bytes().any(|b| b.is_ascii_digit()) || !w.bytes().any(|b| b.is_ascii_alphabetic())
+        }) {
             return Err(TemplateError::Invalid("market words"));
         }
 
@@ -502,13 +528,13 @@ impl Template {
             if (1..actions.len()).any(|i| actions[..i].contains(&actions[i])) {
                 return Err(TemplateError::Invalid("followup actions: duplicate action"));
             }
+            // A single action needs only its value group; several actions each
+            // need their own group so that one is never emitted without its
+            // wording in the message.
             let required: Vec<&'static str> = actions
                 .iter()
-                .filter_map(|action| match action {
-                    FollowupAction::ClosePartial => Some("percent"),
-                    FollowupAction::UpdateSl => Some("sl"),
-                    _ => None,
-                })
+                .map(|action| action.group())
+                .filter(|group| actions.len() > 1 || matches!(*group, "percent" | "sl"))
                 .collect();
             check_groups(&regex, &required)?;
             for group in required {
@@ -761,31 +787,39 @@ impl CompiledTemplate {
         actions: &[FollowupAction],
         caps: &Captures<'_>,
     ) -> Result<Vec<Action>, SkipReason> {
-        let group = |name| caps.name(name).ok_or(SkipReason::NoMatch);
-        actions
-            .iter()
-            .map(|action| {
-                Ok(match action {
-                    FollowupAction::MoveSlToEntry => Action::MoveSlToEntry,
-                    FollowupAction::CloseAll => Action::CloseAll,
-                    FollowupAction::Cancel => Action::Cancel,
-                    FollowupAction::ClosePartial => {
-                        let percent = self.number(text, group("percent")?)?;
-                        if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
-                            return Err(SkipReason::InvalidNumber);
-                        }
-                        Action::ClosePartial(percent)
+        let mut parsed = Vec::with_capacity(actions.len());
+        for action in actions {
+            let found = caps.name(action.group());
+            // In a multi-action pattern, an action whose group did not take
+            // part is not in the message.
+            if actions.len() > 1 && found.is_none() {
+                continue;
+            }
+            let value = || found.ok_or(SkipReason::NoMatch);
+            parsed.push(match action {
+                FollowupAction::MoveSlToEntry => Action::MoveSlToEntry,
+                FollowupAction::CloseAll => Action::CloseAll,
+                FollowupAction::Cancel => Action::Cancel,
+                FollowupAction::ClosePartial => {
+                    let percent = self.number(text, value()?)?;
+                    if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
+                        return Err(SkipReason::InvalidNumber);
                     }
-                    FollowupAction::UpdateSl => {
-                        let sl = self.number(text, group("sl")?)?;
-                        if sl <= Decimal::ZERO {
-                            return Err(SkipReason::InconsistentLevels);
-                        }
-                        Action::UpdateSl(sl)
+                    Action::ClosePartial(percent)
+                }
+                FollowupAction::UpdateSl => {
+                    let sl = self.number(text, value()?)?;
+                    if sl <= Decimal::ZERO {
+                        return Err(SkipReason::InconsistentLevels);
                     }
-                })
-            })
-            .collect()
+                    Action::UpdateSl(sl)
+                }
+            });
+        }
+        if parsed.is_empty() {
+            return Err(SkipReason::NoMatch);
+        }
+        Ok(parsed)
     }
 
     fn entry(
@@ -853,6 +887,13 @@ impl CompiledTemplate {
     fn price(&self, text: &str, found: Match<'_>) -> Result<Option<Decimal>, SkipReason> {
         let word = found.as_str().to_lowercase();
         if self.market_words.contains(&word) {
+            // `market` out of `marketing` is not a market word.
+            let before = text[..found.start()].chars().next_back();
+            let after = text[found.end()..].chars().next();
+            if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric)
+            {
+                return Err(SkipReason::NoMatch);
+            }
             Ok(None)
         } else {
             self.number(text, found).map(Some)
@@ -902,8 +943,9 @@ fn continues_before(before: &str, thousands: Option<char>) -> bool {
     continues_number(next, then, None)
 }
 
-/// Checks that the levels point the way the side says. Distance, risk and
-/// market-price checks belong to the broker, not here.
+/// Checks that the levels point the way the side says and lie within
+/// [`MAX_LEVEL_RATIO`] of each other. Distance, risk and market-price checks
+/// belong to the broker, not here.
 fn levels_consistent(intent: &Intent) -> bool {
     let (low, high) = match intent.entry {
         EntryPrice::Market => (None, None),
@@ -920,6 +962,19 @@ fn levels_consistent(intent: &Intent) -> bool {
         && low.is_none_or(|p| p > Decimal::ZERO);
     if !positive {
         return false;
+    }
+    let levels = || {
+        [low, high]
+            .into_iter()
+            .flatten()
+            .chain([intent.sl])
+            .chain(intent.tps.iter().copied())
+    };
+    let (min, max) = (levels().min(), levels().max());
+    if let (Some(min), Some(max)) = (min, max) {
+        if max > min * Decimal::from(MAX_LEVEL_RATIO) {
+            return false;
+        }
     }
     let sl = intent.sl;
     match (intent.side, low, high) {

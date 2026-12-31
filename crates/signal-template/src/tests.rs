@@ -651,11 +651,11 @@ fn example() -> serde_json::Value {
         "followups": [
             {
                 "actions": ["close_partial", "move_sl_to_entry"],
-                "pattern": r"tp[0-9] here,? stops? to entry \(closing (?P<percent>[0-9]+) ?%\)"
+                "pattern": r"tp[0-9] here,? (?P<move_sl_to_entry>stops? to entry) \(closing (?P<percent>[0-9]+) ?%\)"
             },
             {
                 "actions": ["close_partial", "move_sl_to_entry"],
-                "pattern": r"trim (?P<percent>[0-9]+) ?%.*\bmove sl to entry!?"
+                "pattern": r"trim (?P<percent>[0-9]+) ?%.*\b(?P<move_sl_to_entry>move sl to entry)!?"
             },
             {
                 "actions": ["move_sl_to_entry"],
@@ -890,13 +890,18 @@ fn close_partial_without_percent_does_not_close() {
     let mut v = style_a();
     v["followups"] = json!([{
         "actions": ["close_partial", "move_sl_to_entry"],
-        "pattern": r"trim (?:(?P<percent>[0-9]+) ?%|some)(?: and move sl to entry)?"
+        "pattern": r"trim (?:(?P<percent>[0-9]+) ?%|some)(?: and (?P<move_sl_to_entry>move sl to entry))?"
     }]);
     let t = compile(&v);
+    let actions = |text| match t.parse(&msg(text)) {
+        Outcome::Followup { actions, .. } => actions,
+        other => panic!("expected a follow-up, got {other:?}"),
+    };
     assert_eq!(
-        skipped(&t, &msg("trim some and move sl to entry")),
-        SkipReason::NoMatch
+        actions("trim some and move sl to entry"),
+        [Action::MoveSlToEntry]
     );
+    assert_eq!(skipped(&t, &msg("trim some")), SkipReason::NoMatch);
 }
 
 #[test]
@@ -953,4 +958,106 @@ fn two_entry_patterns_matching_is_ambiguous() {
         skipped(&t, &msg("long #btc entry 64000 sl 62500")),
         SkipReason::Ambiguous
     );
+}
+
+// Regression tests from the second review.
+
+#[test]
+fn multi_action_patterns_emit_only_actions_in_the_message() {
+    let mut v = style_a();
+    v["followups"] = json!([{
+        "actions": ["close_partial", "move_sl_to_entry"],
+        "pattern": r"close (?P<percent>[0-9]+) ?%(?: and (?:move )?sl to entry)?"
+    }]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::MissingGroup("move_sl_to_entry")
+    ));
+
+    v["followups"] = json!([{
+        "actions": ["close_partial", "move_sl_to_entry"],
+        "pattern": r"close (?P<percent>[0-9]+) ?%(?: and (?P<move_sl_to_entry>(?:move )?sl to entry))?"
+    }]);
+    let t = compile(&v);
+    let actions = |t: &CompiledTemplate, text| match t.parse(&msg(text)) {
+        Outcome::Followup { actions, .. } => actions,
+        other => panic!("expected a follow-up, got {other:?}"),
+    };
+    assert_eq!(actions(&t, "close 50%"), [Action::ClosePartial(dec("50"))]);
+    assert_eq!(
+        actions(&t, "close 50% and sl to entry"),
+        [Action::ClosePartial(dec("50")), Action::MoveSlToEntry]
+    );
+
+    v["followups"] = json!([{ "actions": ["close_all", "cancel"], "pattern": "close all|cancel" }]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::MissingGroup("close_all")
+    ));
+    v["followups"] = json!([{
+        "actions": ["close_all", "cancel"],
+        "pattern": "(?P<close_all>close all)|(?P<cancel>cancel)"
+    }]);
+    let t = compile(&v);
+    assert_eq!(actions(&t, "cancel"), [Action::Cancel]);
+}
+
+#[test]
+fn grouped_target_lists_are_not_one_number() {
+    let template = |n: &str, decimal: &str, thousands: &str| {
+        let mut v = style_b();
+        v["entry_patterns"] = json!([format!(
+            r"(?P<side>long) #(?P<instrument>[a-z]+) entry (?P<entry>{n}) sl (?P<sl>{n}) tp1? (?P<tp1>{n})"
+        )]);
+        v["decimal_separator"] = json!(decimal);
+        v["thousands_separator"] = json!(thousands);
+        compile(&v)
+    };
+    let t = template("[0-9](?:[0-9.,]*[0-9])?", ".", ",");
+    let m = msg("long #btc entry 100 sl 90 tp 110,120,130");
+    assert_eq!(skipped(&t, &m), SkipReason::InconsistentLevels);
+
+    let t = template("[0-9](?:[0-9.,]*[0-9])?", ",", ".");
+    let m = msg("long #btc entry 100 sl 90 tp 110.120.130");
+    assert_eq!(skipped(&t, &m), SkipReason::InconsistentLevels);
+
+    let t = template("[0-9](?:[0-9 ]*[0-9])?", ".", " ");
+    for text in [
+        "long #btc entry 64 000 sl 62 000 tp1 66 000 100",
+        "long #btc entry 100 sl 90 tp1 110 120",
+    ] {
+        assert_eq!(
+            skipped(&t, &msg(text)),
+            SkipReason::InconsistentLevels,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        intent(&t, "long #btc entry 64 000 sl 62 000 tp1 66 000").tps,
+        vec![dec("66000")]
+    );
+}
+
+#[test]
+fn market_word_inside_a_longer_word_is_not_market() {
+    let mut v = style_b();
+    v["entry_patterns"] = json!([
+        r"(?P<side>long) #(?P<instrument>[a-z]+) entry (?P<entry>market|[0-9]+).*? sl (?P<sl>[0-9]+)"
+    ]);
+    v["market_words"] = json!(["market"]);
+    let t = compile(&v);
+    assert_eq!(
+        skipped(&t, &msg("long #btc entry marketing 64000 sl 62000")),
+        SkipReason::NoMatch
+    );
+    assert_eq!(
+        intent(&t, "long #btc entry market sl 62000").entry,
+        EntryPrice::Market
+    );
+
+    v["market_words"] = json!(["-"]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::Invalid("market words")
+    ));
 }
