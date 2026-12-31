@@ -289,6 +289,10 @@ impl Fake {
                     "symbol": "BTCUSDT", "marginAsset": "USDT", "contractType": "PERPETUAL",
                     "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
                     "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
+                }, {
+                    "symbol": "XYZUSDT", "marginAsset": "USDT", "contractType": "OTHER",
+                    "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
+                    "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
                 }]})
                 .to_string(),
             ),
@@ -2466,6 +2470,66 @@ async fn a_ledger_is_only_reset_behind_a_written_halt() {
     assert!(lock(&store).simulation.halt_state().persisted);
 }
 
+#[tokio::test]
+async fn the_account_counts_losses_and_open_risk() {
+    let rig = Rig::new(|_| {}).await;
+    let now = clock_ms();
+    let hours = |n: u64| now - n * 3_600_000;
+    let mut ledger = rig.desk.ledger().ledger().clone();
+    let mut add = |id: &str, closed: Option<(u64, &str)>| {
+        let mut trade = trade_of();
+        trade.message_id = id.to_string().try_into().unwrap();
+        trade.risk = d("7");
+        if let Some((at, pnl)) = closed {
+            trade.phase = TradePhase::Closed;
+            trade.closed_at_ms = Some(at);
+            trade.realized_pnl = Some(d(pnl));
+        }
+        ledger.trades.push(trade);
+    };
+    add("1", None);
+    add("2", Some((hours(1), "5")));
+    add("3", Some((hours(30), "-20")));
+    add("4", Some((hours(24 * 7 + 1), "-100")));
+    let account = ledger.account(None, now);
+    assert_eq!((account.pnl_24h, account.pnl_7d), (d("5"), d("-15")));
+    // A gain does not lower what is used.
+    assert_eq!((account.daily_used, account.weekly_used), (d("7"), d("22")));
+}
+
+#[tokio::test]
+async fn the_balance_for_status_is_read_by_the_watchdog() {
+    let mut rig = Rig::new(|_| {}).await;
+    let first = rig.desk.balance().unwrap();
+    assert_eq!((first.equity, first.available), (d("10000"), d("10000")));
+    // Not on every pass, and not needed for one to succeed.
+    rig.passes(3).await;
+    assert_eq!(rig.desk.balance(), Some(first));
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.fake().fail = vec!["account/balance"];
+    assert!(rig.trader().pass().await);
+    assert_eq!(rig.desk.balance(), None);
+}
+
+#[test]
+fn a_status_with_full_ledgers_fits_in_a_reply() {
+    let mut trade = trade_of();
+    trade.strategy_id = "s".repeat(64).try_into().unwrap();
+    trade.message_id = "m".repeat(64).try_into().unwrap();
+    trade.symbol = "S".repeat(32);
+    trade.tps = vec![Decimal::MIN; jarvis_copier_risk::MAX_TP_LEVELS];
+    trade.issue = Some(TradeIssue::PartialCloseFailed);
+    let mut status = trade.status();
+    let number = d("-0.1234567890123456789012345678");
+    status.moving_stop_to = Some(number);
+    status.realized_pnl = Some(number);
+    (status.filled, status.remaining) = (number, number);
+    (status.entry, status.stop_loss) = (number, number);
+    (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    let size = serde_json::to_vec(&status).unwrap().len() + 1;
+    assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
+}
+
 /// The first version had no follow-ups. An upgrade must not set its ledger
 /// aside while it names open trades.
 #[tokio::test]
@@ -2703,6 +2767,28 @@ async fn open_and_flatten_over_the_socket() {
     assert_eq!(followed["result"], "applied", "{followed}");
     assert_eq!(followed["skipped"], json!([]));
     assert_ne!(followed["trade"]["remaining"], followed["trade"]["filled"]);
+
+    let mandate =
+        |id: &str| json!({"kind": "mandate", "strategy_id": id, "environment": "simulation"});
+    let stored = ask(mandate("alpha")).await["mandate"].clone();
+    assert_eq!(stored["instruments"], json!(["BTCUSDT"]));
+    assert!(serde_json::from_value::<Mandate>(stored).is_ok());
+    assert_eq!(ask(mandate("other")).await, json!({"mandate": null}));
+    // Only what can be copied.
+    let symbols = ask(json!({"kind": "symbols", "environment": "simulation"})).await;
+    assert_eq!(
+        symbols,
+        json!({"symbols": [{
+            "symbol": "BTCUSDT", "price_precision": 1, "quantity_precision": 4,
+            "min_order_size": "0.0001", "max_order_size": "100", "max_position_size": null,
+            "max_leverage": 100, "taker_fee": "0.0006",
+        }]})
+    );
+    let account = ask(json!({"kind": "status"})).await["simulation"]["account"].clone();
+    assert_eq!(account["balance"]["equity"], "10000");
+    assert_eq!(account["daily_used"], account["weekly_used"]);
+    assert!(d(account["daily_used"].as_str().unwrap()) > Decimal::ZERO);
+
     let repeated = ask(json!({"kind": "followup", "request": request})).await;
     assert_eq!(repeated, json!({"result": "duplicate"}));
     request["message_id"] = json!("3");

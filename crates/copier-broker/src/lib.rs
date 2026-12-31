@@ -31,7 +31,7 @@
 
 use jarvis_copier_risk::{Environment, Mandate, Reject};
 use jarvis_signal_template::{Action, Intent};
-use jarvis_weex::PositionSide;
+use jarvis_weex::{math::SymbolRules, PositionSide};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +50,8 @@ pub const DEFAULT_SOCKET: &str = "/run/jarvis-copier-broker/broker.sock";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/jarvis-copier-broker";
 /// A signed mandate (at most 16 KiB of JSON) plus its envelope fits.
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
-pub const MAX_REPLY_BYTES: usize = 64 * 1024;
+/// Fits the contract list and a Status with full ledgers.
+pub const MAX_REPLY_BYTES: usize = 1024 * 1024;
 /// Most strategies (one mandate each) the broker keeps.
 pub const MAX_STRATEGIES: usize = 32;
 const MAX_STRATEGY_ID_BYTES: usize = 64;
@@ -229,6 +230,15 @@ pub enum BrokerRequest {
     Followup {
         request: Box<FollowupRequest>,
     },
+    /// Read the stored mandate of a strategy, enabled or not.
+    Mandate {
+        strategy_id: StrategyId,
+        environment: Environment,
+    },
+    /// Read which contracts can be copied and their limits, from WEEX.
+    Symbols {
+        environment: Environment,
+    },
 }
 
 impl BrokerRequest {
@@ -243,18 +253,22 @@ impl BrokerRequest {
             Self::Disable { .. } => "disable",
             Self::Open { .. } => "open",
             Self::Followup { .. } => "followup",
+            Self::Mandate { .. } => "mandate",
+            Self::Symbols { .. } => "symbols",
         }
     }
 
     fn strategy_id(&self) -> Option<&StrategyId> {
         match self {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
-            Self::Tighten { strategy_id, .. } | Self::Disable { strategy_id, .. } => {
-                Some(strategy_id)
-            }
+            Self::Tighten { strategy_id, .. }
+            | Self::Disable { strategy_id, .. }
+            | Self::Mandate { strategy_id, .. } => Some(strategy_id),
             Self::Open { request } => Some(&request.strategy_id),
             Self::Followup { request } => Some(&request.strategy_id),
-            Self::Status {} | Self::Halt { .. } | Self::Resume { .. } => None,
+            Self::Status {} | Self::Halt { .. } | Self::Resume { .. } | Self::Symbols { .. } => {
+                None
+            }
         }
     }
 
@@ -499,9 +513,78 @@ pub struct EnvironmentStatus {
     /// Open trades match the exchange as of the last restart; Open is
     /// refused until they do.
     pub reconciled: bool,
+    pub account: AccountStatus,
     pub strategies: Vec<StrategyStatus>,
     /// Every open trade and the most recent closed ones.
     pub trades: Vec<TradeStatus>,
+}
+
+/// Account figures in USDT. PnL and use are those of the copied trades of
+/// all strategies together, which is also how the limits count them. "Today"
+/// is the last 24 hours, the week the last 7 days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountStatus {
+    /// Absent until the balance was read once since the start.
+    pub balance: Option<AccountBalance>,
+    pub pnl_24h: Decimal,
+    pub pnl_7d: Decimal,
+    /// Realised loss plus the risk of open trades. A mandate's limit is
+    /// `daily_loss_pct` percent of `equity`.
+    pub daily_used: Decimal,
+    /// The same for `weekly_loss_pct`.
+    pub weekly_used: Decimal,
+}
+
+/// The balance as last read; Status itself never waits for WEEX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalance {
+    /// What the limits are taken from: an unrealised loss counts, an
+    /// unrealised gain does not.
+    pub equity: Decimal,
+    pub available: Decimal,
+    pub read_at_ms: u64,
+}
+
+/// Answer to [`BrokerRequest::Mandate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MandateReply {
+    /// `None` when the strategy has none in this environment.
+    pub mandate: Option<Mandate>,
+}
+
+/// Answer to [`BrokerRequest::Symbols`]: only contracts the broker accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolsReply {
+    pub symbols: Vec<SymbolLimits>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolLimits {
+    pub symbol: String,
+    /// Decimal places of a price and of a quantity.
+    pub price_precision: u32,
+    pub quantity_precision: u32,
+    pub min_order_size: Decimal,
+    pub max_order_size: Decimal,
+    pub max_position_size: Option<Decimal>,
+    pub max_leverage: u32,
+    /// Per side, as a fraction.
+    pub taker_fee: Decimal,
+}
+
+impl From<SymbolRules> for SymbolLimits {
+    fn from(rules: SymbolRules) -> Self {
+        Self {
+            symbol: rules.symbol.to_string(),
+            price_precision: rules.price_precision,
+            quantity_precision: rules.quantity_precision,
+            min_order_size: rules.min_order_size,
+            max_order_size: rules.max_order_size,
+            max_position_size: rules.max_position_size,
+            max_leverage: rules.max_leverage,
+            taker_fee: rules.taker_fee,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

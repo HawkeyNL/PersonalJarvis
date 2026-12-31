@@ -24,12 +24,12 @@ use jarvis_weex::Client;
 
 use crate::{
     creds::Clients,
-    exec::{pass_without_client, Desk, Trader},
+    exec::{clock_ms, pass_without_client, Desk, Trader},
     ledger::LedgerStore,
     signed::PinnedKeys,
     state::{EnvStore, Store},
-    BrokerError, BrokerRequest, EnvironmentStatus, Issue, Reply, StatusReply, MAX_REPLY_BYTES,
-    MAX_REQUEST_BYTES,
+    BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, Reply, StatusReply,
+    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -182,6 +182,7 @@ impl Broker {
                 reset: env.was_reset(),
                 halt_sha256: hex::encode(env.state().halt_sha256()),
                 reconciled: desks[i].is_reconciled(),
+                account: ledgers[i].ledger().account(desks[i].balance(), clock_ms()),
                 strategies,
                 trades: ledgers[i].ledger().status(),
             }
@@ -381,7 +382,10 @@ async fn run(
     opens: Arc<Semaphore>,
 ) -> Result<Vec<u8>, BrokerError> {
     let (timeout, open) = match request {
-        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => (
+        // These wait for WEEX, so they share the slots that Halt never needs.
+        BrokerRequest::Open { .. }
+        | BrokerRequest::Followup { .. }
+        | BrokerRequest::Symbols { .. } => (
             ORDER_TIMEOUT,
             Some(opens.try_acquire_owned().map_err(|_| BrokerError::Busy)?),
         ),
@@ -493,6 +497,19 @@ pub fn execute(
         BrokerRequest::Followup { request } => {
             let trader = broker.trader(request.environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.followup(&request))?)
+        }
+        BrokerRequest::Mandate {
+            strategy_id,
+            environment,
+        } => {
+            let mut store = store();
+            let strategies = &store.env_mut(environment).state().strategies;
+            let mandate = strategies.get(&strategy_id).map(|r| r.mandate.clone());
+            encode(MandateReply { mandate })
+        }
+        BrokerRequest::Symbols { environment } => {
+            let trader = broker.trader(environment)?;
+            encode(tokio::runtime::Handle::current().block_on(trader.symbols())?)
         }
     }
 }
@@ -646,7 +663,16 @@ mod tests {
             ),
         };
         let open = open_request("a", "simulation");
-        for request in [&status, &halt, &resume, &disable, &tighten, &set, &open] {
+        let mandate = BrokerRequest::Mandate {
+            strategy_id: "a".to_string().try_into().unwrap(),
+            environment: Environment::Simulation,
+        };
+        let symbols = BrokerRequest::Symbols {
+            environment: Environment::Simulation,
+        };
+        for request in [
+            &status, &halt, &resume, &disable, &tighten, &set, &open, &mandate, &symbols,
+        ] {
             assert_eq!(authorize(CORE, CORE, request), Ok(()), "{}", request.kind());
             assert_eq!(
                 authorize(CORE + 1, CORE, request),
@@ -663,7 +689,7 @@ mod tests {
                 request.kind()
             );
         }
-        for request in [&disable, &tighten, &set, &open] {
+        for request in [&disable, &tighten, &set, &open, &mandate, &symbols] {
             assert_eq!(
                 authorize(ROOT_UID, CORE, request),
                 Err(BrokerError::PeerNotAllowed),

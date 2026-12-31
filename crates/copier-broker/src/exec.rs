@@ -53,8 +53,8 @@ use tokio::sync::Notify;
 use crate::{
     ledger::{signal_key, CopiedTrade, LedgerStore, Leg, LegState, TakeProfit, Tp1},
     state::{now_ms, Store},
-    AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link, MessageId, OpenReply,
-    OpenRequest, SkipReason, Skipped, StrategyId, TradeIssue, TradePhase,
+    AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link, MessageId,
+    OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue, TradePhase,
 };
 
 /// Largest accepted difference between the local and the WEEX clock.
@@ -74,6 +74,8 @@ const MAX_FOLLOWUPS: usize = 20;
 /// position has no confirmed stop-loss.
 const MAX_RATE_WAIT: Duration = Duration::from_secs(10);
 const MAX_RATE_WAITS: u32 = 3;
+/// A watchdog pass reads the balance for Status again after this.
+const BALANCE_AGE_MS: u64 = 60_000;
 /// Longest pause of the entry cancels, whatever WEEX asks for.
 const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(600);
 
@@ -127,6 +129,8 @@ pub struct Desk {
     sequence: tokio::sync::Mutex<()>,
     wake: Notify,
     wake_entries: Notify,
+    /// For Status only: every order is sized on a balance read for it.
+    balance: Mutex<Option<AccountBalance>>,
     pub timing: Timing,
 }
 
@@ -160,12 +164,18 @@ impl Desk {
             sequence: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             wake_entries: Notify::new(),
+            balance: Mutex::new(None),
             timing: Timing::default(),
         })
     }
 
     pub fn ledger(&self) -> MutexGuard<'_, LedgerStore> {
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The balance as last read.
+    pub fn balance(&self) -> Option<AccountBalance> {
+        *self.balance.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_reconciled(&self) -> bool {
@@ -295,7 +305,7 @@ fn finish_flatten(store: &Mutex<Store>, desk: &Desk, since_ms: Option<u64>) {
     }
 }
 
-fn clock_ms() -> u64 {
+pub(crate) fn clock_ms() -> u64 {
     now_ms(OffsetDateTime::now_utc())
 }
 
@@ -586,7 +596,7 @@ impl Trader<'_> {
     /// Equity (an unrealised loss counts, a gain does not) and free balance.
     async fn equity(&self) -> Result<(Decimal, Decimal), WeexError> {
         let balances = self.client.balances().await?;
-        Ok(balances.iter().find(|b| b.asset == "USDT").map_or(
+        let (equity, available) = balances.iter().find(|b| b.asset == "USDT").map_or(
             (Decimal::ZERO, Decimal::ZERO),
             |b| {
                 let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
@@ -595,7 +605,25 @@ impl Trader<'_> {
                     b.available_balance,
                 )
             },
-        ))
+        );
+        *self.desk.balance.lock().unwrap_or_else(|e| e.into_inner()) = Some(AccountBalance {
+            equity,
+            available,
+            read_at_ms: clock_ms(),
+        });
+        Ok((equity, available))
+    }
+
+    /// Contracts the broker can copy to; others are left out.
+    pub async fn symbols(&self) -> Result<SymbolsReply, BrokerError> {
+        let info = self.client.exchange_info(None).await.map_err(|error| {
+            tracing::warn!(%error, "contract list not read");
+            BrokerError::ExchangeUnavailable
+        })?;
+        let rules = info.symbols.iter().map(SymbolRules::try_from);
+        Ok(SymbolsReply {
+            symbols: rules.flatten().map(Into::into).collect(),
+        })
     }
 
     /// Evaluate the signal and set isolated margin and leverage. Setting them
@@ -983,6 +1011,12 @@ impl Trader<'_> {
             ok = false;
         }
         self.desk.ledger().archive(clock_ms());
+        let read_at = self.desk.balance().map_or(0, |balance| balance.read_at_ms);
+        if ok && clock_ms().saturating_sub(read_at) >= BALANCE_AGE_MS {
+            if let Err(error) = self.equity().await {
+                tracing::warn!(%error, "balance not read");
+            }
+        }
         ok
     }
 
