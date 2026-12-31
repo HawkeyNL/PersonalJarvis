@@ -31,30 +31,38 @@ fn style_a() -> serde_json::Value {
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "XAUUSD": ["xauusd", "gold"], "BTCUSD": ["btcusd", "btc"] },
-        "entry_pattern": r"\b(?P<instrument>[a-z]+)\s+(?P<side>buy|sell)\s+(?P<entry_high>[\d.,]+)\s*-\s*(?P<entry_low>[\d.,]+)\s+sl\s+(?P<sl>[\d.,]+)(?:\s+tp1\s+(?P<tp1>[\d.,]+))?(?:\s+tp2\s+(?P<tp2>[\d.,]+))?",
+        "entry_pattern": r"\b(?P<instrument>[a-z]+) (?P<side>buy|sell) (?P<entry_high>[0-9.,]+) ?- ?(?P<entry_low>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp1 (?P<tp1>[0-9.,]+))?(?: tp2 (?P<tp2>[0-9.,]+))?",
         "side_words": { "buy": ["buy"], "sell": ["sell"] },
         "followups": [
-            { "action": "move_sl_to_entry", "pattern": r"\b(?:sl to (?:entry|be)|breakeven)\b" },
-            { "action": "close_partial", "pattern": r"\bclose (?P<percent>\d+)\s?%" },
-            { "action": "close_all", "pattern": r"\bclose all\b" },
-            { "action": "update_sl", "pattern": r"\bnew sl (?P<sl>[\d.,]+)" },
-            { "action": "cancel", "pattern": r"\bcancel(?:led)?\b" }
+            { "action": "move_sl_to_entry", "pattern": r"(?:move )?sl to (?:entry|be)(?: now)?|breakeven" },
+            { "action": "close_partial", "pattern": r"close (?P<percent>[0-9]+) ?%(?: here)?" },
+            { "action": "close_all", "pattern": r"close all" },
+            { "action": "update_sl", "pattern": r"new sl (?P<sl>[0-9.,]+)" },
+            { "action": "cancel", "pattern": r"cancel(?:led)?" }
         ],
         "decimal_separator": "."
     })
 }
 
-/// Style B: "🟢 LONG #BTC entry 64000 sl 62500 tp 66000", single entry that may
-/// be left out for a market order.
+/// Style B: "🟢 LONG #BTC entry 64000 sl 62500 tp 66000", single entry.
 fn style_b() -> serde_json::Value {
     json!({
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "BTCUSD": ["btc"], "ETHUSD": ["eth"] },
-        "entry_pattern": r"(?P<side>long|short) #(?P<instrument>[a-z]+)(?: entry (?P<entry>[\d.,]+))? sl (?P<sl>[\d.,]+)(?: tp (?P<tp1>[\d.,]+))?",
+        "entry_pattern": r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9.,]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?",
         "side_words": { "buy": ["long"], "sell": ["short"] },
         "decimal_separator": "."
     })
+}
+
+/// Style B without an entry price: every signal is a market order.
+fn market() -> serde_json::Value {
+    let mut v = style_b();
+    v["entry_pattern"] = json!(
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"
+    );
+    v
 }
 
 /// Style C: comma decimals, "Verkoop GOUD @ 2350,5 stop 2360,0 doel 2340,25".
@@ -63,7 +71,7 @@ fn style_c() -> serde_json::Value {
         "version": 1,
         "authors": [AUTHOR],
         "instruments": { "XAUUSD": ["goud"] },
-        "entry_pattern": r"(?P<side>koop|verkoop) (?P<instrument>\w+) @ (?P<entry>[\d.,]+) stop (?P<sl>[\d.,]+) doel (?P<tp1>[\d.,]+)",
+        "entry_pattern": r"(?P<side>koop|verkoop) (?P<instrument>\w+) @ (?P<entry>[0-9.,]+) stop (?P<sl>[0-9.,]+) doel (?P<tp1>[0-9.,]+)",
         "side_words": { "buy": ["koop"], "sell": ["verkoop"] },
         "decimal_separator": ","
     })
@@ -123,9 +131,21 @@ fn style_b_limit_and_market() {
     assert_eq!(i.sl, dec("62500"));
     assert_eq!(i.tps, vec![dec("66000")]);
 
+    let t = compile(&market());
     let i = intent(&t, "🔴 short #eth sl 3500 tp 3200");
     assert_eq!(i.side, Side::Sell);
     assert_eq!(i.entry, EntryPrice::Market);
+}
+
+#[test]
+fn missing_entry_price_is_not_a_market_order() {
+    let mut v = style_b();
+    v["entry_pattern"] = json!(
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+)(?: entry (?P<entry>[0-9.,]+))? sl (?P<sl>[0-9.,]+)(?: tp (?P<tp1>[0-9.,]+))?"
+    );
+    let t = compile(&v);
+    let m = msg("🔴 short #eth sl 3500 tp 3200");
+    assert_eq!(skipped(&t, &m), SkipReason::NoMatch);
 }
 
 #[test]
@@ -238,7 +258,9 @@ fn double_signal_is_ambiguous() {
 
 #[test]
 fn entry_and_followup_in_one_message_is_ambiguous() {
-    let t = compile(&style_a());
+    let mut v = style_a();
+    v["followups"] = json!([{ "action": "close_all", "pattern": ".*close all.*" }]);
+    let t = compile(&v);
     let m = reply("close all, XAUUSD BUY 2350-2345 SL 2338 TP1 2360");
     assert_eq!(skipped(&t, &m), SkipReason::Ambiguous);
 }
@@ -264,11 +286,12 @@ fn wrong_side_levels_are_inconsistent() {
             "{text}"
         );
     }
-    let t = compile(&style_b());
+    let t = compile(&market());
     assert_eq!(
         skipped(&t, &msg("long #btc sl 66000 tp 64000")),
         SkipReason::InconsistentLevels
     );
+    let t = compile(&style_b());
     assert_eq!(
         skipped(&t, &msg("short #btc entry 64000 sl 63000 tp 60000")),
         SkipReason::InconsistentLevels
@@ -347,11 +370,17 @@ fn followups() {
     );
     assert_eq!(skipped(&t, &reply("close 150%")), SkipReason::InvalidNumber);
     assert_eq!(skipped(&t, &reply("close 0%")), SkipReason::InvalidNumber);
-    // Two follow-up patterns match: refuse rather than pick one.
-    assert_eq!(
-        skipped(&t, &reply("breakeven then close all")),
-        SkipReason::Ambiguous
-    );
+}
+
+#[test]
+fn two_matching_followups_are_ambiguous() {
+    let mut v = style_a();
+    v["followups"] = json!([
+        { "action": "close_all", "pattern": "close all" },
+        { "action": "cancel", "pattern": "close (?:all|everything)" }
+    ]);
+    let t = compile(&v);
+    assert_eq!(skipped(&t, &reply("close all")), SkipReason::Ambiguous);
 }
 
 #[test]
@@ -467,5 +496,114 @@ fn template_validation_failures() {
     assert!(matches!(
         Template::compile(&" ".repeat(MAX_TEMPLATE_BYTES + 1)),
         Err(TemplateError::TooLarge)
+    ));
+}
+
+// Regression tests from review.
+
+#[test]
+fn markdown_between_digits_does_not_join_numbers() {
+    let t = compile(&style_a());
+    for text in [
+        "XAUUSD BUY 2000-1995 SL 1990 TP1 2010|2020",
+        "XAUUSD BUY 2000-1995 SL 1990 TP1 2010~2020",
+    ] {
+        assert_eq!(intent(&t, text).tps, vec![dec("2010")], "{text}");
+    }
+}
+
+#[test]
+fn tag_characters_and_fillers_are_stripped() {
+    let t = compile(&style_a());
+    let i = intent(
+        &t,
+        "XAUUSD BU\u{3164}Y 2000-1995 SL 19\u{E0030}90 TP1 20\u{FFF9}10",
+    );
+    assert_eq!(i.side, Side::Buy);
+    assert_eq!(i.sl, dec("1990"));
+    assert_eq!(i.tps, vec![dec("2010")]);
+}
+
+#[test]
+fn capture_that_is_part_of_a_longer_number_is_invalid() {
+    let mut v = style_b();
+    v["entry_pattern"] = json!(
+        r"(?P<side>long|short) #(?P<instrument>[a-z]+) entry (?P<entry>[0-9]+(?:\.[0-9]+)?) sl (?P<sl>[0-9]+(?:\.[0-9]+)?)(?: tp (?P<tp1>[0-9]+(?:\.[0-9]+)?))?"
+    );
+    let t = compile(&v);
+    for text in [
+        "long #btc entry 2000 sl 1,990 tp 2100",
+        "long #btc entry 62000 sl 61000 tp 63,000",
+        "long #btc entry 2000 sl 19\u{0301}90 tp 2100",
+    ] {
+        assert_eq!(skipped(&t, &msg(text)), SkipReason::InvalidNumber, "{text}");
+    }
+    // A trailing full stop or comma is punctuation, not more number.
+    assert_eq!(
+        intent(&t, "long #btc entry 2000 sl 1990, tp 2100.").sl,
+        dec("1990")
+    );
+}
+
+#[test]
+fn patterns_matching_empty_string_are_rejected() {
+    let mut v = style_a();
+    v["followups"] = json!([{ "action": "close_all", "pattern": "tp hit|" }]);
+    assert!(matches!(compile_err(&v), TemplateError::MatchesEmpty));
+
+    let mut v = style_a();
+    v["entry_pattern"] = json!(r"(?:(?P<side>buy) (?P<instrument>[a-z]+) sl (?P<sl>[0-9]+))?");
+    assert!(matches!(compile_err(&v), TemplateError::MatchesEmpty));
+}
+
+#[test]
+fn followups_must_match_the_whole_message() {
+    let mut v = style_a();
+    v["followups"] = json!([{ "action": "close_all", "pattern": "close" }]);
+    let t = compile(&v);
+    let m = reply("I would not close here yet");
+    assert_eq!(skipped(&t, &m), SkipReason::NoMatch);
+    assert!(matches!(t.parse(&reply("Close")), Outcome::Followup { .. }));
+
+    // A pattern that closes the wrapper's group cannot escape the anchors.
+    v["followups"] = json!([{ "action": "close_all", "pattern": "a)|(?:close" }]);
+    assert!(matches!(compile_err(&v), TemplateError::Regex(_)));
+}
+
+#[test]
+fn non_ascii_aliases_and_side_words_are_rejected() {
+    let mut v = style_a();
+    v["instruments"]["XAGUSD"] = json!(["g\u{043E}ld"]);
+    assert!(matches!(compile_err(&v), TemplateError::Invalid("aliases")));
+
+    let mut v = style_a();
+    v["side_words"]["buy"] = json!(["b\u{0443}y"]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::Invalid("side words")
+    ));
+}
+
+#[test]
+fn duplicate_instrument_keys_are_rejected() {
+    let json = style_a().to_string().replacen(
+        r#""instruments":{"#,
+        r#""instruments":{"XAUUSD":["spot"],"#,
+        1,
+    );
+    assert!(json.contains(r#""XAUUSD":["spot"]"#));
+    assert!(matches!(
+        Template::compile(&json),
+        Err(TemplateError::Json(_))
+    ));
+}
+
+#[test]
+fn close_partial_requires_percent_group() {
+    let mut v = style_a();
+    v["followups"] = json!([{ "action": "close_partial", "pattern": "close half" }]);
+    assert!(matches!(
+        compile_err(&v),
+        TemplateError::MissingGroup("percent")
     ));
 }
