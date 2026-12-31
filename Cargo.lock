@@ -1961,6 +1961,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-copier-risk"
+version = "0.1.0"
+dependencies = [
+ "jarvis-signal-template",
+ "jarvis-weex",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "jarvis-core"
 version = "0.1.0"
 dependencies = [
