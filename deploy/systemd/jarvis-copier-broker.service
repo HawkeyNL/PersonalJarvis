@@ -18,6 +18,8 @@ Wants=network-online.target
 # refused, Status reports trusted_keys_missing). Live trading is off: it
 # needs a host drop-in that sets JARVIS_COPIER_LIVE_ENABLED=true and adds
 # LoadCredential=weex-live:/etc/jarvis/secrets/weex-live.
+# Stopping it is not a halt: open positions keep their stop-loss, but resting
+# entry orders stay on the exchange and may fill unwatched. Halt first.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
