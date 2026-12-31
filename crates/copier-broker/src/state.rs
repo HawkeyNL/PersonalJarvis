@@ -397,6 +397,7 @@ pub fn check_tighter(current: &Mandate, new: &Mandate) -> Result<(), &'static st
         max_signal_age_ms,
         max_entry_deviation_bps,
         slippage_bps,
+        stop_slippage_bps,
         maintenance_margin_pct,
         cooldown_after_losses,
         cooldown_ms,
@@ -446,9 +447,15 @@ pub fn check_tighter(current: &Mandate, new: &Mandate) -> Result<(), &'static st
             *max_entry_deviation_bps <= c.max_entry_deviation_bps,
             "max_entry_deviation_bps",
         ),
-        // Both the entry price cap (lower is stricter) and the stop-fill
-        // budget used for sizing (higher is stricter): only equal is safe.
-        (*slippage_bps == c.slippage_bps, "slippage_bps"),
+        // The entry price cap. Sizing and leverage assume the fill at this
+        // cap, so a lower cap keeps both bounds and fills less.
+        (*slippage_bps <= c.slippage_bps, "slippage_bps"),
+        // The stop-fill budget: a larger one sizes smaller positions and
+        // picks lower leverage.
+        (
+            *stop_slippage_bps >= c.stop_slippage_bps,
+            "stop_slippage_bps",
+        ),
         // A higher assumed maintenance margin picks lower leverage.
         (
             *maintenance_margin_pct >= c.maintenance_margin_pct,
@@ -921,7 +928,7 @@ mod tests {
         let d = |v: i64, scale: u32| Decimal::new(v, scale);
         type Change = fn(&mut Mandate);
         // (field, stricter change, looser change)
-        let cases: [(&str, Change, Change); 19] = [
+        let cases: [(&str, Change, Change); 20] = [
             (
                 "environment",
                 |_| {},
@@ -992,7 +999,16 @@ mod tests {
                 |m| m.max_entry_deviation_bps = 10,
                 |m| m.max_entry_deviation_bps = 51,
             ),
-            ("slippage_bps", |_| {}, |m| m.slippage_bps = 20),
+            (
+                "slippage_bps",
+                |m| m.slippage_bps = 10,
+                |m| m.slippage_bps = 40,
+            ),
+            (
+                "stop_slippage_bps",
+                |m| m.stop_slippage_bps = 200,
+                |m| m.stop_slippage_bps = 50,
+            ),
             (
                 "maintenance_margin_pct",
                 |m| m.maintenance_margin_pct = Decimal::from(5),
@@ -1022,11 +1038,7 @@ mod tests {
             looser(&mut m);
             assert_eq!(check_tighter(&base, &m), Err(field), "{field} looser");
         }
-        // Slippage is refused in both directions; equal decimals of another
-        // scale count as equal.
-        let mut m = base.clone();
-        m.slippage_bps = 40;
-        assert_eq!(check_tighter(&base, &m), Err("slippage_bps"));
+        // Equal decimals of another scale count as equal.
         let mut m = base.clone();
         m.risk_per_trade_pct = d(100, 2);
         assert_eq!(check_tighter(&base, &m), Ok(()));

@@ -397,7 +397,7 @@ pub(crate) mod tests {
         let payload = serde_json::to_string(&grant).unwrap();
         assert_eq!(
             payload,
-            r#"{"strategy_id":"alpha","mandate":{"environment":"simulation","expires_at_ms":1800000000000,"instruments":["BTCUSDT"],"risk_per_trade_pct":"1","daily_loss_pct":"3","weekly_loss_pct":"8","max_open_positions":3,"max_trades_per_day":10,"max_leverage":5,"sl_min_distance_pct":"0.2","sl_max_distance_pct":"10","tp_max_distance_pct":"50","max_signal_age_ms":60000,"max_entry_deviation_bps":50,"slippage_bps":30,"maintenance_margin_pct":"2.5","cooldown_after_losses":3,"cooldown_ms":14400000,"strategy":{"entry_mode":"split","tp1_moves_sl_to_entry":true,"tp_allocation_pct":["50","50"],"trim_some":"move_sl_to_entry"}},"expected_state_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#
+            r#"{"strategy_id":"alpha","mandate":{"environment":"simulation","expires_at_ms":1800000000000,"instruments":["BTCUSDT"],"risk_per_trade_pct":"1","daily_loss_pct":"3","weekly_loss_pct":"8","max_open_positions":3,"max_trades_per_day":10,"max_leverage":5,"sl_min_distance_pct":"0.2","sl_max_distance_pct":"10","tp_max_distance_pct":"50","max_signal_age_ms":60000,"max_entry_deviation_bps":50,"slippage_bps":30,"stop_slippage_bps":100,"maintenance_margin_pct":"2.5","cooldown_after_losses":3,"cooldown_ms":14400000,"strategy":{"entry_mode":"split","tp1_moves_sl_to_entry":true,"tp_allocation_pct":["50","50"],"trim_some":"move_sl_to_entry"}},"expected_state_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#
         );
         let request = SignedRequest {
             request_id: Uuid::from_bytes([1; 16]),
@@ -416,7 +416,7 @@ pub(crate) mod tests {
     }
     /// Also computed independently from the byte layout.
     const FIXED_MESSAGE_SHA256: &str =
-        "eaa88c18401a33125815012799813f2cc34cb6f4d8618d2d5636d9e65d28bf71";
+        "3051a667dc22a9144f2ce86b464fe91daea48ac3757119f84dc69df8220fcfb7";
 
     #[test]
     fn pinned_key_parser_matches_the_privileged_brokers() {
