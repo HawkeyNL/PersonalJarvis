@@ -88,9 +88,15 @@ pub struct Mandate {
     /// Largest distance of the live price from the signal's limit entry or
     /// entry zone (1-1000 bps).
     pub max_entry_deviation_bps: u32,
-    /// Price cap of immediate entries, which are sent as IOC limits, and the
-    /// adverse slippage budgeted for the stop-loss fill (0-500 bps).
+    /// Price cap of immediate entries, which are sent as IOC limits
+    /// (0-500 bps).
     pub slippage_bps: u32,
+    /// Adverse slippage budgeted for the stop-loss fill when sizing (above
+    /// 0, at most 1000 bps). Defaults to 100 when absent. The stop triggers
+    /// on the contract (last trade) price and executes at market, so the
+    /// fill can be worse than the trigger.
+    #[serde(default = "default_stop_slippage_bps")]
+    pub stop_slippage_bps: u32,
     /// Maintenance margin assumed when choosing the leverage, in percent of
     /// the position (above 0, at most 10). The symbol's rate from its
     /// leverage bracket is used instead when it is higher.
@@ -151,6 +157,10 @@ impl Default for Strategy {
     }
 }
 
+fn default_stop_slippage_bps() -> u32 {
+    100
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MandateError {
     #[error("mandate is larger than {MAX_MANDATE_BYTES} bytes")]
@@ -165,7 +175,8 @@ impl Mandate {
     /// A mandate with the default limits: 1 % risk per trade, 3 % daily and
     /// 8 % weekly loss, 3 open trades, 10 trades a day, 5x isolated, stop
     /// distance 0.2-10 %, take-profits within 50 %, 60 s signal age, 50 bps
-    /// entry deviation, 30 bps slippage, 2.5 % assumed maintenance margin, a
+    /// entry deviation, 30 bps entry slippage, 100 bps stop-fill slippage,
+    /// 2.5 % assumed maintenance margin, a
     /// 4 h cooldown after 3 losses in a row, and the default [`Strategy`].
     pub fn with_defaults(
         environment: Environment,
@@ -188,6 +199,7 @@ impl Mandate {
             max_signal_age_ms: 60_000,
             max_entry_deviation_bps: 50,
             slippage_bps: 30,
+            stop_slippage_bps: default_stop_slippage_bps(),
             maintenance_margin_pct: Decimal::new(25, 1),
             cooldown_after_losses: 3,
             cooldown_ms: 4 * 3_600_000,
@@ -262,6 +274,10 @@ impl Mandate {
             "max_entry_deviation_bps",
         )?;
         check(self.slippage_bps <= 500, "slippage_bps")?;
+        check(
+            (1..=1000).contains(&self.stop_slippage_bps),
+            "stop_slippage_bps",
+        )?;
         check(
             pct(self.maintenance_margin_pct, 10),
             "maintenance_margin_pct",

@@ -32,7 +32,9 @@ pub struct EntryPlan {
     /// Set isolated margin and this leverage before any leg; send no leg if
     /// either fails.
     pub leverage: u32,
-    /// The signal's stop-loss rounded toward the entry; every leg carries it.
+    /// The signal's stop-loss rounded toward the entry; every leg carries it
+    /// with trigger type `CONTRACT_PRICE` (the last trade price, the price
+    /// the loss bound is computed on), executed at market.
     pub stop_loss: Decimal,
     /// Entry orders, all LIMIT: IOC for immediate legs (the price is the
     /// slippage cap), GTC for resting limits.
@@ -187,7 +189,7 @@ impl Context<'_> {
 /// 6. size per leg with [`risk_quantity`] on the leg's share of the risk
 ///    budget and of the available balance, so the legs together never lose
 ///    more than the risk per trade, even when every leg fills at its worst
-///    price and the stop fills with the budgeted slippage;
+///    price and the stop fills `stop_slippage_bps` beyond its trigger;
 /// 7. open trades below the limit, and no open or pending copied trade on
 ///    this instrument (any channel, either side);
 /// 8. today's realised loss + open risk + this signal's risk within the
@@ -345,7 +347,7 @@ pub fn evaluate_entry(
 
     // 6. Size.
     let budget = pct_of(state.equity, mandate.risk_per_trade_pct).ok_or(Reject::InvalidState)?;
-    let stop_slippage = Decimal::from(mandate.slippage_bps) / Decimal::from(10_000);
+    let stop_slippage = Decimal::from(mandate.stop_slippage_bps) / Decimal::from(10_000);
     let mut sized: Vec<(Leg, Entry)> = Vec::with_capacity(planned.len());
     let mut risk = Decimal::ZERO;
     for (leg, price) in planned {

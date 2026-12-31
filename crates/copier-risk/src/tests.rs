@@ -163,6 +163,47 @@ fn default_mandate_is_valid_and_round_trips() {
 }
 
 #[test]
+fn stop_slippage_defaults_to_100_bps_when_absent() {
+    let m = mandate();
+    assert_eq!(m.stop_slippage_bps, 100);
+    let mut value = serde_json::to_value(&m).unwrap();
+    value.as_object_mut().unwrap().remove("stop_slippage_bps");
+    assert_eq!(Mandate::from_json(&value.to_string()).unwrap(), m);
+    value["stop_slippage_bps"] = serde_json::json!(250);
+    assert_eq!(
+        Mandate::from_json(&value.to_string())
+            .unwrap()
+            .stop_slippage_bps,
+        250
+    );
+}
+
+#[test]
+fn stop_slippage_is_budgeted_separately_from_the_entry_cap() {
+    let s = signal(SignalSide::Buy, EntryPrice::Market, "49000", &["52000"]);
+    let plan_with = |stop_bps: u32| {
+        let mut m = mandate();
+        m.stop_slippage_bps = stop_bps;
+        evaluate_entry(&m, &state(), &s, &market("49999.9", "50000"), NOW).unwrap()
+    };
+    let (normal, wide) = (plan_with(100), plan_with(500));
+    // The entry cap still comes from slippage_bps (30 bps).
+    assert_eq!(legs(&normal), vec![ioc("50150")]);
+    assert_eq!(legs(&wide), vec![ioc("50150")]);
+    assert!(wide.legs[0].quantity < normal.legs[0].quantity);
+    // The stop triggers on the last trade price.
+    assert_eq!(
+        normal.legs[0].sl_working_type,
+        Some(jarvis_weex::WorkingType::ContractPrice)
+    );
+    // Worst case with a 500 bps stop fill: fill at the cap, exit 5 % under
+    // the stop, the higher (symbol) taker fee on both sides.
+    let (fill, exit, fee) = (d("50150"), d("49000") * d("0.95"), d("0.0006"));
+    let worst = wide.legs[0].quantity * (fill - exit + fee * (fill + exit));
+    assert!(worst <= d("100"), "{worst}");
+}
+
+#[test]
 fn mandate_json_refuses_unknown_and_missing_fields() {
     let mut value = serde_json::to_value(mandate()).unwrap();
     value["max_withdrawal"] = serde_json::json!(1);
@@ -185,7 +226,7 @@ fn mandate_json_refuses_unknown_and_missing_fields() {
 
 #[test]
 fn mandate_ranges_are_enforced() {
-    let cases: [fn(&mut Mandate); 24] = [
+    let cases: [fn(&mut Mandate); 26] = [
         |m| m.expires_at_ms = 0,
         |m| m.instruments.clear(),
         |m| m.instruments.push("btc-usdt".into()),
@@ -204,6 +245,8 @@ fn mandate_ranges_are_enforced() {
         |m| m.max_signal_age_ms = 0,
         |m| m.max_entry_deviation_bps = 0,
         |m| m.slippage_bps = 501,
+        |m| m.stop_slippage_bps = 0,
+        |m| m.stop_slippage_bps = 1001,
         |m| m.maintenance_margin_pct = Decimal::ZERO,
         |m| m.maintenance_margin_pct = d("10.1"),
         |m| m.cooldown_after_losses = 0,
@@ -946,6 +989,7 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
         m.daily_loss_pct = Decimal::from(20);
         m.weekly_loss_pct = Decimal::from(50);
         m.slippage_bps = rng.below(101) as u32;
+        m.stop_slippage_bps = 1 + rng.below(1000) as u32;
         m.max_leverage = 1 + rng.below(10) as u32;
         m.strategy.entry_mode = match rng.below(3) {
             0 => EntryMode::Split,
@@ -1012,7 +1056,7 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
         let budget = st.equity * m.risk_per_trade_pct / Decimal::ONE_HUNDRED;
         assert!(plan.risk <= budget);
         let fee = mk.taker_fee.max(r.taker_fee);
-        let stop_slip = Decimal::from(m.slippage_bps) / Decimal::from(10_000);
+        let stop_slip = Decimal::from(m.stop_slippage_bps) / Decimal::from(10_000);
         let stop = plan.stop_loss;
         let worst: Decimal = plan
             .legs
