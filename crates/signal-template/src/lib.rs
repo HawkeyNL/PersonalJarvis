@@ -258,7 +258,7 @@ pub enum TemplateError {
     DuplicateAlias(String),
     #[error("pattern is longer than {MAX_PATTERN_BYTES} bytes")]
     PatternTooLong,
-    #[error("pattern matches the empty string")]
+    #[error("pattern can match without any text")]
     MatchesEmpty,
     #[error("invalid pattern: {0}")]
     Regex(#[from] regex::Error),
@@ -591,7 +591,12 @@ fn build_regex(pattern: &str) -> Result<Regex, TemplateError> {
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()?;
-    if regex.is_match("") {
+    // Also a pattern that is only empty somewhere in a text, such as `\b`: it
+    // carries no signal and matches at every position, which is slow.
+    let shortest = regex_syntax::parse(pattern)
+        .ok()
+        .and_then(|hir| hir.properties().minimum_len());
+    if shortest.unwrap_or(0) == 0 {
         return Err(TemplateError::MatchesEmpty);
     }
     Ok(regex)
