@@ -131,6 +131,11 @@ jobs:
           cargo build --locked -p jarvis-copier-broker --bin jarvis-copier-broker
           sudo env GITHUB_ACTIONS=true JARVIS_COPIER_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-copier-broker" \
             bash deploy/systemd/tests/test-copier-broker-systemd.sh
+      - name: Signal ingest under real systemd
+        run: |
+          cargo build --locked -p jarvis-signal-ingest --bin jarvis-signal-ingest
+          sudo env GITHUB_ACTIONS=true JARVIS_SIGNAL_INGEST_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-signal-ingest" \
+            bash deploy/systemd/tests/test-signal-ingest-systemd.sh
       - name: Page reader under real systemd
         run: |
           cargo build --locked -p jarvis-page-reader --bin jarvis-page-reader
