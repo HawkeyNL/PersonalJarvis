@@ -2,6 +2,7 @@
 //! port). All ids and messages are synthetic.
 
 use std::{
+    collections::VecDeque,
     io::Write,
     path::Path,
     sync::{Arc, Mutex},
@@ -26,7 +27,7 @@ use tokio_tungstenite::{
 
 use crate::{
     creds::Token,
-    discord::{gateway_base, Discord, MAX_FRAME_BYTES},
+    discord::{gateway_base, header_seconds, Discord, MAX_FRAME_BYTES},
     gateway::{self, Shared},
     hub::{Hub, RING_EVENTS},
     server, Channel, Disconnect, EventKind, GapReason, IngestError, Issue, Message, Request,
@@ -56,6 +57,9 @@ struct Mock {
     sockets: mpsc::UnboundedReceiver<WebSocketStream<TcpStream>>,
     /// REST request heads, in order.
     requests: Arc<Mutex<Vec<String>>>,
+    /// Answers for the next gateway upgrades instead of a WebSocket: status
+    /// and Retry-After.
+    refusals: Arc<Mutex<VecDeque<(u16, &'static str)>>>,
 }
 
 impl Mock {
@@ -65,6 +69,8 @@ impl Mock {
         let (sender, sockets) = mpsc::unbounded_channel();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
+        let refusals = Arc::new(Mutex::new(VecDeque::new()));
+        let refuse = refusals.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut head = Vec::new();
@@ -77,6 +83,12 @@ impl Mock {
                 if let Some(key) = lower.find("sec-websocket-key: ").map(|at| at + 19) {
                     // The token goes in IDENTIFY only.
                     assert!(!head.contains(TOKEN));
+                    let refusal = refuse.lock().unwrap().pop_front();
+                    if let Some((status, wait)) = refusal {
+                        let reply = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nRetry-After: {wait}\r\nContent-Length: 0\r\n\r\n");
+                        stream.write_all(reply.as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let key = head[key..].split("\r\n").next().unwrap();
                     let accept = derive_accept_key(key.as_bytes());
                     let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
@@ -107,6 +119,7 @@ impl Mock {
             base,
             sockets,
             requests,
+            refusals,
         }
     }
 
@@ -365,12 +378,13 @@ async fn identifies_honestly_and_streams_allowlisted_messages_only() {
         events[0]["event"],
         json!({"seq": 1, "kind": "create", "backfilled": false, "message_id": "16777216",
             "channel_id": "600", "guild_id": "500", "author_id": "700", "content": TEXT,
-            "content_truncated": false, "reply_to": null, "created_at_ms": 1_420_070_400_004_i64,
+            "content_truncated": false, "reply_to": null, "forwarded": false, "created_at_ms": 1_420_070_400_004_i64,
             "edited_at_ms": null, "has_attachments": false})
     );
     assert_eq!(events[1]["event"]["reply_to"], "9");
     assert_eq!(events[1]["event"]["has_attachments"], true);
     assert_eq!(events[2]["event"]["reply_to"], Value::Null);
+    assert_eq!(events[2]["event"]["forwarded"], true);
     assert_eq!(events[3]["event"]["content"], "edited");
     assert_eq!(events[3]["event"]["edited_at_ms"], 1_767_225_660_250_i64);
     assert_eq!(events[4]["event"]["content"], Value::Null);
@@ -438,7 +452,17 @@ async fn resumes_after_a_missed_heartbeat_ack_and_a_reconnect_request() {
 
     let mut gateway = mock.gateway(60_000).await;
     assert_eq!(gateway.recv().await["d"]["seq"], 6);
+    // Replayed by RESUME: stale. After RESUMED: live.
+    gateway
+        .dispatch(6, "MESSAGE_CREATE", message(2, "replayed"))
+        .await;
     gateway.dispatch(7, "RESUMED", json!({})).await;
+    gateway
+        .dispatch(8, "MESSAGE_CREATE", message(3, "live"))
+        .await;
+    let lines = events(&shared.hub, 3).await;
+    assert_eq!(lines[1]["event"]["backfilled"], true);
+    assert_eq!(lines[2]["event"]["backfilled"], false);
     until(&shared, State::Connected).await;
     let channel_checks = mock
         .requests
@@ -485,7 +509,11 @@ async fn a_lost_session_backfills_from_the_last_seen_message() {
     gateway.send(json!({"op": 9, "d": false})).await;
     drop(gateway);
     let mut gateway = mock.ready().await;
-    let lines = events(&shared.hub, 4).await;
+    let mut lines = events(&shared.hub, 5).await;
+    assert_eq!(
+        lines.remove(1),
+        json!({"gap": {"seq": 2, "reason": "session_lost", "channel_id": "600"}})
+    );
     let got: Vec<_> = lines
         .iter()
         .map(|l| {
@@ -513,10 +541,10 @@ async fn a_lost_session_backfills_from_the_last_seen_message() {
     gateway
         .dispatch(4, "MESSAGE_CREATE", message(seen + 4, "fourth"))
         .await;
-    let lines = events(&shared.hub, 6).await;
-    assert_eq!(lines.len(), 6);
-    assert_eq!(lines[4]["event"]["message_id"], (seen + 3).to_string());
-    assert_eq!(lines[4]["event"]["backfilled"], false);
+    let lines = events(&shared.hub, 7).await;
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[5]["event"]["message_id"], (seen + 3).to_string());
+    assert_eq!(lines[5]["event"]["backfilled"], false);
 }
 
 #[tokio::test]
@@ -770,6 +798,7 @@ fn plain(raw: u64, content: &str) -> Message {
         content: Some(content.into()),
         content_truncated: false,
         reply_to: None,
+        forwarded: false,
         created_at_ms: 0,
         edited_at_ms: None,
         has_attachments: Some(false),
@@ -967,7 +996,7 @@ async fn socket_requests_history_and_allowlist_storage() {
     }
     assert_eq!(
         reader.next().await,
-        json!({"end": {"count": 102, "complete": true}})
+        json!({"end": {"count": 102, "complete": true, "undecodable": 0}})
     );
     let mut reader = Reader::open(&socket, &history(600, 2, 20)).await;
     for _ in 0..20 {
@@ -975,7 +1004,7 @@ async fn socket_requests_history_and_allowlist_storage() {
     }
     assert_eq!(
         reader.next().await,
-        json!({"end": {"count": 20, "complete": false}})
+        json!({"end": {"count": 20, "complete": false, "undecodable": 0}})
     );
     // A direct message is never read.
     assert_eq!(
@@ -1127,4 +1156,245 @@ async fn token_and_text_never_reach_logs_or_status() {
 fn dependency_logging_is_capped() {
     crate::init_logging();
     assert_eq!(log::max_level(), log::LevelFilter::Info);
+}
+
+#[tokio::test]
+async fn an_unfinished_backfill_restarts_where_it_started() {
+    let mut calls = 0;
+    let mut mock = Mock::start(Box::new(move |path| {
+        if path == "/channels/600" {
+            return (
+                200,
+                vec![],
+                json!({"id": "600", "guild_id": "500", "type": 0}),
+            );
+        }
+        calls += 1;
+        // The first try is still waiting when the session is lost.
+        match calls {
+            1 => (429, vec![("Retry-After", "1".into())], json!({})),
+            _ => (200, vec![], json!([])),
+        }
+    }))
+    .await;
+    let shared = mock.run();
+    let pages = |mock: &Mock| -> Vec<String> {
+        let requests = mock.requests.lock().unwrap();
+        let pages = requests.iter().filter(|p| p.contains("after="));
+        pages.cloned().collect()
+    };
+    let wait_for = |mock: &Mock, count: usize| {
+        let requests = mock.requests.clone();
+        tokio::time::timeout(WAIT, async move {
+            while requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("after="))
+                .count()
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut gateway = mock.ready().await;
+    wait_for(&mock, 1).await.unwrap();
+    // A live message moves the newest seen id past the unfetched ones.
+    gateway
+        .dispatch(2, "MESSAGE_CREATE", message(1 << 62, TEXT))
+        .await;
+    events(&shared.hub, 1).await;
+    gateway.close(4009).await;
+    let _gateway = mock.ready().await;
+    wait_for(&mock, 2).await.unwrap();
+    let pages = pages(&mock);
+    assert_eq!(pages[0], pages[1]);
+}
+
+#[tokio::test]
+async fn close_codes_decide_between_resume_and_a_new_session() {
+    for (code, op) in [(4007, 2), (4009, 2), (4003, 2), (4000, 6), (1001, 6)] {
+        let mut mock = Mock::start(quiet_rest()).await;
+        let _shared = mock.run();
+        mock.ready().await.close(code).await;
+        assert_eq!(mock.gateway(60_000).await.recv().await["op"], op, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_websocket_frame_drops_the_session() {
+    for bad in [&[0x81, 0x02, 0xff, 0xff][..], &[0x83, 0x00]] {
+        let mut mock = Mock::start(quiet_rest()).await;
+        let shared = mock.run();
+        let mut gateway = mock.ready().await;
+        gateway.0.get_mut().write_all(bad).await.unwrap();
+        let mut next = mock.gateway(60_000).await;
+        assert_eq!(next.recv().await["op"], 2);
+        let last = shared.status().last_disconnect;
+        assert_eq!(last, Some(Disconnect::ProtocolError));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_limited_upgrade_is_respected() {
+    let mut mock = Mock::start(no_rest()).await;
+    mock.refusals.lock().unwrap().push_back((403, "0"));
+    let shared = mock.run();
+    until(&shared, State::Stopped).await;
+    mock.no_new_connection().await;
+
+    // The backoff alone would be at most 20 ms here.
+    let mut mock = Mock::start(no_rest()).await;
+    mock.refusals.lock().unwrap().push_back((429, "0.5"));
+    let started = std::time::Instant::now();
+    let shared = mock.run();
+    let _gateway = mock.gateway(60_000).await;
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    let last = shared.status().last_disconnect;
+    assert_eq!(last, Some(Disconnect::RateLimited));
+
+    let day = Some(Duration::from_secs(86_400));
+    for (raw, wait) in [
+        ("1.5", Some(Duration::from_millis(1500))),
+        ("1e300", day),
+        ("inf", day),
+        ("-1", None),
+        ("nan", None),
+        ("soon", None),
+    ] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", raw.parse().unwrap());
+        assert_eq!(header_seconds(&headers, "retry-after"), wait, "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_sent_after_a_rest_refusal() {
+    let nothing_more = |mut gateway: Gateway| async move {
+        let frame = tokio::time::timeout(WAIT, gateway.0.next()).await.unwrap();
+        assert!(!matches!(frame, Some(Ok(_))), "{frame:?}");
+    };
+    // Before IDENTIFY.
+    let mut mock = Mock::start(no_rest()).await;
+    let shared = mock.run();
+    let mut gateway = Gateway(mock.sockets.recv().await.unwrap());
+    shared.discord.as_ref().unwrap().refuse();
+    let hello = json!({"op": 10, "d": {"heartbeat_interval": 60_000}});
+    gateway.send(hello).await;
+    nothing_more(gateway).await;
+
+    // When the server asks for a heartbeat.
+    let mut mock = Mock::start(quiet_rest()).await;
+    let shared = mock.run();
+    let mut gateway = mock.ready().await;
+    shared.discord.as_ref().unwrap().refuse();
+    gateway.send(json!({"op": 1, "d": null})).await;
+    nothing_more(gateway).await;
+    until(&shared, State::Stopped).await;
+}
+
+#[tokio::test]
+async fn the_real_client_refuses_plain_http() {
+    let mock = Mock::start(no_rest()).await;
+    let mut discord = Discord::new(Token::parse(TOKEN.as_bytes()).unwrap()).unwrap();
+    assert!(discord.api.starts_with("https://discord.com/"));
+    assert!(discord.gateway.starts_with("https://gateway.discord.gg"));
+    discord.api = mock.base.clone();
+    discord.gateway = mock.base.clone();
+    discord.unit = Duration::from_millis(1);
+    let guilds = discord.guilds().await;
+    assert_eq!(guilds.unwrap_err(), IngestError::Unavailable);
+    assert!(discord.connect(None).await.is_err());
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_and_system_messages_do_not_cost_the_others() {
+    let mut mock = Mock::start(Box::new(|path| match path {
+        "/channels/600" => (
+            200,
+            vec![],
+            json!({"id": "600", "guild_id": "500", "type": 0}),
+        ),
+        _ => {
+            let now = String::from(Snowflake::now()).parse::<u64>().unwrap();
+            let pin = with(message(now - 1, "pin"), json!({"type": 6}));
+            let bad = with(message(now - 2, TEXT), json!({"author": 1}));
+            (200, vec![], json!([message(now, "good"), pin, bad]))
+        }
+    }))
+    .await;
+    let shared = mock.run();
+    let mut gateway = mock.ready().await;
+    let lines = events(&shared.hub, 2).await;
+    assert_eq!(lines[0]["gap"]["reason"], "undecodable");
+    assert_eq!(lines[1]["event"]["content"], "good");
+    // A live system message is dropped as well.
+    let join = with(message(5, "join"), json!({"type": 7}));
+    gateway.dispatch(2, "MESSAGE_CREATE", join).await;
+    gateway
+        .dispatch(3, "MESSAGE_CREATE", message(6, "after"))
+        .await;
+    let lines = events(&shared.hub, 3).await;
+    assert_eq!(lines[2]["event"]["content"], "after");
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = serve(&shared, dir.path(), own_uid());
+    let request = r#"{"kind":"history","channel_id":"600","days":1,"limit":50}"#;
+    let mut reader = Reader::open(&socket, request).await;
+    assert_eq!(reader.next().await["message"]["content"], "good");
+    assert_eq!(
+        reader.next().await,
+        json!({"end": {"count": 1, "complete": true, "undecodable": 1}})
+    );
+}
+
+#[test]
+fn refetched_messages_report_edits_and_respect_deletes() {
+    let hub = Hub::default();
+    let edited = |raw, at| Message {
+        edited_at_ms: Some(at),
+        ..plain(raw, "edited")
+    };
+    hub.publish(EventKind::Create, false, plain(1, "a"));
+    hub.publish(EventKind::Create, true, plain(1, "a"));
+    hub.publish(EventKind::Create, true, edited(1, 50));
+    hub.publish(EventKind::Create, true, edited(1, 50));
+    // The live edit supersedes the refetched one, once.
+    hub.publish(EventKind::Update, false, edited(1, 50));
+    hub.publish(EventKind::Update, false, edited(1, 50));
+    hub.publish(EventKind::Delete, false, plain(1, ""));
+    // Fetched just before the delete, published after it.
+    hub.publish(EventKind::Create, true, edited(1, 60));
+    let got: Vec<_> = hub
+        .read(0, 100)
+        .lines
+        .iter()
+        .map(|line| {
+            let event = &serde_json::from_str::<Value>(line).unwrap()["event"];
+            (event["kind"].clone(), event["backfilled"].clone())
+        })
+        .collect();
+    let expected = [
+        ("create", false),
+        ("update", true),
+        ("update", false),
+        ("delete", false),
+    ];
+    assert_eq!(
+        got,
+        expected.map(|(kind, stale)| (json!(kind), json!(stale)))
+    );
+}
+
+#[tokio::test]
+async fn a_quiet_stream_pings_with_the_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Arc::new(Shared::new(None, vec![], dir.path().into(), false));
+    let socket = serve(&shared, dir.path(), own_uid());
+    let mut reader = Reader::open(&socket, r#"{"kind":"subscribe","after_seq":0}"#).await;
+    assert!(reader.next().await.get("ok").is_some());
+    let ping = json!({"ping": {"state": "no_credentials"}});
+    assert_eq!(reader.next().await, ping);
 }

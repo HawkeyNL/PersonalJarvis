@@ -13,7 +13,7 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use tokio::{sync::watch, task::AbortHandle, time::Instant};
-use tokio_tungstenite::tungstenite::{self, Message as Frame};
+use tokio_tungstenite::tungstenite::{self, error::ProtocolError, Message as Frame};
 
 use crate::{
     discord::{ConnectError, Discord, RawMessage, Socket, PAGE},
@@ -172,16 +172,20 @@ impl Shared {
                 let page = discord
                     .messages(channel, Some(("after", after)), PAGE)
                     .await?;
-                let full = page.len() as u32 >= PAGE;
-                for message in page {
+                if page.undecodable > 0 {
+                    self.hub.gap(GapReason::Undecodable, channel.channel_id);
+                }
+                for message in page.messages {
                     if !self.channels.borrow().contains(&channel) {
                         return Ok(true);
                     }
-                    after = after.max(message.message_id);
-                    self.seen(channel, after);
                     self.hub.publish(EventKind::Create, true, message);
                 }
-                if !full {
+                if let Some((_, newest)) = page.range {
+                    after = after.max(newest);
+                    self.seen(channel, after);
+                }
+                if page.read < PAGE {
                     return Ok(true);
                 }
             }
@@ -224,6 +228,8 @@ pub async fn run(shared: Arc<Shared>) {
         session: None,
         seq: None,
         invalid_sessions: 0,
+        had_session: false,
+        retry_after: Duration::ZERO,
         backfill: None,
     };
     let mut failures = 0;
@@ -255,7 +261,7 @@ pub async fn run(shared: Arc<Shared>) {
             failures = 0;
         }
         failures += 1;
-        let delay = backoff(discord.unit, failures);
+        let delay = backoff(discord.unit, failures).max(std::mem::take(&mut client.retry_after));
         tracing::info!(
             ?reason,
             delay_ms = delay.as_millis() as u64,
@@ -306,6 +312,10 @@ struct Client<'a> {
     session: Option<Session>,
     seq: Option<u64>,
     invalid_sessions: u32,
+    /// A READY was received before, so the next one replaces a lost session.
+    had_session: bool,
+    /// The least time to wait before the next connection.
+    retry_after: Duration,
     backfill: Option<AbortHandle>,
 }
 
@@ -321,12 +331,18 @@ impl Client<'_> {
         let mut socket = match self.discord.connect(resume_url).await {
             Ok(socket) => socket,
             Err(ConnectError::Refused) => return End::Stop,
-            Err(ConnectError::Failed) => {
+            Err(ConnectError::Failed(wait)) => {
                 // The next attempt uses the default host.
                 if let Some(session) = &mut self.session {
                     session.resume_url = None;
                 }
-                return End::Retry(Disconnect::ConnectFailed);
+                return End::Retry(match wait {
+                    Some(wait) => {
+                        self.retry_after = wait;
+                        Disconnect::RateLimited
+                    }
+                    None => Disconnect::ConnectFailed,
+                });
             }
         };
         let handshake_deadline = Instant::now() + self.discord.unit * HANDSHAKE_UNITS;
@@ -348,7 +364,7 @@ impl Client<'_> {
             }
         };
         // ponytail: tungstenite's and TLS's own buffers are not zeroized.
-        if let Err(end) = send(&mut socket, &opening).await {
+        if let Err(end) = self.send(&mut socket, &opening).await {
             return end;
         }
         drop(opening);
@@ -363,9 +379,6 @@ impl Client<'_> {
         loop {
             let frame = tokio::select! {
                 _ = heartbeat.tick() => {
-                    if self.discord.refused() {
-                        return End::Stop;
-                    }
                     if !acked {
                         return End::Retry(Disconnect::HeartbeatTimeout);
                     }
@@ -381,6 +394,8 @@ impl Client<'_> {
                 _ = self.channels.changed() => {
                     if self.channels.borrow_and_update().is_empty() {
                         let _ = tokio::time::timeout(SEND_TIMEOUT, socket.close(None)).await;
+                        // Ended on purpose: the next session replaces nothing.
+                        self.had_session = false;
                         return self.drop_session(Disconnect::NoChannels);
                     }
                     if ready {
@@ -416,11 +431,19 @@ impl Client<'_> {
                                 id: session.session_id,
                                 resume_url: session.resume_gateway_url,
                             });
+                            if std::mem::replace(&mut self.had_session, true) {
+                                for channel in self.channels.borrow().iter() {
+                                    self.shared
+                                        .hub
+                                        .gap(GapReason::SessionLost, channel.channel_id);
+                                }
+                            }
                             self.start_backfill();
                             ready = true;
                         }
                         Some("RESUMED") => ready = true,
-                        Some(name) => self.message(name, data),
+                        // Before RESUMED everything is a replay.
+                        Some(name) => self.message(name, data, !ready),
                         None => {}
                     }
                     // After handling, so a RESUME never skips an event.
@@ -460,8 +483,21 @@ impl Client<'_> {
         }
     }
 
+    /// Every frame after HELLO goes through here: none is sent once REST has
+    /// refused the session.
+    async fn send(&self, socket: &mut Socket, text: &str) -> Result<(), End> {
+        if self.discord.refused() {
+            return Err(End::Stop);
+        }
+        match tokio::time::timeout(SEND_TIMEOUT, socket.send(Frame::text(text))).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(End::Retry(Disconnect::Closed)),
+        }
+    }
+
     async fn heartbeat(&self, socket: &mut Socket) -> Result<(), End> {
-        send(socket, &json!({"op": 1, "d": self.seq}).to_string()).await
+        self.send(socket, &json!({"op": 1, "d": self.seq}).to_string())
+            .await
     }
 
     /// Subscribe to the guilds of allowlisted channels not yet in `done`.
@@ -472,7 +508,8 @@ impl Client<'_> {
         let channels = self.channels.borrow().clone();
         for Channel { guild_id, .. } in channels {
             if !done.contains(&guild_id) {
-                send(socket, &guild_subscription_frame(guild_id)).await?;
+                self.send(socket, &guild_subscription_frame(guild_id))
+                    .await?;
                 done.push(guild_id);
             }
         }
@@ -485,6 +522,14 @@ impl Client<'_> {
             // RESUME would replay the same frame.
             Some(Err(tungstenite::Error::Capacity(_))) => {
                 self.drop_session(Disconnect::FrameTooLarge)
+            }
+            // A plain connection loss is also a Protocol error here; it keeps
+            // the session.
+            Some(Err(tungstenite::Error::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake,
+            ))) => End::Retry(Disconnect::Closed),
+            Some(Err(tungstenite::Error::Utf8(_) | tungstenite::Error::Protocol(_))) => {
+                self.drop_session(Disconnect::ProtocolError)
             }
             Some(Ok(Frame::Close(close))) => self.close_code(close.map(|c| c.code.into()), false),
             Some(Ok(_)) => self.drop_session(Disconnect::ProtocolError),
@@ -537,7 +582,7 @@ impl Client<'_> {
 
     /// Message events of allowlisted channels. Everything else is dropped
     /// here, before its content is even decoded, without a trace.
-    fn message(&self, name: &str, data: &str) {
+    fn message(&self, name: &str, data: &str, replayed: bool) {
         if !matches!(
             name,
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK"
@@ -558,13 +603,19 @@ impl Client<'_> {
         if !self.shared.channels.borrow().contains(&channel) {
             return;
         }
-        if self.publish(name, data, channel).is_err() {
+        if self.publish(name, data, channel, replayed).is_err() {
             tracing::warn!(event = name, "undecodable message event");
             self.shared.hub.gap(GapReason::Undecodable, channel_id);
         }
     }
 
-    fn publish(&self, name: &str, data: &str, channel: Channel) -> serde_json::Result<()> {
+    fn publish(
+        &self,
+        name: &str,
+        data: &str,
+        channel: Channel,
+        replayed: bool,
+    ) -> serde_json::Result<()> {
         #[derive(Deserialize)]
         struct Deleted {
             #[serde(alias = "id")]
@@ -579,16 +630,20 @@ impl Client<'_> {
         let hub = &self.shared.hub;
         match name {
             "MESSAGE_CREATE" => {
-                let message = serde_json::from_str::<RawMessage>(data)?.into_message(channel);
+                let raw: RawMessage = serde_json::from_str(data)?;
+                let ordinary = raw.ordinary();
+                let message = raw.into_message(channel);
                 self.shared.seen(channel, message.message_id);
-                hub.publish(EventKind::Create, false, message);
+                if ordinary {
+                    hub.publish(EventKind::Create, replayed, message);
+                }
             }
             "MESSAGE_UPDATE" => {
                 let raw: RawMessage = serde_json::from_str(data)?;
                 // A link preview or pin updates the message without editing
                 // it: no content, or no edit time.
-                if raw.content.is_some() && raw.edited_timestamp.is_some() {
-                    hub.publish(EventKind::Update, false, raw.into_message(channel));
+                if raw.ordinary() && raw.content.is_some() && raw.edited_timestamp.is_some() {
+                    hub.publish(EventKind::Update, replayed, raw.into_message(channel));
                 }
             }
             _ => {
@@ -597,7 +652,7 @@ impl Client<'_> {
                     OneOrMany::Many(ids) => ids,
                 };
                 for id in ids {
-                    hub.publish(EventKind::Delete, false, deleted(id, channel));
+                    hub.publish(EventKind::Delete, replayed, deleted(id, channel));
                 }
             }
         }
@@ -614,6 +669,7 @@ fn deleted(id: Snowflake, channel: Channel) -> Message {
         content: None,
         content_truncated: false,
         reply_to: None,
+        forwarded: false,
         created_at_ms: id.created_at_ms(),
         edited_at_ms: None,
         has_attachments: None,
@@ -638,13 +694,6 @@ fn guild_subscription_frame(guild_id: Snowflake) -> String {
         "d": {"guild_id": guild_id, "typing": true, "activities": false, "threads": false}
     })
     .to_string()
-}
-
-async fn send(socket: &mut Socket, text: &str) -> Result<(), End> {
-    match tokio::time::timeout(SEND_TIMEOUT, socket.send(Frame::text(text))).await {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(End::Retry(Disconnect::Closed)),
-    }
 }
 
 #[cfg(test)]

@@ -73,32 +73,36 @@ impl Hub {
         self.ring().next_seq
     }
 
-    /// Append one event unless the ring shows it is a repeat. A live create
+    /// Append one event unless the ring shows it is a repeat. A live event
     /// is still sent after its backfilled copy, so a race with the backfill
     /// never makes a fresh message look stale.
-    pub fn publish(&self, kind: EventKind, backfilled: bool, message: Message) {
+    pub fn publish(&self, mut kind: EventKind, backfilled: bool, message: Message) {
         let mut ring = self.ring();
         // ponytail: linear scan of the ring per event; index by id if message
         // rates ever make 1024 comparisons matter.
-        let repeat = ring
-            .entries
-            .iter()
-            .filter_map(|e| e.seen.as_ref())
-            .any(|s| {
-                s.id == message.message_id
-                    && match kind {
-                        EventKind::Create => {
-                            s.kind == EventKind::Create && (backfilled || !s.backfilled)
-                        }
-                        // Link previews repeat the previous edit's timestamp.
-                        EventKind::Update => {
-                            s.kind != EventKind::Delete && s.edited_at_ms == message.edited_at_ms
-                        }
-                        EventKind::Delete => s.kind == EventKind::Delete,
+        for seen in ring.entries.iter().filter_map(|e| e.seen.as_ref()) {
+            if seen.id != message.message_id {
+                continue;
+            }
+            // Nothing follows a delete: a late create or edit is a repeat.
+            if seen.kind == EventKind::Delete {
+                return;
+            }
+            let superseded = seen.backfilled && !backfilled;
+            let known_edit = seen.edited_at_ms >= message.edited_at_ms;
+            match kind {
+                EventKind::Create if backfilled => {
+                    if known_edit {
+                        return;
                     }
-            });
-        if repeat {
-            return;
+                    // Known, but edited while the session was lost.
+                    kind = EventKind::Update;
+                }
+                EventKind::Create if seen.kind == EventKind::Create && !superseded => return,
+                // Link previews repeat the previous edit's timestamp.
+                EventKind::Update if known_edit && !superseded => return,
+                _ => {}
+            }
         }
         let seen = Seen {
             id: message.message_id,

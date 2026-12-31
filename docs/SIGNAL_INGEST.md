@@ -22,6 +22,11 @@ The token gives full access to the account, including direct messages.
 Changing the Discord password revokes it. While connected, the account may
 appear online.
 
+Core never gets the token, but **a compromised Core can read up to 60 days of
+any server channel the account can see**: `history` is not limited to the
+allowlist, and Core sets that list itself. It cannot read direct messages or
+send anything.
+
 ## Token
 
 systemd passes it with
@@ -48,13 +53,16 @@ strings, times are Unix milliseconds. A failure is
 | `{"kind":"set_channels","channels":[{"guild_id":"1","channel_id":"2"}]}` | `{"ok":{"channels":[...]}}`; replaces the stored allowlist, at most 50, each channel once |
 | `{"kind":"list_guilds"}` | `{"ok":[{"id","name"}]}` |
 | `{"kind":"list_channels","guild_id":"1"}` | `{"ok":[{"id","name","parent_id","position"}]}`; text and announcement channels, possibly some the account cannot read |
-| `{"kind":"history","channel_id":"2","days":30,"limit":5000}` | `{"message":{...}}` lines, newest first, then `{"end":{"count":n,"complete":bool}}`; at most 60 days and 5000 messages; `complete` is false when `limit` cut it off |
+| `{"kind":"history","channel_id":"2","days":30,"limit":5000}` | `{"message":{...}}` lines, newest first, then `{"end":{"count":n,"complete":bool,"undecodable":n}}`; at most 60 days and 5000 messages read; `count` is the lines sent, `complete` is false when `limit` cut it off, `undecodable` counts malformed messages left out |
 | `{"kind":"subscribe","after_seq":0,"instance_id":null}` | `{"ok":{"instance_id","next_seq"}}`, then the stream below |
 
 `state` is `no_credentials`, `idle` (no channels, so no connection),
 `connecting`, `connected`, `backing_off` or `stopped`. `issues` holds
 `no_credentials`, `session_refused`, `state_reset` (stored allowlist
-unreadable, started empty) and `subscription_refused`.
+unreadable, started empty) and `subscription_refused`. `last_disconnect` is
+`connect_failed`, `rate_limited`, `handshake_timeout`, `heartbeat_timeout`,
+`reconnect_requested`, `invalid_session`, `closed`, `frame_too_large`,
+`protocol_error`, `no_channels` or `session_refused`.
 
 An `error` line can also end a `history` answer halfway. Direct messages are
 refused (`not_found`).
@@ -65,38 +73,62 @@ One subscriber at a time. Keep the write side open: closing it ends the
 stream.
 
 ```json
-{"event":{"seq":7,"kind":"create","backfilled":false,"message_id":"3","channel_id":"2","guild_id":"1","author_id":"4","content":"text","content_truncated":false,"reply_to":null,"created_at_ms":0,"edited_at_ms":null,"has_attachments":false}}
+{"event":{"seq":7,"kind":"create","backfilled":false,"message_id":"3","channel_id":"2","guild_id":"1","author_id":"4","content":"text","content_truncated":false,"reply_to":null,"forwarded":false,"created_at_ms":0,"edited_at_ms":null,"has_attachments":false}}
 {"gap":{"seq":8,"reason":"backfill_incomplete","channel_id":"2"}}
-{"ping":{}}
+{"ping":{"state":"connected"}}
 ```
 
 - `history` messages have the same fields without `seq`, `kind` and
   `backfilled`.
-- `kind` is `create`, `update` or `delete`. Link previews are not updates. For
-  a delete, `author_id`, `content` and `has_attachments` are null; an update
-  can lack `author_id` and `has_attachments`.
-- `backfilled: true` means fetched after a lost connection: never open a
-  trade from it. A message can arrive twice, first backfilled and then live,
-  so deduplicate on `message_id`.
+- `kind` is `create`, `update` or `delete`. For a delete, `author_id`,
+  `content` and `has_attachments` are null; an update can lack `author_id`
+  and `has_attachments`.
+- Only normal messages and replies are sent, not joins, pins and other
+  notices. `forwarded` marks a forward, whose text is not in `content`.
 - After every event and gap, `seq` is the position to resume from. Send it
   as `after_seq` together with `instance_id`. A first subscribe sends 0 and
   no instance.
-- A gap says messages may be missing up to `seq`: `restarted` (the position
-  is from another service run; `seq` is 0), `overflow` (more than 1024
-  events behind), `backfill_incomplete` or `undecodable`.
-- A `ping` comes after 15 quiet seconds.
+- A `ping` comes after 15 quiet seconds with the current `state`: quiet and
+  `connected` is not the same as quiet and `backing_off`.
+
+What Core must do before it acts on an event:
+
+- **Check the age, always.** `backfilled: true` means fetched or replayed
+  after a lost connection: never open a trade from it. `false` does not mean
+  fresh. Compare `created_at_ms` with the clock, or `edited_at_ms` for an
+  update.
+- **Compare edits.** Pinning or a link preview can repeat an old edit as an
+  update. Ignore an update whose `edited_at_ms` is not newer than the last
+  one handled for that message.
+- **At most one trade per `message_id`.** A create can arrive twice: a later
+  one with `backfilled: false` replaces the backfilled one, so do not drop it
+  as a duplicate. Record a message as used when it triggers a trade, not when
+  it is first seen.
+
+A gap says something may be missing up to `seq`:
+
+| `reason` | Meaning |
+|---|---|
+| `restarted` | the position is from another service run; `seq` is 0 |
+| `overflow` | the subscriber was more than 1024 events behind |
+| `session_lost` | Discord's session was replaced; edits and deletes in between are unknown. One per channel, followed by the backfill |
+| `backfill_incomplete` | not all missed messages of the channel were fetched |
+| `undecodable` | a message of the channel had an unexpected shape |
 
 ## How it fails
 
-- **Connection lost:** resume the session, which replays what was missed.
-  Waits grow from about 2 seconds to 5 minutes.
-- **Session lost:** start a new one and fetch up to 500 missed messages per
-  channel. Edits and deletes from that period stay unknown.
+- **Connection lost:** resume the session, which replays what was missed, marked
+  `backfilled`. Waits grow from about 2 seconds to 5 minutes.
+- **Session lost:** start a new one, send a `session_lost` gap per channel and
+  fetch up to 500 missed messages each. Edits and deletes from that period
+  stay unknown.
 - **Refused** (close codes 4004 and 4010-4014, HTTP 401, a gateway 403, a
   required account verification, or five rejected logins in a row):
   `stopped`, nothing more is sent.
-- **Rate limited:** wait as long as Discord asks, up to a minute; longer
-  fails the request and holds back later ones.
+- **Rate limited:** wait as long as Discord asks. A request waits up to a
+  minute; longer fails it and holds back later ones. A new connection waits
+  for the asked time or the usual wait, whichever is longer. More than a day
+  counts as a day.
 - **Service restarted:** the ring is empty and the instance id is new.
   Messages posted while it was down are not fetched; use `history`.
 

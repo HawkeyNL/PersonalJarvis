@@ -11,6 +11,7 @@ use reqwest::{
     StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::value::RawValue;
 use tokio::{sync::Mutex, time::Instant};
 use tokio_tungstenite::{
     tungstenite::{
@@ -51,13 +52,14 @@ pub type Socket = WebSocketStream<reqwest::Upgraded>;
 pub enum ConnectError {
     /// 401 or 403: Discord does not want this client. Never retried.
     Refused,
-    Failed,
+    /// With the wait Discord asked for, if any.
+    Failed(Option<Duration>),
 }
 
 pub struct Discord {
     http: reqwest::Client,
-    api: String,
-    gateway: String,
+    pub(crate) api: String,
+    pub(crate) gateway: String,
     token: Token,
     /// Serializes REST calls and holds the earliest time for the next one.
     next_request: Mutex<Instant>,
@@ -152,8 +154,8 @@ impl Discord {
             .send();
         let response = tokio::time::timeout(REQUEST_TIMEOUT, request)
             .await
-            .map_err(|_| ConnectError::Failed)?
-            .map_err(|_| ConnectError::Failed)?;
+            .map_err(|_| ConnectError::Failed(None))?
+            .map_err(|_| ConnectError::Failed(None))?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(ConnectError::Refused);
@@ -164,9 +166,16 @@ impl Discord {
                 != Some(derive_accept_key(key.as_bytes()).as_bytes())
         {
             tracing::warn!(status = status.as_u16(), "gateway upgrade failed");
-            return Err(ConnectError::Failed);
+            let wait = header_seconds(response.headers(), RETRY_AFTER.as_str());
+            let limited = status == StatusCode::TOO_MANY_REQUESTS;
+            return Err(ConnectError::Failed(
+                wait.or(limited.then_some(DEFAULT_RATE_LIMIT_WAIT)),
+            ));
         }
-        let stream = response.upgrade().await.map_err(|_| ConnectError::Failed)?;
+        let stream = response
+            .upgrade()
+            .await
+            .map_err(|_| ConnectError::Failed(None))?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
@@ -211,21 +220,46 @@ impl Discord {
         })
     }
 
-    /// One page before or after a message id, sorted oldest first.
+    /// One page before or after a message id.
     pub async fn messages(
         &self,
         channel: Channel,
         bound: Option<(&'static str, Snowflake)>,
         limit: u32,
-    ) -> Result<Vec<Message>, IngestError> {
+    ) -> Result<Page, IngestError> {
         let mut path = format!("/channels/{}/messages?limit={limit}", channel.channel_id);
         if let Some((side, id)) = bound {
             path.push_str(&format!("&{side}={id}"));
         }
-        let raw: Vec<RawMessage> = self.get(&path).await?;
-        let mut messages: Vec<_> = raw.into_iter().map(|m| m.into_message(channel)).collect();
-        messages.sort_by_key(|m| m.message_id);
-        Ok(messages)
+        let raw: Vec<Box<RawValue>> = self.get(&path).await?;
+        let mut page = Page {
+            read: raw.len() as u32,
+            range: None,
+            undecodable: 0,
+            messages: Vec::new(),
+        };
+        for element in &raw {
+            #[derive(Deserialize)]
+            struct Id {
+                id: Snowflake,
+            }
+            if let Ok(Id { id }) = serde_json::from_str(element.get()) {
+                let (oldest, newest) = page.range.unwrap_or((id, id));
+                page.range = Some((oldest.min(id), newest.max(id)));
+            }
+            match serde_json::from_str::<RawMessage>(element.get()) {
+                Ok(message) if message.ordinary() => {
+                    page.messages.push(message.into_message(channel));
+                }
+                Ok(_) => {}
+                Err(_) => page.undecodable += 1,
+            }
+        }
+        if page.read > 0 && page.range.is_none() {
+            return Err(IngestError::BadResponse);
+        }
+        page.messages.sort_by_key(|m| m.message_id);
+        Ok(page)
     }
 
     /// GET with pacing, bounded retries and Discord's rate limits. The lock
@@ -311,6 +345,18 @@ impl Discord {
     }
 }
 
+/// One REST page. A malformed message is counted, never a reason to lose the
+/// others.
+pub struct Page {
+    /// Everything Discord returned, used or not.
+    pub read: u32,
+    /// Oldest and newest id; `None` only for an empty page.
+    pub range: Option<(Snowflake, Snowflake)>,
+    pub undecodable: u32,
+    /// Ordinary messages and replies, oldest first.
+    pub messages: Vec<Message>,
+}
+
 /// `https://<host>` for a `wss://<host>.discord.gg` URL and nothing else:
 /// the token is sent to this host.
 pub(crate) fn gateway_base(raw: &str) -> Option<String> {
@@ -324,10 +370,11 @@ pub(crate) fn gateway_base(raw: &str) -> Option<String> {
     .then(|| format!("https://{host}"))
 }
 
-/// A non-negative, at most day-long number of seconds.
-fn header_seconds(headers: &HeaderMap, name: &str) -> Option<Duration> {
+/// A number of seconds, at most a day. Negative or not a number: `None`.
+pub(crate) fn header_seconds(headers: &HeaderMap, name: &str) -> Option<Duration> {
     let seconds: f64 = headers.get(name)?.to_str().ok()?.trim().parse().ok()?;
-    Duration::try_from_secs_f64(seconds.min(86_400.0)).ok()
+    let seconds = Some(seconds).filter(|s| !s.is_nan())?.min(86_400.0);
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// Limit while reading, not after.
@@ -398,8 +445,18 @@ struct RawReference {
 const MESSAGE_TYPE_REPLY: u64 = 19;
 
 impl RawMessage {
+    /// A normal message or a reply, not a join, pin or other notice. A partial
+    /// update may leave the type out.
+    pub(crate) fn ordinary(&self) -> bool {
+        matches!(self.kind, None | Some(0 | MESSAGE_TYPE_REPLY))
+    }
+
     pub(crate) fn into_message(self, channel: Channel) -> Message {
-        // Forwards (reference type 1) and pin notices also carry a reference.
+        // Reference type 0 is a reply, 1 a forward.
+        let forwarded = self
+            .message_reference
+            .as_ref()
+            .is_some_and(|reference| reference.kind == Some(1));
         let reply = self.kind.is_none_or(|kind| kind == MESSAGE_TYPE_REPLY);
         let reply_to = self
             .message_reference
@@ -415,6 +472,7 @@ impl RawMessage {
             content: Some(content),
             content_truncated,
             reply_to,
+            forwarded,
             created_at_ms: self.id.created_at_ms(),
             edited_at_ms: self
                 .edited_timestamp

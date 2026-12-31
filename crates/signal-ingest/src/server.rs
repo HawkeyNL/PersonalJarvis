@@ -40,7 +40,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Three attempts with their waits, behind another caller's.
 const LIST_TIMEOUT: Duration = Duration::from_secs(180);
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(600);
-const PING_INTERVAL: Duration = Duration::from_secs(15);
+const PING_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 const BATCH: usize = 64;
 const ROOT_UID: u32 = 0;
 const CHANNELS_FILE: &str = "channels.json";
@@ -258,31 +258,34 @@ async fn history(
     let channel = discord.guild_channel(channel_id).await?;
     let oldest = Snowflake::at_ms(now_ms() - i64::from(days) * 86_400_000);
     let mut before = None;
-    let mut count = 0;
+    let (mut read, mut count, mut undecodable) = (0, 0, 0);
     let complete = loop {
-        let asked = PAGE.min(limit - count);
+        let asked = PAGE.min(limit.saturating_sub(read));
         if asked == 0 {
             break false;
         }
         let page = discord
             .messages(channel, before.map(|id| ("before", id)), asked)
             .await?;
-        let mut done = (page.len() as u32) < asked;
-        for message in page.into_iter().rev().take(asked as usize) {
-            if message.message_id < oldest {
-                done = true;
-                break;
+        read += page.read;
+        undecodable += page.undecodable;
+        for message in page.messages.into_iter().rev() {
+            if message.message_id >= oldest {
+                count += 1;
+                out.line(Line::<()>::Message(message)).await?;
             }
-            before = Some(message.message_id);
-            count += 1;
-            out.line(Line::<()>::Message(message)).await?;
         }
-        if done {
+        before = page.range.map(|(first, _)| first);
+        if page.read < asked || before.is_none_or(|first| first < oldest) {
             break true;
         }
     };
-    out.line(Line::<()>::End(HistoryEnd { count, complete }))
-        .await
+    out.line(Line::<()>::End(HistoryEnd {
+        count,
+        complete,
+        undecodable,
+    }))
+    .await
 }
 
 /// Stream until the subscriber closes its side or stops reading.
@@ -320,7 +323,8 @@ async fn subscribe(
             if batch.lines.is_empty() {
                 let newer = latest.wait_for(|seq| *seq > after);
                 if tokio::time::timeout(PING_INTERVAL, newer).await.is_err() {
-                    out.line(Line::<()>::Ping {}).await?;
+                    let state = shared.status().state;
+                    out.line(Line::<()>::Ping { state }).await?;
                 }
             }
         }

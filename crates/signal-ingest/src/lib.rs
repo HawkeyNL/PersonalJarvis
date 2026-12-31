@@ -152,7 +152,9 @@ pub enum Line<T> {
     /// Subscribe only.
     Event(Event),
     Gap(Gap),
-    Ping {},
+    Ping {
+        state: State,
+    },
 }
 
 /// Fixed codes: never the token, a URL or message text.
@@ -205,6 +207,8 @@ pub struct Message {
     pub content: Option<String>,
     pub content_truncated: bool,
     pub reply_to: Option<Snowflake>,
+    /// A forward; its text is not in `content`.
+    pub forwarded: bool,
     pub created_at_ms: i64,
     pub edited_at_ms: Option<i64>,
     /// `None` for deletes, or when a partial update left it out.
@@ -215,7 +219,8 @@ pub struct Message {
 pub struct Event {
     pub seq: u64,
     pub kind: EventKind,
-    /// Fetched after a lost connection, not received live: stale.
+    /// Fetched or replayed after a lost connection, not received live. False
+    /// does not mean fresh: the consumer still checks the message's age.
     pub backfilled: bool,
     #[serde(flatten)]
     pub message: Message,
@@ -237,6 +242,8 @@ pub enum GapReason {
     Restarted,
     /// The subscriber was too far behind the ring.
     Overflow,
+    /// Discord's session was lost: edits and deletes since then are unknown.
+    SessionLost,
     /// A reconnect could not fetch everything that was missed.
     BackfillIncomplete,
     /// A message of an allowlisted channel had an unexpected shape.
@@ -245,9 +252,12 @@ pub enum GapReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEnd {
+    /// `message` lines sent. System messages are read but not sent.
     pub count: u32,
-    /// False when `limit` was reached before the start of the period.
+    /// False when `limit` messages were read before the start of the period.
     pub complete: bool,
+    /// Messages with an unexpected shape, left out.
+    pub undecodable: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +315,8 @@ pub enum Issue {
 #[serde(rename_all = "snake_case")]
 pub enum Disconnect {
     ConnectFailed,
+    /// Discord asked to wait (HTTP 429 or Retry-After on the gateway).
+    RateLimited,
     HandshakeTimeout,
     HeartbeatTimeout,
     ReconnectRequested,
