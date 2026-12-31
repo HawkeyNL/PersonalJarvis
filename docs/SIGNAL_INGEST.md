@@ -95,17 +95,24 @@ What Core must do before it acts on an event:
 
 - **Check the age, always.** `backfilled: true` means fetched or replayed
   after a lost connection: never open a trade from it. `false` does not mean
-  fresh. Compare `created_at_ms` with the clock, or `edited_at_ms` for an
-  update.
+  fresh. Opening a trade always needs a fresh `created_at_ms`, also for an
+  update: a typo fixed in yesterday's signal must not open it today.
+  `edited_at_ms` only decides whether an edit is new enough to adjust an
+  existing order or trade.
 - **Compare edits.** Pinning or a link preview can repeat an old edit as an
   update. Ignore an update whose `edited_at_ms` is not newer than the last
-  one handled for that message.
+  one handled for that message. One exception: an update with
+  `backfilled: false` replaces a backfilled copy with the same
+  `edited_at_ms`.
 - **At most one trade per `message_id`.** A create can arrive twice: a later
   one with `backfilled: false` replaces the backfilled one, so do not drop it
   as a duplicate. Record a message as used when it triggers a trade, not when
   it is first seen.
 
-A gap says something may be missing up to `seq`:
+A gap says something may be missing up to `seq`. `channel_id` is null for
+`restarted` and `overflow`, which concern every channel. A channel that is
+removed and added again starts fresh: what was posted in between is not
+fetched, and no gap says so.
 
 | `reason` | Meaning |
 |---|---|

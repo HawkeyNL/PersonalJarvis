@@ -86,7 +86,7 @@ IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 
 IPAddressAllow=127.0.0.53
 # It only connects out; it never listens on an IP socket.
 SocketBindDeny=any
-InaccessiblePaths=/etc/jarvis /var/lib/jarvis -/var/lib/jarvis-claude -/var/lib/jarvis-codex -/var/lib/jarvis-codex-chat -/var/lib/jarvis-codex-broker -/var/lib/jarvis-config-broker -/var/lib/jarvis-engineering -/var/lib/jarvis-codex-repositories -/var/lib/jarvis-housekeeping -/var/lib/jarvis-app-updates -/run/jarvis-core -/run/jarvis-codex -/run/jarvis-codex-broker -/run/jarvis-config-broker -/run/jarvis-claude -/run/jarvis-codex-chat -/var/lib/jarvis-laya -/var/lib/jarvis-agents-source -/var/backups/jarvis-dr -/var/backups/jarvis-migrations -/run/jarvis-ibkr-broker -/run/jarvis-signal-ingest -/var/lib/jarvis-signal-ingest -/run/jarvis-page-reader-/run/jarvis-core-db-password -/run/jarvis-core-admin -/run/jarvis-model-catalog -/run/jarvis-backup -/run/docker.sock
+InaccessiblePaths=/etc/jarvis /var/lib/jarvis -/var/lib/jarvis-claude -/var/lib/jarvis-codex -/var/lib/jarvis-codex-chat -/var/lib/jarvis-codex-broker -/var/lib/jarvis-config-broker -/var/lib/jarvis-engineering -/var/lib/jarvis-codex-repositories -/var/lib/jarvis-housekeeping -/var/lib/jarvis-app-updates -/run/jarvis-core -/run/jarvis-codex -/run/jarvis-codex-broker -/run/jarvis-config-broker -/run/jarvis-claude -/run/jarvis-codex-chat -/var/lib/jarvis-laya -/var/lib/jarvis-agents-source -/var/backups/jarvis-dr -/var/backups/jarvis-migrations -/run/jarvis-ibkr-broker -/run/jarvis-signal-ingest -/var/lib/jarvis-signal-ingest -/run/jarvis-page-reader -/run/jarvis-core-db-password -/run/jarvis-core-admin -/run/jarvis-model-catalog -/run/jarvis-backup -/run/docker.sock
 LimitCORE=0
 TasksMax=64
 MemoryMax=256M
