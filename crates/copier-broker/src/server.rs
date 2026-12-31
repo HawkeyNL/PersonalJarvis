@@ -251,6 +251,16 @@ pub async fn serve(
                 .await;
         });
     }
+    // Only reads, so it is dropped with this function instead of drained.
+    let mut readers = tokio::task::JoinSet::new();
+    for environment in [Environment::Simulation, Environment::Production] {
+        let broker = broker.clone();
+        readers.spawn(async move {
+            if let Ok(trader) = broker.trader(environment) {
+                trader.watch_balance().await;
+            }
+        });
+    }
     tokio::pin!(shutdown);
     let result = loop {
         let stream = tokio::select! {
@@ -276,8 +286,8 @@ pub async fn serve(
             tracing::warn!(target: AUDIT, peer_uid, outcome = "busy", "copier broker request");
             continue;
         };
-        let (broker, opens) = (broker.clone(), slots.opens.clone());
-        tokio::spawn(handle(stream, broker, peer_uid, permit, opens));
+        let (broker, exchange) = (broker.clone(), slots.exchange.clone());
+        tokio::spawn(handle(stream, broker, peer_uid, permit, exchange));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
@@ -297,7 +307,15 @@ pub async fn serve(
 struct Slots {
     core: Arc<Semaphore>,
     root: Arc<Semaphore>,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
+}
+
+/// Requests that wait for WEEX. Reading the contract list has one slot of
+/// its own, so it never makes an order request busy.
+#[derive(Clone)]
+struct ExchangeSlots {
+    orders: Arc<Semaphore>,
+    symbols: Arc<Semaphore>,
 }
 
 impl Slots {
@@ -305,7 +323,10 @@ impl Slots {
         Self {
             core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
-            opens: Arc::new(Semaphore::new(MAX_ORDERS)),
+            exchange: ExchangeSlots {
+                orders: Arc::new(Semaphore::new(MAX_ORDERS)),
+                symbols: Arc::new(Semaphore::new(1)),
+            },
         }
     }
 
@@ -333,7 +354,7 @@ async fn handle(
     broker: Arc<Broker>,
     peer_uid: u32,
     permit: OwnedSemaphorePermit,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
 ) {
     let started = Instant::now();
     let (read, mut write) = stream.into_split();
@@ -350,7 +371,7 @@ async fn handle(
     };
     let reply = match request {
         Ok(request) => match authorize(peer_uid, broker.core_uid, &request) {
-            Ok(()) => run(broker, request, permit, opens).await,
+            Ok(()) => run(broker, request, permit, exchange).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -379,20 +400,19 @@ async fn run(
     broker: Arc<Broker>,
     request: BrokerRequest,
     permit: OwnedSemaphorePermit,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
 ) -> Result<Vec<u8>, BrokerError> {
-    let (timeout, open) = match request {
-        // These wait for WEEX, so they share the slots that Halt never needs.
-        BrokerRequest::Open { .. }
-        | BrokerRequest::Followup { .. }
-        | BrokerRequest::Symbols { .. } => (
-            ORDER_TIMEOUT,
-            Some(opens.try_acquire_owned().map_err(|_| BrokerError::Busy)?),
-        ),
+    let (timeout, slot) = match request {
+        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
+            (ORDER_TIMEOUT, Some(exchange.orders))
+        }
+        BrokerRequest::Symbols { .. } => (EXECUTE_TIMEOUT, Some(exchange.symbols)),
         _ => (EXECUTE_TIMEOUT, None),
     };
+    let slot = slot.map(Semaphore::try_acquire_owned).transpose();
+    let slot = slot.map_err(|_| BrokerError::Busy)?;
     let task = tokio::task::spawn_blocking(move || {
-        let _permits = (permit, open);
+        let _permits = (permit, slot);
         execute(&broker, request, OffsetDateTime::now_utc())
     });
     tokio::time::timeout(timeout, task)

@@ -74,8 +74,8 @@ const MAX_FOLLOWUPS: usize = 20;
 /// position has no confirmed stop-loss.
 const MAX_RATE_WAIT: Duration = Duration::from_secs(10);
 const MAX_RATE_WAITS: u32 = 3;
-/// A watchdog pass reads the balance for Status again after this.
-const BALANCE_AGE_MS: u64 = 60_000;
+/// Contracts named in one log line.
+const MAX_LOGGED_NAMES: usize = 20;
 /// Longest pause of the entry cancels, whatever WEEX asks for.
 const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(600);
 
@@ -99,6 +99,8 @@ pub struct Timing {
     /// Watchdog interval, doubled per failed pass up to `max_tick`.
     pub tick: Duration,
     pub max_tick: Duration,
+    /// Between two reads of the balance for Status.
+    pub balance: Duration,
 }
 
 impl Default for Timing {
@@ -111,6 +113,7 @@ impl Default for Timing {
             gone: Duration::from_secs(120),
             tick: Duration::from_secs(5),
             max_tick: Duration::from_secs(30),
+            balance: Duration::from_secs(60),
         }
     }
 }
@@ -129,7 +132,8 @@ pub struct Desk {
     sequence: tokio::sync::Mutex<()>,
     wake: Notify,
     wake_entries: Notify,
-    /// For Status only: every order is sized on a balance read for it.
+    /// The last one with a USDT row. For Status only: every order is sized
+    /// on a balance read for it.
     balance: Mutex<Option<AccountBalance>>,
     pub timing: Timing,
 }
@@ -596,16 +600,15 @@ impl Trader<'_> {
     /// Equity (an unrealised loss counts, a gain does not) and free balance.
     async fn equity(&self) -> Result<(Decimal, Decimal), WeexError> {
         let balances = self.client.balances().await?;
-        let (equity, available) = balances.iter().find(|b| b.asset == "USDT").map_or(
-            (Decimal::ZERO, Decimal::ZERO),
-            |b| {
-                let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
-                (
-                    b.balance.checked_add(unrealized).unwrap_or_default(),
-                    b.available_balance,
-                )
-            },
-        );
+        let usdt = balances.iter().find(|b| b.asset == "USDT").and_then(|b| {
+            let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
+            Some((b.balance.checked_add(unrealized)?, b.available_balance))
+        });
+        let Some((equity, available)) = usdt else {
+            // Nothing is sized on zero.
+            tracing::warn!("no usable USDT balance in the reply");
+            return Ok((Decimal::ZERO, Decimal::ZERO));
+        };
         *self.desk.balance.lock().unwrap_or_else(|e| e.into_inner()) = Some(AccountBalance {
             equity,
             available,
@@ -620,10 +623,35 @@ impl Trader<'_> {
             tracing::warn!(%error, "contract list not read");
             BrokerError::ExchangeUnavailable
         })?;
-        let rules = info.symbols.iter().map(SymbolRules::try_from);
-        Ok(SymbolsReply {
-            symbols: rules.flatten().map(Into::into).collect(),
-        })
+        let (mut symbols, mut unsupported) = (Vec::new(), Vec::new());
+        for info in &info.symbols {
+            match SymbolRules::try_from(info) {
+                Ok(rules) => symbols.push(rules.into()),
+                Err(_) => unsupported.push(info.symbol.chars().take(32).collect()),
+            }
+        }
+        for (why, names) in [
+            ("unreadable", &info.unreadable),
+            ("unsupported", &unsupported),
+        ] {
+            if !names.is_empty() {
+                let first: &[String] = &names[..names.len().min(MAX_LOGGED_NAMES)];
+                tracing::warn!(why, count = names.len(), ?first, "contracts left out");
+            }
+        }
+        Ok(SymbolsReply { symbols })
+    }
+
+    /// Read the balance for Status, now and then once a minute, whether that
+    /// works or not. Apart from the passes and orders, so a slow or refused
+    /// read never holds one up.
+    pub async fn watch_balance(&self) {
+        loop {
+            if let Err(error) = self.equity().await {
+                tracing::warn!(%error, "balance not read");
+            }
+            tokio::time::sleep(self.desk.timing.balance).await;
+        }
     }
 
     /// Evaluate the signal and set isolated margin and leverage. Setting them
@@ -1011,12 +1039,6 @@ impl Trader<'_> {
             ok = false;
         }
         self.desk.ledger().archive(clock_ms());
-        let read_at = self.desk.balance().map_or(0, |balance| balance.read_at_ms);
-        if ok && clock_ms().saturating_sub(read_at) >= BALANCE_AGE_MS {
-            if let Err(error) = self.equity().await {
-                tracing::warn!(%error, "balance not read");
-            }
-        }
         ok
     }
 
