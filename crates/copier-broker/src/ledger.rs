@@ -108,6 +108,8 @@ pub struct Leg {
     pub sent_at_ms: u64,
     /// When WEEX created it, on its clock; 0 when not reported.
     pub created_ms: u64,
+    /// Since when it is final with the quantity it reports now.
+    pub final_since_ms: Option<u64>,
     /// Since when it could not be read or found.
     pub unread_since_ms: Option<u64>,
     pub order_id: Option<u64>,
@@ -330,11 +332,12 @@ impl Leg {
     /// Take over what WEEX reports. False when the report lacks the filled
     /// quantity: the leg then stays as it was. `ended`: the order is only in
     /// the history, so it is final whatever its status says.
-    pub fn update(&mut self, order: &Order, ended: bool) -> bool {
+    pub fn update(&mut self, order: &Order, ended: bool, now_ms: u64) -> bool {
         let Some(executed) = order.executed_qty else {
             return false;
         };
         self.order_id = Some(order.order_id);
+        let before = self.filled;
         self.filled = self.filled.max(executed.min(self.quantity));
         self.created_ms = order.time;
         self.avg_price = order
@@ -347,6 +350,12 @@ impl Leg {
             _ if ended => LegState::Done,
             _ => LegState::Live,
         };
+        if self.state != LegState::Done || self.filled != before {
+            self.final_since_ms = None;
+        }
+        if self.state == LegState::Done {
+            self.final_since_ms.get_or_insert(now_ms);
+        }
         true
     }
 }
