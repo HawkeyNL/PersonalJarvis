@@ -1296,7 +1296,7 @@ async fn nothing_is_sent_after_a_rest_refusal() {
 
 #[tokio::test]
 async fn the_real_client_refuses_plain_http() {
-    let mock = Mock::start(no_rest()).await;
+    let mock = Mock::start(quiet_rest()).await;
     let mut discord = Discord::new(Token::parse(TOKEN.as_bytes()).unwrap()).unwrap();
     assert!(discord.api.starts_with("https://discord.com/"));
     assert!(discord.gateway.starts_with("https://gateway.discord.gg"));
