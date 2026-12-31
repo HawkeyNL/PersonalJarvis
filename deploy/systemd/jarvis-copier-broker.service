@@ -34,7 +34,8 @@ Environment=JARVIS_COPIER_BROKER_CORE_PEER=jarvis
 # weex-sim_passphrase; the pinned owner device keys verify signed mandates.
 LoadCredential=weex-sim:/etc/jarvis/secrets/weex-sim
 LoadCredential=trusted_device_keys:/etc/jarvis/trusted-device-keys
-# Halt switch, mandates and approval markers; Core cannot read or write them.
+# Halt switch, mandates, approval markers and the ledger of copied trades;
+# Core cannot read or write them.
 StateDirectory=jarvis-copier-broker
 StateDirectoryMode=0700
 # Setgid to Core's group, so the 0660 socket is Core-connectable while the
@@ -48,6 +49,8 @@ ExecStart=/opt/jarvis/current/jarvis-copier-broker
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=20s
+# The broker gives orders in flight 15 s, then leaves them to the
+# reconciliation at the next start.
 TimeoutStopSec=30s
 UMask=0117
 NoNewPrivileges=true
@@ -81,7 +84,9 @@ ExecPaths=/opt/jarvis/releases /usr/lib/x86_64-linux-gnu -/usr/lib64
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Public internet only (WEEX's API): no loopback, LAN, link-local,
 # CGNAT/Tailscale, ULA, documentation, benchmarking, reserved, NAT64 or 6to4
-# ranges. 127.0.0.53 is the systemd-resolved stub.
+# ranges. 127.0.0.53 is the systemd-resolved stub. The filter works
+# on addresses, so it cannot name WEEX's hosts; the binary itself only knows
+# the two WEEX API host names, over verified TLS and without redirects.
 IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 240.0.0.0/4 ::/128 ::ffff:0:0/96 64:ff9b::/96 64:ff9b:1::/48 100::/64 2001::/23 2001:db8::/32 2002::/16 3fff::/20 fc00::/7 fec0::/10
 IPAddressAllow=127.0.0.53
 # It only connects out; it never listens on an IP socket.

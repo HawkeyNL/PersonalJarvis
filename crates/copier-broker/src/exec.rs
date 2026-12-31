@@ -1,0 +1,1211 @@
+//! Order execution for one environment.
+//!
+//! Everything after an order is sent is driven by one idempotent pass over a
+//! trade ([`Trader::sync`]): read the exchange, compare it with the ledger,
+//! and take the next step that is missing. Open runs it right after placing
+//! its orders, the watchdog repeats it, a restart starts with it, and a
+//! flatten is the same pass with the trade marked `closing`. So a crash or
+//! an unknown outcome needs no path of its own.
+//!
+//! Rules this module keeps:
+//! - The halt flag, the mandate and its expiry are checked immediately
+//!   before every call that can add exposure ([`Trader::may_enter`]).
+//!   Stop-losses, closes and cancels are never held back by a halt.
+//! - An order is written to the ledger before it is sent. An unknown outcome
+//!   is looked up by client order id and never sent again.
+//! - Every position is covered by stop-loss orders that were seen on the
+//!   exchange; if that cannot be reached the position is closed and the
+//!   strategy disabled.
+//! - Only positions and orders of copied trades are touched. A trade opens
+//!   only on a symbol without any other position or order.
+
+use std::{
+    future::Future,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
+
+use jarvis_copier_risk::{
+    evaluate_entry, take_profit_orders, weekly_limit_reached, EntryPlan, Environment, Mandate,
+    Market, Quote, Reject, RiskState, Signal, MAX_CLOCK_SKEW_MS,
+};
+use jarvis_weex::{
+    math::{client_order_id, SymbolRules},
+    AlgoOrder, CancelTarget, Client, ClientOrderId, Order, OrderStatus, PlanType, Position, Symbol,
+    SymbolConfig, TimeInForce, TpSlRequest, WeexError, WorkingType,
+};
+use rust_decimal::Decimal;
+use time::OffsetDateTime;
+use tokio::sync::Notify;
+
+use crate::{
+    ledger::{signal_key, CopiedTrade, LedgerStore, Leg, LegState, TakeProfit},
+    state::{now_ms, Store},
+    AutoDisable, BrokerError, OpenReply, OpenRequest, StrategyId, TradeIssue, TradePhase,
+};
+
+/// Largest accepted difference between the local and the WEEX clock.
+const MAX_SKEW_MS: u64 = 2_000;
+/// Pages of 100 read from an order list before the read counts as failed.
+const MAX_PAGES: u32 = 5;
+/// WEEX allows 90 days per history query.
+const MAX_HISTORY_MS: u64 = 89 * 86_400_000;
+/// Close attempts after which the strategy is disabled. Closing goes on.
+const MAX_CLOSE_ATTEMPTS: u32 = 3;
+/// Passes Open makes before it leaves the trade to the watchdog.
+const OPEN_PASSES: u32 = 6;
+
+/// Waiting times; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// Between two reads while waiting for something to show up.
+    pub poll: Duration,
+    /// How long a stop-loss attached to the entry may take to appear before
+    /// one is placed explicitly.
+    pub stop_grace: Duration,
+    /// How long an explicit stop-loss or a close may take to be confirmed.
+    pub confirm: Duration,
+    /// How long an order with an unknown outcome is looked for. WEEX refuses
+    /// requests signed more than 30 s ago, so one that is absent this long
+    /// after it was sent can no longer arrive.
+    pub unresolved: Duration,
+    /// How long a filled position must be absent to count as closed when its
+    /// exit orders are not found.
+    pub gone: Duration,
+    /// Watchdog interval, doubled per failed pass up to `max_tick`.
+    pub tick: Duration,
+    pub max_tick: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_millis(500),
+            stop_grace: Duration::from_secs(3),
+            confirm: Duration::from_secs(5),
+            unresolved: Duration::from_secs(120),
+            gone: Duration::from_secs(120),
+            tick: Duration::from_secs(5),
+            max_tick: Duration::from_secs(30),
+        }
+    }
+}
+
+/// One environment's trading state.
+pub struct Desk {
+    pub environment: Environment,
+    pub ledger: Mutex<LedgerStore>,
+    /// Shared with the store, readable without its lock.
+    pub halted: Arc<AtomicBool>,
+    stopping: AtomicBool,
+    /// The open trades were reconciled once since the start.
+    reconciled: AtomicBool,
+    /// One order sequence at a time. ponytail: one lock per environment, so
+    /// a slow trade delays the others; lock per symbol if that ever hurts.
+    sequence: tokio::sync::Mutex<()>,
+    wake: Notify,
+    pub timing: Timing,
+}
+
+impl Desk {
+    /// Halts the environment in `store` when its ledger had to be reset.
+    pub fn open(
+        dir: &Path,
+        owner_uid: u32,
+        environment: Environment,
+        store: &mut Store,
+        now: OffsetDateTime,
+    ) -> std::io::Result<Self> {
+        let ledger = LedgerStore::open(dir, owner_uid, environment)?;
+        let env = store.env_mut(environment);
+        if ledger.was_reset() && !env.state().halt.halted {
+            env.halt(false, now);
+        }
+        Ok(Self {
+            environment,
+            ledger: Mutex::new(ledger),
+            halted: env.halt_flag(),
+            stopping: AtomicBool::new(false),
+            reconciled: AtomicBool::new(false),
+            sequence: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            timing: Timing::default(),
+        })
+    }
+
+    pub fn ledger(&self) -> MutexGuard<'_, LedgerStore> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_reconciled(&self) -> bool {
+        self.reconciled.load(Ordering::SeqCst)
+    }
+
+    /// Run the watchdog now instead of at its next tick.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// No new entries and no further watchdog pass; a sequence in flight
+    /// still protects what it opened.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Calls `pass` every tick, or when woken, until [`Self::stop`].
+    pub async fn watch<F: Future<Output = bool>>(&self, pass: impl Fn() -> F) {
+        let mut delay = self.timing.tick;
+        while !self.stopping.load(Ordering::SeqCst) {
+            delay = if pass().await {
+                self.timing.tick
+            } else {
+                (delay * 2).min(self.timing.max_tick)
+            };
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = self.wake.notified() => {}
+            }
+        }
+    }
+}
+
+const ENTRY_UNREADABLE: WeexError =
+    WeexError::OutcomeUnknown("an entry order of a copied trade could not be read");
+
+/// Why an Open sent nothing.
+enum Refused {
+    Broker(BrokerError),
+    Risk(Reject),
+}
+
+impl From<BrokerError> for Refused {
+    fn from(error: BrokerError) -> Self {
+        Self::Broker(error)
+    }
+}
+
+impl From<Reject> for Refused {
+    fn from(reason: Reject) -> Self {
+        Self::Risk(reason)
+    }
+}
+
+impl From<WeexError> for Refused {
+    fn from(error: WeexError) -> Self {
+        // WEEX errors never carry credentials, headers or bodies.
+        tracing::warn!(%error, "WEEX call failed before an entry");
+        Self::Broker(BrokerError::ExchangeUnavailable)
+    }
+}
+
+/// Executes orders for one environment. `client` belongs to the same
+/// environment; for production it exists only while live trading is enabled.
+pub struct Trader<'a> {
+    pub store: &'a Mutex<Store>,
+    pub desk: &'a Desk,
+    pub client: &'a Client,
+}
+
+/// Finishes what a pass can finish without an exchange client: a flatten
+/// with nothing to close.
+pub fn pass_without_client(store: &Mutex<Store>, desk: &Desk) -> bool {
+    if desk.ledger().ledger().open_keys().is_empty() {
+        desk.reconciled.store(true, Ordering::SeqCst);
+        finish_flatten(store, desk, flatten_since(store, desk));
+    }
+    true
+}
+
+fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The halt a pending flatten belongs to.
+fn flatten_since(store: &Mutex<Store>, desk: &Desk) -> Option<u64> {
+    let mut store = lock(store);
+    let halt = store.env_mut(desk.environment).state().halt;
+    halt.flatten_pending.then_some(halt.since_ms)
+}
+
+fn finish_flatten(store: &Mutex<Store>, desk: &Desk, since_ms: Option<u64>) {
+    if let Some(since_ms) = since_ms {
+        if desk.ledger().ledger().open_keys().is_empty() {
+            let _ = lock(store).env_mut(desk.environment).flatten_done(since_ms);
+        }
+    }
+}
+
+fn clock_ms() -> u64 {
+    now_ms(OffsetDateTime::now_utc())
+}
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis() as u64
+}
+
+fn isolated_at(config: &SymbolConfig, leverage: u32) -> bool {
+    let wanted = Some(Decimal::from(leverage));
+    config.margin_type == "ISOLATED"
+        && config.isolated_long_leverage == wanted
+        && config.isolated_short_leverage == wanted
+}
+
+impl Trader<'_> {
+    // ---- gates ----
+
+    /// Last check before a call that can add exposure. The lock-free halt
+    /// flag comes last, so nothing but the call itself follows it.
+    fn may_enter(&self, strategy_id: &StrategyId, mandate: &Mandate) -> Result<(), Refused> {
+        let current = self.mandate(strategy_id);
+        if current.as_ref() != Some(mandate) {
+            return Err(BrokerError::StrategyDisabled.into());
+        }
+        if clock_ms() >= mandate.expires_at_ms {
+            return Err(Reject::Expired.into());
+        }
+        if self.desk.halted.load(Ordering::SeqCst) || self.desk.stopping.load(Ordering::SeqCst) {
+            return Err(Reject::Halted.into());
+        }
+        Ok(())
+    }
+
+    /// The strategy's mandate while the strategy is enabled.
+    fn mandate(&self, strategy_id: &StrategyId) -> Option<Mandate> {
+        let mut store = lock(self.store);
+        let state = store.env_mut(self.desk.environment).state();
+        let record = state.strategies.get(strategy_id)?;
+        record.enabled.then(|| record.mandate.clone())
+    }
+
+    /// Resting entry orders stay only while a new entry would be allowed: a
+    /// fill after a halt or past the mandate would be an unauthorised entry.
+    fn may_rest(&self, strategy_id: &StrategyId) -> bool {
+        !self.desk.halted.load(Ordering::SeqCst)
+            && self
+                .mandate(strategy_id)
+                .is_some_and(|mandate| clock_ms() < mandate.expires_at_ms)
+    }
+
+    // ---- ledger ----
+
+    /// Write the trade. When that fails the environment is halted (in memory
+    /// at least) and false is returned: send no new order then.
+    fn save(&self, trade: &CopiedTrade) -> bool {
+        let key = trade.key();
+        let written = self.desk.ledger().update(|ledger| {
+            match ledger.trades.iter_mut().find(|t| t.key() == key) {
+                Some(slot) => *slot = trade.clone(),
+                None => ledger.trades.push(trade.clone()),
+            }
+        });
+        if written.is_err() {
+            self.halt();
+        }
+        written.is_ok()
+    }
+
+    fn halt(&self) {
+        lock(self.store)
+            .env_mut(self.desk.environment)
+            .halt(false, OffsetDateTime::now_utc());
+    }
+
+    /// Disable a strategy until the owner signs a new mandate. When that
+    /// cannot be written, halt the whole environment.
+    fn auto_disable(&self, strategy_id: &StrategyId, reason: AutoDisable) {
+        if self.mandate(strategy_id).is_none() {
+            return;
+        }
+        tracing::error!(?reason, "copier strategy disabled by the broker");
+        let noted = self
+            .desk
+            .ledger()
+            .update(|ledger| ledger.disabled.insert(strategy_id.clone(), reason));
+        let disabled = lock(self.store)
+            .env_mut(self.desk.environment)
+            .disable(strategy_id, OffsetDateTime::now_utc());
+        if noted.is_err() || disabled.is_err() {
+            self.halt();
+        }
+    }
+
+    // ---- open ----
+
+    pub async fn open(&self, request: &OpenRequest) -> Result<OpenReply, BrokerError> {
+        let _sequence = self.desk.sequence.lock().await;
+        let key = signal_key(&request.strategy_id, &request.message_id);
+        {
+            let mut store = lock(self.store);
+            let state = store.env_mut(self.desk.environment).state();
+            if !state.strategies.contains_key(&request.strategy_id) {
+                return Err(BrokerError::UnknownStrategy);
+            }
+        }
+        if let Some(trade) = self.desk.ledger().ledger().find(&key) {
+            let trade = Box::new(trade.status());
+            return Ok(OpenReply::Duplicate { trade });
+        }
+        match self.open_new(request, &key).await {
+            Ok(trade) => Ok(OpenReply::Accepted {
+                trade: Box::new(trade.status()),
+            }),
+            Err(Refused::Broker(error)) => Err(error),
+            Err(Refused::Risk(reason)) => {
+                if reason.auto_disable() {
+                    self.auto_disable(&request.strategy_id, AutoDisable::WeeklyLimit);
+                }
+                Ok(OpenReply::Rejected { reason })
+            }
+        }
+    }
+
+    async fn open_new(&self, request: &OpenRequest, key: &str) -> Result<CopiedTrade, Refused> {
+        let mandate = self
+            .mandate(&request.strategy_id)
+            .ok_or(BrokerError::StrategyDisabled)?;
+        if !self.desk.is_reconciled() {
+            return Err(BrokerError::NotReconciled.into());
+        }
+        self.may_enter(&request.strategy_id, &mandate)?;
+        if self.desk.ledger().ledger().is_full() {
+            return Err(BrokerError::StateUnavailable.into());
+        }
+        let latest = clock_ms().saturating_add(MAX_CLOCK_SKEW_MS);
+        if request
+            .edited_at_ms
+            .is_some_and(|at| at < request.posted_at_ms || at > latest)
+        {
+            return Err(BrokerError::InvalidRequest.into());
+        }
+        // Checked before the symbol is used in a query.
+        if !mandate.instruments.contains(&request.intent.instrument) {
+            return Err(Reject::InstrumentNotAllowed.into());
+        }
+        let symbol = Symbol::new(&request.intent.instrument)?;
+        let signal = Signal {
+            key: key.to_owned(),
+            channel: request.strategy_id.as_str().to_owned(),
+            posted_at_ms: request.posted_at_ms,
+            intent: request.intent.clone(),
+        };
+
+        self.check_clock().await?;
+        self.check_symbol_unused(&symbol).await?;
+        let rules = self.rules(&symbol).await?;
+        let (equity, available) = self.equity().await?;
+        let taker_fee = rules.taker_fee;
+        let plan = self
+            .prepare(
+                request, &mandate, &signal, &symbol, rules, equity, available,
+            )
+            .await?;
+
+        let mut trade = CopiedTrade {
+            strategy_id: request.strategy_id.clone(),
+            message_id: request.message_id.clone(),
+            posted_at_ms: request.posted_at_ms,
+            edited_at_ms: request.edited_at_ms,
+            opened_at_ms: clock_ms(),
+            symbol: symbol.to_string(),
+            side: plan.position_side,
+            strategy: mandate.strategy.clone(),
+            stop_loss: plan.stop_loss,
+            tps: request.intent.tps.clone(),
+            risk: plan.risk,
+            taker_fee,
+            phase: TradePhase::Open,
+            legs: plan
+                .legs
+                .iter()
+                .map(|leg| Leg {
+                    client_order_id: leg.new_client_order_id.to_string(),
+                    price: leg.price.unwrap_or_default(),
+                    quantity: leg.quantity,
+                    immediate: leg.time_in_force == Some(TimeInForce::Ioc),
+                    state: LegState::Planned,
+                    sent_at_ms: 0,
+                    order_id: None,
+                    filled: Decimal::ZERO,
+                    avg_price: None,
+                })
+                .collect(),
+            position_id: None,
+            remaining: Decimal::ZERO,
+            gone_qty: Decimal::ZERO,
+            absent_since_ms: None,
+            excess_since_ms: None,
+            foreign: false,
+            protected_qty: Decimal::ZERO,
+            stop_attempts: 0,
+            close_attempts: 0,
+            tp_planned_qty: Decimal::ZERO,
+            take_profits: Vec::new(),
+            closed_at_ms: None,
+            realized_pnl: None,
+            issue: None,
+        };
+        self.place_legs(&mut trade, &plan, &mandate).await;
+
+        for pass in 0..OPEN_PASSES {
+            if pass > 0 {
+                tokio::time::sleep(self.desk.timing.poll).await;
+            }
+            if matches!(self.sync(&mut trade).await, Ok(true)) {
+                break;
+            }
+        }
+        self.desk.wake();
+        Ok(trade)
+    }
+
+    async fn check_clock(&self) -> Result<(), Refused> {
+        let before = clock_ms();
+        let server = self.client.server_time().await?;
+        let after = clock_ms();
+        if server.saturating_add(MAX_SKEW_MS) < before || server > after.saturating_add(MAX_SKEW_MS)
+        {
+            return Err(BrokerError::ClockSkew.into());
+        }
+        Ok(())
+    }
+
+    /// WEEX merges same-side orders into one position and leverage applies
+    /// to both sides, so a copied trade needs the symbol to itself. This is
+    /// also what makes everything found on the symbol later attributable.
+    async fn check_symbol_unused(&self, symbol: &Symbol) -> Result<(), Refused> {
+        let positions = self.client.positions().await?;
+        let held = positions
+            .iter()
+            .any(|p| p.symbol == symbol.as_str() && !p.size.is_zero());
+        if held
+            || !self.client.open_orders(Some(symbol), 0).await?.is_empty()
+            || !self
+                .client
+                .open_algo_orders(Some(symbol), 1)
+                .await?
+                .is_empty()
+        {
+            return Err(BrokerError::SymbolInUse.into());
+        }
+        Ok(())
+    }
+
+    async fn rules(&self, symbol: &Symbol) -> Result<SymbolRules, Refused> {
+        let info = self.client.exchange_info(Some(symbol)).await?;
+        info.symbols
+            .iter()
+            .find(|info| info.symbol == symbol.as_str())
+            .and_then(|info| SymbolRules::try_from(info).ok())
+            .ok_or(Reject::SymbolRulesMissing.into())
+    }
+
+    /// Equity (an unrealised loss counts, a gain does not) and free balance.
+    async fn equity(&self) -> Result<(Decimal, Decimal), WeexError> {
+        let balances = self.client.balances().await?;
+        Ok(balances.iter().find(|b| b.asset == "USDT").map_or(
+            (Decimal::ZERO, Decimal::ZERO),
+            |b| {
+                let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
+                (b.balance + unrealized, b.available_balance)
+            },
+        ))
+    }
+
+    /// Evaluate the signal and set isolated margin and leverage. Setting them
+    /// takes time, so the signal is evaluated again on a fresh quote after
+    /// every change; the returned plan matches what WEEX has confirmed.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare(
+        &self,
+        request: &OpenRequest,
+        mandate: &Mandate,
+        signal: &Signal,
+        symbol: &Symbol,
+        rules: SymbolRules,
+        equity: Decimal,
+        available: Decimal,
+    ) -> Result<EntryPlan, Refused> {
+        let environment = self.client.environment();
+        let mut config = self.client.symbol_config(symbol).await?;
+        for _ in 0..3 {
+            // In separated mode every order opens a position of its own.
+            if config.separated_type != "COMBINED" {
+                return Err(BrokerError::PositionMode.into());
+            }
+            let ticker = self.client.book_ticker(symbol).await?;
+            let market = Market {
+                environment,
+                quote: Quote {
+                    bid: ticker.bid_price,
+                    ask: ticker.ask_price,
+                },
+                taker_fee: rules.taker_fee,
+                rules: Some(rules.clone()),
+                maintenance_margin_pct: None,
+            };
+            let now = clock_ms();
+            let state = self.risk_state(equity, available, now)?;
+            let plan = evaluate_entry(mandate, &state, signal, &market, now)?;
+            if isolated_at(&config, plan.leverage) {
+                return Ok(plan);
+            }
+            // Outcomes are judged by reading the configuration back.
+            if config.margin_type != "ISOLATED" {
+                self.may_enter(&request.strategy_id, mandate)?;
+                if let Err(error) = self.client.set_isolated_margin(symbol).await {
+                    tracing::warn!(%error, "setting isolated margin failed");
+                }
+            }
+            self.may_enter(&request.strategy_id, mandate)?;
+            if let Err(error) = self
+                .client
+                .set_isolated_leverage(symbol, plan.leverage)
+                .await
+            {
+                tracing::warn!(%error, "setting leverage failed");
+            }
+            config = self.client.symbol_config(symbol).await?;
+        }
+        Err(BrokerError::ExchangeUnavailable.into())
+    }
+
+    fn risk_state(
+        &self,
+        equity: Decimal,
+        available: Decimal,
+        now: u64,
+    ) -> Result<RiskState, Reject> {
+        let halted = self.desk.halted.load(Ordering::SeqCst);
+        let ledger = self.desk.ledger();
+        ledger
+            .ledger()
+            .risk_state(halted, equity, available, now)
+            .ok_or(Reject::InvalidState)
+    }
+
+    /// Send the legs in order. Stops at the first leg that is not confirmed:
+    /// no further order goes out while one is unknown.
+    async fn place_legs(&self, trade: &mut CopiedTrade, plan: &EntryPlan, mandate: &Mandate) {
+        for (i, order) in plan.legs.iter().enumerate() {
+            trade.legs[i].state = LegState::Sent;
+            trade.legs[i].sent_at_ms = clock_ms();
+            if !self.save(trade) || self.may_enter(&trade.strategy_id, mandate).is_err() {
+                trade.legs[i].state = LegState::NotPlaced;
+                break;
+            }
+            match self.client.place_order(order).await {
+                Ok(ack) => {
+                    trade.legs[i].state = LegState::Live;
+                    trade.legs[i].order_id = Some(ack.order_id);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "entry order not confirmed");
+                    if error.definitely_not_executed() {
+                        trade.legs[i].state = LegState::NotPlaced;
+                        trade.issue = Some(TradeIssue::EntryRejected);
+                    }
+                    break;
+                }
+            }
+        }
+        drop_planned(trade);
+        self.save(trade);
+    }
+
+    // ---- reconcile ----
+
+    /// One watchdog pass over every open trade. False when something could
+    /// not be read.
+    pub async fn pass(&self) -> bool {
+        let _sequence = self.desk.sequence.lock().await;
+        let flatten = flatten_since(self.store, self.desk);
+        let mut ok = true;
+        let keys = self.desk.ledger().ledger().open_keys();
+        for key in keys {
+            let trade = self.desk.ledger().ledger().find(&key).cloned();
+            let Some(mut trade) = trade else { continue };
+            // Never sent: a crash came between planning and sending.
+            drop_planned(&mut trade);
+            if flatten.is_some() {
+                trade.phase = TradePhase::Closing;
+            }
+            if let Err(error) = self.sync(&mut trade).await {
+                tracing::warn!(%error, "copied trade not reconciled");
+                ok = false;
+            }
+        }
+        if ok {
+            self.desk.reconciled.store(true, Ordering::SeqCst);
+        }
+        finish_flatten(self.store, self.desk, flatten);
+        if let Err(error) = self.check_weekly_limit().await {
+            tracing::warn!(%error, "weekly limit not checked");
+            ok = false;
+        }
+        self.desk.ledger().archive(clock_ms());
+        ok
+    }
+
+    async fn check_weekly_limit(&self) -> Result<(), WeexError> {
+        let now = clock_ms();
+        // The balance only matters once there is a loss.
+        if self.desk.ledger().ledger().realized_week(now) >= Decimal::ZERO {
+            return Ok(());
+        }
+        let (equity, available) = self.equity().await?;
+        let Ok(state) = self.risk_state(equity, available, now) else {
+            return Ok(());
+        };
+        let enabled: Vec<(StrategyId, Mandate)> = lock(self.store)
+            .env_mut(self.desk.environment)
+            .state()
+            .strategies
+            .iter()
+            .filter(|(_, record)| record.enabled)
+            .map(|(id, record)| (id.clone(), record.mandate.clone()))
+            .collect();
+        for (id, mandate) in enabled {
+            if weekly_limit_reached(&mandate, &state) {
+                self.auto_disable(&id, AutoDisable::WeeklyLimit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring one trade a step closer to its goal: entries resolved, position
+    /// fully covered by stops, take-profits placed; or, when `closing`,
+    /// everything gone. True when nothing is left to do for now. The ledger
+    /// is written whenever the trade changed, also on an error.
+    async fn sync(&self, trade: &mut CopiedTrade) -> Result<bool, WeexError> {
+        let result = self.sync_steps(trade).await;
+        // Compared with what is written, not with the state before: the steps
+        // write in between.
+        let written = self.desk.ledger().ledger().find(&trade.key()) == Some(&*trade);
+        if !written {
+            self.save(trade);
+        }
+        result
+    }
+
+    async fn sync_steps(&self, trade: &mut CopiedTrade) -> Result<bool, WeexError> {
+        if !trade.is_open() {
+            return Ok(true);
+        }
+        let symbol = Symbol::new(&trade.symbol)?;
+        let mut fresh = self.observe(trade, &symbol).await?;
+
+        // A position that is gone ends the trade: what fills later is closed.
+        let gone = if trade.remaining.is_zero() && trade.expected() > Decimal::ZERO {
+            let exits = self.exits(trade, &symbol).await?;
+            let absent = trade
+                .absent_since_ms
+                .map_or(0, |since| clock_ms().saturating_sub(since));
+            if exits.0 < trade.filled() && absent < millis(self.desk.timing.gone) {
+                // Possibly just not listed yet.
+                if !self.may_rest(&trade.strategy_id) || trade.phase == TradePhase::Closing {
+                    self.cancel_entries(trade).await?;
+                }
+                return Ok(false);
+            }
+            trade.phase = TradePhase::Closing;
+            trade.gone_qty = trade.filled();
+            trade.position_id = None;
+            trade.absent_since_ms = None;
+            trade.protected_qty = Decimal::ZERO;
+            true
+        } else {
+            false
+        };
+
+        let cancel = trade.phase == TradePhase::Closing || !self.may_rest(&trade.strategy_id);
+        if cancel && trade.has_pending() {
+            self.cancel_entries(trade).await?;
+            // It may have filled up to the cancel.
+            fresh = self.observe(trade, &symbol).await?;
+        }
+        if gone {
+            // Written before the orders that protected it are cancelled.
+            self.save(trade);
+        }
+
+        if trade.remaining > Decimal::ZERO {
+            if trade.phase == TradePhase::Closing && !trade.is_mixed() {
+                return self.close(trade, &symbol).await;
+            }
+            if !self.protect(trade, &symbol).await? {
+                trade.phase = TradePhase::Closing;
+                trade.issue = Some(TradeIssue::StopMissing);
+                self.save(trade);
+                self.auto_disable(&trade.strategy_id, AutoDisable::StopFailed);
+                if !trade.is_mixed() {
+                    return self.close(trade, &symbol).await;
+                }
+                return Ok(false);
+            }
+            if !fresh {
+                return Err(ENTRY_UNREADABLE);
+            }
+            if trade.is_mixed() {
+                return Ok(false);
+            }
+            self.place_take_profits(trade, &symbol).await?;
+            return Ok(!trade.in_motion() && trade.remaining >= trade.expected());
+        }
+        if !fresh {
+            return Err(ENTRY_UNREADABLE);
+        }
+        if trade.has_pending() || trade.expected() > Decimal::ZERO {
+            return Ok(!trade.in_motion() && trade.expected().is_zero() && !cancel);
+        }
+        self.finish(trade, &symbol).await
+    }
+
+    /// Read positions, then entry orders, and update the trade. In this
+    /// order the orders are never older than the positions, so a position
+    /// larger than the fills is not a fill that was read too late. False
+    /// when an entry order could not be read: the position is then still
+    /// taken over and protected, up to what that order may have filled.
+    async fn observe(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let positions = self.client.positions().await?;
+        let held = positions
+            .iter()
+            .any(|p| p.symbol == trade.symbol && p.side == trade.side && !p.size.is_zero());
+        let fresh = self.refresh_legs(trade, symbol, held).await;
+        let mut most = trade.expected() + trade.pending(LegState::Sent);
+        if !fresh {
+            most += trade.pending(LegState::Live);
+        }
+        let confirm = millis(self.desk.timing.confirm);
+        observe_position(trade, &positions, most, clock_ms(), confirm);
+        Ok(fresh)
+    }
+
+    /// Update every entry order that can still change: by order id, else by
+    /// client order id in the open orders and the history. One not found for
+    /// [`Timing::unresolved`] stops the strategy; without an order id and
+    /// without a position (`held`) it was then never placed. With a position
+    /// it stays unknown: the position is protected and needs the owner. True
+    /// when every order was read or settled.
+    async fn refresh_legs(&self, trade: &mut CopiedTrade, symbol: &Symbol, held: bool) -> bool {
+        let deadline = millis(self.desk.timing.unresolved);
+        // Read once, and only when an id lookup is not enough.
+        let mut listed: Option<Result<Vec<Order>, WeexError>> = None;
+        let (mut fresh, mut overdue) = (true, false);
+        for i in 0..trade.legs.len() {
+            let leg = &trade.legs[i];
+            if !matches!(leg.state, LegState::Sent | LegState::Live) {
+                continue;
+            }
+            let mut order = None;
+            if let Some(id) = leg.order_id {
+                match self.client.order(id).await {
+                    Ok(found) => order = Some(found),
+                    Err(error) => tracing::warn!(%error, "entry order not readable by id"),
+                }
+            }
+            if order.is_none() && listed.is_none() {
+                listed = Some(self.list_orders(trade, symbol).await);
+            }
+            let leg = &mut trade.legs[i];
+            if order.is_none() {
+                if let Some(Ok(orders)) = &listed {
+                    order = orders
+                        .iter()
+                        .find(|order| order.client_order_id == leg.client_order_id)
+                        .cloned();
+                }
+            }
+            let late = clock_ms().saturating_sub(leg.sent_at_ms) >= deadline;
+            if order.is_some_and(|order| leg.update(&order)) {
+                // An immediate order cannot still be working by then.
+                overdue |= late && leg.immediate && leg.state == LegState::Live;
+                continue;
+            }
+            overdue |= late;
+            if leg.state == LegState::Live || !matches!(listed, Some(Ok(_))) {
+                fresh = false;
+            } else if late && !held {
+                leg.state = LegState::NotPlaced;
+            }
+        }
+        if overdue {
+            trade.issue = Some(TradeIssue::OrderUnresolved);
+            self.auto_disable(&trade.strategy_id, AutoDisable::OrderUnresolved);
+        }
+        fresh
+    }
+
+    /// Open orders first, then the history: an order that finishes in
+    /// between is then in the history.
+    async fn list_orders(
+        &self,
+        trade: &CopiedTrade,
+        symbol: &Symbol,
+    ) -> Result<Vec<Order>, WeexError> {
+        let mut orders = Vec::new();
+        for page in 0..MAX_PAGES {
+            let batch = self.client.open_orders(Some(symbol), page).await?;
+            let last = batch.len() < 100;
+            orders.extend(batch);
+            if last {
+                orders.extend(self.history(trade, symbol).await?);
+                return Ok(orders);
+            }
+        }
+        Err(WeexError::TooLarge)
+    }
+
+    /// Orders of the symbol since the trade opened.
+    async fn history(&self, trade: &CopiedTrade, symbol: &Symbol) -> Result<Vec<Order>, WeexError> {
+        let end = clock_ms().saturating_add(MAX_SKEW_MS);
+        let start = trade
+            .opened_at_ms
+            .saturating_sub(MAX_SKEW_MS)
+            .max(end.saturating_sub(MAX_HISTORY_MS));
+        let mut orders = Vec::new();
+        for page in 0..MAX_PAGES {
+            let batch = self
+                .client
+                .order_history(Some(symbol), Some(start), Some(end), page)
+                .await?;
+            let last = batch.len() < 100;
+            orders.extend(batch);
+            if last {
+                return Ok(orders);
+            }
+        }
+        Err(WeexError::TooLarge)
+    }
+
+    async fn exits(
+        &self,
+        trade: &CopiedTrade,
+        symbol: &Symbol,
+    ) -> Result<(Decimal, Decimal), WeexError> {
+        Ok(trade.realized(&self.history(trade, symbol).await?))
+    }
+
+    /// Cancel every entry order that can still fill. A failed cancel shows
+    /// when the order is read next, and is then repeated.
+    async fn cancel_entries(&self, trade: &CopiedTrade) -> Result<(), WeexError> {
+        for leg in &trade.legs {
+            let target = match (leg.state, leg.order_id) {
+                (LegState::Live, Some(id)) => CancelTarget::OrderId(id),
+                (LegState::Sent, _) => {
+                    CancelTarget::ClientOrderId(ClientOrderId::new(&leg.client_order_id)?)
+                }
+                _ => continue,
+            };
+            if let Err(error) = self.client.cancel_order(&target).await {
+                tracing::warn!(%error, "entry cancel not confirmed");
+            }
+        }
+        Ok(())
+    }
+
+    // ---- protection ----
+
+    async fn algo_orders(&self, trade: &CopiedTrade) -> Result<Vec<AlgoOrder>, WeexError> {
+        let symbol = Symbol::new(&trade.symbol)?;
+        let mut orders = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let batch = self.client.open_algo_orders(Some(&symbol), page).await?;
+            let last = batch.len() < 100;
+            orders.extend(batch.into_iter().filter(|order| is_own(trade, order)));
+            if last {
+                return Ok(orders);
+            }
+        }
+        Err(WeexError::TooLarge)
+    }
+
+    /// Make sure stop-loss orders for the whole position are listed on the
+    /// exchange. The stop attached to the entry gets [`Timing::stop_grace`]
+    /// to appear; then the missing quantity gets a stop of its own. False
+    /// when the position is still not covered after that.
+    async fn protect(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let timing = self.desk.timing;
+        let started = Instant::now();
+        let mut placed: Option<Instant> = None;
+        loop {
+            let covered = match self.algo_orders(trade).await {
+                Ok(orders) => covered(trade, &orders),
+                // Seen covered before and only the read fails now: retry in
+                // the next pass instead of closing a protected position.
+                Err(error) if trade.protected_qty >= trade.remaining => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "stop-loss orders not readable");
+                    Decimal::ZERO
+                }
+            };
+            trade.protected_qty = covered;
+            if covered >= trade.remaining {
+                return Ok(true);
+            }
+            match placed {
+                None if started.elapsed() >= timing.stop_grace => {
+                    trade.stop_attempts += 1;
+                    self.save(trade);
+                    let request = TpSlRequest {
+                        symbol: symbol.clone(),
+                        client_algo_id: client_order_id(
+                            &trade.key(),
+                            &format!("stop{}", trade.stop_attempts),
+                        ),
+                        plan_type: PlanType::StopLoss,
+                        trigger_price: trade.stop_loss,
+                        execute_price: None,
+                        quantity: Some(trade.remaining - covered),
+                        position_side: trade.side,
+                        trigger_price_type: Some(WorkingType::ContractPrice),
+                    };
+                    if let Err(error) = self.client.place_tp_sl(&request).await {
+                        tracing::error!(%error, "stop-loss order not confirmed");
+                        if error.definitely_not_executed() {
+                            return Ok(false);
+                        }
+                    }
+                    placed = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() >= timing.confirm => return Ok(false),
+                _ => tokio::time::sleep(timing.poll).await,
+            }
+        }
+    }
+
+    /// Place take-profits for quantity that filled since the last time, once
+    /// no entry order is half filled. Each is sent once. ponytail: a refused
+    /// one is reported, not retried; the stop-loss covers the position.
+    async fn place_take_profits(
+        &self,
+        trade: &mut CopiedTrade,
+        symbol: &Symbol,
+    ) -> Result<(), WeexError> {
+        let filling = trade
+            .legs
+            .iter()
+            .any(|leg| leg.state == LegState::Live && leg.filled > Decimal::ZERO);
+        let new = (trade.filled() - trade.tp_planned_qty).min(trade.remaining);
+        if new > Decimal::ZERO && !filling && !trade.tps.is_empty() {
+            let Ok(rules) = self.rules(symbol).await else {
+                return Err(WeexError::InvalidInput("no symbol rules"));
+            };
+            let key = format!("{}/{}", trade.key(), trade.take_profits.len());
+            let orders =
+                take_profit_orders(&trade.strategy, &rules, trade.side, &trade.tps, new, &key);
+            trade.tp_planned_qty = trade.filled();
+            trade
+                .take_profits
+                .extend(orders.into_iter().filter_map(|order| {
+                    Some(TakeProfit {
+                        client_algo_id: order.client_algo_id.to_string(),
+                        trigger_price: order.trigger_price,
+                        quantity: order.quantity?,
+                        sent: false,
+                    })
+                }));
+        }
+        for i in 0..trade.take_profits.len() {
+            if trade.take_profits[i].sent || self.desk.halted.load(Ordering::SeqCst) {
+                continue;
+            }
+            trade.take_profits[i].sent = true;
+            let saved = self.save(trade);
+            if !saved || self.desk.halted.load(Ordering::SeqCst) {
+                // Placed by a pass after the halt.
+                trade.take_profits[i].sent = false;
+                return Ok(());
+            }
+            let tp = &trade.take_profits[i];
+            let request = TpSlRequest {
+                symbol: symbol.clone(),
+                client_algo_id: ClientOrderId::new(&tp.client_algo_id)?,
+                plan_type: PlanType::TakeProfit,
+                trigger_price: tp.trigger_price,
+                execute_price: None,
+                quantity: Some(tp.quantity),
+                position_side: trade.side,
+                trigger_price_type: Some(WorkingType::ContractPrice),
+            };
+            if let Err(error) = self.client.place_tp_sl(&request).await {
+                tracing::warn!(%error, "take-profit order not confirmed");
+                trade.issue = Some(TradeIssue::TakeProfitMissing);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- close ----
+
+    /// Close the position by symbol and position id and wait until it is no
+    /// longer listed. Its stop-loss stays until then. Repeating this after an
+    /// unknown outcome is safe: it names one position and can only close it.
+    async fn close(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let Some(position_id) = trade.position_id else {
+            return Ok(false);
+        };
+        trade.close_attempts += 1;
+        self.save(trade);
+        if let Err(error) = self.client.close_position(symbol, position_id).await {
+            tracing::warn!(%error, "position close not confirmed");
+        }
+        let started = Instant::now();
+        loop {
+            let positions = self.client.positions().await;
+            let closed = positions.as_ref().is_ok_and(|list| {
+                !list
+                    .iter()
+                    .any(|p| p.id == position_id && !p.size.is_zero())
+            });
+            if closed {
+                // The next pass finds the exits and cleans up.
+                trade.remaining = Decimal::ZERO;
+                trade.absent_since_ms = Some(clock_ms());
+                return Ok(false);
+            }
+            if started.elapsed() >= self.desk.timing.confirm {
+                if trade.close_attempts >= MAX_CLOSE_ATTEMPTS {
+                    trade.issue = Some(TradeIssue::CloseFailed);
+                    self.auto_disable(&trade.strategy_id, AutoDisable::CloseFailed);
+                }
+                return positions.map(|_| false);
+            }
+            tokio::time::sleep(self.desk.timing.poll).await;
+        }
+    }
+
+    /// Nothing is open any more: cancel the conditional orders left behind,
+    /// so they cannot act on a later trade, and book the result.
+    async fn finish(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        for order in self.algo_orders(trade).await? {
+            if let Err(error) = self.client.cancel_algo_order(order.algo_id).await {
+                tracing::warn!(%error, "conditional cancel not confirmed");
+            }
+        }
+        if !self.algo_orders(trade).await?.is_empty() {
+            return Ok(false);
+        }
+        let filled = trade.filled();
+        let (exited, pnl) = if filled > Decimal::ZERO {
+            self.exits(trade, symbol).await?
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
+        // A position whose entry order was never found has no known result.
+        let unexplained = filled.is_zero() && trade.position_id.is_some();
+        trade.realized_pnl = Some(if exited >= filled && !unexplained {
+            pnl
+        } else {
+            trade.issue = Some(TradeIssue::PnlEstimated);
+            pnl.min(-trade.risk)
+        });
+        trade.phase = TradePhase::Closed;
+        trade.closed_at_ms = Some(clock_ms());
+        Ok(true)
+    }
+}
+
+fn drop_planned(trade: &mut CopiedTrade) {
+    for leg in &mut trade.legs {
+        if leg.state == LegState::Planned {
+            leg.state = LegState::NotPlaced;
+        }
+    }
+}
+
+/// Update position id, open quantity and the excess marks from a position
+/// list. The symbol had no position when the trade opened, so a same-side
+/// position of at most `most`, what our orders can have filled, is ours. A
+/// larger one also holds someone else's quantity, and one that appears while
+/// nothing of ours can have filled is foreign.
+fn observe_position(
+    trade: &mut CopiedTrade,
+    positions: &[Position],
+    most: Decimal,
+    now: u64,
+    confirm_ms: u64,
+) {
+    let candidates: Vec<&Position> = positions
+        .iter()
+        .filter(|p| {
+            p.symbol == trade.symbol
+                && p.side == trade.side
+                && p.size > Decimal::ZERO
+                && trade.position_id.is_none_or(|id| id == p.id)
+        })
+        .collect();
+    trade.remaining = Decimal::ZERO;
+    if most.is_zero() {
+        return;
+    }
+    let Some(first) = candidates.first() else {
+        if trade.expected() > Decimal::ZERO {
+            trade.absent_since_ms.get_or_insert(now);
+        }
+        return;
+    };
+    trade.absent_since_ms = None;
+    let size: Decimal = candidates.iter().map(|p| p.size).sum();
+    // Combined mode has one position per side; more cannot be told apart.
+    if candidates.len() == 1 {
+        trade.position_id = Some(first.id);
+    }
+    if size > most || candidates.len() > 1 {
+        let since = *trade.excess_since_ms.get_or_insert(now);
+        // Not on the first read: an order report may lag behind.
+        if now.saturating_sub(since) >= confirm_ms {
+            trade.foreign = true;
+            trade.issue = Some(TradeIssue::ForeignQuantity);
+        }
+    } else {
+        trade.excess_since_ms = None;
+    }
+    trade.remaining = most.min(size);
+}
+
+/// A conditional order of this trade: named by the broker, or the stop WEEX
+/// made from the entry order, which has the trade's exact trigger price.
+fn is_own(trade: &CopiedTrade, order: &AlgoOrder) -> bool {
+    order.symbol == trade.symbol
+        && order.position_side == trade.side
+        && (is_stop(trade, order)
+            || trade
+                .take_profits
+                .iter()
+                .any(|tp| tp.client_algo_id == order.client_algo_id))
+}
+
+fn is_stop(trade: &CopiedTrade, order: &AlgoOrder) -> bool {
+    order.trigger_price == Some(trade.stop_loss)
+}
+
+/// Quantity covered by stop-loss orders that are waiting for their trigger.
+/// Anything unclear counts as not covered; `Unactivated` too, as it may
+/// belong to an entry that has not filled.
+fn covered(trade: &CopiedTrade, orders: &[AlgoOrder]) -> Decimal {
+    orders
+        .iter()
+        .filter(|order| {
+            is_stop(trade, order)
+                && matches!(
+                    order.algo_status,
+                    OrderStatus::New | OrderStatus::Pending | OrderStatus::Untriggered
+                )
+        })
+        .map(|order| {
+            if order.close_position {
+                trade.remaining
+            } else {
+                order.quantity.unwrap_or_default()
+            }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests;

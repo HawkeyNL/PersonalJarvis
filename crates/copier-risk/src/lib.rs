@@ -396,7 +396,7 @@ pub struct Signal {
 }
 
 /// Why a signal or follow-up was refused. The first failing check wins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum Reject {
     #[error("mandate is invalid")]

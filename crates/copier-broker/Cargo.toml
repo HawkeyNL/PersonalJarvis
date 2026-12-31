@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 jarvis-copier-risk = { path = "../copier-risk" }
+jarvis-signal-template = { path = "../signal-template" }
 jarvis-weex = { path = "../weex" }
 jarvis-client-core.workspace = true
 jarvis-observability.workspace = true
@@ -28,4 +29,5 @@ zeroize = "1"
 # Parity test only: the pinned device key file must parse exactly as the
 # other brokers parse it. Not linked into the broker binary.
 jarvis-privileged.workspace = true
+jarvis-weex = { path = "../weex", features = ["test-util"] }
 tempfile = "3"

@@ -8,9 +8,10 @@
 //! [`MAX_REQUEST_BYTES`], answered by one JSON reply line of at most
 //! [`MAX_REPLY_BYTES`], then the broker closes the connection.
 //!
-//! This version places no orders: [`BrokerRequest::Open`] and
-//! [`BrokerRequest::Followup`] answer `not_implemented`, and a requested
-//! flatten is recorded but not executed.
+//! [`BrokerRequest::Open`] turns a parsed signal into orders ([`exec`]):
+//! the broker sizes and checks it against the mandate and the live account
+//! itself, and records every trade in its own [`ledger`].
+//! [`BrokerRequest::Followup`] still answers `not_implemented`.
 //!
 //! Who may change what:
 //! - `Halt` needs no signature and is always accepted.
@@ -23,10 +24,15 @@
 //!   live credentials are present ([`creds`]); simulation never needs live
 //!   to be enabled or configured.
 
-use jarvis_copier_risk::{Environment, Mandate};
+use jarvis_copier_risk::{Environment, Mandate, Reject};
+use jarvis_signal_template::Intent;
+use jarvis_weex::PositionSide;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 pub mod creds;
+pub mod exec;
+pub mod ledger;
 pub mod server;
 pub mod signed;
 pub mod state;
@@ -77,15 +83,69 @@ impl From<StrategyId> for String {
     }
 }
 
+/// Id of the chat message a signal came from: 1-64 of `A-Z`, `a-z`, `0-9`,
+/// `_` and `-`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MessageId(String);
+
+impl MessageId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for MessageId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            Ok(Self(value))
+        } else {
+            Err("invalid message id")
+        }
+    }
+}
+
+impl From<MessageId> for String {
+    fn from(id: MessageId) -> Self {
+        id.0
+    }
+}
+
+/// A parsed entry signal. Core sends what the message says, never a size,
+/// leverage or order: those follow from the mandate and the live account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    pub strategy_id: StrategyId,
+    pub environment: Environment,
+    pub message_id: MessageId,
+    /// Unix milliseconds the message was posted. The signal's age counts
+    /// from here, also after an edit: an edit never makes it fresh again.
+    pub posted_at_ms: u64,
+    /// Unix milliseconds of the edit this text comes from, if any.
+    #[serde(default)]
+    pub edited_at_ms: Option<u64>,
+    /// Output of the approved template. `instrument` is the WEEX symbol of
+    /// this environment.
+    pub intent: Intent,
+}
+
 /// The complete set of requests the broker serves.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerRequest {
     Status {},
     /// Stop all new copier activity in one environment, or in both when
-    /// `environment` is absent. `flatten` also asks to close the copier's
-    /// own positions; it is recorded, and executing it comes with order
-    /// execution.
+    /// `environment` is absent, and cancel the copier's resting entry
+    /// orders. `flatten` also closes the copier's own positions in the
+    /// background; `flatten_pending` stays set, and Resume is refused, until
+    /// all of them are closed.
     Halt {
         flatten: bool,
         #[serde(default)]
@@ -105,11 +165,14 @@ pub enum BrokerRequest {
         strategy_id: StrategyId,
         environment: Environment,
     },
-    /// Trading requests. Their payload is defined with order execution; this
-    /// version answers `not_implemented`.
+    /// Copy one entry signal. Safe to repeat: a message opens at most one
+    /// trade per strategy and environment. The reply may time out while the
+    /// orders are still being placed; repeat the request or read the status.
     Open {
-        strategy_id: StrategyId,
+        request: Box<OpenRequest>,
     },
+    /// Its payload is defined with follow-up execution; this version answers
+    /// `not_implemented`.
     Followup {
         strategy_id: StrategyId,
     },
@@ -135,8 +198,8 @@ impl BrokerRequest {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
             Self::Tighten { strategy_id, .. }
             | Self::Disable { strategy_id, .. }
-            | Self::Open { strategy_id }
             | Self::Followup { strategy_id } => Some(strategy_id),
+            Self::Open { request } => Some(&request.strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } => None,
         }
     }
@@ -197,6 +260,22 @@ pub enum BrokerError {
     TooManyStrategies,
     #[error("broker state unavailable")]
     StateUnavailable,
+    #[error("copied positions are still being closed")]
+    FlattenPending,
+    #[error("no exchange credentials for this environment")]
+    CredentialsMissing,
+    #[error("strategy is disabled")]
+    StrategyDisabled,
+    #[error("open trades are not reconciled with the exchange yet")]
+    NotReconciled,
+    #[error("exchange unavailable")]
+    ExchangeUnavailable,
+    #[error("the local clock differs too much from the exchange")]
+    ClockSkew,
+    #[error("the account holds a position or order on this symbol that is not a copied trade")]
+    SymbolInUse,
+    #[error("the account must use combined, isolated positions on this symbol")]
+    PositionMode,
 }
 
 /// Per-environment flags in [`StatusReply`].
@@ -225,6 +304,104 @@ pub enum Issue {
     /// was switched off or its credentials are gone. No production order may
     /// be placed until live is back, and Status shows why.
     ProductionMandatesWhileLiveDisabled,
+    /// An environment's ledger was missing or corrupt at start: it starts
+    /// empty and halted. Positions opened before are unknown to the broker
+    /// and need the owner.
+    LedgerReset,
+    /// The last ledger write failed; that environment is halted.
+    LedgerNotPersisted,
+    /// The broker disabled a strategy itself: see
+    /// [`StrategyStatus::disabled_reason`].
+    StrategyAutoDisabled,
+    /// An open trade carries a [`TradeIssue`], or is not watched because
+    /// its environment has no exchange client.
+    TradeNeedsAttention,
+}
+
+/// Why the broker disabled a strategy by itself. Only a newly signed mandate
+/// enables it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoDisable {
+    WeeklyLimit,
+    /// A filled entry could not be given a confirmed stop-loss.
+    StopFailed,
+    /// An order's outcome stayed unknown.
+    OrderUnresolved,
+    /// A copied position could not be closed.
+    CloseFailed,
+}
+
+/// Something about one trade the owner should look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradeIssue {
+    /// WEEX refused an entry order.
+    EntryRejected,
+    /// An entry order's outcome stayed unknown and it was never found.
+    OrderUnresolved,
+    /// A take-profit order was refused or not confirmed. The stop-loss still
+    /// covers the position.
+    TakeProfitMissing,
+    /// The position is larger than what the copier bought, so it holds
+    /// someone else's quantity. The broker keeps the stop-loss in place but
+    /// never closes such a position; the owner must.
+    ForeignQuantity,
+    /// No confirmed stop-loss. The broker is closing the position, unless it
+    /// also holds foreign quantity.
+    StopMissing,
+    CloseFailed,
+    /// The exits were not all found; the full budgeted risk is booked as the
+    /// loss.
+    PnlEstimated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradePhase {
+    Open,
+    /// Being closed: entries cancelled, position closed, then its
+    /// conditional orders cancelled.
+    Closing,
+    Closed,
+}
+
+/// One copied trade as Status and Open report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeStatus {
+    pub strategy_id: StrategyId,
+    pub message_id: MessageId,
+    pub symbol: String,
+    pub side: PositionSide,
+    pub phase: TradePhase,
+    /// An entry order's outcome is unknown and being looked up.
+    pub reconciling: bool,
+    /// The whole position is covered by confirmed stop-loss orders.
+    pub protected: bool,
+    /// Entry quantity filled so far.
+    pub filled: Decimal,
+    /// Quantity still open.
+    pub remaining: Decimal,
+    pub entry: Decimal,
+    pub stop_loss: Decimal,
+    pub opened_at_ms: u64,
+    pub closed_at_ms: Option<u64>,
+    /// Realised PnL in USDT after fees, once closed.
+    pub realized_pnl: Option<Decimal>,
+    pub issue: Option<TradeIssue>,
+}
+
+/// Answer to [`BrokerRequest::Open`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum OpenReply {
+    /// Orders were sent. The trade may still be filling, or already closed
+    /// when nothing filled.
+    Accepted { trade: Box<TradeStatus> },
+    /// This message already has a trade; nothing was sent.
+    Duplicate { trade: Box<TradeStatus> },
+    /// The risk checks refused the signal; nothing was sent.
+    Rejected { reason: Reject },
 }
 
 /// Answer to [`BrokerRequest::Status`]: states, hashes the owner signs
@@ -253,7 +430,12 @@ pub struct EnvironmentStatus {
     /// The `expected_state_sha256` a `Resume` approval for this environment
     /// must carry.
     pub halt_sha256: String,
+    /// Open trades match the exchange as of the last restart; Open is
+    /// refused until they do.
+    pub reconciled: bool,
     pub strategies: Vec<StrategyStatus>,
+    /// Every open trade and the most recent closed ones.
+    pub trades: Vec<TradeStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +447,8 @@ pub struct StrategyStatus {
     /// The `expected_state_sha256` a `SetMandate` approval for this strategy
     /// must carry.
     pub mandate_sha256: String,
+    /// Set when the broker disabled the strategy itself.
+    pub disabled_reason: Option<AutoDisable>,
 }
 
 /// Answer to `Halt` and `Resume`: both environments.
@@ -324,10 +508,16 @@ mod tests {
             parse(r#"{"kind":"disable","strategy_id":"alpha-1","environment":"simulation"}"#),
             Ok(BrokerRequest::Disable { .. })
         ));
-        assert!(matches!(
-            parse(r#"{"kind":"open","strategy_id":"alpha"}"#),
-            Ok(BrokerRequest::Open { .. })
-        ));
+        let open = |intent: &str| {
+            parse(&format!(
+                r#"{{"kind":"open","request":{{"strategy_id":"alpha","environment":"simulation",
+                "message_id":"1200","posted_at_ms":1,"intent":{intent}}}}}"#
+            ))
+        };
+        let intent = r#"{"instrument":"BTCUSDT","side":"buy","entry":{"market_and_limit":"61200"},"sl":"59800","tps":["64000"]}"#;
+        assert!(matches!(open(intent), Ok(BrokerRequest::Open { .. })));
+        assert!(open(&intent.replace("\"sl\"", "\"leverage\":\"5\",\"sl\"")).is_err());
+        assert!(open(&intent.replace("\"59800\"", "null")).is_err());
     }
 
     #[test]

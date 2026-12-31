@@ -7,7 +7,7 @@ use std::{
     io::Write as _,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -19,8 +19,13 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
+use jarvis_copier_risk::Environment;
+use jarvis_weex::Client;
+
 use crate::{
     creds::Clients,
+    exec::{pass_without_client, Desk, Trader},
+    ledger::LedgerStore,
     signed::PinnedKeys,
     state::{EnvStore, Store},
     BrokerError, BrokerRequest, EnvironmentStatus, Issue, Reply, StatusReply, MAX_REPLY_BYTES,
@@ -36,8 +41,14 @@ const MAX_CONNECTIONS: usize = 8;
 const ROOT_CONNECTIONS: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Opens in flight or waiting for each other. Half of Core's connections, so
+/// slow orders never keep Core from sending a Halt.
+const MAX_OPENS: usize = 4;
 /// One state change: a verify and one fsynced write.
 const EXECUTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a caller waits for an Open. The orders are not interrupted by
+/// this: the sequence runs on and its trade shows in Status.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const ROOT_UID: u32 = 0;
 
@@ -49,9 +60,47 @@ pub struct Broker {
     pub live_enabled: bool,
     /// Core's service uid: may send every request.
     pub core_uid: u32,
+    pub simulation: Desk,
+    pub production: Desk,
 }
 
 impl Broker {
+    fn desk(&self, environment: Environment) -> (&Desk, Option<&Client>) {
+        match environment {
+            Environment::Simulation => (&self.simulation, self.clients.simulation.as_ref()),
+            Environment::Production => (&self.production, self.clients.production.as_ref()),
+        }
+    }
+
+    fn trader(&self, environment: Environment) -> Result<Trader<'_>, BrokerError> {
+        let (desk, client) = self.desk(environment);
+        // Without the live gate there is no production client, so a stored
+        // production mandate can never reach an order.
+        let client = client.ok_or(match environment {
+            Environment::Simulation => BrokerError::CredentialsMissing,
+            Environment::Production => BrokerError::EnvironmentNotEnabled,
+        })?;
+        Ok(Trader {
+            store: &self.store,
+            desk,
+            client,
+        })
+    }
+
+    /// One watchdog pass; runs on a blocking thread like every sequence.
+    async fn pass(self: &Arc<Self>, environment: Environment) -> bool {
+        let broker = self.clone();
+        tokio::task::spawn_blocking(move || match broker.trader(environment) {
+            Ok(trader) => tokio::runtime::Handle::current().block_on(trader.pass()),
+            Err(_) => pass_without_client(&broker.store, broker.desk(environment).0),
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "copier watchdog pass failed");
+            false
+        })
+    }
+
     fn status(&self) -> StatusReply {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let envs = [&store.simulation, &store.production];
@@ -73,8 +122,42 @@ impl Broker {
         {
             issues.push(Issue::ProductionMandatesWhileLiveDisabled);
         }
-        let (available, present) = (self.clients.available(), self.clients.present);
-        let env_status = |env: &EnvStore, available, credentials| {
+        let desks = [&self.simulation, &self.production];
+        let ledgers = desks.map(Desk::ledger);
+        if ledgers.iter().any(|ledger| ledger.was_reset()) {
+            issues.push(Issue::LedgerReset);
+        }
+        if ledgers.iter().any(|ledger| !ledger.is_persisted()) {
+            issues.push(Issue::LedgerNotPersisted);
+        }
+        let strategies = |env: &EnvStore, ledger: &LedgerStore| {
+            let mut strategies = env.strategies();
+            for strategy in strategies.iter_mut().filter(|s| !s.enabled) {
+                strategy.disabled_reason = ledger.ledger().disabled.get(&strategy.id).copied();
+            }
+            strategies
+        };
+        let [simulation, production] = [0, 1].map(|i| strategies(envs[i], &ledgers[i]));
+        if [&simulation, &production]
+            .iter()
+            .any(|list| list.iter().any(|s| s.disabled_reason.is_some()))
+        {
+            issues.push(Issue::StrategyAutoDisabled);
+        }
+        let available = self.clients.available();
+        // Without a client nobody watches an open trade.
+        let attention = |ledger: &LedgerStore, watched: bool| {
+            let mut trades = ledger.ledger().trades.iter();
+            trades.any(|trade| trade.is_open() && (trade.issue.is_some() || !watched))
+        };
+        if attention(&ledgers[0], available.simulation)
+            || attention(&ledgers[1], available.production)
+        {
+            issues.push(Issue::TradeNeedsAttention);
+        }
+        let present = self.clients.present;
+        let env_status = |i: usize, available, credentials, strategies| {
+            let env = envs[i];
             let halt = env.halt_state();
             EnvironmentStatus {
                 available,
@@ -84,15 +167,17 @@ impl Broker {
                 halt_persisted: halt.persisted,
                 reset: env.was_reset(),
                 halt_sha256: hex::encode(env.state().halt_sha256()),
-                strategies: env.strategies(),
+                reconciled: desks[i].is_reconciled(),
+                strategies,
+                trades: ledgers[i].ledger().status(),
             }
         };
         StatusReply {
             version: env!("CARGO_PKG_VERSION").into(),
             live_enabled: self.live_enabled,
             issues,
-            simulation: env_status(&store.simulation, available.simulation, present.simulation),
-            production: env_status(&store.production, available.production, present.production),
+            simulation: env_status(0, available.simulation, present.simulation, simulation),
+            production: env_status(1, available.production, present.production, production),
         }
     }
 }
@@ -127,14 +212,25 @@ pub fn bind(socket: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serve until `shutdown` resolves, then wait up to [`DRAIN_TIMEOUT`] for
-/// requests in flight. An accept error ends the loop (systemd restarts).
+/// Serve and run the watchdogs until `shutdown` resolves, then wait up to
+/// [`DRAIN_TIMEOUT`] for requests and passes in flight. Whatever does not
+/// finish in time is abandoned: the ledger already names every order, and
+/// the next start reconciles before it accepts an Open. An accept error ends
+/// the loop (systemd restarts).
 pub async fn serve(
     listener: UnixListener,
     broker: Arc<Broker>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let slots = Slots::new();
+    let mut watchdogs = tokio::task::JoinSet::new();
+    for environment in [Environment::Simulation, Environment::Production] {
+        let broker = broker.clone();
+        watchdogs.spawn(async move {
+            let desk = broker.desk(environment).0;
+            desk.watch(|| broker.pass(environment)).await;
+        });
+    }
     tokio::pin!(shutdown);
     let result = loop {
         let stream = tokio::select! {
@@ -160,15 +256,18 @@ pub async fn serve(
             tracing::warn!(target: AUDIT, peer_uid, outcome = "busy", "copier broker request");
             continue;
         };
-        let broker = broker.clone();
-        tokio::spawn(handle(stream, broker, peer_uid, permit));
+        let (broker, opens) = (broker.clone(), slots.opens.clone());
+        tokio::spawn(handle(stream, broker, peer_uid, permit, opens));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
-    if tokio::time::timeout(DRAIN_TIMEOUT, slots.drain())
-        .await
-        .is_err()
-    {
+    broker.simulation.stop();
+    broker.production.stop();
+    let drained = async {
+        slots.drain().await;
+        while watchdogs.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(DRAIN_TIMEOUT, drained).await.is_err() {
         tracing::warn!(target: AUDIT, "copier broker stopped with requests in flight");
     }
     result
@@ -178,6 +277,7 @@ pub async fn serve(
 struct Slots {
     core: Arc<Semaphore>,
     root: Arc<Semaphore>,
+    opens: Arc<Semaphore>,
 }
 
 impl Slots {
@@ -185,6 +285,7 @@ impl Slots {
         Self {
             core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
+            opens: Arc::new(Semaphore::new(MAX_OPENS)),
         }
     }
 
@@ -205,13 +306,14 @@ impl Slots {
     }
 }
 
-/// The permit moves into the blocking task, so a state change stuck on the
-/// disk keeps its slot after the reply timed out.
+/// The permits move into the blocking task, so a state change stuck on the
+/// disk or a slow order sequence keeps its slot after the reply timed out.
 async fn handle(
     stream: UnixStream,
     broker: Arc<Broker>,
     peer_uid: u32,
     permit: OwnedSemaphorePermit,
+    opens: Arc<Semaphore>,
 ) {
     let started = Instant::now();
     let (read, mut write) = stream.into_split();
@@ -228,17 +330,7 @@ async fn handle(
     };
     let reply = match request {
         Ok(request) => match authorize(peer_uid, broker.core_uid, &request) {
-            // State changes do blocking file I/O.
-            Ok(()) => tokio::time::timeout(
-                EXECUTE_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    execute(&broker, request, OffsetDateTime::now_utc())
-                }),
-            )
-            .await
-            .map_err(|_| BrokerError::Timeout)
-            .and_then(|joined| joined.unwrap_or(Err(BrokerError::StateUnavailable))),
+            Ok(()) => run(broker, request, permit, opens).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -262,6 +354,30 @@ async fn handle(
     );
 }
 
+/// State changes and order sequences do blocking file I/O.
+async fn run(
+    broker: Arc<Broker>,
+    request: BrokerRequest,
+    permit: OwnedSemaphorePermit,
+    opens: Arc<Semaphore>,
+) -> Result<Vec<u8>, BrokerError> {
+    let (timeout, open) = match request {
+        BrokerRequest::Open { .. } => (
+            OPEN_TIMEOUT,
+            Some(opens.try_acquire_owned().map_err(|_| BrokerError::Busy)?),
+        ),
+        _ => (EXECUTE_TIMEOUT, None),
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permits = (permit, open);
+        execute(&broker, request, OffsetDateTime::now_utc())
+    });
+    tokio::time::timeout(timeout, task)
+        .await
+        .map_err(|_| BrokerError::Timeout)?
+        .unwrap_or(Err(BrokerError::StateUnavailable))
+}
+
 async fn read_request(read: impl AsyncRead + Unpin) -> Result<BrokerRequest, BrokerError> {
     let mut line = Vec::new();
     // Limit before allocation/read, not after an unbounded read_line.
@@ -276,7 +392,8 @@ async fn read_request(read: impl AsyncRead + Unpin) -> Result<BrokerRequest, Bro
     serde_json::from_slice(&line).map_err(|_| BrokerError::InvalidRequest)
 }
 
-/// The fixed dispatch. Runs on a blocking thread: state changes fsync.
+/// The fixed dispatch. Runs on a blocking thread of the runtime: state
+/// changes fsync, and Open waits there for the exchange.
 pub fn execute(
     broker: &Broker,
     request: BrokerRequest,
@@ -289,8 +406,27 @@ pub fn execute(
         BrokerRequest::Halt {
             flatten,
             environment,
-        } => encode(store().halt(environment, flatten, now)),
+        } => {
+            let desks: Vec<&Desk> = [Environment::Simulation, Environment::Production]
+                .into_iter()
+                .filter(|env| environment.is_none_or(|target| target == *env))
+                .map(|env| broker.desk(env).0)
+                .collect();
+            // Before waiting for the lock: an order sequence in flight stops
+            // at its next order.
+            for desk in &desks {
+                desk.halted.store(true, Ordering::SeqCst);
+            }
+            let reply = store().halt(environment, flatten, now);
+            for desk in &desks {
+                desk.wake();
+            }
+            encode(reply)
+        }
         BrokerRequest::Resume { signed } => {
+            if signed.operation.environment == Environment::Production {
+                broker.trader(Environment::Production)?;
+            }
             let mut store = store();
             store
                 .env_mut(signed.operation.environment)
@@ -302,11 +438,15 @@ pub fn execute(
             // client, which exists only when live is enabled on the host.
             let production = broker.clients.production.is_some();
             let environment = signed.operation.mandate.environment;
-            encode(
-                store()
-                    .env_mut(environment)
-                    .set_mandate(&signed, keys, production, now)?,
-            )
+            let status = store()
+                .env_mut(environment)
+                .set_mandate(&signed, keys, production, now)?;
+            // The owner has seen why it was disabled and signed again.
+            let mut ledger = broker.desk(environment).0.ledger();
+            if ledger.ledger().disabled.contains_key(&status.id) {
+                let _ = ledger.update(|ledger| ledger.disabled.remove(&status.id));
+            }
+            encode(status)
         }
         BrokerRequest::Tighten {
             strategy_id,
@@ -320,9 +460,11 @@ pub fn execute(
             strategy_id,
             environment,
         } => encode(store().env_mut(environment).disable(&strategy_id, now)?),
-        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
-            Err(BrokerError::NotImplemented)
+        BrokerRequest::Open { request } => {
+            let trader = broker.trader(request.environment)?;
+            encode(tokio::runtime::Handle::current().block_on(trader.open(&request))?)
         }
+        BrokerRequest::Followup { .. } => Err(BrokerError::NotImplemented),
     }
 }
 
@@ -352,7 +494,6 @@ mod tests {
         signed::ResumeGrant,
         StrategyId,
     };
-    use jarvis_copier_risk::Environment;
 
     const CORE: u32 = 1234;
 
@@ -363,17 +504,16 @@ mod tests {
 
     fn broker(state: &Path, creds: Option<&Path>, live: bool, core_uid: u32) -> Broker {
         fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
+        // Opened before the test signs: fresh stores refuse approvals issued
+        // within the clock skew of their start.
+        let opened = now() - time::Duration::minutes(1);
+        let uid = unsafe { libc::geteuid() };
+        let mut store = Store::open(state, uid, opened).unwrap();
+        let mut desk = |env| Desk::open(state, uid, env, &mut store, opened).unwrap();
         Broker {
-            // Opened before the test signs: fresh stores refuse approvals
-            // issued within the clock skew of their start.
-            store: Mutex::new(
-                Store::open(
-                    state,
-                    unsafe { libc::geteuid() },
-                    now() - time::Duration::minutes(1),
-                )
-                .unwrap(),
-            ),
+            simulation: desk(Environment::Simulation),
+            production: desk(Environment::Production),
+            store: Mutex::new(store),
             keys: Some(device().2),
             clients: creds::build_clients(creds, live),
             live_enabled: live,
@@ -391,6 +531,15 @@ mod tests {
             Ok(line) => reply(&line),
             Err(error) => reply(&error_line(error)),
         }
+    }
+
+    fn open_request(strategy: &str, environment: &str) -> BrokerRequest {
+        serde_json::from_value(serde_json::json!({"kind": "open", "request": {
+            "strategy_id": strategy, "environment": environment, "message_id": "1",
+            "posted_at_ms": 1, "intent": {"instrument": "BTCUSDT", "side": "buy",
+            "entry": "market", "sl": "1", "tps": []}
+        }}))
+        .unwrap()
     }
 
     #[test]
@@ -467,8 +616,7 @@ mod tests {
                 now(),
             ),
         };
-        let open: BrokerRequest =
-            serde_json::from_str(r#"{"kind":"open","strategy_id":"a"}"#).unwrap();
+        let open = open_request("a", "simulation");
         for request in [&status, &halt, &resume, &disable, &tighten, &set, &open] {
             assert_eq!(authorize(CORE, CORE, request), Ok(()), "{}", request.kind());
             assert_eq!(
@@ -519,7 +667,10 @@ mod tests {
             assert_eq!(ok[env]["halt_persisted"], true, "{env}");
             assert_eq!(ok[env]["reset"], true, "{env}");
         }
-        assert_eq!(ok["issues"], serde_json::json!(["state_reset"]));
+        assert_eq!(
+            ok["issues"],
+            serde_json::json!(["state_reset", "ledger_reset"])
+        );
         assert_eq!(ok["version"], env!("CARGO_PKG_VERSION"));
     }
 
@@ -531,7 +682,12 @@ mod tests {
         let status = run(&broker, BrokerRequest::Status {});
         assert_eq!(
             status["ok"]["issues"],
-            serde_json::json!(["credentials_missing", "trusted_keys_missing", "state_reset"])
+            serde_json::json!([
+                "credentials_missing",
+                "trusted_keys_missing",
+                "state_reset",
+                "ledger_reset"
+            ])
         );
         assert_eq!(status["ok"]["simulation"]["available"], false);
         assert_eq!(status["ok"]["production"]["available"], false);
@@ -588,12 +744,15 @@ mod tests {
         );
         assert_eq!(set["ok"]["enabled"], true);
         assert_eq!(set["ok"]["environment"], "simulation");
-        let open: BrokerRequest =
-            serde_json::from_str(r#"{"kind":"open","strategy_id":"alpha"}"#).unwrap();
-        assert_eq!(
-            run(&broker, open),
-            serde_json::json!({"error": {"code": "not_implemented"}})
-        );
+        for (environment, code) in [
+            ("simulation", "credentials_missing"),
+            ("production", "environment_not_enabled"),
+        ] {
+            assert_eq!(
+                run(&broker, open_request("alpha", environment)),
+                serde_json::json!({"error": {"code": code}})
+            );
+        }
         let followup: BrokerRequest =
             serde_json::from_str(r#"{"kind":"followup","strategy_id":"alpha"}"#).unwrap();
         assert_eq!(
@@ -692,7 +851,12 @@ mod tests {
         let status = run(&broker, BrokerRequest::Status {});
         assert_eq!(
             status["ok"]["issues"],
-            serde_json::json!(["credentials_missing", "trusted_keys_missing", "state_reset"])
+            serde_json::json!([
+                "credentials_missing",
+                "trusted_keys_missing",
+                "state_reset",
+                "ledger_reset"
+            ])
         );
     }
 
