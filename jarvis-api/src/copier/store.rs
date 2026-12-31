@@ -1,0 +1,1074 @@
+//! Typed repository for the signal copier (schema 0028).
+//!
+//! Signals are written from the parser's typed [`Outcome`], never from message
+//! text. A stored approval proves nothing by itself: the caller verifies the
+//! signature before it writes one, and again whenever it loads a config. All
+//! values are bound parameters; only constants are formatted into queries.
+
+use jarvis_signal_template::Outcome;
+use jarvis_store::serde_bridge::{BindExt, CheckCause, TakeExt};
+use jarvis_store::Database;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use surrealdb::types::RecordId;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// Most followed channels. The broker keeps at most 32 strategies and each
+/// channel is one.
+pub const MAX_CHANNELS: usize = 32;
+/// Largest config JSON.
+pub const MAX_CONFIG_BYTES: usize = 80 * 1024;
+// ponytail: configs and approvals are never pruned, so this caps a channel at
+// 500 x 80 KiB. Prune old inactive versions if a channel ever gets here.
+pub const MAX_VERSIONS: usize = 500;
+/// Most rows one list returns.
+pub const MAX_LIST: usize = 200;
+/// Signals that led to no dispatch are kept this long.
+pub const SIGNAL_RETENTION_DAYS: u32 = 30;
+/// Dispatches, and the signals behind them, are kept this long.
+pub const DISPATCH_RETENTION_DAYS: u32 = 365;
+/// Rows deleted per statement and statements per sweep.
+const PRUNE_BATCH: usize = 5_000;
+const PRUNE_MAX_BATCHES: usize = 20;
+
+#[derive(Debug)]
+pub enum CopierStoreError {
+    /// Only the kind: the message of a refused write can quote the value.
+    Database(String),
+    InvalidData,
+    /// [`MAX_CHANNELS`] or [`MAX_VERSIONS`] is reached.
+    Full,
+    NotFound,
+    /// The active config is no longer the one the owner saw, or another
+    /// write got in first. Read again before a retry.
+    Conflict,
+    /// The approval was used before.
+    Replayed,
+}
+
+impl std::fmt::Display for CopierStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(kind) => write!(f, "signal copier database error: {kind}"),
+            Self::InvalidData => f.write_str("invalid signal copier row"),
+            Self::Full => f.write_str("too many copier channels or config versions"),
+            Self::NotFound => f.write_str("no such copier channel or config version"),
+            Self::Conflict => f.write_str("copier channel changed"),
+            Self::Replayed => f.write_str("copier approval already used"),
+        }
+    }
+}
+
+impl std::error::Error for CopierStoreError {}
+
+impl From<surrealdb::Error> for CopierStoreError {
+    fn from(error: surrealdb::Error) -> Self {
+        // The fixed texts this module throws inside its transactions.
+        let text = error.to_string();
+        for (thrown, mapped) in [
+            ("copier full", Self::Full),
+            ("copier not found", Self::NotFound),
+            ("copier conflict", Self::Conflict),
+            ("copier replay", Self::Replayed),
+        ] {
+            if text.contains(thrown) {
+                return mapped;
+            }
+        }
+        if matches!(
+            error.query_details(),
+            Some(surrealdb::types::QueryError::TransactionConflict)
+        ) {
+            return Self::Conflict;
+        }
+        Self::Database(error.kind_str().to_owned())
+    }
+}
+
+type Result<T> = std::result::Result<T, CopierStoreError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub guild_id: String,
+    pub name: String,
+    /// The version that takes entries; `None` stops new entries.
+    #[serde(default)]
+    pub active_version: Option<u32>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub changed_at: OffsetDateTime,
+    pub changed_by: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    Owner,
+    Jarvis,
+}
+
+/// A new, inactive config version. The first one adds the channel.
+#[derive(Debug, Clone, Serialize)]
+pub struct Draft {
+    pub channel_id: String,
+    pub guild_id: String,
+    pub name: String,
+    pub parent_version: Option<u32>,
+    pub author: Author,
+    /// The exact config JSON; the owner signs its SHA-256.
+    pub config: String,
+    pub changed_by: String,
+}
+
+/// A config version without its document.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Version {
+    pub version: u32,
+    #[serde(default)]
+    pub parent_version: Option<u32>,
+    pub author: Author,
+    pub config_sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Config {
+    pub channel_id: String,
+    pub version: u32,
+    pub config: String,
+    pub config_sha256: String,
+}
+
+/// An approval whose signature the caller verified.
+#[derive(Debug, Clone, Serialize)]
+pub struct Approval {
+    pub request_id: Uuid,
+    pub channel_id: String,
+    pub version: u32,
+    pub config_sha256: String,
+    /// SHA-256 of the active config the owner saw, or of nothing.
+    pub expected_state_sha256: String,
+    /// The whole signed request as JSON.
+    pub signed: String,
+    pub changed_by: String,
+}
+
+/// The active config of one channel with the newest approval of exactly that
+/// version. Not proof of anything until the caller has hashed
+/// `config.config` again and verified `signed` against that hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveConfig {
+    pub config: Config,
+    pub signed: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalKind {
+    Entry,
+    Followup,
+    Skipped,
+}
+
+/// What Core made of one message. `O` is the parser's [`Outcome`] when
+/// written and its JSON when read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signal<O> {
+    /// The message id.
+    pub id: String,
+    pub channel_id: String,
+    pub author_id: String,
+    pub seq: u64,
+    pub instance_id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub posted_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub edited_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub received_at: OffsetDateTime,
+    pub backfilled: bool,
+    /// An entry, or a message that looked like one but was skipped.
+    pub signal_like: bool,
+    pub outcome: O,
+    /// Fixed code.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub target_message_id: Option<String>,
+    pub config_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Environment {
+    Simulation,
+    Production,
+}
+
+/// A JSON text column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Json(pub Value);
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        serde_json::from_str(&text)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("invalid JSON column"))
+    }
+}
+
+/// A signal as stored, over all its edits (see [`record_signal`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StoredSignal {
+    /// The kind of `signal.outcome`.
+    pub kind: SignalKind,
+    /// The newest edit's result, when it did not replace `signal.outcome`.
+    #[serde(default)]
+    pub edit_outcome: Option<Json>,
+    #[serde(flatten)]
+    pub signal: Signal<Json>,
+}
+
+/// One broker request and its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dispatch {
+    /// `<environment>:<message id>`, with `-e<ms>` for an edit and `-d` for
+    /// a delete.
+    pub id: String,
+    pub message_id: String,
+    pub channel_id: String,
+    pub environment: Environment,
+    /// Fixed codes.
+    pub result: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The broker's typed trade status as JSON.
+    #[serde(default)]
+    pub trade: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub t_sent: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub t_reply: Option<OffsetDateTime>,
+}
+
+/// How far the ingest stream has been handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub instance_id: Uuid,
+    pub seq: u64,
+    #[serde(default)]
+    pub last_gap_seq: Option<u64>,
+}
+
+const CHANNEL_FIELDS: &str =
+    "record::id(id) AS id, guild_id, name, active_version, changed_at, changed_by";
+const SIGNAL_FIELDS: &str = "record::id(id) AS id, channel_id, author_id, seq, instance_id, \
+     posted_at, edited_at, received_at, backfilled, kind, signal_like, outcome, \
+     edit_outcome, reason, target_message_id, config_version";
+const DISPATCH_FIELDS: &str = "record::id(id) AS id, message_id, channel_id, environment, \
+     result, reason, trade, t_sent, t_reply";
+
+/// Run `query` with the record `$rid` and `bindings`, and check every
+/// statement.
+async fn run(
+    db: &Database,
+    query: &str,
+    rid: RecordId,
+    bindings: Value,
+) -> Result<surrealdb::IndexedResults> {
+    let query = db.query(query).bind_vars(bindings).bind_vars(("rid", rid));
+    Ok(query.await?.check_cause()?)
+}
+
+async fn rows<T: DeserializeOwned>(db: &Database, query: &str, bindings: Value) -> Result<Vec<T>> {
+    Ok(db
+        .query(query)
+        .bind_vars(bindings)
+        .await?
+        .check()?
+        .take_serde(0)?)
+}
+
+async fn row<T: DeserializeOwned>(db: &Database, query: &str, rid: RecordId) -> Result<Option<T>> {
+    let found: Vec<T> = run(db, query, rid, json!({})).await?.take_serde(0)?;
+    Ok(found.into_iter().next())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Every channel, by name.
+pub async fn channels(db: &Database) -> Result<Vec<Channel>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {CHANNEL_FIELDS} FROM copier_channels ORDER BY name, id LIMIT {MAX_CHANNELS}"
+        ),
+        json!({}),
+    )
+    .await
+}
+
+pub async fn channel(db: &Database, id: &str) -> Result<Option<Channel>> {
+    row(
+        db,
+        &format!("SELECT {CHANNEL_FIELDS} FROM $rid"),
+        RecordId::new("copier_channels", id.to_owned()),
+    )
+    .await
+}
+
+/// Store a draft as the channel's next version and return its number. It
+/// changes nothing until [`approve`] activates it: the row of a channel that
+/// is active stays as it is. Two drafts at once conflict on the guard row, so
+/// the limits hold.
+pub async fn insert_version(db: &Database, draft: &Draft) -> Result<u32> {
+    if draft.config.len() > MAX_CONFIG_BYTES {
+        return Err(CopierStoreError::InvalidData);
+    }
+    let mut response = run(
+        db,
+        &format!(
+            "BEGIN TRANSACTION; \
+             UPSERT copier_guards:create SET touched_at = time::now() RETURN NONE; \
+             IF array::len((SELECT VALUE id FROM copier_channels WHERE id != $rid \
+               LIMIT {MAX_CHANNELS})) >= {MAX_CHANNELS} {{ THROW 'copier full'; }}; \
+             LET $newest = (SELECT version FROM copier_configs WHERE channel_id = $d.channel_id \
+               ORDER BY version DESC LIMIT 1)[0].version ?? 0; \
+             IF $newest >= {MAX_VERSIONS} {{ THROW 'copier full'; }}; \
+             IF (SELECT active_version FROM $rid)[0].active_version = NONE {{ \
+               UPSERT $rid SET id = $d.channel_id, guild_id = $d.guild_id, name = $d.name, \
+                 changed_at = time::now(), changed_by = $d.changed_by RETURN NONE; }}; \
+             CREATE copier_configs SET id = $d.channel_id + ':' + <string>($newest + 1), \
+               channel_id = $d.channel_id, version = $newest + 1, \
+               parent_version = $d.parent_version, author = $d.author, config = $d.config, \
+               config_sha256 = $sha, created_at = time::now() RETURN NONE; \
+             SELECT version FROM copier_configs WHERE channel_id = $d.channel_id \
+               ORDER BY version DESC LIMIT 1; \
+             COMMIT TRANSACTION;"
+        ),
+        RecordId::new("copier_channels", draft.channel_id.clone()),
+        json!({"d": draft, "sha": sha256_hex(draft.config.as_bytes())}),
+    )
+    .await?;
+    let last = response
+        .before_commit()
+        .ok_or(CopierStoreError::InvalidData)?;
+    let version: Option<u32> = response.take_serde((last, "version"))?;
+    version.ok_or(CopierStoreError::InvalidData)
+}
+
+/// Every version of a channel, newest first, without the documents.
+pub async fn versions(db: &Database, channel_id: &str) -> Result<Vec<Version>> {
+    rows(
+        db,
+        &format!(
+            "SELECT version, parent_version, author, config_sha256, created_at \
+             FROM copier_configs WHERE channel_id = $channel \
+             ORDER BY version DESC LIMIT {MAX_VERSIONS}"
+        ),
+        json!({"channel": channel_id}),
+    )
+    .await
+}
+
+pub async fn config(db: &Database, channel_id: &str, version: u32) -> Result<Option<Config>> {
+    row(
+        db,
+        "SELECT channel_id, version, config, config_sha256 FROM $rid",
+        RecordId::new("copier_configs", format!("{channel_id}:{version}")),
+    )
+    .await
+}
+
+/// Record a verified approval and activate its version, in one transaction:
+/// only while the active config is still the one the owner saw, and once per
+/// request id.
+pub async fn approve(db: &Database, approval: &Approval) -> Result<()> {
+    run(
+        db,
+        "BEGIN TRANSACTION; \
+         LET $channel = (SELECT active_version FROM $rid)[0]; \
+         IF $channel = NONE { THROW 'copier not found'; }; \
+         IF array::len((SELECT VALUE version FROM copier_approvals \
+           WHERE record::id(id) = $a.request_id LIMIT 1)) > 0 \
+           { THROW 'copier replay'; }; \
+         LET $active = (SELECT config_sha256 FROM copier_configs \
+           WHERE channel_id = $a.channel_id AND version = $channel.active_version \
+           LIMIT 1)[0].config_sha256 ?? $no_state; \
+         IF $active != $a.expected_state_sha256 { THROW 'copier conflict'; }; \
+         LET $approved = (SELECT config_sha256 FROM copier_configs \
+           WHERE channel_id = $a.channel_id AND version = $a.version \
+           LIMIT 1)[0].config_sha256; \
+         IF $approved = NONE OR $approved != $a.config_sha256 { THROW 'copier not found'; }; \
+         CREATE copier_approvals SET id = $a.request_id, channel_id = $a.channel_id, \
+           version = $a.version, config_sha256 = $a.config_sha256, signed = $a.signed, \
+           approved_at = time::now() RETURN NONE; \
+         UPDATE $rid SET active_version = $a.version, changed_at = time::now(), \
+           changed_by = $a.changed_by RETURN NONE; \
+         COMMIT TRANSACTION;",
+        RecordId::new("copier_channels", approval.channel_id.clone()),
+        json!({
+            "a": approval,
+            "no_state": sha256_hex(b""),
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Stop new entries from a channel. Its versions and signals stay.
+pub async fn deactivate(db: &Database, channel_id: &str, changed_by: &str) -> Result<()> {
+    let updated: Vec<String> = run(
+        db,
+        "UPDATE $rid SET active_version = NONE, changed_at = time::now(), changed_by = $by \
+         RETURN VALUE guild_id",
+        RecordId::new("copier_channels", channel_id.to_owned()),
+        json!({"by": changed_by}),
+    )
+    .await?
+    .take_serde(0)?;
+    if updated.is_empty() {
+        return Err(CopierStoreError::NotFound);
+    }
+    Ok(())
+}
+
+/// The active config of a channel with its approval, or `None` when the
+/// channel takes no entries. An active version whose document or approval is
+/// missing is an error, never "no config". The caller must hash the config
+/// again and verify the approval's signature before it uses either.
+pub async fn active_config(db: &Database, channel_id: &str) -> Result<Option<ActiveConfig>> {
+    let Some(version) = channel(db, channel_id)
+        .await?
+        .and_then(|channel| channel.active_version)
+    else {
+        return Ok(None);
+    };
+    let config = config(db, channel_id, version)
+        .await?
+        .ok_or(CopierStoreError::InvalidData)?;
+    #[derive(Deserialize)]
+    struct Signed {
+        signed: String,
+    }
+    let approvals: Vec<Signed> = rows(
+        db,
+        "SELECT signed, approved_at FROM copier_approvals \
+         WHERE channel_id = $channel AND version = $version AND config_sha256 = $sha \
+         ORDER BY approved_at DESC LIMIT 1",
+        json!({"channel": channel_id, "version": version, "sha": config.config_sha256}),
+    )
+    .await?;
+    let approval = approvals
+        .into_iter()
+        .next()
+        .ok_or(CopierStoreError::InvalidData)?;
+    Ok(Some(ActiveConfig {
+        config,
+        signed: approval.signed,
+    }))
+}
+
+/// Store what became of a message. The first write fixes the row; the same
+/// event again changes nothing. A newer edit
+/// - keeps `seq` and `instance_id`, so it cannot pass the gap rule;
+/// - never clears `signal_like`, so later follow-ups still see the message;
+/// - replaces `outcome` only when that was no entry and the edit is one;
+///   otherwise its result goes to `edit_outcome`.
+///
+/// A message first seen as an edit has the `seq` of that edit, which may lie
+/// after a gap the message itself was posted before: compare `received_at`
+/// with `posted_at` before relying on `seq`.
+pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()> {
+    let kind = match signal.outcome {
+        Outcome::Entry(_) => SignalKind::Entry,
+        Outcome::Followup { .. } => SignalKind::Followup,
+        Outcome::Skipped(_) => SignalKind::Skipped,
+    };
+    let outcome =
+        serde_json::to_string(&signal.outcome).map_err(|_| CopierStoreError::InvalidData)?;
+    run(
+        db,
+        "BEGIN TRANSACTION; \
+         LET $old = (SELECT kind, edited_at FROM $rid)[0]; \
+         LET $edited = IF $s.edited_at = NONE THEN NONE ELSE <datetime>$s.edited_at END; \
+         IF $old = NONE { \
+           CREATE $rid SET id = $s.id, channel_id = $s.channel_id, author_id = $s.author_id, \
+             seq = $s.seq, instance_id = $s.instance_id, posted_at = <datetime>$s.posted_at, \
+             edited_at = $edited, received_at = <datetime>$s.received_at, \
+             backfilled = $s.backfilled, kind = $kind, signal_like = $s.signal_like, \
+             outcome = $outcome, reason = $s.reason, \
+             target_message_id = $s.target_message_id, config_version = $s.config_version \
+             RETURN NONE; \
+         } ELSE IF $edited != NONE AND ($old.edited_at = NONE OR $edited > $old.edited_at) { \
+           IF $kind = 'entry' AND $old.kind != 'entry' { \
+             UPDATE $rid SET edited_at = $edited, kind = $kind, signal_like = true, \
+               outcome = $outcome, edit_outcome = NONE, reason = $s.reason, \
+               target_message_id = NONE, config_version = $s.config_version RETURN NONE; \
+           } ELSE { \
+             UPDATE $rid SET edited_at = $edited, edit_outcome = $outcome, \
+               signal_like = signal_like OR $s.signal_like RETURN NONE; \
+           }; \
+         }; \
+         COMMIT TRANSACTION;",
+        RecordId::new("copier_signals", signal.id.clone()),
+        json!({"s": signal, "kind": kind, "outcome": outcome}),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn signal(db: &Database, message_id: &str) -> Result<Option<StoredSignal>> {
+    row(
+        db,
+        &format!("SELECT {SIGNAL_FIELDS} FROM $rid"),
+        RecordId::new("copier_signals", message_id.to_owned()),
+    )
+    .await
+}
+
+/// The same author's last signal-like message in the channel before `at`.
+/// An edit never removes one. The caller decides whether it may be the target
+/// of a follow-up.
+pub async fn previous_signal_like(
+    db: &Database,
+    channel_id: &str,
+    author_id: &str,
+    at: OffsetDateTime,
+) -> Result<Option<StoredSignal>> {
+    let found: Vec<StoredSignal> = rows(
+        db,
+        &format!(
+            "SELECT {SIGNAL_FIELDS} FROM copier_signals \
+             WHERE channel_id = $channel AND author_id = $author \
+             AND posted_at < <datetime>$at AND signal_like = true \
+             ORDER BY posted_at DESC LIMIT 1"
+        ),
+        json!({"channel": channel_id, "author": author_id, "at": rfc3339(at)?}),
+    )
+    .await?;
+    Ok(found.into_iter().next())
+}
+
+/// Signals posted before `before`, newest first, at most [`MAX_LIST`].
+pub async fn signals(
+    db: &Database,
+    before: OffsetDateTime,
+    limit: usize,
+) -> Result<Vec<StoredSignal>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {SIGNAL_FIELDS} FROM copier_signals WHERE posted_at < <datetime>$before \
+             ORDER BY posted_at DESC, id DESC LIMIT $limit"
+        ),
+        json!({"before": rfc3339(before)?, "limit": limit.min(MAX_LIST)}),
+    )
+    .await
+}
+
+/// Store a dispatch, or its newer state, and mark its signal as dispatched so
+/// both are kept equally long. Record the signal first.
+pub async fn record_dispatch(db: &Database, dispatch: &Dispatch) -> Result<()> {
+    db.query(
+        "BEGIN TRANSACTION; \
+         UPSERT $rid SET id = $d.id, message_id = $d.message_id, channel_id = $d.channel_id, \
+           environment = $d.environment, result = $d.result, reason = $d.reason, \
+           trade = $d.trade, t_sent = <datetime>$d.t_sent, \
+           t_reply = IF $d.t_reply = NONE THEN NONE ELSE <datetime>$d.t_reply END, \
+           updated_at = time::now() RETURN NONE; \
+         UPDATE $signal SET dispatched = true RETURN NONE; \
+         COMMIT TRANSACTION;",
+    )
+    .bind_vars(json!({"d": dispatch}))
+    .bind_vars((
+        "rid",
+        RecordId::new("copier_dispatches", dispatch.id.clone()),
+    ))
+    .bind_vars((
+        "signal",
+        RecordId::new("copier_signals", dispatch.message_id.clone()),
+    ))
+    .await?
+    .check_cause()?;
+    Ok(())
+}
+
+/// The dispatches of these messages, at most [`MAX_LIST`] messages.
+pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dispatch>> {
+    if message_ids.len() > MAX_LIST {
+        return Err(CopierStoreError::InvalidData);
+    }
+    // ponytail: ten rows a message on average (two environments, edits, a
+    // delete); the newest win if a list ever has more.
+    rows(
+        db,
+        &format!(
+            "SELECT {DISPATCH_FIELDS} FROM copier_dispatches WHERE message_id IN $ids \
+             ORDER BY t_sent DESC, id LIMIT {}",
+            MAX_LIST * 10
+        ),
+        json!({"ids": message_ids}),
+    )
+    .await
+}
+
+pub async fn cursor(db: &Database) -> Result<Option<Cursor>> {
+    row(
+        db,
+        "SELECT instance_id, seq, last_gap_seq FROM $rid",
+        RecordId::new("copier_cursor", "ingest".to_owned()),
+    )
+    .await
+}
+
+/// Expects one reader of the ingest stream: the last write wins, and nothing
+/// stops an older position from replacing a newer one.
+pub async fn save_cursor(db: &Database, cursor: &Cursor) -> Result<()> {
+    run(
+        db,
+        "UPSERT $rid SET id = 'ingest', instance_id = $c.instance_id, seq = $c.seq, \
+         last_gap_seq = $c.last_gap_seq, updated_at = time::now() RETURN NONE",
+        RecordId::new("copier_cursor", "ingest".to_owned()),
+        json!({"c": cursor}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Delete signals without a dispatch after [`SIGNAL_RETENTION_DAYS`], and
+/// dispatches and their signals after [`DISPATCH_RETENTION_DAYS`], in bounded
+/// batches. Channels, configs and approvals are never pruned.
+pub async fn prune(db: &Database) -> Result<usize> {
+    let mut total = 0;
+    for (table, expired) in [
+        (
+            "copier_signals",
+            format!("dispatched = false AND posted_at < time::now() - {SIGNAL_RETENTION_DAYS}d"),
+        ),
+        (
+            "copier_signals",
+            format!("posted_at < time::now() - {DISPATCH_RETENTION_DAYS}d"),
+        ),
+        (
+            "copier_dispatches",
+            format!("t_sent < time::now() - {DISPATCH_RETENTION_DAYS}d"),
+        ),
+    ] {
+        let query = format!(
+            "LET $ids = (SELECT VALUE id FROM {table} WHERE {expired} LIMIT {PRUNE_BATCH}); \
+             DELETE $ids RETURN NONE; RETURN array::len($ids);"
+        );
+        for _ in 0..PRUNE_MAX_BATCHES {
+            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(2)?;
+            let deleted = deleted.unwrap_or(0);
+            total += deleted;
+            if deleted < PRUNE_BATCH {
+                break;
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn rfc3339(at: OffsetDateTime) -> Result<String> {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| CopierStoreError::InvalidData)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+
+    use jarvis_signal_template::{EntryPrice, Intent, Side, SkipReason};
+    use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
+    use time::Duration;
+
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    async fn database() -> std::result::Result<Database, Box<dyn std::error::Error>> {
+        let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+        db.signin(Root {
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+        })
+        .await?;
+        jarvis_store::testing::use_scratch(
+            &db,
+            format!("copier_{}", Uuid::now_v7().simple()),
+            "core",
+        )
+        .await?;
+        jarvis_store::apply_baseline_schema(&db).await?;
+        Ok(db)
+    }
+
+    fn draft(channel: &str, config: &str) -> Draft {
+        Draft {
+            channel_id: channel.into(),
+            guild_id: "1".into(),
+            name: "Signals".into(),
+            parent_version: None,
+            author: Author::Owner,
+            config: config.into(),
+            changed_by: "owner".into(),
+        }
+    }
+
+    fn approval(version: u32, config: &str, seen: &str) -> Approval {
+        Approval {
+            request_id: Uuid::now_v7(),
+            channel_id: "11".into(),
+            version,
+            config_sha256: sha256_hex(config.as_bytes()),
+            expected_state_sha256: sha256_hex(seen.as_bytes()),
+            signed: format!("{{\"v\":{version}}}"),
+            changed_by: "device".into(),
+        }
+    }
+
+    fn entry_outcome(sl: i64) -> Outcome {
+        Outcome::Entry(Intent {
+            instrument: "XAUUSD".into(),
+            side: Side::Buy,
+            entry: EntryPrice::Market,
+            sl: sl.into(),
+            tps: vec![],
+        })
+    }
+
+    fn json_of(outcome: &Outcome) -> Json {
+        Json(serde_json::to_value(outcome).unwrap())
+    }
+
+    /// The row as read back after one write.
+    fn stored(signal: &Signal<Outcome>, kind: SignalKind) -> StoredSignal {
+        let mut row = serde_json::to_value(signal).unwrap();
+        row["outcome"] = json_of(&signal.outcome).0.to_string().into();
+        row["kind"] = serde_json::to_value(kind).unwrap();
+        serde_json::from_value(row).unwrap()
+    }
+
+    fn signal_row(id: &str, posted_at: OffsetDateTime) -> Signal<Outcome> {
+        Signal {
+            id: id.into(),
+            channel_id: "11".into(),
+            author_id: "31".into(),
+            seq: 7,
+            instance_id: Uuid::from_bytes([5; 16]),
+            posted_at,
+            edited_at: None,
+            received_at: posted_at,
+            backfilled: false,
+            signal_like: true,
+            outcome: entry_outcome(2400),
+            reason: None,
+            target_message_id: None,
+            config_version: 1,
+        }
+    }
+
+    fn dispatch_row(id: &str, message_id: &str, t_sent: OffsetDateTime) -> Dispatch {
+        Dispatch {
+            id: id.into(),
+            message_id: message_id.into(),
+            channel_id: "11".into(),
+            environment: Environment::Simulation,
+            result: "timeout".into(),
+            reason: None,
+            trade: None,
+            t_sent,
+            t_reply: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn only_a_matching_unused_approval_activates_a_version() -> TestResult {
+        let db = database().await?;
+        assert_eq!(channel(&db, "11").await?, None);
+        assert_eq!(insert_version(&db, &draft("11", "{}")).await?, 1);
+        let second = Draft {
+            parent_version: Some(1),
+            author: Author::Jarvis,
+            ..draft("11", "[2]")
+        };
+        assert_eq!(insert_version(&db, &second).await?, 2);
+        let listed = versions(&db, "11").await?;
+        assert_eq!(
+            listed
+                .iter()
+                .map(|v| (v.version, v.parent_version, v.author))
+                .collect::<Vec<_>>(),
+            [(2, Some(1), Author::Jarvis), (1, None, Author::Owner)]
+        );
+        // Drafts activate nothing.
+        assert_eq!(active_config(&db, "11").await?, None);
+
+        let first = approval(1, "{}", "");
+        for (bad, conflict) in [
+            (approval(1, "{}", "[2]"), true),
+            (approval(1, "[2]", ""), false),
+            (approval(3, "{}", ""), false),
+            (
+                Approval {
+                    channel_id: "12".into(),
+                    ..approval(1, "{}", "")
+                },
+                false,
+            ),
+        ] {
+            let error = approve(&db, &bad).await.unwrap_err();
+            match error {
+                CopierStoreError::Conflict => assert!(conflict, "{bad:?}"),
+                CopierStoreError::NotFound => assert!(!conflict, "{bad:?}"),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        assert_eq!(active_config(&db, "11").await?, None);
+        approve(&db, &first).await?;
+        let active = active_config(&db, "11").await?.ok_or("not active")?;
+        assert_eq!(
+            (active.config.version, active.config.config.as_str()),
+            (1, "{}")
+        );
+        assert_eq!(active.signed, first.signed);
+        assert!(matches!(
+            approve(&db, &first).await,
+            Err(CopierStoreError::Replayed)
+        ));
+
+        approve(&db, &approval(2, "[2]", "{}")).await?;
+        assert_eq!(channels(&db).await?[0].active_version, Some(2));
+        // A new draft leaves the active version alone.
+        let renamed = Draft {
+            name: "Renamed".into(),
+            guild_id: "2".into(),
+            changed_by: "jarvis".into(),
+            ..draft("11", "[3]")
+        };
+        let before = channel(&db, "11").await?;
+        assert_eq!(insert_version(&db, &renamed).await?, 3);
+        assert_eq!(channel(&db, "11").await?, before);
+        deactivate(&db, "11", "owner").await?;
+        assert_eq!(active_config(&db, "11").await?, None);
+        assert!(matches!(
+            deactivate(&db, "12", "owner").await,
+            Err(CopierStoreError::NotFound)
+        ));
+        // Back to version 1: the owner now saw no active config.
+        approve(&db, &approval(1, "{}", "")).await?;
+
+        for other in 100..100 + MAX_CHANNELS - 1 {
+            insert_version(&db, &draft(&other.to_string(), "{}")).await?;
+        }
+        assert!(matches!(
+            insert_version(&db, &draft("99", "{}")).await,
+            Err(CopierStoreError::Full)
+        ));
+        assert_eq!(channels(&db).await?.len(), MAX_CHANNELS);
+        assert_eq!(insert_version(&db, &draft("11", "[4]")).await?, 4);
+        let huge = draft("11", &" ".repeat(MAX_CONFIG_BYTES + 1));
+        assert!(matches!(
+            insert_version(&db, &huge).await,
+            Err(CopierStoreError::InvalidData)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn signals_dispatches_and_cursor_round_trip_and_expire() -> TestResult {
+        let db = database().await?;
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+        let ago = |days: i64| now - Duration::days(days);
+
+        assert_eq!(cursor(&db).await?, None);
+        let mut at = Cursor {
+            instance_id: Uuid::from_bytes([5; 16]),
+            seq: 1,
+            last_gap_seq: None,
+        };
+        save_cursor(&db, &at).await?;
+        assert_eq!(cursor(&db).await?, Some(at));
+        at.last_gap_seq = Some(1);
+        at.seq = 2;
+        save_cursor(&db, &at).await?;
+        assert_eq!(cursor(&db).await?, Some(at));
+
+        let entry = signal_row("21", ago(2));
+        let mut followup = signal_row("22", ago(1));
+        followup.outcome = Outcome::Followup {
+            reply_to: None,
+            actions: vec![],
+        };
+        followup.signal_like = false;
+        followup.target_message_id = Some("21".into());
+        record_signal(&db, &entry).await?;
+        record_signal(&db, &followup).await?;
+        let entry = stored(&entry, SignalKind::Entry);
+        let followup = stored(&followup, SignalKind::Followup);
+        assert_eq!(signal(&db, "21").await?.as_ref(), Some(&entry));
+        assert_eq!(signal(&db, "22").await?.as_ref(), Some(&followup));
+        assert_eq!(signal(&db, "404").await?, None);
+        assert_eq!(
+            previous_signal_like(&db, "11", "31", now).await?.as_ref(),
+            Some(&entry)
+        );
+        assert_eq!(previous_signal_like(&db, "11", "31", ago(2)).await?, None);
+        assert_eq!(previous_signal_like(&db, "11", "32", now).await?, None);
+        assert_eq!(signals(&db, now, 1).await?, std::slice::from_ref(&followup));
+        assert_eq!(
+            signals(&db, ago(1), 10).await?,
+            std::slice::from_ref(&entry)
+        );
+        assert_eq!(signals(&db, now, 10).await?, [followup, entry]);
+
+        let mut sent = dispatch_row("simulation:21", "21", ago(2));
+        record_dispatch(&db, &sent).await?;
+        sent.result = "opened".into();
+        sent.trade = Some("{}".into());
+        sent.t_reply = Some(ago(2));
+        record_dispatch(&db, &sent).await?;
+        assert_eq!(
+            dispatches(&db, &["21".into(), "22".into()]).await?,
+            [sent.clone()]
+        );
+        assert!(dispatches(&db, &vec![String::new(); MAX_LIST + 1])
+            .await
+            .is_err());
+
+        // 40 days old: kept only with a dispatch, also after an edit
+        // replaced the row. 400 days old: gone with its dispatch.
+        for (id, days) in [("1", 40), ("2", 40), ("3", 400)] {
+            record_signal(&db, &signal_row(id, ago(days))).await?;
+        }
+        for (id, days) in [("2", 40), ("3", 400)] {
+            record_dispatch(
+                &db,
+                &dispatch_row(&format!("simulation:{id}"), id, ago(days)),
+            )
+            .await?;
+        }
+        let edited = Signal {
+            edited_at: Some(ago(39)),
+            ..signal_row("2", ago(40))
+        };
+        record_signal(&db, &edited).await?;
+        assert_eq!(prune(&db).await?, 3);
+        assert_eq!(signal(&db, "1").await?, None);
+        assert!(signal(&db, "2").await?.is_some());
+        assert_eq!(signal(&db, "3").await?, None);
+        let left = dispatches(&db, &["2".into(), "3".into(), "21".into()]).await?;
+        assert_eq!(
+            left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["simulation:21", "simulation:2"]
+        );
+        assert_eq!(prune(&db).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn an_edit_never_hides_a_signal_or_moves_it_past_a_gap() -> TestResult {
+        let db = database().await?;
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+        let edit = |id: &str, minute: i64, outcome: Outcome, signal_like: bool| Signal {
+            // An edit arrives later in the stream, here from a new instance.
+            seq: 99,
+            instance_id: Uuid::from_bytes([6; 16]),
+            edited_at: Some(now + Duration::minutes(minute)),
+            outcome,
+            signal_like,
+            ..signal_row(id, now)
+        };
+        let no_match = || Outcome::Skipped(SkipReason::NoMatch);
+
+        let original = signal_row("1", now);
+        record_signal(&db, &original).await?;
+        record_signal(&db, &edit("1", 2, no_match(), false)).await?;
+        let mut expected = stored(&original, SignalKind::Entry);
+        expected.signal.edited_at = Some(now + Duration::minutes(2));
+        expected.edit_outcome = Some(json_of(&no_match()));
+        let previous = previous_signal_like(&db, "11", "31", now + Duration::hours(1)).await?;
+        assert_eq!(previous.as_ref(), Some(&expected));
+        // The original event or an older edit again changes nothing.
+        record_signal(&db, &original).await?;
+        record_signal(&db, &edit("1", 1, entry_outcome(1), true)).await?;
+        assert_eq!(signal(&db, "1").await?.as_ref(), Some(&expected));
+        // Another entry does not replace the first one either.
+        record_signal(&db, &edit("1", 3, entry_outcome(2500), true)).await?;
+        expected.signal.edited_at = Some(now + Duration::minutes(3));
+        expected.edit_outcome = Some(json_of(&entry_outcome(2500)));
+        assert_eq!(signal(&db, "1").await?.as_ref(), Some(&expected));
+
+        // Edited into an entry, then away again: the entry stays.
+        let mut chatter = signal_row("2", now);
+        chatter.outcome = no_match();
+        chatter.signal_like = false;
+        record_signal(&db, &chatter).await?;
+        record_signal(&db, &edit("2", 1, entry_outcome(2400), true)).await?;
+        record_signal(&db, &edit("2", 2, no_match(), false)).await?;
+        let kept = signal(&db, "2").await?.ok_or("no signal")?;
+        assert_eq!(kept.kind, SignalKind::Entry);
+        assert_eq!(kept.signal.outcome, json_of(&entry_outcome(2400)));
+        assert_eq!(kept.edit_outcome, Some(json_of(&no_match())));
+        assert!(kept.signal.signal_like);
+        assert_eq!(
+            (kept.signal.seq, kept.signal.instance_id),
+            (7, original.instance_id)
+        );
+        Ok(())
+    }
+
+    /// Runs on SurrealKV in CI: the memory engine misses write conflicts.
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn concurrent_writes_keep_the_limits_and_report_conflicts() -> TestResult {
+        let db = database().await?;
+        for id in 100..100 + MAX_CHANNELS - 1 {
+            insert_version(&db, &draft(&id.to_string(), "{}")).await?;
+        }
+        // One place left: one of two new channels gets it.
+        let (a, b) = (draft("11", "{}"), draft("12", "{}"));
+        let (a, b) = tokio::join!(insert_version(&db, &a), insert_version(&db, &b));
+        assert_eq!(u8::from(a.is_ok()) + u8::from(b.is_ok()), 1, "{a:?} {b:?}");
+        assert!(matches!(
+            a.and(b),
+            Err(CopierStoreError::Conflict | CopierStoreError::Full)
+        ));
+        assert_eq!(channels(&db).await?.len(), MAX_CHANNELS);
+
+        // Two approvals of what the owner saw as inactive: one wins.
+        let approval = || Approval {
+            channel_id: "100".into(),
+            ..approval(1, "{}", "")
+        };
+        let (a, b) = (approval(), approval());
+        let (a, b) = tokio::join!(approve(&db, &a), approve(&db, &b));
+        assert_eq!(u8::from(a.is_ok()) + u8::from(b.is_ok()), 1, "{a:?} {b:?}");
+        assert!(matches!(a.and(b), Err(CopierStoreError::Conflict)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn database_errors_never_quote_the_value() -> TestResult {
+        let db = database().await?;
+        let mut bad = signal_row("1", OffsetDateTime::now_utc());
+        bad.reason = Some("Buy gold NOW".into());
+        let error = record_signal(&db, &bad).await.unwrap_err();
+        assert!(matches!(error, CopierStoreError::Database(_)), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("gold"));
+        Ok(())
+    }
+}

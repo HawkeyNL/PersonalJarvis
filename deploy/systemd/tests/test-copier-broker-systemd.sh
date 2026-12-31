@@ -24,6 +24,13 @@ repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 unit=jarvis-copier-broker.service
 socket=/run/jarvis-copier-broker/broker.sock
 state=/var/lib/jarvis-copier-broker
+# systemd ignores a missing optional path, so two entries fused by a lost
+# space would drop both protections without an error.
+inaccessible=" $(sed -n 's/^InaccessiblePaths=//p' "$repo_dir/deploy/systemd/$unit") "
+for path in -/run/jarvis-page-reader -/run/jarvis-core-db-password; do
+    [[ $inaccessible == *" $path "* ]] || { echo "InaccessiblePaths lacks $path" >&2; exit 1; }
+done
+[[ ! $inaccessible =~ [^\ ]-/ ]] || { echo "InaccessiblePaths has fused entries" >&2; exit 1; }
 [[ -z $(systemctl list-unit-files --no-legend "$unit") && ! -e /run/jarvis-copier-broker && ! -e $state ]] || {
     echo "refusing to run on a host with a broker install" >&2
     exit 1

@@ -113,6 +113,7 @@ jobs:
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib notify::apns -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib memecoin -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib ibkr::store -- --ignored
+          JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8001 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib copier::store -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib roadmaps -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs -- --ignored --skip concurrent_creates_conflict_on_the_guard_row
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8001 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs::store::tests::concurrent_creates_conflict_on_the_guard_row -- --ignored --exact
@@ -131,6 +132,11 @@ jobs:
           cargo build --locked -p jarvis-copier-broker --bin jarvis-copier-broker
           sudo env GITHUB_ACTIONS=true JARVIS_COPIER_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-copier-broker" \
             bash deploy/systemd/tests/test-copier-broker-systemd.sh
+      - name: Signal ingest under real systemd
+        run: |
+          cargo build --locked -p jarvis-signal-ingest --bin jarvis-signal-ingest
+          sudo env GITHUB_ACTIONS=true JARVIS_SIGNAL_INGEST_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-signal-ingest" \
+            bash deploy/systemd/tests/test-signal-ingest-systemd.sh
       - name: Page reader under real systemd
         run: |
           cargo build --locked -p jarvis-page-reader --bin jarvis-page-reader
