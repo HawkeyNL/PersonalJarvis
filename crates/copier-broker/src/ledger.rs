@@ -1,0 +1,585 @@
+//! The copied trades of one environment, in `ledger-<environment>.json`.
+//!
+//! Written with the same atomic 0600 writes as the state. An order is
+//! recorded before it is sent, so after a crash the broker knows every order
+//! that may exist. A missing or corrupt ledger starts empty with that
+//! environment halted.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+use jarvis_copier_risk::{Environment, RiskState, Strategy, Trade};
+use jarvis_weex::{ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
+    AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue, TradePhase, TradeStatus,
+};
+
+const SCHEMA_VERSION: u32 = 1;
+const DAY_MS: u64 = 86_400_000;
+const WEEK_MS: u64 = 7 * DAY_MS;
+/// Closed trades stay in the ledger for the weekly limit and the longest
+/// cooldown, then move to the archive.
+const KEEP_CLOSED_MS: u64 = 8 * DAY_MS;
+/// Most trades in the ledger; Open is refused when it is full.
+const MAX_TRADES: usize = 300;
+/// The archive is rotated once at this size: at most two files are kept.
+const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Closed trades listed in Status.
+const STATUS_CLOSED: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ledger {
+    schema_version: u32,
+    /// Oldest first.
+    pub trades: Vec<CopiedTrade>,
+    /// Why the broker disabled a strategy, until a new mandate is signed.
+    pub disabled: BTreeMap<StrategyId, AutoDisable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiedTrade {
+    pub strategy_id: StrategyId,
+    pub message_id: MessageId,
+    pub posted_at_ms: u64,
+    pub edited_at_ms: Option<u64>,
+    pub opened_at_ms: u64,
+    pub symbol: String,
+    pub side: PositionSide,
+    /// Exit settings from the mandate the trade was opened under.
+    pub strategy: Strategy,
+    pub stop_loss: Decimal,
+    /// Take-profit levels of the signal.
+    pub tps: Vec<Decimal>,
+    /// Worst-case loss budgeted at entry. Counted as open risk until closed.
+    pub risk: Decimal,
+    /// Taker fee per side, as a fraction.
+    pub taker_fee: Decimal,
+    pub phase: TradePhase,
+    pub legs: Vec<Leg>,
+    pub position_id: Option<u64>,
+    /// Quantity of the position that is still open.
+    pub remaining: Decimal,
+    /// Most of the position that can be the copier's: raised by its fills,
+    /// lowered when the position shrinks. What exceeds it was bought by
+    /// someone else.
+    pub own_qty: Decimal,
+    /// Since when a fill is waiting to show up in the position.
+    pub fill_since_ms: Option<u64>,
+    /// Own quantity last seen under `position_id`.
+    pub held_qty: Decimal,
+    /// When a filled position was first not listed.
+    pub absent_since_ms: Option<u64>,
+    /// Since when the position is larger than the copier's own fills.
+    pub excess_since_ms: Option<u64>,
+    /// It stayed larger: it holds foreign quantity, for good.
+    pub foreign: bool,
+    /// Quantity covered by stop-loss orders seen on the exchange.
+    pub protected_qty: Decimal,
+    pub stop_attempts: u32,
+    pub close_attempts: u32,
+    /// Filled quantity the take-profits below were planned for.
+    pub tp_planned_qty: Decimal,
+    pub take_profits: Vec<TakeProfit>,
+    pub closed_at_ms: Option<u64>,
+    pub realized_pnl: Option<Decimal>,
+    pub issue: Option<TradeIssue>,
+}
+
+/// One entry order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leg {
+    pub client_order_id: String,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub immediate: bool,
+    pub state: LegState,
+    pub sent_at_ms: u64,
+    /// When WEEX created it, on its clock; 0 when not reported.
+    pub created_ms: u64,
+    /// Since when it is final with the quantity it reports now.
+    pub final_since_ms: Option<u64>,
+    /// Since when it could not be read or found.
+    pub unread_since_ms: Option<u64>,
+    pub order_id: Option<u64>,
+    pub filled: Decimal,
+    pub avg_price: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegState {
+    /// Not sent yet.
+    Planned,
+    /// Recorded as sent, no answer yet: it may or may not exist.
+    Sent,
+    /// WEEX has it and it may still fill.
+    Live,
+    /// Filled or cancelled: final.
+    Done,
+    /// WEEX does not have it: refused, never sent or never found.
+    NotPlaced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeProfit {
+    pub client_algo_id: String,
+    pub trigger_price: Decimal,
+    pub quantity: Decimal,
+    pub sent: bool,
+    /// WEEX acknowledged or listed it.
+    pub confirmed: bool,
+}
+
+/// Names one signal in one environment's ledger; order ids derive from it.
+/// Unambiguous: a strategy id has no `:`.
+pub fn signal_key(strategy_id: &StrategyId, message_id: &MessageId) -> String {
+    format!("{}:{}", strategy_id.as_str(), message_id.as_str())
+}
+
+impl CopiedTrade {
+    pub fn key(&self) -> String {
+        signal_key(&self.strategy_id, &self.message_id)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.phase != TradePhase::Closed
+    }
+
+    pub fn filled(&self) -> Decimal {
+        self.legs.iter().map(|leg| leg.filled).sum()
+    }
+
+    /// Take over fills reported since `before`, the filled quantity then.
+    pub fn add_fills(&mut self, before: Decimal, now_ms: u64) {
+        let new = self.filled() - before;
+        if new > Decimal::ZERO {
+            self.own_qty += new;
+            self.fill_since_ms = Some(now_ms);
+        }
+    }
+
+    /// Quantity that entry orders in `state` may still have filled.
+    pub fn pending(&self, state: LegState) -> Decimal {
+        self.legs
+            .iter()
+            .filter(|leg| leg.state == state)
+            .map(|leg| (leg.quantity - leg.filled).max(Decimal::ZERO))
+            .sum()
+    }
+
+    /// An entry order should finish any moment: unlike a resting limit.
+    pub fn in_motion(&self) -> bool {
+        self.legs.iter().any(|leg| {
+            leg.state == LegState::Sent || (leg.immediate && leg.state == LegState::Live)
+        })
+    }
+
+    /// The position may hold quantity that is not the copier's: keep the
+    /// stop-loss, never close it.
+    pub fn is_mixed(&self) -> bool {
+        self.foreign || self.excess_since_ms.is_some()
+    }
+
+    /// An entry order can still fill.
+    pub fn has_pending(&self) -> bool {
+        self.legs
+            .iter()
+            .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
+    }
+
+    /// The side that closes the position.
+    pub fn exit_side(&self) -> Side {
+        match self.side {
+            PositionSide::Long => Side::Sell,
+            PositionSide::Short => Side::Buy,
+        }
+    }
+
+    /// Average fill price; the limit price, which is the worst fill, where
+    /// WEEX reported none.
+    pub fn entry(&self) -> Decimal {
+        let filled = self.filled();
+        if filled <= Decimal::ZERO {
+            return self.legs.first().map_or(Decimal::ZERO, |leg| leg.price);
+        }
+        let fallback = self.legs.first().map_or(Decimal::ZERO, |leg| leg.price);
+        self.legs
+            .iter()
+            .try_fold(Decimal::ZERO, |sum, leg| {
+                sum.checked_add(leg.filled.checked_mul(leg.avg_price.unwrap_or(leg.price))?)
+            })
+            .and_then(|cost| cost.checked_div(filled))
+            .unwrap_or(fallback)
+    }
+
+    /// Exit quantity found in `orders` (at most what was filled) and the PnL
+    /// of that quantity after taker fees on both sides. Funding is not in
+    /// it: WEEX reports that elsewhere. Exits from before the first entry
+    /// belong to an earlier trade. Numbers that overflow count as not found.
+    pub fn realized(&self, orders: &[Order]) -> (Decimal, Decimal) {
+        self.realized_checked(orders).unwrap_or_default()
+    }
+
+    fn realized_checked(&self, orders: &[Order]) -> Option<(Decimal, Decimal)> {
+        let filled = self.filled();
+        let entry = self.entry();
+        let opened = self.legs.iter().filter(|leg| leg.filled > Decimal::ZERO);
+        let opened = opened.map(|leg| leg.created_ms).min().unwrap_or(0);
+        let mut exits: Vec<&Order> = orders
+            .iter()
+            .filter(|order| {
+                order.symbol == self.symbol
+                    && order.position_side == self.side
+                    && order.side == self.exit_side()
+                    && (order.time == 0 || order.time >= opened)
+            })
+            .collect();
+        exits.sort_by_key(|order| order.time);
+        let (mut quantity, mut pnl) = (Decimal::ZERO, Decimal::ZERO);
+        for order in exits {
+            let (Some(executed), Some(price)) = (order.executed_qty, order.avg_price) else {
+                continue;
+            };
+            let part = executed.min(filled - quantity);
+            if part <= Decimal::ZERO || price <= Decimal::ZERO {
+                continue;
+            }
+            let gain = match self.side {
+                PositionSide::Long => price.checked_sub(entry)?,
+                PositionSide::Short => entry.checked_sub(price)?,
+            };
+            let fees = self.taker_fee.checked_mul(entry.checked_add(price)?)?;
+            quantity += part;
+            pnl = pnl.checked_add(part.checked_mul(gain.checked_sub(fees)?)?)?;
+        }
+        Some((quantity, pnl))
+    }
+
+    pub fn status(&self) -> TradeStatus {
+        TradeStatus {
+            strategy_id: self.strategy_id.clone(),
+            message_id: self.message_id.clone(),
+            symbol: self.symbol.clone(),
+            side: self.side,
+            phase: self.phase,
+            reconciling: self.legs.iter().any(|leg| leg.state == LegState::Sent),
+            protected: self.remaining > Decimal::ZERO && self.protected_qty >= self.remaining,
+            filled: self.filled(),
+            remaining: self.remaining,
+            entry: self.entry().round_dp(10),
+            stop_loss: self.stop_loss,
+            opened_at_ms: self.opened_at_ms,
+            closed_at_ms: self.closed_at_ms,
+            realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
+            issue: self.issue,
+        }
+    }
+
+    /// The trade as the risk checks see it. The whole entry budget counts as
+    /// open risk until the trade is closed.
+    fn for_risk(&self) -> Option<Trade> {
+        Some(Trade {
+            symbol: Symbol::new(&self.symbol).ok()?,
+            channel: self.strategy_id.as_str().to_owned(),
+            side: self.side,
+            entry: self.entry(),
+            sl: self.stop_loss,
+            quantity: self.remaining,
+            open_risk: self.risk,
+            position_id: self.position_id,
+            pending_entries: Vec::new(),
+            sl_order_ids: Vec::new(),
+            tp_order_ids: Vec::new(),
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        Symbol::new(&self.symbol).is_ok()
+            && !self.legs.is_empty()
+            && self.stop_loss > Decimal::ZERO
+            && self.risk >= Decimal::ZERO
+            && self.remaining >= Decimal::ZERO
+            && self.is_open() == self.closed_at_ms.is_none()
+            && self.is_open() == self.realized_pnl.is_none()
+            && self.legs.iter().all(|leg| {
+                ClientOrderId::new(&leg.client_order_id).is_ok()
+                    && leg.quantity > Decimal::ZERO
+                    && leg.price > Decimal::ZERO
+                    && leg.filled >= Decimal::ZERO
+            })
+            && self.take_profits.iter().all(|tp| {
+                ClientOrderId::new(&tp.client_algo_id).is_ok()
+                    && tp.quantity > Decimal::ZERO
+                    && tp.trigger_price > Decimal::ZERO
+            })
+    }
+}
+
+impl Leg {
+    /// Take over what WEEX reports. False when the report lacks the filled
+    /// quantity: the leg then stays as it was. `ended`: the order is only in
+    /// the history, so it is final whatever its status says.
+    pub fn update(&mut self, order: &Order, ended: bool, now_ms: u64) -> bool {
+        let Some(executed) = order.executed_qty else {
+            return false;
+        };
+        self.order_id = Some(order.order_id);
+        let before = self.filled;
+        self.filled = self.filled.max(executed.min(self.quantity));
+        self.created_ms = order.time;
+        self.avg_price = order
+            .avg_price
+            .filter(|price| *price > Decimal::ZERO)
+            .filter(|price| price.checked_mul(self.quantity).is_some())
+            .or(self.avg_price);
+        self.state = match order.status {
+            OrderStatus::Filled | OrderStatus::Canceled => LegState::Done,
+            _ if ended => LegState::Done,
+            _ => LegState::Live,
+        };
+        if self.state != LegState::Done || self.filled != before {
+            self.final_since_ms = None;
+        }
+        if self.state == LegState::Done {
+            self.final_since_ms.get_or_insert(now_ms);
+        }
+        true
+    }
+}
+
+impl Ledger {
+    fn empty() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            trades: Vec::new(),
+            disabled: BTreeMap::new(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION
+            && self.trades.len() <= MAX_TRADES
+            && self.trades.iter().all(CopiedTrade::is_valid)
+            && self
+                .trades
+                .iter()
+                .enumerate()
+                .all(|(i, t)| self.trades[..i].iter().all(|other| other.key() != t.key()))
+    }
+
+    pub fn find(&self, key: &str) -> Option<&CopiedTrade> {
+        self.trades.iter().find(|trade| trade.key() == key)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.trades.len() >= MAX_TRADES
+    }
+
+    pub fn open_keys(&self) -> Vec<String> {
+        self.trades
+            .iter()
+            .filter(|trade| trade.is_open())
+            .map(CopiedTrade::key)
+            .collect()
+    }
+
+    fn realized_since(&self, since_ms: u64) -> Decimal {
+        self.trades
+            .iter()
+            .filter(|trade| trade.closed_at_ms.is_some_and(|at| at > since_ms))
+            .filter_map(|trade| trade.realized_pnl)
+            .sum()
+    }
+
+    pub fn realized_week(&self, now_ms: u64) -> Decimal {
+        self.realized_since(now_ms.saturating_sub(WEEK_MS))
+    }
+
+    /// Input of the risk checks. All limits count every copied trade of the
+    /// environment, whatever its strategy: they share one account. "Today"
+    /// and "this week" are the last 24 hours and 7 days, so no calendar
+    /// boundary resets a loss.
+    pub fn risk_state(
+        &self,
+        halted: bool,
+        equity: Decimal,
+        available_balance: Decimal,
+        now_ms: u64,
+    ) -> Option<RiskState> {
+        let day = now_ms.saturating_sub(DAY_MS);
+        let mut closed: Vec<(u64, Decimal)> = self
+            .trades
+            .iter()
+            .filter(|trade| trade.filled() > Decimal::ZERO)
+            .filter_map(|trade| Some((trade.closed_at_ms?, trade.realized_pnl?)))
+            .collect();
+        closed.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let is_loss = |(_, pnl): &&(u64, Decimal)| *pnl < Decimal::ZERO;
+        Some(RiskState {
+            halted,
+            realized_pnl_today: self.realized_since(day),
+            realized_pnl_week: self.realized_week(now_ms),
+            open_trades: self
+                .trades
+                .iter()
+                .filter(|trade| trade.is_open())
+                .map(CopiedTrade::for_risk)
+                .collect::<Option<_>>()?,
+            trades_today: self
+                .trades
+                .iter()
+                .filter(|trade| trade.opened_at_ms > day)
+                .count() as u32,
+            consecutive_losses: closed.iter().take_while(is_loss).count() as u32,
+            last_loss_at_ms: closed.iter().find(is_loss).map(|(at, _)| *at),
+            equity,
+            available_balance,
+        })
+    }
+
+    /// Every open trade, then the latest closed ones.
+    pub fn status(&self) -> Vec<TradeStatus> {
+        let open = self.trades.iter().filter(|trade| trade.is_open());
+        let closed = self.trades.iter().rev().filter(|trade| !trade.is_open());
+        open.chain(closed.take(STATUS_CLOSED))
+            .map(CopiedTrade::status)
+            .collect()
+    }
+}
+
+pub struct LedgerStore {
+    dir: PathBuf,
+    environment: Environment,
+    ledger: Ledger,
+    reset: bool,
+    unpersisted: bool,
+}
+
+pub fn ledger_file(environment: Environment) -> String {
+    format!("ledger-{}.json", env_name(environment))
+}
+
+impl LedgerStore {
+    /// A missing or corrupt ledger is replaced by an empty one, but only
+    /// after `halt` succeeded: an empty ledger next to an environment that is
+    /// not halted would hide the open trades.
+    pub fn open(
+        dir: &Path,
+        owner_uid: u32,
+        environment: Environment,
+        halt: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let name = ledger_file(environment);
+        let loaded = load::<Ledger>(dir, &name, owner_uid).filter(Ledger::is_valid);
+        let reset = loaded.is_none();
+        let ledger = match loaded {
+            Some(ledger) => ledger,
+            None => {
+                halt()?;
+                set_aside(dir, &name);
+                let empty = Ledger::empty();
+                write_atomic(dir, &name, &serde_json::to_vec(&empty)?)?;
+                empty
+            }
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            environment,
+            ledger,
+            reset,
+            unpersisted: false,
+        })
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    pub fn was_reset(&self) -> bool {
+        self.reset
+    }
+
+    pub fn is_persisted(&self) -> bool {
+        !self.unpersisted
+    }
+
+    /// Change the ledger and write it. The change holds in memory even when
+    /// the write fails: it describes orders that may exist.
+    pub fn update<R>(&mut self, change: impl FnOnce(&mut Ledger) -> R) -> Result<R, BrokerError> {
+        let result = change(&mut self.ledger);
+        let written = serde_json::to_vec(&self.ledger)
+            .map_err(io::Error::other)
+            .and_then(|bytes| {
+                if bytes.len() as u64 > MAX_STATE_BYTES {
+                    return Err(io::Error::other("ledger too large"));
+                }
+                write_atomic(&self.dir, &ledger_file(self.environment), &bytes)
+            });
+        self.unpersisted = written.is_err();
+        written.map(|()| result).map_err(|error| {
+            tracing::error!(%error, "copier broker ledger write failed");
+            BrokerError::StateUnavailable
+        })
+    }
+
+    /// Move trades closed long ago to `archive-<environment>.jsonl`.
+    pub fn archive(&mut self, now_ms: u64) {
+        let old = |trade: &CopiedTrade| {
+            trade
+                .closed_at_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+        };
+        if !self.ledger.trades.iter().any(old) {
+            return;
+        }
+        let lines: Vec<u8> = self
+            .ledger
+            .trades
+            .iter()
+            .filter(|trade| old(trade))
+            .filter_map(|trade| serde_json::to_vec(trade).ok())
+            .flat_map(|mut line| {
+                line.push(b'\n');
+                line
+            })
+            .collect();
+        // Appended first: a crash in between archives a trade twice, never
+        // loses it.
+        match self.append_archive(&lines) {
+            Ok(()) => {
+                let _ = self.update(|ledger| ledger.trades.retain(|trade| !old(trade)));
+            }
+            Err(error) => tracing::error!(%error, "copier broker archive write failed"),
+        }
+    }
+
+    fn append_archive(&self, lines: &[u8]) -> io::Result<()> {
+        let path = self
+            .dir
+            .join(format!("archive-{}.jsonl", env_name(self.environment)));
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.len() > MAX_ARCHIVE_BYTES) {
+            fs::rename(&path, path.with_extension("jsonl.1"))?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        file.write_all(lines)?;
+        file.sync_all()
+    }
+}
