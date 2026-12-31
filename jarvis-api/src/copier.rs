@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod ingest;
+pub mod link;
 pub mod preview;
 pub mod store;
 
@@ -27,6 +28,11 @@ const INGEST_USER: &CStr = c"jarvis-ingest";
 /// For the parsing of one replay, which cannot be cancelled. With the history
 /// before it, it stays below the app's 60 s.
 const REPLAY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How far Discord's clock, which dates the messages, may differ from ours.
+/// Wherever a message has to be later than something seen here, it has to be
+/// later by more than this.
+pub const CLOCK_DIFFERENCE: time::Duration = time::Duration::seconds(5);
 
 /// Core's side of the copier. Absent unless `JARVIS_SIGNAL_INGEST_SOCKET` is
 /// set; every copier route then answers 501.

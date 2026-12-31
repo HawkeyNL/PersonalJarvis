@@ -223,6 +223,7 @@ async fn channel_row(state: &AppState, channel: &store::Channel) -> Result<Value
             let load = ApprovedConfig::load(&state.db, &channel.id);
             match tokio::time::timeout(DB_TIMEOUT, load).await {
                 Ok(Ok(active)) => active.is_some_and(|active| active.version() == version),
+                Ok(Err(error)) if error.is_unavailable() => return Err(unavailable()),
                 Ok(Err(error)) => {
                     tracing::warn!(?error, "the active copier config is not approved");
                     false

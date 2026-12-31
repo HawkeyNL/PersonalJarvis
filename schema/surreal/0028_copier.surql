@@ -91,7 +91,8 @@ DEFINE INDEX IF NOT EXISTS copier_dispatches_id ON copier_dispatches FIELDS id U
 DEFINE INDEX IF NOT EXISTS copier_dispatches_message ON copier_dispatches FIELDS message_id;
 DEFINE INDEX IF NOT EXISTS copier_dispatches_environment_sent ON copier_dispatches FIELDS environment, t_sent;
 
--- How far Core has handled the ingest stream: one row, `ingest`.
+-- How far Core has handled the ingest stream, and the last gap that concerns
+-- every channel: one row, `ingest`.
 DEFINE TABLE IF NOT EXISTS copier_cursor SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_cursor TYPE string ASSERT record::id($value) = 'ingest';
 DEFINE FIELD instance_id ON copier_cursor TYPE string ASSERT $value = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -99,6 +100,16 @@ DEFINE FIELD seq ON copier_cursor TYPE int ASSERT $value >= 0;
 DEFINE FIELD last_gap_seq ON copier_cursor TYPE int ASSERT $value >= 0;
 DEFINE FIELD last_gap_at ON copier_cursor TYPE datetime;
 DEFINE FIELD updated_at ON copier_cursor TYPE datetime;
+
+-- The last gap in one channel, keyed by channel id. A gap that concerns every
+-- channel is in `copier_cursor`.
+DEFINE TABLE IF NOT EXISTS copier_gaps SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_gaps TYPE string ASSERT record::id($value) = /^[0-9]{1,20}$/;
+DEFINE FIELD instance_id ON copier_gaps TYPE string ASSERT $value = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+DEFINE FIELD seq ON copier_gaps TYPE int ASSERT $value >= 0;
+DEFINE FIELD at ON copier_gaps TYPE datetime;
+DEFINE FIELD updated_at ON copier_gaps TYPE datetime;
+DEFINE INDEX IF NOT EXISTS copier_gaps_id ON copier_gaps FIELDS id UNIQUE;
 
 UPDATE schema_version:baseline SET version = 28, applied_at = time::now();
 COMMIT TRANSACTION;

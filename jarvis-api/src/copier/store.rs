@@ -16,6 +16,8 @@ use surrealdb::types::RecordId;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::CLOCK_DIFFERENCE;
+
 /// Most followed channels. The broker keeps at most 32 strategies and each
 /// channel is one.
 pub const MAX_CHANNELS: usize = 32;
@@ -166,7 +168,15 @@ pub struct Approval {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveConfig {
     pub config: Config,
+    pub approval: StoredApproval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StoredApproval {
+    /// The whole signed request as JSON.
     pub signed: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub approved_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,11 +269,9 @@ pub struct Dispatch {
     pub t_reply: Option<OffsetDateTime>,
 }
 
-/// How far the ingest stream has been handled, and its last gap. The start of
-/// an ingest instance, also the first one, counts as a gap with `seq` 0. Save
-/// a gap before handling what follows it. A gap in one channel counts for all
-/// of them, which only refuses more. When a channel is added to the ingest,
-/// also again, Core has to save a gap itself: the ingest reports none.
+/// How far the ingest stream has been handled, and the last gap that concerns
+/// every channel. The start of an ingest instance, also the first one, is such
+/// a gap, with `seq` 0. Save a gap before handling what follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub instance_id: Uuid,
@@ -274,15 +282,31 @@ pub struct Cursor {
     pub last_gap_at: OffsetDateTime,
 }
 
+/// The last gap in one channel. When a channel is added to the ingest, also
+/// again, Core has to save one itself: the ingest reports none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    pub instance_id: Uuid,
+    pub seq: u64,
+    /// When Core saw the gap, or when it surely ends.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
 impl Cursor {
     /// The gap rule: whether nothing can be missing between `signal` and this
-    /// position. `seq` restarts at 1 with every ingest start, so it only
-    /// counts within one instance; the time catches a message that was posted
-    /// before the gap but first seen, as an edit, after it.
-    fn no_gap_since<O>(&self, signal: &Signal<O>) -> bool {
+    /// position, given the last gap in its channel. `seq` restarts at 1 with
+    /// every ingest start, so it only counts within one instance; the time
+    /// catches a message that was posted before the gap but first seen, as an
+    /// edit, after it.
+    fn no_gap_since<O>(&self, signal: &Signal<O>, channel: Option<&Gap>) -> bool {
+        let after = |seq, at| signal.seq > seq && signal.posted_at > at + CLOCK_DIFFERENCE;
         signal.instance_id == self.instance_id
-            && signal.seq > self.last_gap_seq
-            && signal.posted_at > self.last_gap_at
+            && after(self.last_gap_seq, self.last_gap_at)
+            && channel.is_none_or(|gap| {
+                let same = gap.instance_id == self.instance_id;
+                after(if same { gap.seq } else { 0 }, gap.at)
+            })
     }
 }
 
@@ -475,26 +499,34 @@ pub async fn active_config(db: &Database, channel_id: &str) -> Result<Option<Act
     let config = config(db, channel_id, version)
         .await?
         .ok_or(CopierStoreError::InvalidData)?;
-    #[derive(Deserialize)]
-    struct Signed {
-        signed: String,
-    }
-    let approvals: Vec<Signed> = rows(
-        db,
-        "SELECT signed, approved_at FROM copier_approvals \
-         WHERE channel_id = $channel AND version = $version AND config_sha256 = $sha \
-         ORDER BY approved_at DESC LIMIT 1",
-        json!({"channel": channel_id, "version": version, "sha": config.config_sha256}),
-    )
-    .await?;
-    let approval = approvals
+    let approval = approvals(db, &config, 1)
+        .await?
         .into_iter()
         .next()
         .ok_or(CopierStoreError::InvalidData)?;
-    Ok(Some(ActiveConfig {
-        config,
-        signed: approval.signed,
-    }))
+    Ok(Some(ActiveConfig { config, approval }))
+}
+
+/// The approvals of exactly this version, newest first. As unproven as
+/// [`ActiveConfig`].
+pub async fn approvals(
+    db: &Database,
+    config: &Config,
+    limit: usize,
+) -> Result<Vec<StoredApproval>> {
+    rows(
+        db,
+        "SELECT signed, approved_at FROM copier_approvals \
+         WHERE channel_id = $channel AND version = $version AND config_sha256 = $sha \
+         ORDER BY approved_at DESC LIMIT $limit",
+        json!({
+            "channel": config.channel_id,
+            "version": config.version,
+            "sha": config.config_sha256,
+            "limit": limit.min(MAX_LIST),
+        }),
+    )
+    .await
 }
 
 /// Store what became of a message. The first write fixes the row; the same
@@ -571,8 +603,9 @@ pub enum PreviousSignal {
 }
 
 /// The same author's last signal-like message in the channel before `at`. It
-/// counts only when the stored cursor is of the same ingest instance, with its
-/// last gap before the message; without a cursor nothing counts. An older
+/// counts only when the stored cursor is of the same ingest instance, with the
+/// last gap of all channels and that of this one before the message; without a
+/// cursor nothing counts. An older
 /// message is never the answer instead. An edit never removes one. The caller
 /// decides whether it may be the target of a follow-up.
 pub async fn previous_signal_like(
@@ -595,8 +628,9 @@ pub async fn previous_signal_like(
     let Some(previous) = found.into_iter().next() else {
         return Ok(PreviousSignal::None);
     };
+    let gap = channel_gap(db, channel_id).await?;
     Ok(match cursor(db).await? {
-        Some(cursor) if cursor.no_gap_since(&previous.signal) => {
+        Some(cursor) if cursor.no_gap_since(&previous.signal, gap.as_ref()) => {
             PreviousSignal::Found(Box::new(previous))
         }
         _ => PreviousSignal::Gap,
@@ -687,6 +721,34 @@ pub async fn save_cursor(db: &Database, cursor: &Cursor) -> Result<()> {
          last_gap_at = <datetime>$c.last_gap_at, updated_at = time::now() RETURN NONE",
         RecordId::new("copier_cursor", "ingest".to_owned()),
         json!({"c": cursor}),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn channel_gap(db: &Database, channel_id: &str) -> Result<Option<Gap>> {
+    row(
+        db,
+        "SELECT instance_id, seq, at FROM $rid",
+        RecordId::new("copier_gaps", channel_id.to_owned()),
+    )
+    .await
+}
+
+/// Save a gap in one channel; one that concerns every channel goes in the
+/// [`Cursor`]. Its time never moves back: a gap with a margin, for a channel
+/// being added, can be followed by one without.
+pub async fn save_gap(db: &Database, channel_id: &str, gap: &Gap) -> Result<()> {
+    run(
+        db,
+        "BEGIN TRANSACTION; \
+         LET $new = <datetime>$g.at; \
+         LET $old = (SELECT at FROM $rid)[0].at ?? $new; \
+         UPSERT $rid SET id = $channel, instance_id = $g.instance_id, seq = $g.seq, \
+           at = IF $old > $new THEN $old ELSE $new END, updated_at = time::now() RETURN NONE; \
+         COMMIT TRANSACTION;",
+        RecordId::new("copier_gaps", channel_id.to_owned()),
+        json!({"g": gap, "channel": channel_id}),
     )
     .await?;
     Ok(())
@@ -890,7 +952,7 @@ mod tests {
             (active.config.version, active.config.config.as_str()),
             (1, "{}")
         );
-        assert_eq!(active.signed, first.signed);
+        assert_eq!(active.approval.signed, first.signed);
         assert!(matches!(
             approve(&db, &first).await,
             Err(CopierStoreError::Replayed)
@@ -982,7 +1044,7 @@ mod tests {
                 ..at
             },
             Cursor {
-                last_gap_at: ago(2),
+                last_gap_at: ago(2) - CLOCK_DIFFERENCE,
                 ..at
             },
             Cursor {
@@ -996,7 +1058,27 @@ mod tests {
                 PreviousSignal::Gap
             );
         }
+        // So does a gap in this channel, but not one in another. Its time
+        // never moves back; its seq counts only within the same instance.
         save_cursor(&db, &at).await?;
+        let gap = |instance: u8, seq: u64, at: OffsetDateTime| Gap {
+            instance_id: Uuid::from_bytes([instance; 16]),
+            seq,
+            at,
+        };
+        let just_before = ago(2) - CLOCK_DIFFERENCE - Duration::seconds(1);
+        for (channel, gap, clear) in [
+            ("12", gap(5, 7, ago(1)), true),
+            ("11", gap(5, 6, just_before), true),
+            ("11", gap(5, 7, just_before), false),
+            ("11", gap(6, 7, just_before), true),
+            ("11", gap(5, 6, ago(2)), false),
+            ("11", gap(5, 6, just_before), false),
+        ] {
+            save_gap(&db, channel, &gap).await?;
+            let previous = previous_signal_like(&db, "11", "31", now).await?;
+            assert_eq!(previous != PreviousSignal::Gap, clear, "{channel} {gap:?}");
+        }
         assert_eq!(
             previous_signal_like(&db, "11", "31", ago(2)).await?,
             PreviousSignal::None
@@ -1053,6 +1135,53 @@ mod tests {
             ["simulation:21", "simulation:2"]
         );
         assert_eq!(prune(&db).await?, 0);
+        Ok(())
+    }
+
+    /// The cases the preview is tested with, over stored signals.
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn stored_follow_ups_are_linked_like_in_the_preview() -> TestResult {
+        use crate::copier::{config, ingest::HistoryMessage, link};
+        let db = database().await?;
+        let start = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+        let cursor = Cursor {
+            instance_id: Uuid::from_bytes([5; 16]),
+            seq: 0,
+            last_gap_seq: 0,
+            last_gap_at: start,
+        };
+        save_cursor(&db, &cursor).await?;
+        let document = config::tests::document().to_string();
+        let config = config::Config::parse(&document)?;
+        for (index, (id, author, text, reply_to, expected)) in (1..).zip(link::tests::CASES) {
+            let mut message = HistoryMessage::fixture(id, author, text, reply_to);
+            let outcome = link::read(config.template(), &mut message);
+            if outcome == Outcome::Skipped(SkipReason::AuthorNotAllowed) {
+                continue; // Never stored.
+            }
+            let posted_at = start + Duration::minutes(index);
+            let mut target = None;
+            if matches!(outcome, Outcome::Followup { .. }) {
+                let candidate =
+                    link::stored_candidate(&db, "11", author, posted_at, reply_to).await?;
+                target = link::target(candidate).ok();
+            }
+            assert_eq!(target.as_deref(), expected, "{id}");
+            let signal = Signal {
+                seq: index as u64,
+                signal_like: link::is_signal_like(&outcome),
+                outcome,
+                target_message_id: target,
+                ..signal_row(id, posted_at)
+            };
+            record_signal(&db, &signal).await?;
+        }
+        // A reply never reaches into another channel.
+        assert_eq!(
+            link::stored_candidate(&db, "12", "31", start, Some("2")).await?,
+            link::Candidate::Reply(None)
+        );
         Ok(())
     }
 
