@@ -235,6 +235,13 @@ pub enum BrokerRequest {
         strategy_id: StrategyId,
         environment: Environment,
     },
+    /// Read what became of one signal, from the ledger. For after a crash or
+    /// a timeout: Status lists only the latest closed trades.
+    Trade {
+        strategy_id: StrategyId,
+        environment: Environment,
+        message_id: MessageId,
+    },
     /// Read which contracts can be copied and their limits, from WEEX.
     Symbols {
         environment: Environment,
@@ -254,6 +261,7 @@ impl BrokerRequest {
             Self::Open { .. } => "open",
             Self::Followup { .. } => "followup",
             Self::Mandate { .. } => "mandate",
+            Self::Trade { .. } => "trade",
             Self::Symbols { .. } => "symbols",
         }
     }
@@ -263,7 +271,8 @@ impl BrokerRequest {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
             Self::Tighten { strategy_id, .. }
             | Self::Disable { strategy_id, .. }
-            | Self::Mandate { strategy_id, .. } => Some(strategy_id),
+            | Self::Mandate { strategy_id, .. }
+            | Self::Trade { strategy_id, .. } => Some(strategy_id),
             Self::Open { request } => Some(&request.strategy_id),
             Self::Followup { request } => Some(&request.strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } | Self::Symbols { .. } => {
@@ -551,6 +560,18 @@ pub struct AccountBalance {
 pub struct MandateReply {
     /// `None` when the strategy has none in this environment.
     pub mandate: Option<Mandate>,
+}
+
+/// Answer to [`BrokerRequest::Trade`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeReply {
+    /// `None` when the message opened no trade here, not yet, or one that
+    /// left the ledger: closed trades stay for 8 days.
+    pub trade: Option<TradeStatus>,
+    /// An `Open` for this message is waiting or running, so the answer can
+    /// still change. Without it and without a trade nothing was opened, and
+    /// only a new `Open` can change that.
+    pub opening: bool,
 }
 
 /// Answer to [`BrokerRequest::Symbols`]: only contracts the broker accepts.

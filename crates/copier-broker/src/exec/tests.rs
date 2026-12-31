@@ -2680,6 +2680,63 @@ async fn an_edited_followup_seen_first_counts_as_the_message() {
 }
 
 #[tokio::test]
+async fn what_became_of_a_signal_can_be_asked() {
+    let rig = Rig::new(|_| {}).await;
+    let ask = |id: &str| {
+        let id = id.to_string().try_into().unwrap();
+        rig.desk.trade(&signal_key(&strategy(), &id))
+    };
+    let nothing = |opening| TradeReply {
+        trade: None,
+        opening,
+    };
+    assert_eq!(ask("1"), nothing(false));
+
+    // An Open that waits for another sequence, asked for twice.
+    let trader = rig.trader();
+    let (first, again) = (market("1"), market("1"));
+    let asker = async {
+        assert_eq!(ask("1"), nothing(true));
+        assert_eq!(ask("2"), nothing(false));
+    };
+    let busy = rig.desk.sequence.lock().await;
+    let opened = async { tokio::join!(trader.open(&first), trader.open(&again)) };
+    let (_, ()) = tokio::join!(opened, async {
+        asker.await;
+        drop(busy);
+        // Recorded, while its orders are still being settled.
+        while ask("1").trade.is_none() {
+            assert!(ask("1").opening);
+            tokio::task::yield_now().await;
+        }
+    });
+    let reply = ask("1");
+    assert!(!reply.opening);
+    assert_eq!(reply.trade, Some(rig.trade().status()));
+
+    // Refused: nothing was opened and nothing will be.
+    let mut stale = market("2");
+    stale.posted_at_ms = 1;
+    let refused = trader.open(&stale).await;
+    assert!(!matches!(refused, Ok(OpenReply::Accepted { .. })));
+    assert_eq!(ask("2"), nothing(false));
+
+    // Closed before more trades than Status lists.
+    rig.halt(true);
+    let closed = rig.until_closed().await;
+    let newer = (10..30).map(|i| {
+        let mut trade = closed.clone();
+        trade.message_id = format!("{i}").try_into().unwrap();
+        trade
+    });
+    let ledger = |ledger: &mut crate::ledger::Ledger| ledger.trades.extend(newer);
+    rig.desk.ledger().update(ledger).unwrap();
+    let listed = rig.desk.ledger().ledger().status();
+    assert!(listed.iter().all(|t| t.message_id != closed.message_id));
+    assert_eq!(ask("1").trade, Some(closed.status()));
+}
+
+#[tokio::test]
 async fn close_all_during_an_open_closes_what_it_opened() {
     let rig = Rig::new(|_| {}).await;
     let (trader, open, close) = (rig.trader(), market("1"), reply("2", Action::CloseAll));
@@ -3096,6 +3153,17 @@ async fn open_and_flatten_over_the_socket() {
             "max_leverage": 100, "taker_fee": "0.0006",
         }]})
     );
+    let trade = |environment: &str| {
+        json!({"kind": "trade", "strategy_id": "alpha", "environment": environment,
+            "message_id": "1"})
+    };
+    let known = ask(trade("simulation")).await;
+    assert_eq!(known["opening"], false);
+    assert_eq!(known["trade"]["phase"], "open");
+    // The other environment knows nothing of it, and needs no client.
+    let unknown = json!({"trade": null, "opening": false});
+    assert_eq!(ask(trade("production")).await, unknown);
+
     // A slow list keeps out only another list, however many ask for it.
     fake.lock().unwrap().slow = Some("exchangeInfo");
     let list = json!({"kind": "symbols", "environment": "simulation"});

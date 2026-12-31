@@ -25,7 +25,7 @@ use jarvis_weex::Client;
 use crate::{
     creds::Clients,
     exec::{clock_ms, pass_without_client, Desk, Trader},
-    ledger::LedgerStore,
+    ledger::{signal_key, LedgerStore},
     signed::PinnedKeys,
     state::{EnvStore, Store},
     BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, Reply, StatusReply,
@@ -527,6 +527,16 @@ pub fn execute(
             let mandate = strategies.get(&strategy_id).map(|r| r.mandate.clone());
             encode(MandateReply { mandate })
         }
+        BrokerRequest::Trade {
+            strategy_id,
+            environment,
+            message_id,
+        } => encode(
+            broker
+                .desk(environment)
+                .0
+                .trade(&signal_key(&strategy_id, &message_id)),
+        ),
         BrokerRequest::Symbols { environment } => {
             let trader = broker.trader(environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.symbols())?)
@@ -687,11 +697,16 @@ mod tests {
             strategy_id: "a".to_string().try_into().unwrap(),
             environment: Environment::Simulation,
         };
+        let trade = BrokerRequest::Trade {
+            strategy_id: "a".to_string().try_into().unwrap(),
+            environment: Environment::Simulation,
+            message_id: "1".to_string().try_into().unwrap(),
+        };
         let symbols = BrokerRequest::Symbols {
             environment: Environment::Simulation,
         };
         for request in [
-            &status, &halt, &resume, &disable, &tighten, &set, &open, &mandate, &symbols,
+            &status, &halt, &resume, &disable, &tighten, &set, &open, &mandate, &symbols, &trade,
         ] {
             assert_eq!(authorize(CORE, CORE, request), Ok(()), "{}", request.kind());
             assert_eq!(
@@ -709,7 +724,7 @@ mod tests {
                 request.kind()
             );
         }
-        for request in [&disable, &tighten, &set, &open, &mandate, &symbols] {
+        for request in [&disable, &tighten, &set, &open, &mandate, &symbols, &trade] {
             assert_eq!(
                 authorize(ROOT_UID, CORE, request),
                 Err(BrokerError::PeerNotAllowed),
