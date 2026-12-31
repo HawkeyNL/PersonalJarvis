@@ -2186,6 +2186,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-signal-template"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "jarvis-speech"
 version = "0.1.0"
 dependencies = [
