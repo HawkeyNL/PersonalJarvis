@@ -211,6 +211,9 @@ impl SignedApproval {
 
 /// A config version whose exact bytes the owner signed, checked against the
 /// device's current key when this was made. Nothing else may take entries.
+/// That key comes from the database, not from a pinned file: whoever can
+/// replace a device key there can approve. The broker's signed mandate, checked
+/// against pinned keys, limits what that is worth.
 pub struct ApprovedConfig {
     version: u32,
     config: Config,

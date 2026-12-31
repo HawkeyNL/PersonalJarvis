@@ -329,6 +329,9 @@ pub enum SkipReason {
     ImageOnly,
     InvalidNumber,
     InconsistentLevels,
+    /// A forward, whose text the caller does not have. Never set here: the
+    /// caller replaces the outcome of an allowed author's forward with it.
+    Forwarded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

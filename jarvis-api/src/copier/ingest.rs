@@ -60,7 +60,11 @@ pub struct HistoryMessage {
     author_name: Option<String>,
     pub content: String,
     created_at_ms: i64,
+    /// Set when the text is not the one first posted.
+    edited_at_ms: Option<i64>,
     pub has_attachments: bool,
+    /// `content` is only what the author added, if anything.
+    pub forwarded: bool,
     #[serde(skip)]
     pub reply_to: Option<String>,
     /// `content` is not the whole text, so it must not be parsed.
@@ -70,22 +74,18 @@ pub struct HistoryMessage {
 
 #[cfg(test)]
 impl HistoryMessage {
-    pub(super) fn fixture(
-        id: &str,
-        author: &str,
-        text: &str,
-        reply_to: Option<&str>,
-        truncated: bool,
-    ) -> Self {
+    pub(super) fn fixture(id: &str, author: &str, text: &str, reply_to: Option<&str>) -> Self {
         Self {
             message_id: id.into(),
             author_id: author.into(),
             author_name: None,
             content: text.into(),
             created_at_ms: 1,
+            edited_at_ms: None,
             has_attachments: false,
+            forwarded: false,
             reply_to: reply_to.map(Into::into),
-            truncated,
+            truncated: false,
         }
     }
 }
@@ -105,7 +105,9 @@ struct WireMessage {
     content: Option<String>,
     content_truncated: bool,
     reply_to: Option<String>,
+    forwarded: bool,
     created_at_ms: i64,
+    edited_at_ms: Option<i64>,
     has_attachments: Option<bool>,
 }
 
@@ -174,8 +176,9 @@ impl IngestClient {
         Ok(listed)
     }
 
-    /// At most [`MAX_MESSAGES`]. When time or space runs out, what was read
-    /// so far is the answer, marked incomplete: it is the newest part.
+    /// At most [`MAX_MESSAGES`]. When time or space runs out, or the ingest
+    /// fails halfway, what was read so far is the answer, marked incomplete:
+    /// it is the newest part.
     pub(super) async fn history(
         &self,
         channel_id: &str,
@@ -212,7 +215,8 @@ impl IngestClient {
                         complete: end.complete && end.undecodable == 0 && !missing,
                     });
                 }
-                Some(Line::Error(error)) => return Err(error),
+                Some(Line::Error(error)) if messages.is_empty() => return Err(error),
+                Some(Line::Error(_)) => break,
                 _ => return Err(IngestError::Unavailable),
             }
         }
@@ -285,7 +289,9 @@ impl WireMessage {
                 author_name: None,
                 content,
                 created_at_ms: self.created_at_ms,
+                edited_at_ms: self.edited_at_ms,
                 has_attachments: self.has_attachments.unwrap_or(false),
+                forwarded: self.forwarded,
                 reply_to: self.reply_to,
                 truncated,
             })
@@ -392,10 +398,15 @@ mod tests {
         }
         let no_author = message(4, "a").replace("\"31\"", "null");
         assert_eq!(read(no_author + END).await, Ok((0, false)));
-        // It stops halfway, fails halfway, or answers for another channel.
+        // A failure halfway keeps what was read; one at the start is an error.
+        let failure = "{\"error\":{\"code\":\"rate_limited\"}}\n";
+        assert_eq!(read(message(3, "a") + failure).await, Ok((1, false)));
+        assert_eq!(read(failure.into()).await, Err(IngestError::RateLimited));
+        // It just stops, does not say whether it is a forward, or answers for
+        // another channel.
         for reply in [
             message(3, "a"),
-            message(3, "a") + "{\"error\":{\"code\":\"unavailable\"}}\n",
+            message(3, "a").replace("\"forwarded\"", "\"other\"") + END,
             message(3, "a").replace("\"2\"", "\"5\"") + END,
         ] {
             assert_eq!(read(reply).await, Err(IngestError::Unavailable));
@@ -418,5 +429,189 @@ mod tests {
         let message = &history.messages[0];
         assert_eq!(message.content.encode_utf16().count(), MAX_CONTENT_UNITS);
         assert!(message.truncated);
+    }
+
+    /// The field names a type is deserialized with.
+    fn fields<T: DeserializeOwned>() -> Vec<&'static str> {
+        struct Probe<'a>(&'a mut Vec<&'static str>);
+        impl<'de> serde::Deserializer<'de> for Probe<'_> {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                Err(serde::de::Error::custom("not a struct"))
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.0.extend(fields);
+                Err(serde::de::Error::custom("seen"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+                byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
+                identifier ignored_any
+            }
+        }
+        let mut found = Vec::new();
+        let _ = T::deserialize(Probe(&mut found));
+        found
+    }
+
+    /// Every field of the ingest's `value` is used by Core's `T` or listed
+    /// here as ignored, and `T` expects nothing else.
+    fn same_fields<T: DeserializeOwned>(value: impl Serialize, ignored: &[&str]) {
+        let value = serde_json::to_value(value).unwrap();
+        let mut real: Vec<&str> = value.as_object().unwrap().keys().map(|k| &**k).collect();
+        let mut known = [fields::<T>(), ignored.to_vec()].concat();
+        real.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(real, known);
+    }
+
+    #[test]
+    fn the_wire_types_are_those_of_the_ingest() {
+        use jarvis_signal_ingest as real;
+        let id = |id: &str| real::Snowflake::try_from(id.to_owned()).unwrap();
+        same_fields::<WireMessage>(real_message(), &["guild_id"]);
+        same_fields::<End>(REAL_END, &["count"]);
+        let guild = real::Guild {
+            id: id("1"),
+            name: "n".into(),
+        };
+        let channel = real::GuildChannel {
+            id: id("2"),
+            name: "n".into(),
+            parent_id: None,
+            position: 1,
+        };
+        same_fields::<Named>(channel, &["parent_id"]);
+        // A server has no position.
+        let guild = serde_json::to_value(guild).unwrap();
+        assert_eq!(guild, json!({"id": "1", "name": "n"}));
+
+        // No wildcard: a new code has to be placed here.
+        let core = |error| match error {
+            real::IngestError::Busy => IngestError::Busy,
+            real::IngestError::Timeout => IngestError::Timeout,
+            real::IngestError::NoCredentials => IngestError::NoCredentials,
+            real::IngestError::SessionRefused => IngestError::SessionRefused,
+            real::IngestError::Forbidden => IngestError::Forbidden,
+            real::IngestError::NotFound => IngestError::NotFound,
+            real::IngestError::RateLimited => IngestError::RateLimited,
+            real::IngestError::InvalidRequest
+            | real::IngestError::PeerNotAllowed
+            | real::IngestError::Unavailable
+            | real::IngestError::BadResponse
+            | real::IngestError::StateUnavailable => IngestError::Unavailable,
+        };
+        for error in [
+            real::IngestError::InvalidRequest,
+            real::IngestError::Busy,
+            real::IngestError::Timeout,
+            real::IngestError::PeerNotAllowed,
+            real::IngestError::NoCredentials,
+            real::IngestError::SessionRefused,
+            real::IngestError::Forbidden,
+            real::IngestError::NotFound,
+            real::IngestError::RateLimited,
+            real::IngestError::Unavailable,
+            real::IngestError::BadResponse,
+            real::IngestError::StateUnavailable,
+        ] {
+            let sent = serde_json::to_value(error).unwrap();
+            let read: IngestError = serde_json::from_value(sent).unwrap();
+            assert_eq!(read, core(error), "{error:?}");
+        }
+    }
+
+    const REAL_END: jarvis_signal_ingest::HistoryEnd = jarvis_signal_ingest::HistoryEnd {
+        count: 1,
+        complete: true,
+        undecodable: 0,
+    };
+
+    fn real_message() -> jarvis_signal_ingest::Message {
+        let id = |id: u64| jarvis_signal_ingest::Snowflake::try_from(id.to_string()).unwrap();
+        jarvis_signal_ingest::Message {
+            message_id: id(3),
+            channel_id: id(2),
+            guild_id: id(1),
+            author_id: Some(id(31)),
+            content: Some("text".into()),
+            content_truncated: true,
+            reply_to: Some(id(1)),
+            forwarded: true,
+            created_at_ms: 5,
+            edited_at_ms: Some(6),
+            has_attachments: Some(true),
+        }
+    }
+
+    /// Core's requests are read, and its answers written, by the ingest's own
+    /// types.
+    #[tokio::test]
+    async fn core_and_the_ingest_understand_each_other() {
+        use jarvis_signal_ingest::{Guild, GuildChannel, Line, Request};
+        fn lines<T: Serialize>(lines: Vec<Line<T>>) -> String {
+            lines
+                .iter()
+                .map(|line| serde_json::to_string(line).unwrap() + "\n")
+                .collect()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("ingest.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut line = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut line).await;
+                let id = |id: u64| jarvis_signal_ingest::Snowflake::try_from(id.to_string());
+                let reply = match serde_json::from_str(&line).unwrap() {
+                    Request::ListGuilds {} => lines(vec![Line::Ok(vec![Guild {
+                        id: id(1).unwrap(),
+                        name: "server".into(),
+                    }])]),
+                    Request::ListChannels { guild_id } => {
+                        lines(vec![Line::Ok(vec![GuildChannel {
+                            id: guild_id,
+                            name: "channel".into(),
+                            parent_id: Some(id(9).unwrap()),
+                            position: 1,
+                        }])])
+                    }
+                    Request::History {
+                        days: 7,
+                        limit: 5000,
+                        ..
+                    } => lines(vec![
+                        Line::<()>::Message(real_message()),
+                        Line::End(REAL_END),
+                    ]),
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let client = IngestClient::new(socket, own_uid());
+        assert_eq!(client.guilds().await.unwrap()[0].name, "server");
+        assert_eq!(client.channels("8").await.unwrap()[0].id, "8");
+        let history = client.history("2", 7).await.unwrap();
+        assert!(history.complete);
+        let message = &history.messages[0];
+        assert!(message.truncated);
+        assert_eq!(message.reply_to.as_deref(), Some("1"));
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            json!({
+                "message_id": "3", "author_id": "31", "author_name": null, "content": "text",
+                "created_at_ms": 5, "edited_at_ms": 6, "has_attachments": true,
+                "forwarded": true,
+            })
+        );
     }
 }

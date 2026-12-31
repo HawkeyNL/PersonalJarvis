@@ -258,6 +258,19 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     let first = approval(1, &nothing);
     let good = sign(&first, &signing);
 
+    // Off refuses a well-formed write as well.
+    for (path, body) in [
+        (
+            "/channels/11/preview",
+            json!({"days": 7, "config": config("XAUTUSDT")}),
+        ),
+        ("/channels/11/versions", draft("XAUTUSDT")),
+        ("/channels/11/approve", good.clone()),
+    ] {
+        let (status, _) = call(&off, &token, ("POST", path), Some(body)).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
+    }
+
     // Each of these breaks one rule.
     let wrong_key = sign(&first, &SigningKey::from_bytes(&rand::random()));
     let mut other_version = good.clone();
@@ -315,8 +328,10 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     let valid = || async { get("/channels").await.1["channels"][0]["approval_valid"].clone() };
     assert_eq!(valid().await, true);
 
-    // Whoever writes the database still cannot make a config count: another
-    // version, another document with a fitting hash, a stale device.
+    // Changed config rows alone do not make a config count: another version,
+    // or another document, with or without fitting hashes. Nor does a revoked
+    // device. Replacing the device key itself is not covered: Core trusts the
+    // key in the database.
     let tamper = |query: String| {
         let db = db.clone();
         async move { db.query(query).await.and_then(|r| r.check()).map(drop) }

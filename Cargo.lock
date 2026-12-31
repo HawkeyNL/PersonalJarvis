@@ -1857,6 +1857,7 @@ dependencies = [
  "jarvis-registry",
  "jarvis-sandbox",
  "jarvis-selfdev",
+ "jarvis-signal-ingest",
  "jarvis-signal-template",
  "jarvis-speech",
  "jarvis-store",

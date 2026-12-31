@@ -13,6 +13,7 @@ pub mod store;
 use std::ffi::CStr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 
@@ -22,6 +23,10 @@ use preview::PreviewRow;
 
 /// The ingest's service account (`User=` of `jarvis-signal-ingest.service`).
 const INGEST_USER: &CStr = c"jarvis-ingest";
+
+/// For the parsing of one replay, which cannot be cancelled. With the history
+/// before it, it stays below the app's 60 s.
+const REPLAY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Core's side of the copier. Absent unless `JARVIS_SIGNAL_INGEST_SOCKET` is
 /// set; every copier route then answers 501.
@@ -100,8 +105,9 @@ impl Copier {
         tokio::task::spawn_blocking(move || {
             // Held until the work ends, also when the caller has gone.
             let _scan = scan;
-            let rows = preview::replay(config.template(), history.messages);
-            (rows, history.complete)
+            let deadline = Instant::now() + REPLAY_DEADLINE;
+            let (rows, finished) = preview::replay(config.template(), history.messages, deadline);
+            (rows, history.complete && finished)
         })
         .await
         .map_err(|_| IngestError::Unavailable)
