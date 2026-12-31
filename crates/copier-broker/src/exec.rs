@@ -484,6 +484,12 @@ impl Trader<'_> {
             intent: request.intent.clone(),
         };
 
+        // Checked again on the live price. Here so an old signal is refused
+        // for good, also when WEEX does not answer.
+        if clock_ms().saturating_sub(request.posted_at_ms) > mandate.max_signal_age_ms {
+            return Err(Reject::SignalTooOld.into());
+        }
+
         self.check_clock().await?;
         self.check_symbol_unused(&symbol).await?;
         let rules = self.rules(&symbol).await?;
@@ -635,7 +641,8 @@ impl Trader<'_> {
         Ok((equity, available))
     }
 
-    /// Contracts the broker can copy to; others are left out.
+    /// Contracts the broker can copy to; others are left out. An error when
+    /// there are some and none can be read.
     pub async fn symbols(&self) -> Result<SymbolsReply, BrokerError> {
         let info = self.client.exchange_info(None).await.map_err(|error| {
             tracing::warn!(%error, "contract list not read");
@@ -656,6 +663,9 @@ impl Trader<'_> {
                 let first: &[String] = &names[..names.len().min(MAX_LOGGED_NAMES)];
                 tracing::warn!(why, count = names.len(), ?first, "contracts left out");
             }
+        }
+        if info.symbols.is_empty() && !info.unreadable.is_empty() {
+            return Err(BrokerError::ExchangeUnavailable);
         }
         Ok(SymbolsReply { symbols })
     }

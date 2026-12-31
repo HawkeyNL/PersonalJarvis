@@ -2833,6 +2833,74 @@ async fn a_failing_balance_read_is_not_repeated_at_once() {
 }
 
 #[tokio::test]
+async fn an_old_signal_is_refused_for_good_without_weex() {
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().fail = vec!["market/time", "market/exchangeInfo", "openOrders"];
+    let mut old = market("1");
+    old.posted_at_ms -= 86_400_000;
+    assert_eq!(rig.rejected(&old).await, Reject::SignalTooOld);
+    assert!(rig.trader().open(&market("2")).await.is_err());
+}
+
+#[tokio::test]
+async fn the_service_reads_the_balance_until_it_stops() {
+    let mut rig = Rig::new(|_| {}).await;
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let Rig {
+        dir,
+        fake,
+        store,
+        desk,
+        client,
+    } = rig;
+    let uid = unsafe { libc::geteuid() };
+    let mut state = store.into_inner().unwrap();
+    let env = Environment::Production;
+    let production = Desk::open(dir.path(), uid, env, &mut state, whole_now()).unwrap();
+    let broker = Arc::new(Broker {
+        store: Mutex::new(state),
+        keys: None,
+        clients: Clients {
+            simulation: Some(client),
+            ..creds::build_clients(None, false)
+        },
+        live_enabled: false,
+        core_uid: uid,
+        simulation: desk,
+        production,
+    });
+    let reads = || fake.lock().unwrap().balance_reads;
+    let before = reads();
+    let listener = tokio::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(server::serve(listener, broker.clone(), async {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reads() < before + 3 {
+            tokio::time::sleep(TIMING.poll).await;
+        }
+    })
+    .await
+    .expect("no balance task");
+    assert_eq!(broker.simulation.balance().unwrap().equity, d("10000"));
+    // No client, so nothing to read.
+    assert_eq!(broker.production.balance(), None);
+
+    // A read in flight does not hold up the stop.
+    fake.lock().unwrap().slow = Some("account/balance");
+    tokio::time::sleep(TIMING.balance * 2).await;
+    stop.send(()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(1), service).await;
+    ended.unwrap().unwrap().unwrap();
+    // One that had reached WEEX may still count there; no new one follows.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let last = reads();
+    tokio::time::sleep(TIMING.balance * 4).await;
+    assert_eq!(reads(), last);
+}
+
+#[tokio::test]
 async fn a_reply_without_usdt_keeps_the_last_balance() {
     let rig = Rig::new(|_| {}).await;
     rig.trader().equity().await.unwrap();
@@ -2873,7 +2941,10 @@ async fn an_unreadable_contract_does_not_hide_the_others() {
     let reason = Reject::SymbolRulesMissing;
     assert_eq!(refused, Ok(OpenReply::Rejected { reason }));
 
+    // Also when it is the only one: asking again would not help.
     rig.fake().contracts = Some(json!([odd]));
+    let refused = rig.trader().open(&market("2")).await;
+    assert_eq!(refused, Ok(OpenReply::Rejected { reason }));
     assert_eq!(
         rig.trader().symbols().await,
         Err(BrokerError::ExchangeUnavailable)
