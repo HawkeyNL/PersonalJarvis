@@ -662,8 +662,12 @@ impl CompiledTemplate {
     fn number(&self, text: &str, found: Match<'_>) -> Result<Decimal, SkipReason> {
         let mut before = text[..found.start()].chars().rev();
         let mut after = text[found.end()..].chars();
+        let next = after.next();
+        // A letter right after the capture (`19O0`, `199l`) may be a
+        // look-alike digit; a label before it (`SL1990`) is fine.
         if continues_number(before.next(), before.next())
-            || continues_number(after.next(), after.next())
+            || continues_number(next, after.next())
+            || next.is_some_and(char::is_alphanumeric)
         {
             return Err(SkipReason::InvalidNumber);
         }
@@ -672,11 +676,11 @@ impl CompiledTemplate {
 }
 
 /// Whether `next`, the character beside a captured number, followed by
-/// `then`, shows the number goes on: a digit, a combining mark, or a `.`/`,`
-/// with a digit behind it.
+/// `then`, shows the number goes on: a digit, a combining mark, or a
+/// separator (`.`, `,`, `'`, `\u{2019}`) with a digit behind it.
 fn continues_number(next: Option<char>, then: Option<char>) -> bool {
     match next {
-        Some('.' | ',') => then.is_some_and(char::is_numeric),
+        Some('.' | ',' | '\'' | '\u{2019}') => then.is_some_and(char::is_numeric),
         Some(c) => c.is_numeric() || MARK.is_match(c.encode_utf8(&mut [0; 4])),
         None => false,
     }

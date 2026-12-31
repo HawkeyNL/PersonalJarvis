@@ -607,3 +607,17 @@ fn close_partial_requires_percent_group() {
         TemplateError::MissingGroup("percent")
     ));
 }
+
+#[test]
+fn lookalike_letters_and_apostrophe_separators_are_rejected() {
+    let t = compile(&style_a());
+    for text in [
+        "XAUUSD BUY 2350-2345 SL 23O8 TP1 2360",
+        "XAUUSD BUY 2350-2345 SL 233l TP1 2360",
+        "XAUUSD BUY 2350-2345 SL 2338\u{2160} TP1 2360",
+        "XAUUSD BUY 2350-2345 SL 2'338 TP1 2360",
+        "XAUUSD BUY 2350-2345 SL 2\u{2019}338 TP1 2360",
+    ] {
+        assert_eq!(skipped(&t, &msg(text)), SkipReason::InvalidNumber, "{text}");
+    }
+}
