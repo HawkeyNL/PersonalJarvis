@@ -1,0 +1,422 @@
+//! Client for the local `jarvis-signal-ingest`: servers, channels and message
+//! history over its peer-uid checked Unix socket (docs/SIGNAL_INGEST.md). One
+//! JSON request line, then one or more JSON reply lines.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
+use tokio::net::UnixStream;
+use tokio::time::{timeout_at, Instant};
+
+/// Below the app's own 60 s. The ingest may wait longer for Discord's rate
+/// limit; a list then fails and a history stops early.
+const DEADLINE: Duration = Duration::from_secs(50);
+/// Everything read for one request. 5000 ordinary messages are about 2 MB.
+const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_MESSAGES: usize = 5000;
+pub const MAX_GUILDS: usize = 200;
+pub const MAX_CHANNELS: usize = 500;
+/// Names come from Discord; the copier tables and the app take this many.
+const MAX_NAME_CHARS: usize = 100;
+/// UTF-16 units of one message the app takes, as JavaScript counts them.
+const MAX_CONTENT_UNITS: usize = 4096;
+
+/// Fixed codes, never message text. The first group is the ingest's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum IngestError {
+    Busy,
+    Timeout,
+    NoCredentials,
+    SessionRefused,
+    Forbidden,
+    NotFound,
+    RateLimited,
+    /// Every other code, and a socket that cannot be reached, is not served
+    /// by the ingest's account or answers badly.
+    #[serde(other)]
+    Unavailable,
+}
+
+/// A server or channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing)]
+    position: i64,
+}
+
+/// One message as the app shows it. No `Debug`: the text must not reach a log.
+#[derive(Serialize)]
+pub struct HistoryMessage {
+    pub message_id: String,
+    pub author_id: String,
+    /// The ingest does not send it.
+    author_name: Option<String>,
+    pub content: String,
+    created_at_ms: i64,
+    pub has_attachments: bool,
+    #[serde(skip)]
+    pub reply_to: Option<String>,
+    /// `content` is not the whole text, so it must not be parsed.
+    #[serde(skip)]
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+impl HistoryMessage {
+    pub(super) fn fixture(
+        id: &str,
+        author: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            message_id: id.into(),
+            author_id: author.into(),
+            author_name: None,
+            content: text.into(),
+            created_at_ms: 1,
+            has_attachments: false,
+            reply_to: reply_to.map(Into::into),
+            truncated,
+        }
+    }
+}
+
+pub struct History {
+    /// Newest first.
+    pub messages: Vec<HistoryMessage>,
+    /// False when messages of the period are missing.
+    pub complete: bool,
+}
+
+#[derive(Deserialize)]
+struct WireMessage {
+    message_id: String,
+    channel_id: String,
+    author_id: Option<String>,
+    content: Option<String>,
+    content_truncated: bool,
+    reply_to: Option<String>,
+    created_at_ms: i64,
+    has_attachments: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct End {
+    complete: bool,
+    undecodable: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Line<T> {
+    Ok(T),
+    Error(IngestError),
+    Message(WireMessage),
+    End(End),
+}
+
+/// A Discord id: 1 to 20 digits.
+pub fn is_id(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub struct IngestClient {
+    socket: PathBuf,
+    uid: u32,
+}
+
+impl IngestClient {
+    /// `uid` is the ingest's service uid: a socket served by any other
+    /// process is refused before anything is sent.
+    pub fn new(socket: impl Into<PathBuf>, uid: u32) -> Self {
+        Self {
+            socket: socket.into(),
+            uid,
+        }
+    }
+
+    pub async fn guilds(&self) -> Result<Vec<Named>, IngestError> {
+        self.list(json!({"kind": "list_guilds"}), MAX_GUILDS).await
+    }
+
+    pub async fn channels(&self, guild_id: &str) -> Result<Vec<Named>, IngestError> {
+        let request = json!({"kind": "list_channels", "guild_id": guild_id});
+        self.list(request, MAX_CHANNELS).await
+    }
+
+    async fn list(&self, request: Value, max: usize) -> Result<Vec<Named>, IngestError> {
+        let mut listed: Vec<Named> = tokio::time::timeout(DEADLINE, async {
+            match self.send(request).await?.next().await? {
+                Some(Line::Ok(listed)) => Ok(listed),
+                Some(Line::Error(error)) => Err(error),
+                _ => Err(IngestError::Unavailable),
+            }
+        })
+        .await
+        .map_err(|_| IngestError::Timeout)??;
+        if !listed.iter().all(|entry| is_id(&entry.id)) {
+            return Err(IngestError::Unavailable);
+        }
+        listed.sort_by_key(|entry| entry.position);
+        listed.truncate(max);
+        for entry in &mut listed {
+            entry.name = entry.name.chars().take(MAX_NAME_CHARS).collect();
+        }
+        Ok(listed)
+    }
+
+    /// At most [`MAX_MESSAGES`]. When time or space runs out, what was read
+    /// so far is the answer, marked incomplete: it is the newest part.
+    pub(super) async fn history(
+        &self,
+        channel_id: &str,
+        days: u32,
+    ) -> Result<History, IngestError> {
+        let deadline = Instant::now() + DEADLINE;
+        let request = json!({
+            "kind": "history", "channel_id": channel_id, "days": days, "limit": MAX_MESSAGES,
+        });
+        let mut lines = timeout_at(deadline, self.send(request))
+            .await
+            .map_err(|_| IngestError::Timeout)??;
+        let mut messages = Vec::new();
+        let mut missing = false;
+        loop {
+            let line = match timeout_at(deadline, lines.next::<IgnoredAny>()).await {
+                Err(_) if messages.is_empty() => return Err(IngestError::Timeout),
+                Err(_) | Ok(Ok(None)) => break,
+                Ok(line) => line?,
+            };
+            match line {
+                Some(Line::Message(message)) if messages.len() < MAX_MESSAGES => {
+                    if message.channel_id != channel_id {
+                        return Err(IngestError::Unavailable);
+                    }
+                    match message.checked() {
+                        Some(message) => messages.push(message),
+                        None => missing = true,
+                    }
+                }
+                Some(Line::End(end)) => {
+                    return Ok(History {
+                        messages,
+                        complete: end.complete && end.undecodable == 0 && !missing,
+                    });
+                }
+                Some(Line::Error(error)) => return Err(error),
+                _ => return Err(IngestError::Unavailable),
+            }
+        }
+        Ok(History {
+            messages,
+            complete: false,
+        })
+    }
+
+    async fn send(&self, request: Value) -> Result<Lines, IngestError> {
+        let unavailable = |_| IngestError::Unavailable;
+        let mut stream = UnixStream::connect(&self.socket)
+            .await
+            .map_err(unavailable)?;
+        if stream.peer_cred().map_err(unavailable)?.uid() != self.uid {
+            return Err(IngestError::Unavailable);
+        }
+        // A busy ingest may answer and close before it reads the request.
+        let _ = stream.write_all(format!("{request}\n").as_bytes()).await;
+        Ok(Lines(BufReader::new(stream.take(MAX_REPLY_BYTES))))
+    }
+}
+
+struct Lines(BufReader<Take<UnixStream>>);
+
+impl Lines {
+    /// The next line, or `None` when [`MAX_REPLY_BYTES`] were read. An answer
+    /// that just stops is an error.
+    async fn next<T: DeserializeOwned>(&mut self) -> Result<Option<Line<T>>, IngestError> {
+        let mut line = Vec::new();
+        self.0
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| IngestError::Unavailable)?;
+        if line.last() != Some(&b'\n') {
+            return match self.0.get_ref().limit() {
+                0 => Ok(None),
+                _ => Err(IngestError::Unavailable),
+            };
+        }
+        // The parser's error may quote the text, so it is dropped here.
+        serde_json::from_slice(&line)
+            .map(Some)
+            .map_err(|_| IngestError::Unavailable)
+    }
+}
+
+impl WireMessage {
+    /// `None` for a message the copier cannot use.
+    fn checked(self) -> Option<HistoryMessage> {
+        let mut content = self.content.unwrap_or_default();
+        let mut truncated = self.content_truncated;
+        let mut units = 0;
+        let cut = content.char_indices().find(|(_, c)| {
+            units += c.len_utf16();
+            units > MAX_CONTENT_UNITS
+        });
+        if let Some((at, _)) = cut {
+            content.truncate(at);
+            truncated = true;
+        }
+        let author_id = self.author_id?;
+        (is_id(&self.message_id)
+            && is_id(&author_id)
+            && self.reply_to.as_deref().is_none_or(is_id)
+            && self.created_at_ms > 0)
+            .then_some(HistoryMessage {
+                message_id: self.message_id,
+                author_id,
+                author_name: None,
+                content,
+                created_at_ms: self.created_at_ms,
+                has_attachments: self.has_attachments.unwrap_or(false),
+                reply_to: self.reply_to,
+                truncated,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    fn own_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// An ingest that answers every connection with `reply`.
+    fn fake(dir: &tempfile::TempDir, reply: String) -> IngestClient {
+        let socket = dir.path().join("ingest.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut request).await;
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        IngestClient::new(socket, own_uid())
+    }
+
+    fn message(id: u64, content: &str) -> String {
+        let message = json!({"message": {
+            "message_id": id.to_string(), "channel_id": "2", "guild_id": "1", "author_id": "31",
+            "content": content, "content_truncated": false, "reply_to": null,
+            "forwarded": false, "created_at_ms": 1, "edited_at_ms": null,
+            "has_attachments": false,
+        }});
+        format!("{message}\n")
+    }
+
+    const END: &str = "{\"end\":{\"count\":1,\"complete\":true,\"undecodable\":0}}\n";
+
+    #[tokio::test]
+    async fn lists_are_checked_sorted_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "n".repeat(150);
+        let reply = json!({"ok": [
+            {"id": "2", "name": long, "parent_id": null, "position": 2},
+            {"id": "1", "name": "first", "parent_id": "9", "position": 1},
+        ]});
+        let client = fake(&dir, format!("{reply}\n"));
+        let listed = client.channels("1").await.unwrap();
+        assert_eq!(listed[0].name, "first");
+        assert_eq!(listed[1].name.len(), MAX_NAME_CHARS);
+
+        for (reply, error) in [
+            (
+                r#"{"error":{"code":"no_credentials"}}"#,
+                IngestError::NoCredentials,
+            ),
+            (
+                r#"{"error":{"code":"brand_new"}}"#,
+                IngestError::Unavailable,
+            ),
+            (
+                r#"{"ok":[{"id":"../1","name":"n"}]}"#,
+                IngestError::Unavailable,
+            ),
+            ("not json", IngestError::Unavailable),
+        ] {
+            let client = fake(&dir, format!("{reply}\n"));
+            assert_eq!(client.guilds().await, Err(error), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_of_another_user_gets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = fake(&dir, "{\"ok\":[]}\n".into());
+        assert_eq!(client.guilds().await, Ok(vec![]));
+        client.uid += 1;
+        assert_eq!(client.guilds().await, Err(IngestError::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn history_says_when_messages_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |reply: String| {
+            let client = fake(&dir, reply);
+            async move {
+                client
+                    .history("2", 7)
+                    .await
+                    .map(|h| (h.messages.len(), h.complete))
+            }
+        };
+        assert_eq!(read(message(3, "a") + END).await, Ok((1, true)));
+        for end in [
+            END.replace("true", "false"),
+            END.replace("\"undecodable\":0", "\"undecodable\":1"),
+        ] {
+            assert_eq!(read(message(3, "a") + &end).await, Ok((1, false)));
+        }
+        let no_author = message(4, "a").replace("\"31\"", "null");
+        assert_eq!(read(no_author + END).await, Ok((0, false)));
+        // It stops halfway, fails halfway, or answers for another channel.
+        for reply in [
+            message(3, "a"),
+            message(3, "a") + "{\"error\":{\"code\":\"unavailable\"}}\n",
+            message(3, "a").replace("\"2\"", "\"5\"") + END,
+        ] {
+            assert_eq!(read(reply).await, Err(IngestError::Unavailable));
+        }
+        // More than the reply limit: the newest part, marked incomplete.
+        let big: String = (1..=2500)
+            .map(|id| message(id, &"x".repeat(4000)))
+            .collect();
+        let (count, complete) = read(big + END).await.unwrap();
+        assert!((1500..2500).contains(&count), "{count}");
+        assert!(!complete);
+    }
+
+    #[tokio::test]
+    async fn a_text_too_long_for_the_app_is_cut_and_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        // 4000 characters, twice that in UTF-16.
+        let client = fake(&dir, message(3, &"\u{1F600}".repeat(4000)) + END);
+        let history = client.history("2", 7).await.unwrap();
+        let message = &history.messages[0];
+        assert_eq!(message.content.encode_utf16().count(), MAX_CONTENT_UNITS);
+        assert!(message.truncated);
+    }
+}

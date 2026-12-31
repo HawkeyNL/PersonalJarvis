@@ -11,6 +11,7 @@ pub(crate) mod auth;
 pub(crate) mod chat;
 pub(crate) mod chat_context;
 pub(crate) mod coding;
+pub(crate) mod copier;
 pub(crate) mod crypto;
 pub(crate) mod jobs;
 pub(crate) mod meme;

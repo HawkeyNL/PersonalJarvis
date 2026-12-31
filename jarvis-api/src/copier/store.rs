@@ -383,14 +383,14 @@ pub async fn insert_version(db: &Database, draft: &Draft) -> Result<u32> {
     version.ok_or(CopierStoreError::InvalidData)
 }
 
-/// Every version of a channel, newest first, without the documents.
-pub async fn versions(db: &Database, channel_id: &str) -> Result<Vec<Version>> {
+/// The newest versions of a channel, newest first, without the documents.
+pub async fn versions(db: &Database, channel_id: &str, limit: usize) -> Result<Vec<Version>> {
     rows(
         db,
         &format!(
             "SELECT version, parent_version, author, config_sha256, created_at \
              FROM copier_configs WHERE channel_id = $channel \
-             ORDER BY version DESC LIMIT {MAX_VERSIONS}"
+             ORDER BY version DESC LIMIT {limit}"
         ),
         json!({"channel": channel_id}),
     )
@@ -837,7 +837,7 @@ mod tests {
             ..draft("11", "[2]")
         };
         assert_eq!(insert_version(&db, &second).await?, 2);
-        let listed = versions(&db, "11").await?;
+        let listed = versions(&db, "11", MAX_VERSIONS).await?;
         assert_eq!(
             listed
                 .iter()
