@@ -2,14 +2,14 @@
 
 /// HTTP method of an allowlisted endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
+pub(crate) enum Method {
     Get,
     Post,
     Delete,
 }
 
 impl Method {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
@@ -34,27 +34,28 @@ macro_rules! endpoints {
     ($($name:ident => $method:ident $path:literal, signed: $signed:literal, mutates: $mutates:literal;)*) => {
         /// Every WEEX endpoint the client can call. Nothing else is reachable.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum Endpoint { $($name),* }
+        pub(crate) enum Endpoint { $($name),* }
 
         impl Endpoint {
-            pub const ALL: &'static [Endpoint] = &[$(Endpoint::$name),*];
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Endpoint] = &[$(Endpoint::$name),*];
 
-            pub fn method(self) -> Method {
+            pub(crate) fn method(self) -> Method {
                 match self { $(Self::$name => Method::$method),* }
             }
 
-            pub fn path(self) -> &'static str {
+            pub(crate) fn path(self) -> &'static str {
                 match self { $(Self::$name => $path),* }
             }
 
             /// Private endpoint: needs the signed `ACCESS-*` headers.
-            pub fn signed(self) -> bool {
+            pub(crate) fn signed(self) -> bool {
                 match self { $(Self::$name => $signed),* }
             }
 
             /// Changes account state. A failed send of such a request may
             /// leave its outcome unknown.
-            pub fn mutates(self) -> bool {
+            pub(crate) fn mutates(self) -> bool {
                 match self { $(Self::$name => $mutates),* }
             }
         }
@@ -72,8 +73,6 @@ endpoints! {
     OpenAlgoOrders => Get "/capi/v3/openAlgoOrders", signed: true, mutates: false;
     OrderInfo => Get "/capi/v3/order", signed: true, mutates: false;
     OrderHistory => Get "/capi/v3/order/history", signed: true, mutates: false;
-    // A read that WEEX serves over POST.
-    Income => Post "/capi/v3/account/income", signed: true, mutates: false;
     PlaceOrder => Post "/capi/v3/order", signed: true, mutates: true;
     PlaceTpSlOrder => Post "/capi/v3/placeTpSlOrder", signed: true, mutates: true;
     ModifyTpSlOrder => Post "/capi/v3/modifyTpSlOrder", signed: true, mutates: true;

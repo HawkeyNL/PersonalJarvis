@@ -219,6 +219,20 @@ impl OrderRequest {
         {
             positive(price, "TP/SL trigger price must be positive")?;
         }
+        if let Some(price) = self.price {
+            // Long: sl < price < tp. Short: tp < price < sl.
+            let (below, above) = match self.position_side {
+                PositionSide::Long => (self.sl_trigger_price, self.tp_trigger_price),
+                PositionSide::Short => (self.tp_trigger_price, self.sl_trigger_price),
+            };
+            if below.is_some_and(|below| below >= price)
+                || above.is_some_and(|above| above <= price)
+            {
+                return Err(WeexError::InvalidInput(
+                    "TP/SL trigger is on the wrong side of the limit price",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -326,25 +340,6 @@ pub(crate) struct MarginTypeRequest<'a> {
     pub margin_type: &'static str,
 }
 
-/// `POST /capi/v3/account/income` filters (a read).
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomeQuery {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<Symbol>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub start_time: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_time: Option<u64>,
-    /// 1-100; `None` means the WEEX default of 20.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_key_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_key_time: Option<u64>,
-}
-
 // ---- response helpers ----
 
 fn decimal_from_value(value: &Value) -> Option<Decimal> {
@@ -415,18 +410,7 @@ pub(crate) struct ServerTime {
 #[serde(rename_all = "camelCase")]
 pub struct ExchangeInfo {
     #[serde(default)]
-    pub rate_limits: Vec<RateLimit>,
-    #[serde(default)]
     pub symbols: Vec<SymbolInfo>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RateLimit {
-    pub rate_limit_type: String,
-    pub interval: String,
-    pub interval_num: u32,
-    pub limit: u32,
 }
 
 /// Raw contract configuration; see [`crate::math::SymbolRules`] for the
@@ -453,12 +437,6 @@ pub struct SymbolInfo {
     pub max_order_size: Decimal,
     #[serde(default, deserialize_with = "de_opt_decimal")]
     pub max_position_size: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal")]
-    pub market_open_limit_size: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal")]
-    pub buy_limit_price_ratio: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal")]
-    pub sell_limit_price_ratio: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -590,46 +568,6 @@ pub struct AlgoOrder {
     pub actual_order_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomePage {
-    #[serde(default)]
-    pub has_next_page: bool,
-    #[serde(default)]
-    pub next_key: Option<IncomeCursor>,
-    #[serde(default)]
-    pub items: Vec<Income>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomeCursor {
-    #[serde(deserialize_with = "de_id")]
-    pub next_key_id: u64,
-    pub next_key_time: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Income {
-    #[serde(deserialize_with = "de_id")]
-    pub bill_id: u64,
-    #[serde(default)]
-    pub asset: String,
-    #[serde(default)]
-    pub symbol: String,
-    #[serde(deserialize_with = "de_decimal")]
-    pub income: Decimal,
-    #[serde(default)]
-    pub income_type: String,
-    #[serde(default, deserialize_with = "de_opt_decimal")]
-    pub balance: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal")]
-    pub fill_fee: Option<Decimal>,
-    #[serde(default)]
-    pub time: u64,
-}
-
 /// Acknowledgement of an accepted place/cancel/TP-SL request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderAck {
@@ -738,6 +676,36 @@ mod tests {
     }
 
     #[test]
+    fn limit_order_brackets_must_surround_the_price() {
+        let with = |side: PositionSide, sl: &str, tp: Option<&str>| {
+            let mut o = order();
+            o.position_side = side;
+            o.side = if side == PositionSide::Long {
+                Side::Buy
+            } else {
+                Side::Sell
+            };
+            o.sl_trigger_price = Some(d(sl));
+            o.tp_trigger_price = tp.map(d);
+            o.validate()
+        };
+        // Price is 69000.
+        with(PositionSide::Long, "68000", Some("70000")).unwrap();
+        with(PositionSide::Long, "68000", None).unwrap();
+        with(PositionSide::Short, "70000", Some("68000")).unwrap();
+        for (side, sl, tp) in [
+            (PositionSide::Long, "69000", None),
+            (PositionSide::Long, "70000", None),
+            (PositionSide::Long, "68000", Some("69000")),
+            (PositionSide::Long, "68000", Some("67000")),
+            (PositionSide::Short, "68000", None),
+            (PositionSide::Short, "70000", Some("71000")),
+        ] {
+            assert!(with(side, sl, tp).is_err(), "{side:?} {sl} {tp:?}");
+        }
+    }
+
+    #[test]
     fn tp_sl_rules_follow_the_docs() {
         let mut r = TpSlRequest {
             symbol: Symbol::new("ETHUSDT").unwrap(),
@@ -804,7 +772,7 @@ mod tests {
         let s = &info.symbols[0];
         assert_eq!(s.min_order_size, d("0.0001"));
         assert_eq!(s.api_taker_fee_rate, Some(d("0.0008")));
-        assert_eq!(info.rate_limits[0].limit, 5);
+        assert_eq!(s.max_position_size, Some(d("20000000")));
 
         let orders: Vec<Order> = serde_json::from_str(
             r#"[{"avgPrice":"0","clientOrderId":"open-1","executedQty":"0","orderId":702345678901234600,

@@ -21,6 +21,7 @@ pub struct SymbolRules {
     pub quantity_precision: u32,
     pub min_order_size: Decimal,
     pub max_order_size: Decimal,
+    /// Caps a single order only; the caller checks the total position.
     pub max_position_size: Option<Decimal>,
     pub max_leverage: u32,
     /// The API taker fee when WEEX reports one, else the general taker fee.
@@ -75,19 +76,35 @@ pub fn floor_to_precision(value: Decimal, decimals: u32) -> Decimal {
     value.round_dp_with_strategy(decimals, RoundingStrategy::ToNegativeInfinity)
 }
 
+/// Round a stop-loss to the price precision toward the entry (long rounds
+/// up, short rounds down), so the rounded stop is never further away than
+/// the signal's. Size with the rounded stop and send that same value.
+pub fn round_stop(side: PositionSide, stop_loss: Decimal, price_precision: u32) -> Decimal {
+    let strategy = match side {
+        PositionSide::Long => RoundingStrategy::ToPositiveInfinity,
+        PositionSide::Short => RoundingStrategy::ToNegativeInfinity,
+    };
+    stop_loss.round_dp_with_strategy(price_precision, strategy)
+}
+
 /// Inputs for [`risk_quantity`]. Fractions are plain ratios (`0.001` = 0.1 %).
 #[derive(Debug, Clone)]
 pub struct SizingInput {
     pub side: PositionSide,
-    /// Expected entry price.
+    /// Book price the entry is placed against, at the price precision.
     pub reference_price: Decimal,
+    /// Entry slippage cap in basis points; the IOC limit price is derived
+    /// from it with [`ioc_limit_price`].
+    pub slippage_bps: u32,
+    /// Stop-loss already rounded with [`round_stop`].
     pub stop_loss: Decimal,
     /// Maximum loss in USDT if the stop-loss fills, fees and slippage included.
     pub max_loss: Decimal,
     /// Account taker fee per side; the symbol fee is used if it is higher.
     pub taker_fee: Decimal,
-    /// Extra adverse price movement to budget for, as a fraction of price.
-    pub slippage_buffer: Decimal,
+    /// Adverse slippage to budget for when the stop-loss fills, as a fraction
+    /// of the stop price.
+    pub stop_slippage: Decimal,
     /// Maximum position notional in USDT.
     pub max_notional: Decimal,
     /// Available USDT balance for margin and the opening fee.
@@ -95,53 +112,77 @@ pub struct SizingInput {
     pub leverage: u32,
 }
 
-/// Risk-based order quantity:
+/// A sized IOC entry: send exactly this quantity at this limit price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub quantity: Decimal,
+    pub limit_price: Decimal,
+}
+
+/// Risk-based entry. The worst entry fill is the IOC limit price `entry`
+/// (see [`ioc_limit_price`]); with `fee` the higher of `input.taker_fee` and
+/// the symbol taker fee and `b` the stop slippage, the worst loss per unit is
 ///
-/// `qty = max_loss / (|ref − sl| + max(ref, sl) × (2 × fee + slippage_buffer))`,
-/// with `fee` the higher of `input.taker_fee` and the symbol taker fee, and
-/// `max(ref, sl)` so a short's exit fee at the higher stop is covered. It is
-/// capped by `max_notional / ref`, the symbol's max order and position size,
-/// and what the available balance can margin at `leverage` (margin plus
-/// opening fee), then floored to the quantity precision.
+/// `|entry − sl| + sl × b + fee × (entry + sl × (1 + b))`
 ///
-/// `None` when the result is below the minimum order size or the input is
+/// and `qty = max_loss / that`, capped by `max_notional / entry`, the
+/// symbol's max order size, its max position size (this order alone: the
+/// caller must check the total position) and what the available balance can
+/// margin at `leverage` (margin plus opening fee), then floored to the
+/// quantity precision.
+///
+/// `None` when the quantity is below the minimum order size or the input is
 /// invalid: non-positive prices or limits, a stop-loss on the wrong side of
-/// the entry, a leverage of zero or above the symbol maximum, or overflow.
-pub fn risk_quantity(rules: &SymbolRules, input: &SizingInput) -> Option<Decimal> {
+/// the entry or not rounded with [`round_stop`], a leverage of zero or above
+/// the symbol maximum, an unusable slippage, or overflow.
+pub fn risk_quantity(rules: &SymbolRules, input: &SizingInput) -> Option<Entry> {
     let zero = Decimal::ZERO;
-    let reference = input.reference_price;
-    let stop_ok = match input.side {
-        PositionSide::Long => input.stop_loss < reference,
-        PositionSide::Short => input.stop_loss > reference,
-    };
-    if reference <= zero
-        || input.stop_loss <= zero
-        || !stop_ok
+    let stop = input.stop_loss;
+    if stop <= zero
+        || round_stop(input.side, stop, rules.price_precision) != stop
         || input.max_loss <= zero
         || input.max_notional <= zero
         || input.available_balance <= zero
         || input.taker_fee < zero
-        || input.slippage_buffer < zero
+        || input.stop_slippage < zero
         || input.leverage == 0
         || input.leverage > rules.max_leverage
     {
         return None;
     }
+    let entry_side = match input.side {
+        PositionSide::Long => Side::Buy,
+        PositionSide::Short => Side::Sell,
+    };
+    let entry = ioc_limit_price(
+        entry_side,
+        input.reference_price,
+        input.slippage_bps,
+        rules.price_precision,
+    )?;
+    let stop_ok = match input.side {
+        PositionSide::Long => stop < input.reference_price.min(entry),
+        PositionSide::Short => stop > input.reference_price.max(entry),
+    };
+    if !stop_ok {
+        return None;
+    }
     let fee = input.taker_fee.max(rules.taker_fee);
-    let distance = (reference - input.stop_loss).abs();
-    let cost_ratio = fee
-        .checked_mul(Decimal::TWO)?
-        .checked_add(input.slippage_buffer)?;
-    let cost_price = reference.max(input.stop_loss);
-    let per_unit_loss = distance.checked_add(cost_price.checked_mul(cost_ratio)?)?;
+    let stop_slip = stop.checked_mul(input.stop_slippage)?;
+    let exit_price = stop.checked_add(stop_slip)?;
+    let fees = fee.checked_mul(entry.checked_add(exit_price)?)?;
+    let per_unit_loss = (entry - stop)
+        .abs()
+        .checked_add(stop_slip)?
+        .checked_add(fees)?;
     let by_risk = input.max_loss.checked_div(per_unit_loss)?;
-    let by_notional = input.max_notional.checked_div(reference)?;
+    let by_notional = input.max_notional.checked_div(entry)?;
     let margin_ratio = Decimal::ONE
         .checked_div(Decimal::from(input.leverage))?
         .checked_add(fee)?;
     let by_balance = input
         .available_balance
-        .checked_div(reference.checked_mul(margin_ratio)?)?;
+        .checked_div(entry.checked_mul(margin_ratio)?)?;
 
     let mut quantity = by_risk
         .min(by_notional)
@@ -151,7 +192,10 @@ pub fn risk_quantity(rules: &SymbolRules, input: &SizingInput) -> Option<Decimal
         quantity = quantity.min(max_position);
     }
     let quantity = floor_to_precision(quantity, rules.quantity_precision);
-    (quantity > Decimal::ZERO && quantity >= rules.min_order_size).then_some(quantity)
+    (quantity > zero && quantity >= rules.min_order_size).then_some(Entry {
+        quantity,
+        limit_price: entry,
+    })
 }
 
 /// Limit price for an immediate-or-cancel entry that stands in for a market
@@ -231,10 +275,11 @@ mod tests {
         SizingInput {
             side: PositionSide::Long,
             reference_price: d("50000"),
+            slippage_bps: 30,
             stop_loss: d("49000"),
             max_loss: d("10"),
             taker_fee: d("0.0008"),
-            slippage_buffer: d("0.0005"),
+            stop_slippage: d("0.0005"),
             max_notional: d("100000"),
             available_balance: d("100000"),
             leverage: 5,
@@ -280,26 +325,45 @@ mod tests {
         assert_eq!(floor_to_precision(d("-1.25"), 1), d("-1.3"));
     }
 
+    fn quantity(rules: &SymbolRules, input: &SizingInput) -> Option<Decimal> {
+        risk_quantity(rules, input).map(|entry| entry.quantity)
+    }
+
     #[test]
-    fn risk_quantity_follows_the_formula() {
-        // per unit: 1000 + 50000 × (0.0016 + 0.0005) = 1105; 10 / 1105 = 0.00904…
-        assert_eq!(risk_quantity(&rules(), &sizing()), Some(d("0.009")));
-        // Short mirrors long.
+    fn risk_quantity_sizes_from_the_worst_entry_fill() {
+        // Entry cap 50000 × 1.003 = 50150. Per unit: 1150 + 24.5 (stop slip)
+        // + 0.0008 × (50150 + 49024.5) = 1253.8396; 10 / 1253.8396 = 0.00797…
+        assert_eq!(
+            risk_quantity(&rules(), &sizing()),
+            Some(Entry {
+                quantity: d("0.0079"),
+                limit_price: d("50150"),
+            })
+        );
+        // Short: cap 49850; 1150 + 25.5 + 0.0008 × (49850 + 51025.5) = 1256.2004.
         let mut s = sizing();
         s.side = PositionSide::Short;
         s.stop_loss = d("51000");
-        assert_eq!(risk_quantity(&rules(), &s), Some(d("0.009")));
+        assert_eq!(
+            risk_quantity(&rules(), &s),
+            Some(Entry {
+                quantity: d("0.0079"),
+                limit_price: d("49850"),
+            })
+        );
     }
 
     #[test]
     fn worst_case_loss_never_exceeds_the_budget() {
-        for (side, reference, stop, loss) in [
-            (PositionSide::Long, "50000", "49000", "10"),
-            (PositionSide::Long, "0.0123", "0.0119", "3"),
-            (PositionSide::Long, "2500.55", "2400", "7.5"),
-            (PositionSide::Short, "50000", "52500", "10"),
-            (PositionSide::Short, "0.0119", "0.0123", "0.001"),
+        for (side, reference, stop, loss, precision) in [
+            (PositionSide::Long, "50000", "49000", "10", 1),
+            (PositionSide::Long, "0.01230", "0.01190", "3", 5),
+            (PositionSide::Long, "2500.5", "2400", "7.5", 1),
+            (PositionSide::Short, "50000", "52500", "10", 1),
+            (PositionSide::Short, "0.01190", "0.01230", "0.001", 5),
         ] {
+            let mut r = rules();
+            r.price_precision = precision;
             let mut s = sizing();
             s.side = side;
             s.reference_price = d(reference);
@@ -307,16 +371,30 @@ mod tests {
             s.max_loss = d(loss);
             // The symbol fee wins when it is higher than the account fee.
             s.taker_fee = d("0.0001");
-            let q = risk_quantity(&rules(), &s).unwrap();
-            let (entry, exit) = (d(reference), d(stop));
-            let fee = rules().taker_fee;
-            // Entry fee at the entry, exit fee at the stop, slippage on the exit.
-            let worst = q
-                * ((entry - exit).abs()
-                    + entry * fee
-                    + exit * fee
-                    + entry.max(exit) * s.slippage_buffer);
-            assert!(worst <= d(loss), "{side:?} {reference} {q} {worst}");
+            let entry = risk_quantity(&r, &s).unwrap();
+            let entry_side = match side {
+                PositionSide::Long => Side::Buy,
+                PositionSide::Short => Side::Sell,
+            };
+            assert_eq!(
+                Some(entry.limit_price),
+                ioc_limit_price(entry_side, d(reference), s.slippage_bps, precision)
+            );
+            // Fill at the IOC cap, stop fills with full slippage, both fees.
+            let fee = r.taker_fee;
+            let (fill, stop) = (entry.limit_price, d(stop));
+            let per_unit = match side {
+                PositionSide::Long => {
+                    let exit = stop * (Decimal::ONE - s.stop_slippage);
+                    fill - exit + fee * (fill + exit)
+                }
+                PositionSide::Short => {
+                    let exit = stop * (Decimal::ONE + s.stop_slippage);
+                    exit - fill + fee * (fill + exit)
+                }
+            };
+            let worst = entry.quantity * per_unit;
+            assert!(worst <= d(loss), "{side:?} {reference} {entry:?} {worst}");
         }
     }
 
@@ -324,23 +402,23 @@ mod tests {
     fn risk_quantity_respects_every_cap() {
         let mut s = sizing();
         s.max_loss = d("1000000");
-        // Notional cap: 1000 / 50000 = 0.02.
+        // Notional cap at the worst fill: 1000 / 50150 = 0.01994…
         s.max_notional = d("1000");
-        assert_eq!(risk_quantity(&rules(), &s), Some(d("0.02")));
-        // Balance cap: 100 / (50000 × (0.2 + 0.0008)) = 0.009960…
+        assert_eq!(quantity(&rules(), &s), Some(d("0.0199")));
+        // Balance cap: 100 / (50150 × (0.2 + 0.0008)) = 0.00993…
         s.max_notional = d("1000000");
         s.available_balance = d("100");
-        assert_eq!(risk_quantity(&rules(), &s), Some(d("0.0099")));
+        assert_eq!(quantity(&rules(), &s), Some(d("0.0099")));
         // Max order size.
         s.available_balance = d("1000000000");
         s.max_notional = d("1000000000");
         let mut r = rules();
         r.max_order_size = d("0.5");
-        assert_eq!(risk_quantity(&r, &s), Some(d("0.5")));
+        assert_eq!(quantity(&r, &s), Some(d("0.5")));
         // Max position size.
         r.max_order_size = d("100");
         r.max_position_size = Some(d("0.25"));
-        assert_eq!(risk_quantity(&r, &s), Some(d("0.25")));
+        assert_eq!(quantity(&r, &s), Some(d("0.25")));
     }
 
     #[test]
@@ -348,26 +426,54 @@ mod tests {
         let mut s = sizing();
         s.max_loss = d("0.01");
         assert_eq!(risk_quantity(&rules(), &s), None, "below min order");
-        let bad: [fn(&mut SizingInput); 9] = [
+        let bad: [fn(&mut SizingInput); 12] = [
             |s| s.stop_loss = d("51000"),
             |s| s.stop_loss = d("50000"),
+            |s| s.stop_loss = d("49000.05"),
             |s| s.reference_price = Decimal::ZERO,
+            |s| s.slippage_bps = 10_000,
             |s| s.max_loss = d("-1"),
             |s| s.max_notional = Decimal::ZERO,
             |s| s.available_balance = Decimal::ZERO,
             |s| s.leverage = 0,
             |s| s.leverage = 101,
             |s| s.taker_fee = d("-0.001"),
+            |s| s.stop_slippage = d("-0.001"),
         ];
         for mutate in bad {
             let mut s = sizing();
             mutate(&mut s);
             assert_eq!(risk_quantity(&rules(), &s), None, "{s:?}");
         }
+        // Short stop between the entry cap and the reference.
+        let mut s = sizing();
+        s.side = PositionSide::Short;
+        s.stop_loss = d("49900");
+        assert_eq!(risk_quantity(&rules(), &s), None);
         let mut s = sizing();
         s.reference_price = Decimal::MAX;
         s.stop_loss = d("1");
         assert_eq!(risk_quantity(&rules(), &s), None, "overflow");
+    }
+
+    #[test]
+    fn stops_round_toward_the_entry() {
+        assert_eq!(
+            round_stop(PositionSide::Long, d("49000.04"), 1),
+            d("49000.1")
+        );
+        assert_eq!(
+            round_stop(PositionSide::Short, d("51000.06"), 1),
+            d("51000.0")
+        );
+        assert_eq!(
+            round_stop(PositionSide::Long, d("49000.1"), 1),
+            d("49000.1")
+        );
+        assert_eq!(
+            round_stop(PositionSide::Short, d("0.012349"), 5),
+            d("0.01234")
+        );
     }
 
     #[test]
@@ -407,12 +513,8 @@ mod tests {
         assert_eq!(ioc_limit_price(Side::Sell, d("100"), 10_000, 2), None);
         assert_eq!(ioc_limit_price(Side::Buy, Decimal::ZERO, 10, 2), None);
         assert_eq!(ioc_limit_price(Side::Buy, Decimal::MAX, 10, 2), None);
-        // A buy rounds down and can reach zero; a sell rounds up and cannot.
+        // A buy rounds down and can reach zero.
         assert_eq!(ioc_limit_price(Side::Buy, d("0.001"), 10, 2), None);
-        assert_eq!(
-            ioc_limit_price(Side::Sell, d("0.001"), 9_999, 2),
-            Some(d("0.01"))
-        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Minimal typed client for the WEEX Futures v3 REST API (USDT-M perpetuals).
 //!
 //! The crate is a library for a dedicated copier broker. It only signs and
-//! sends requests to an explicit allowlist of endpoints ([`Endpoint`]); there
+//! sends requests to a closed, crate-private allowlist of endpoints; there
 //! is no generic request method, and no withdrawal, transfer or sub-account
 //! endpoint exists here. Closing a position always names both the symbol and
 //! the position id: WEEX closes every position in the account when both are
@@ -29,7 +29,7 @@ pub mod math;
 mod types;
 
 pub use client::Client;
-pub use endpoint::{Endpoint, Method};
+use endpoint::{Endpoint, Method};
 pub use types::*;
 
 /// WEEX futures environment. There is deliberately no `Default`: production
@@ -98,7 +98,7 @@ impl fmt::Debug for Credentials {
 
 /// `ACCESS-SIGN`: base64(HMAC-SHA256(secret, timestamp + METHOD + path +
 /// ["?" + query] + body)). The `?` is only added for a non-empty query.
-pub fn sign(
+pub(crate) fn sign(
     secret: &[u8],
     timestamp_ms: u64,
     method: Method,

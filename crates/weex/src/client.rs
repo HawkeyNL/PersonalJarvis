@@ -1,11 +1,9 @@
 //! Signed HTTP transport over the endpoint allowlist.
 
-use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -16,8 +14,8 @@ use crate::types::{
 };
 use crate::{
     sign, AlgoOrder, Balance, BookTicker, CancelTarget, CloseAck, Credentials, Endpoint,
-    Environment, ExchangeInfo, IncomePage, IncomeQuery, ModifyTpSlRequest, Order, OrderAck,
-    OrderRequest, Position, Symbol, SymbolConfig, TpSlRequest, WeexError,
+    Environment, ExchangeInfo, ModifyTpSlRequest, Order, OrderAck, OrderRequest, Position, Symbol,
+    SymbolConfig, TpSlRequest, WeexError,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,12 +23,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for one response body, enforced while reading.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
-const RATE_LIMIT_HEADER_PREFIXES: [&str; 4] = [
-    "x-used-weight-",
-    "x-remaining-weight-",
-    "x-order-count-",
-    "x-order-remaining-",
-];
 
 /// WEEX error codes that do not prove a state-changing request failed.
 fn ambiguous_code(code: i64) -> bool {
@@ -50,7 +42,6 @@ pub struct Client {
     environment: Environment,
     base_url: String,
     credentials: Credentials,
-    rate_limits: Mutex<BTreeMap<String, u64>>,
 }
 
 impl fmt::Debug for Client {
@@ -94,21 +85,11 @@ impl Client {
             environment,
             base_url,
             credentials,
-            rate_limits: Mutex::new(BTreeMap::new()),
         })
     }
 
     pub fn environment(&self) -> Environment {
         self.environment
-    }
-
-    /// Last seen `X-USED-WEIGHT-*`, `X-REMAINING-WEIGHT-*`, `X-ORDER-COUNT-*`
-    /// and `X-ORDER-REMAINING-*` values, header names lowercased.
-    pub fn rate_limit_headers(&self) -> BTreeMap<String, u64> {
-        self.rate_limits
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
     // ---- market data ----
@@ -224,14 +205,6 @@ impl Client {
         self.call(Endpoint::OrderHistory, &query, None).await
     }
 
-    /// Account income (bills): fills, fees, funding.
-    pub async fn income(&self, query: &IncomeQuery) -> Result<IncomePage, WeexError> {
-        if query.limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
-            return Err(WeexError::InvalidInput("income limit must be 1-100"));
-        }
-        self.call(Endpoint::Income, &[], Some(json(query)?)).await
-    }
-
     // ---- trading ----
 
     pub async fn place_order(&self, request: &OrderRequest) -> Result<OrderAck, WeexError> {
@@ -335,7 +308,8 @@ impl Client {
         })?;
         let ack: SymbolConfig = self.call(Endpoint::SetLeverage, &[], Some(body)).await?;
         let requested = Some(Decimal::from(leverage));
-        if ack.margin_type != "ISOLATED"
+        if ack.symbol != symbol.as_str()
+            || ack.margin_type != "ISOLATED"
             || ack.isolated_long_leverage != requested
             || ack.isolated_short_leverage != requested
         {
@@ -427,7 +401,6 @@ impl Client {
             .send()
             .await
             .map_err(|error| send_failure(mutates, error))?;
-        self.record_rate_limits(response.headers());
         let status = response.status().as_u16();
         let retry_after_secs = response
             .headers()
@@ -436,27 +409,6 @@ impl Client {
             .and_then(|v| v.trim().parse().ok());
         let body = read_capped(response).await;
         interpret(mutates, status, retry_after_secs, body)
-    }
-
-    fn record_rate_limits(&self, headers: &HeaderMap) {
-        let seen: Vec<(String, u64)> = headers
-            .iter()
-            .filter(|(name, _)| {
-                RATE_LIMIT_HEADER_PREFIXES
-                    .iter()
-                    .any(|prefix| name.as_str().starts_with(prefix))
-            })
-            .filter_map(|(name, value)| {
-                let value = value.to_str().ok()?.trim().parse().ok()?;
-                Some((name.as_str().to_owned(), value))
-            })
-            .collect();
-        if !seen.is_empty() {
-            self.rate_limits
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(seen);
-        }
     }
 }
 
@@ -883,17 +835,13 @@ mod tests {
     #[tokio::test]
     async fn place_order_sends_a_correctly_signed_request() {
         let (addr, request) = serve_once(Some(http_ok(
-            "x-order-count-1m: 3\r\n",
+            "",
             r#"{"success":true,"orderId":"7023456789"}"#,
         )))
         .await;
         let client = local_client(addr, REQUEST_TIMEOUT);
         let ack = client.place_order(&order()).await.unwrap();
         assert_eq!(ack.order_id, 7_023_456_789);
-        assert_eq!(
-            client.rate_limit_headers().get("x-order-count-1m"),
-            Some(&3)
-        );
 
         let raw = String::from_utf8(request.await.unwrap()).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
@@ -930,21 +878,23 @@ mod tests {
     #[tokio::test]
     async fn leverage_must_be_confirmed_as_requested() {
         let symbol = Symbol::new("BTCUSDT").unwrap();
-        let ack = |long: &str| {
+        let ack = |acked: &str, long: &str| {
             format!(
-                r#"{{"symbol":"BTCUSDT","marginType":"ISOLATED","crossLeverage":"0","isolatedLongLeverage":"{long}","isolatedShortLeverage":"5"}}"#
+                r#"{{"symbol":"{acked}","marginType":"ISOLATED","crossLeverage":"0","isolatedLongLeverage":"{long}","isolatedShortLeverage":"5"}}"#
             )
         };
-        let (addr, _request) = serve_once(Some(http_ok("", &ack("5")))).await;
+        let (addr, _request) = serve_once(Some(http_ok("", &ack("BTCUSDT", "5")))).await;
         let client = local_client(addr, REQUEST_TIMEOUT);
         client.set_isolated_leverage(&symbol, 5).await.unwrap();
 
-        let (addr, _request) = serve_once(Some(http_ok("", &ack("20")))).await;
-        let client = local_client(addr, REQUEST_TIMEOUT);
-        assert!(matches!(
-            client.set_isolated_leverage(&symbol, 5).await,
-            Err(WeexError::OutcomeUnknown(_))
-        ));
+        for wrong in [ack("BTCUSDT", "20"), ack("ETHUSDT", "5")] {
+            let (addr, _request) = serve_once(Some(http_ok("", &wrong))).await;
+            let client = local_client(addr, REQUEST_TIMEOUT);
+            assert!(matches!(
+                client.set_isolated_leverage(&symbol, 5).await,
+                Err(WeexError::OutcomeUnknown(_))
+            ));
+        }
     }
 
     #[tokio::test]
