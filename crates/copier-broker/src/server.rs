@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{
@@ -53,7 +53,7 @@ impl Broker {
         if self.clients.simulation.is_none() {
             issues.push(Issue::CredentialsMissing);
         }
-        if self.keys.is_none() {
+        if self.keys.as_ref().is_none_or(PinnedKeys::is_empty) {
             issues.push(Issue::TrustedKeysMissing);
         }
         if store.was_reset() {
@@ -137,10 +137,7 @@ pub async fn serve(
             continue;
         };
         let broker = broker.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            handle(stream, broker, peer_uid).await;
-        });
+        tokio::spawn(handle(stream, broker, peer_uid, permit));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
@@ -151,7 +148,14 @@ pub async fn serve(
     result
 }
 
-async fn handle(stream: UnixStream, broker: Arc<Broker>, peer_uid: u32) {
+/// The permit moves into the blocking task, so a state change stuck on the
+/// disk keeps its slot after the reply timed out.
+async fn handle(
+    stream: UnixStream,
+    broker: Arc<Broker>,
+    peer_uid: u32,
+    permit: OwnedSemaphorePermit,
+) {
     let started = Instant::now();
     let (read, mut write) = stream.into_split();
     let request = read_request(read).await;
@@ -171,6 +175,7 @@ async fn handle(stream: UnixStream, broker: Arc<Broker>, peer_uid: u32) {
             Ok(()) => tokio::time::timeout(
                 EXECUTE_TIMEOUT,
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     execute(&broker, request, OffsetDateTime::now_utc())
                 }),
             )
@@ -224,7 +229,7 @@ pub fn execute(
     let keys = broker.keys.as_ref();
     match request {
         BrokerRequest::Status {} => encode(broker.status()),
-        BrokerRequest::Halt { flatten } => encode(store().halt(flatten, now)?),
+        BrokerRequest::Halt { flatten } => encode(store().halt(flatten, now)),
         BrokerRequest::Resume { signed } => encode(store().resume(&signed, keys, now)?),
         BrokerRequest::SetMandate { signed } => {
             let production = broker.clients.production.is_some();
@@ -265,6 +270,7 @@ mod tests {
         creds::{self, tests::FAKE_PARTS},
         signed::tests::{device, mandate_grant, sign, NO_STATE},
         signed::ResumeGrant,
+        StrategyId,
     };
     use jarvis_copier_risk::Environment;
 
@@ -277,7 +283,16 @@ mod tests {
     fn broker(state: &Path, creds: Option<&Path>, live: bool, core_uid: u32) -> Broker {
         fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
         Broker {
-            store: Mutex::new(Store::open(state, unsafe { libc::geteuid() }, now()).unwrap()),
+            // Opened before the test signs: fresh stores refuse approvals
+            // issued within the clock skew of their start.
+            store: Mutex::new(
+                Store::open(
+                    state,
+                    unsafe { libc::geteuid() },
+                    now() - time::Duration::minutes(1),
+                )
+                .unwrap(),
+            ),
             keys: Some(device().2),
             clients: creds::build_clients(creds, live),
             live_enabled: live,
@@ -392,7 +407,7 @@ mod tests {
         let halt = run(&broker, BrokerRequest::Halt { flatten: true });
         assert_eq!(
             halt,
-            serde_json::json!({"ok": {"halted": true, "flatten_pending": true}})
+            serde_json::json!({"ok": {"halted": true, "flatten_pending": true, "persisted": true}})
         );
         let (key, device_id, _) = device();
         let resume = sign(
@@ -446,6 +461,37 @@ mod tests {
         let status = run(&broker, BrokerRequest::Status {});
         assert_eq!(status["ok"]["strategies"][0]["id"], "alpha");
         assert_eq!(status["ok"]["halted"], true);
+
+        let strategy_id: StrategyId = "alpha".to_string().try_into().unwrap();
+        let mut looser = signed.operation.mandate.clone();
+        looser.max_leverage = 10;
+        let tighten = |mandate| BrokerRequest::Tighten {
+            strategy_id: strategy_id.clone(),
+            mandate,
+        };
+        assert_eq!(
+            run(&broker, tighten(looser)),
+            serde_json::json!({"error": {"code": "not_tighter"}})
+        );
+        let mut tighter = signed.operation.mandate.clone();
+        tighter.max_leverage = 2;
+        assert_eq!(run(&broker, tighten(tighter))["ok"]["enabled"], true);
+        let disable = BrokerRequest::Disable {
+            strategy_id: strategy_id.clone(),
+        };
+        assert_eq!(run(&broker, disable)["ok"]["enabled"], false);
+    }
+
+    #[test]
+    fn an_empty_pinned_key_file_counts_as_missing() {
+        let state = tempfile::tempdir().unwrap();
+        let mut broker = broker(state.path(), None, false, CORE);
+        broker.keys = PinnedKeys::parse(b"# no devices\n");
+        let status = run(&broker, BrokerRequest::Status {});
+        assert_eq!(
+            status["ok"]["issues"],
+            serde_json::json!(["credentials_missing", "trusted_keys_missing", "state_reset"])
+        );
     }
 
     async fn ask(socket: &Path, line: &[u8]) -> Vec<u8> {

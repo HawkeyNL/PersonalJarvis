@@ -205,7 +205,7 @@ pub struct PerEnvironment {
 pub enum Issue {
     /// No usable simulation API key.
     CredentialsMissing,
-    /// No readable pinned device keys: signed requests are refused.
+    /// No readable or no pinned device keys: signed requests are refused.
     TrustedKeysMissing,
     /// State was missing, unreadable or corrupt at start; it was set aside
     /// and the broker started halted with no mandates.
@@ -247,6 +247,9 @@ pub struct StrategyStatus {
 pub struct HaltReply {
     pub halted: bool,
     pub flatten_pending: bool,
+    /// False when the halt holds in memory only: the state write failed, and
+    /// a restart would load the last written state, which may be unhalted.
+    pub persisted: bool,
 }
 
 /// Last three characters, for audit lines only.

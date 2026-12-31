@@ -40,6 +40,7 @@ pub const MARKER_TTL_MS: u64 = 30 * 86_400_000;
 pub const MAX_MARKERS: usize = 4096;
 /// Longest mandate lifetime the broker accepts from a signed approval.
 pub const MAX_MANDATE_LIFETIME_MS: u64 = 30 * 86_400_000;
+const CLOCK_SKEW_MS: u64 = crate::signed::CLOCK_SKEW.whole_milliseconds() as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,8 +95,11 @@ impl State {
                 flatten_pending: false,
             },
             strategies: BTreeMap::new(),
+            // Verification accepts approvals issued up to the clock skew in
+            // the future; one used just before the reset may carry such a
+            // time and must not pass.
             replay: Replay {
-                since_ms: now_ms,
+                since_ms: now_ms.saturating_add(CLOCK_SKEW_MS),
                 used: BTreeMap::new(),
             },
         }
@@ -150,27 +154,33 @@ impl Store {
             ));
         }
         remove_stale_temp_files(dir);
-        let now_ms = now_ms(now);
-        let mut reset = false;
-        match load::<Ledger>(dir, LEDGER_FILE, owner_uid) {
-            Some(ledger) if ledger.schema_version == SCHEMA_VERSION => {}
-            _ => {
-                reset = true;
-                let fresh = Ledger {
-                    schema_version: SCHEMA_VERSION,
-                };
-                write_atomic(dir, LEDGER_FILE, &serde_json::to_vec(&fresh)?)?;
-            }
-        }
-        let state = match load::<State>(dir, STATE_FILE, owner_uid) {
-            Some(state) if state.is_valid() && !reset => state,
-            _ => {
-                reset = true;
-                let fresh = State::fresh(now_ms);
+        let ledger_ok = matches!(
+            load::<Ledger>(dir, LEDGER_FILE, owner_uid),
+            Some(ledger) if ledger.schema_version == SCHEMA_VERSION
+        );
+        // A bad ledger discards the state too.
+        let loaded = ledger_ok
+            .then(|| load::<State>(dir, STATE_FILE, owner_uid))
+            .flatten()
+            .filter(State::is_valid);
+        let reset = loaded.is_none();
+        // The fresh, halted state goes first: a crash before the ledger
+        // write leaves a halted state and a bad ledger, which resets again.
+        let state = match loaded {
+            Some(state) => state,
+            None => {
+                set_aside(dir, STATE_FILE);
+                let fresh = State::fresh(now_ms(now));
                 write_atomic(dir, STATE_FILE, &serde_json::to_vec(&fresh)?)?;
                 fresh
             }
         };
+        if !ledger_ok {
+            let fresh = Ledger {
+                schema_version: SCHEMA_VERSION,
+            };
+            write_atomic(dir, LEDGER_FILE, &serde_json::to_vec(&fresh)?)?;
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             state,
@@ -187,15 +197,16 @@ impl Store {
         self.reset
     }
 
-    /// Always accepted. The halt holds in memory even when the write fails.
-    pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> Result<HaltReply, BrokerError> {
+    /// Always accepted. The halt holds in memory even when the write fails;
+    /// the reply says whether it was written.
+    pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> HaltReply {
         self.state.halt = Halt {
             halted: true,
             since_ms: now_ms(now),
             flatten_pending: self.state.halt.flatten_pending || flatten,
         };
-        self.commit(self.state.clone())?;
-        Ok(self.halt_reply())
+        let persisted = self.commit(self.state.clone()).is_ok();
+        self.halt_reply(persisted)
     }
 
     pub fn resume(
@@ -216,7 +227,7 @@ impl Store {
             flatten_pending: false,
         };
         self.commit(next)?;
-        Ok(self.halt_reply())
+        Ok(self.halt_reply(true))
     }
 
     /// Enable or replace a strategy's mandate. A production mandate needs
@@ -324,10 +335,11 @@ impl Store {
         Ok(status_of(id, record))
     }
 
-    fn halt_reply(&self) -> HaltReply {
+    fn halt_reply(&self, persisted: bool) -> HaltReply {
         HaltReply {
             halted: self.state.halt.halted,
             flatten_pending: self.state.halt.flatten_pending,
+            persisted,
         }
     }
 
@@ -504,10 +516,15 @@ fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             tracing::error!(%error, file = name, "copier broker state rejected; starting halted");
-            let _ = fs::rename(&path, dir.join(format!("{name}.corrupt")));
+            set_aside(dir, name);
             None
         }
     }
+}
+
+/// Keep the last rejected copy for inspection; best effort.
+fn set_aside(dir: &Path, name: &str) {
+    let _ = fs::rename(dir.join(name), dir.join(format!("{name}.corrupt")));
 }
 
 /// Temp file in the same directory, fsync, rename over `name`, fsync the
@@ -569,8 +586,14 @@ mod tests {
         OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
     }
 
+    /// Fresh stores refuse approvals issued within the clock skew of their
+    /// start, so tests open them a minute before they sign.
+    fn opened() -> OffsetDateTime {
+        now() - time::Duration::minutes(1)
+    }
+
     fn open(dir: &Path) -> Store {
-        Store::open(dir, uid(), now()).unwrap()
+        Store::open(dir, uid(), opened()).unwrap()
     }
 
     fn id(name: &str) -> StrategyId {
@@ -656,6 +679,8 @@ mod tests {
             assert!(store.state().halt.halted, "{what}");
             assert!(store.state().strategies.is_empty(), "{what}");
             assert!(store.was_reset(), "{what}");
+            let kept = dir.path().join("state.json.corrupt");
+            assert!(fs::symlink_metadata(kept).is_ok(), "{what}");
         }
         // An oversized file is not even read.
         let dir = prepare();
@@ -705,13 +730,37 @@ mod tests {
     fn halt_persists_and_records_flatten() {
         let dir = dir();
         let mut store = open(dir.path());
-        let reply = store.halt(true, now()).unwrap();
-        assert!(reply.halted && reply.flatten_pending);
+        let reply = store.halt(true, now());
+        assert!(reply.halted && reply.flatten_pending && reply.persisted);
         let reloaded = open(dir.path());
         assert!(reloaded.state().halt.flatten_pending);
         // A later halt without flatten keeps the pending flatten.
         let mut store = reloaded;
-        assert!(store.halt(false, now()).unwrap().flatten_pending);
+        assert!(store.halt(false, now()).flatten_pending);
+    }
+
+    #[test]
+    fn halt_holds_in_memory_when_the_write_fails() {
+        if uid() == 0 {
+            return; // root ignores the directory mode
+        }
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let resume = sign(&key, device_id, resume_grant(&store), now());
+        store.resume(&resume, Some(&keys), now()).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let reply = store.halt(false, now());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            reply,
+            HaltReply {
+                halted: true,
+                flatten_pending: false,
+                persisted: false
+            }
+        );
+        assert!(store.state().halt.halted);
     }
 
     #[test]
@@ -728,14 +777,12 @@ mod tests {
 
         // Replayed after a new halt with the same hash input is refused by
         // the marker; a stale hash is refused before that.
-        store.halt(false, now()).unwrap();
+        store.halt(false, opened());
         assert_eq!(
             store.resume(&resume, Some(&keys), now()),
             Err(BrokerError::ApprovalReplayed)
         );
-        store
-            .halt(false, now() + time::Duration::seconds(1))
-            .unwrap();
+        store.halt(false, now() + time::Duration::seconds(1));
         let stale = sign(
             &key,
             device_id,
@@ -794,13 +841,49 @@ mod tests {
             ),
             Err(BrokerError::ApprovalReplayed)
         );
+        // An approval that claims a time just after the reset, within the
+        // clock skew, is refused too: it may have been used before it.
+        let skewed = sign(
+            &key,
+            device_id,
+            resume_grant(&store),
+            later + time::Duration::seconds(20),
+        );
+        assert_eq!(
+            store.resume(&skewed, Some(&keys), later + time::Duration::seconds(25)),
+            Err(BrokerError::ApprovalReplayed)
+        );
         // A marker older than the TTL is pruned on the next use.
         let mut state = store.state().clone();
         state.replay.used.insert(Uuid::now_v7(), 1);
         store.commit(state).unwrap();
-        let fresh = sign(&key, device_id, resume_grant(&store), later);
-        store.resume(&fresh, Some(&keys), later).unwrap();
+        let after = later + time::Duration::seconds(31);
+        let fresh = sign(&key, device_id, resume_grant(&store), after);
+        store.resume(&fresh, Some(&keys), after).unwrap();
         assert_eq!(store.state().replay.used.len(), 1);
+    }
+
+    #[test]
+    fn markers_are_single_use_and_bounded() {
+        let (key, device_id, _) = device();
+        let mut state = State::fresh(now_ms(opened()));
+        let resume = ResumeGrant {
+            expected_state_sha256: NO_STATE.into(),
+        };
+        let signed = sign(&key, device_id, resume, now());
+        consume(&mut state, &signed, now()).unwrap();
+        assert_eq!(
+            consume(&mut state, &signed, now()),
+            Err(BrokerError::ApprovalReplayed)
+        );
+        let mut full = State::fresh(now_ms(opened()));
+        for _ in 0..MAX_MARKERS {
+            full.replay.used.insert(Uuid::now_v7(), now_ms(now()));
+        }
+        assert_eq!(
+            consume(&mut full, &signed, now()),
+            Err(BrokerError::StateUnavailable)
+        );
     }
 
     #[test]

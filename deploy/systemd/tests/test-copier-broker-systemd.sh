@@ -73,7 +73,8 @@ sed -e "s#^ExecStart=/opt/jarvis/current/jarvis-copier-broker\$#ExecStart=$fixtu
     -e "s#^LoadCredential=trusted_device_keys:/etc/jarvis/trusted-device-keys\$#LoadCredential=trusted_device_keys:$creds/trusted-device-keys#" \
     "$repo_dir/deploy/systemd/$unit" > "/run/systemd/system/$unit"
 # Nothing else in the unit differs from the packaged one.
-[[ $(diff "$repo_dir/deploy/systemd/$unit" "/run/systemd/system/$unit" | grep -c '^>') == 4 ]]
+# (diff exits 1 on a difference; || true keeps the inherited ERR trap quiet.)
+[[ $({ diff "$repo_dir/deploy/systemd/$unit" "/run/systemd/system/$unit" || true; } | grep -c '^>') == 4 ]]
 # Live trading stays off: no live setting and no live credential.
 if grep -Eq '^[^#]*(JARVIS_COPIER_LIVE_ENABLED|weex-live)' "/run/systemd/system/$unit"; then
     exit 1
@@ -157,7 +158,7 @@ for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset"]'
 check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset"]'
 # Root may halt but not change mandates; trading is not implemented yet.
-[[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == '{"ok":{"halted":true,"flatten_pending":false}}' ]]
+[[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == '{"ok":{"halted":true,"flatten_pending":false,"persisted":true}}' ]]
 [[ $(ask '{"kind":"disable","strategy_id":"ci"}' "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
 [[ $(ask '{"kind":"disable","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
 [[ $(ask '{"kind":"open","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"not_implemented"}}' ]]
@@ -173,6 +174,28 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '[]'
+
+# No API key and no pinned device: the unit still starts (an empty key
+# directory and an empty key file are valid sources) and serves Status and
+# Halt, reporting both as missing.
+systemctl stop "$unit"
+rm -f -- "$creds/weex-sim/key" "$creds/weex-sim/secret" "$creds/weex-sim/passphrase"
+: > "$creds/trusted-device-keys"
+systemctl start "$unit"
+for _ in $(seq 1 50); do
+    [[ -S $socket ]] && break
+    sleep 0.2
+done
+[[ $(ls "/run/credentials/$unit" | tr '\n' ' ') == 'trusted_device_keys ' ]]
+python3 -c '
+import json, sys
+status = json.loads(sys.argv[1])["ok"]
+assert status["halted"] is True, status
+assert status["environments"] == {"simulation": False, "production": False}, status
+assert status["credentials"] == {"simulation": False, "production": False}, status
+assert status["issues"] == ["credentials_missing", "trusted_keys_missing"], status
+' "$(ask '{"kind":"status"}' "${core[@]}")"
+[[ $(ask '{"kind":"halt","flatten":true}' "${core[@]}") == '{"ok":{"halted":true,"flatten_pending":true,"persisted":true}}' ]]
 
 systemctl stop "$unit"
 [[ ! -e $socket ]]

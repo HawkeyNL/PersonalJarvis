@@ -28,7 +28,7 @@ pub const ACTION_SET_MANDATE: &str = "copier.set_mandate";
 pub const ACTION_RESUME: &str = "copier.resume";
 /// Same format and limit as the other brokers' pinned key file.
 pub const MAX_PINNED_KEYS_BYTES: u64 = 64 * 1024;
-const CLOCK_SKEW: time::Duration = time::Duration::seconds(30);
+pub(crate) const CLOCK_SKEW: time::Duration = time::Duration::seconds(30);
 
 /// What one signed approval allows.
 pub trait Grant: Serialize {
@@ -176,6 +176,10 @@ impl PinnedKeys {
 
     pub fn get(&self, device_id: Uuid) -> Option<&[u8; 32]> {
         self.0.get(&device_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
