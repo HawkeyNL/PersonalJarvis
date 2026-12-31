@@ -121,6 +121,10 @@ fn mandate_approvals_match_the_broker() {
 #[test]
 fn resume_approvals_match_the_broker() {
     for environment in [Environment::Simulation, Environment::Production] {
+        // A new variant must be added to the mirror and to this list.
+        match environment {
+            Environment::Simulation | Environment::Production => {}
+        }
         assert_parity::<_, client::ResumeOperation>(&ResumeGrant {
             environment,
             expected_state_sha256: NO_STATE.into(),
