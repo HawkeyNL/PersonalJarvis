@@ -1,0 +1,1414 @@
+use std::str::FromStr;
+
+use jarvis_signal_template::{Action, EntryPrice, Intent, Side as SignalSide};
+use jarvis_weex::math::{client_order_id, SymbolRules};
+use jarvis_weex::{ClientOrderId, PositionSide, Symbol, TimeInForce};
+use rust_decimal::Decimal;
+
+use super::*;
+
+const NOW: u64 = 1_800_000_000_000;
+const EXPIRES: u64 = NOW + 86_400_000;
+const KEY: &str = "chat:100:200";
+const CHANNEL: &str = "chan-a";
+
+fn d(text: &str) -> Decimal {
+    Decimal::from_str(text).unwrap()
+}
+
+fn rules() -> SymbolRules {
+    SymbolRules {
+        symbol: Symbol::new("BTCUSDT").unwrap(),
+        price_precision: 1,
+        quantity_precision: 4,
+        min_order_size: d("0.0001"),
+        max_order_size: d("100"),
+        max_position_size: Some(d("1000")),
+        max_leverage: 100,
+        taker_fee: d("0.0006"),
+    }
+}
+
+fn mandate() -> Mandate {
+    Mandate::with_defaults(
+        Environment::Simulation,
+        EXPIRES,
+        vec!["BTCUSDT".into(), "ETHUSDT".into()],
+    )
+}
+
+fn state() -> RiskState {
+    RiskState {
+        halted: false,
+        realized_pnl_today: Decimal::ZERO,
+        realized_pnl_week: Decimal::ZERO,
+        open_trades: Vec::new(),
+        trades_today: 0,
+        consecutive_losses: 0,
+        last_loss_at_ms: None,
+        equity: d("10000"),
+        available_balance: d("10000"),
+    }
+}
+
+fn market(bid: &str, ask: &str) -> Market {
+    Market {
+        environment: jarvis_weex::Environment::Simulation,
+        rules: Some(rules()),
+        quote: Quote {
+            bid: d(bid),
+            ask: d(ask),
+        },
+        taker_fee: d("0.0005"),
+    }
+}
+
+fn signal(side: SignalSide, entry: EntryPrice, sl: &str, tps: &[&str]) -> Signal {
+    Signal {
+        key: KEY.into(),
+        channel: CHANNEL.into(),
+        posted_at_ms: NOW - 1_000,
+        intent: Intent {
+            instrument: "BTCUSDT".into(),
+            side,
+            entry,
+            sl: d(sl),
+            tps: tps.iter().map(|tp| d(tp)).collect(),
+        },
+    }
+}
+
+fn range(low: &str, high: &str) -> EntryPrice {
+    EntryPrice::Range {
+        low: d(low),
+        high: d(high),
+    }
+}
+
+fn long_range() -> Signal {
+    signal(
+        SignalSide::Buy,
+        range("49800", "50100"),
+        "49000",
+        &["51000", "52000"],
+    )
+}
+
+fn short_range() -> Signal {
+    signal(
+        SignalSide::Sell,
+        range("49900", "50200"),
+        "51000",
+        &["49000", "48000"],
+    )
+}
+
+fn with_mode(mode: EntryMode) -> Mandate {
+    let mut m = mandate();
+    m.strategy.entry_mode = mode;
+    m
+}
+
+fn trade(symbol: &str, channel: &str, open_risk: &str) -> Trade {
+    Trade {
+        symbol: Symbol::new(symbol).unwrap(),
+        channel: channel.into(),
+        side: PositionSide::Long,
+        entry: d("50000"),
+        sl: d("49000"),
+        quantity: d("0.1"),
+        open_risk: d(open_risk),
+        position_id: Some(77),
+        pending_entries: vec![ClientOrderId::new("jc-pending").unwrap()],
+    }
+}
+
+/// (time in force, price, client order id leg name) of every leg.
+fn legs(plan: &EntryPlan) -> Vec<(TimeInForce, Decimal, ClientOrderId)> {
+    plan.legs
+        .iter()
+        .map(|leg| {
+            (
+                leg.time_in_force.unwrap(),
+                leg.price.unwrap(),
+                leg.new_client_order_id.clone(),
+            )
+        })
+        .collect()
+}
+
+fn gtc(price: &str, leg: &str) -> (TimeInForce, Decimal, ClientOrderId) {
+    (TimeInForce::Gtc, d(price), client_order_id(KEY, leg))
+}
+
+fn ioc(price: &str) -> (TimeInForce, Decimal, ClientOrderId) {
+    (TimeInForce::Ioc, d(price), client_order_id(KEY, "market"))
+}
+
+// ---- mandate ----
+
+#[test]
+fn default_mandate_is_valid_and_round_trips() {
+    let m = mandate();
+    m.validate().unwrap();
+    assert_eq!(m.risk_per_trade_pct, d("1"));
+    assert_eq!(m.sl_min_distance_pct, d("0.2"));
+    assert_eq!(m.max_signal_age_ms, 60_000);
+    let json = serde_json::to_string(&m).unwrap();
+    assert_eq!(Mandate::from_json(&json).unwrap(), m);
+    assert!(json.contains(r#""entry_mode":"split""#), "{json}");
+}
+
+#[test]
+fn mandate_json_refuses_unknown_and_missing_fields() {
+    let mut value = serde_json::to_value(mandate()).unwrap();
+    value["max_withdrawal"] = serde_json::json!(1);
+    assert!(Mandate::from_json(&value.to_string()).is_err());
+
+    let mut value = serde_json::to_value(mandate()).unwrap();
+    value["strategy"]["extra"] = serde_json::json!(true);
+    assert!(Mandate::from_json(&value.to_string()).is_err());
+
+    let mut value = serde_json::to_value(mandate()).unwrap();
+    value.as_object_mut().unwrap().remove("weekly_loss_pct");
+    assert!(Mandate::from_json(&value.to_string()).is_err());
+
+    let huge = " ".repeat(MAX_MANDATE_BYTES + 1);
+    assert!(matches!(
+        Mandate::from_json(&huge),
+        Err(MandateError::TooLarge)
+    ));
+}
+
+#[test]
+fn mandate_ranges_are_enforced() {
+    let cases: [fn(&mut Mandate); 22] = [
+        |m| m.expires_at_ms = 0,
+        |m| m.instruments.clear(),
+        |m| m.instruments.push("btc-usdt".into()),
+        |m| m.instruments.push("BTCUSDT".into()),
+        |m| m.risk_per_trade_pct = Decimal::ZERO,
+        |m| m.risk_per_trade_pct = d("5.01"),
+        |m| m.daily_loss_pct = d("0.5"),
+        |m| m.daily_loss_pct = d("21"),
+        |m| m.weekly_loss_pct = d("2"),
+        |m| m.max_open_positions = 0,
+        |m| m.max_trades_per_day = 101,
+        |m| m.max_leverage = 21,
+        |m| m.sl_min_distance_pct = d("10"),
+        |m| m.sl_max_distance_pct = d("51"),
+        |m| m.tp_max_distance_pct = Decimal::ZERO,
+        |m| m.max_signal_age_ms = 0,
+        |m| m.max_entry_deviation_bps = 0,
+        |m| m.slippage_bps = 501,
+        |m| m.cooldown_after_losses = 0,
+        |m| m.strategy.tp_allocation_pct = vec![d("60"), d("50")],
+        |m| m.strategy.tp_allocation_pct = vec![d("-1")],
+        |m| m.strategy.tp_allocation_pct = vec![d("10"); 6],
+    ];
+    for mutate in cases {
+        let mut m = mandate();
+        mutate(&mut m);
+        assert!(m.validate().is_err(), "{m:?}");
+        assert_eq!(
+            evaluate_entry(
+                &m,
+                &state(),
+                &long_range(),
+                &market("49999.9", "50000"),
+                NOW
+            )
+            .unwrap_err(),
+            Reject::InvalidMandate
+        );
+    }
+}
+
+// ---- every reject reason ----
+
+struct Inputs {
+    mandate: Mandate,
+    state: RiskState,
+    signal: Signal,
+    market: Market,
+    now: u64,
+}
+
+type Mutation = Box<dyn Fn(&mut Inputs)>;
+
+fn baseline() -> Inputs {
+    Inputs {
+        mandate: mandate(),
+        state: state(),
+        signal: long_range(),
+        market: market("49999.9", "50000"),
+        now: NOW,
+    }
+}
+
+fn run(mutate: impl Fn(&mut Inputs)) -> Result<EntryPlan, Reject> {
+    let mut i = baseline();
+    mutate(&mut i);
+    evaluate_entry(&i.mandate, &i.state, &i.signal, &i.market, i.now)
+}
+
+#[test]
+fn baseline_is_accepted() {
+    let plan = run(|_| {}).unwrap();
+    assert_eq!(plan.risk, d("100"));
+    assert_eq!(plan.leverage, 5);
+}
+
+#[test]
+fn every_reject_reason_is_reachable() {
+    let cases: Vec<(Reject, Mutation)> = vec![
+        (
+            Reject::InvalidMandate,
+            Box::new(|i| i.mandate.risk_per_trade_pct = Decimal::ZERO),
+        ),
+        (Reject::Halted, Box::new(|i| i.state.halted = true)),
+        (Reject::Expired, Box::new(|i| i.now = EXPIRES)),
+        (
+            Reject::EnvironmentMismatch,
+            Box::new(|i| i.market.environment = jarvis_weex::Environment::Production),
+        ),
+        (
+            Reject::InvalidState,
+            Box::new(|i| i.state.available_balance = d("-1")),
+        ),
+        (
+            Reject::InvalidState,
+            Box::new(|i| i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "-1")]),
+        ),
+        (
+            Reject::WeeklyLimit,
+            Box::new(|i| i.state.realized_pnl_week = d("-800")),
+        ),
+        // No equity at all disables as well.
+        (
+            Reject::WeeklyLimit,
+            Box::new(|i| i.state.equity = Decimal::ZERO),
+        ),
+        (
+            Reject::InstrumentNotAllowed,
+            Box::new(|i| i.signal.intent.instrument = "SOLUSDT".into()),
+        ),
+        (
+            Reject::SymbolRulesMissing,
+            Box::new(|i| i.market.rules = None),
+        ),
+        (
+            Reject::SymbolRulesMissing,
+            Box::new(|i| i.signal.intent.instrument = "ETHUSDT".into()),
+        ),
+        (
+            Reject::InvalidMarket,
+            Box::new(|i| i.market.quote.ask = d("49999.8")),
+        ),
+        (
+            Reject::InvalidMarket,
+            Box::new(|i| i.market.quote.ask = d("50000.05")),
+        ),
+        (
+            Reject::InvalidMarket,
+            Box::new(|i| i.market.taker_fee = d("-0.1")),
+        ),
+        (
+            Reject::SlMissing,
+            Box::new(|i| i.signal.intent.sl = Decimal::ZERO),
+        ),
+        (
+            Reject::SlWrongSide,
+            Box::new(|i| {
+                i.market.quote = Quote {
+                    bid: d("48980"),
+                    ask: d("48990"),
+                }
+            }),
+        ),
+        (
+            Reject::SlDistance,
+            Box::new(|i| i.signal.intent.sl = d("49950")),
+        ),
+        (
+            Reject::SlDistance,
+            Box::new(|i| i.signal.intent.sl = d("44000")),
+        ),
+        (
+            Reject::TpDistance,
+            Box::new(|i| i.signal.intent.tps = vec![d("80000")]),
+        ),
+        (
+            Reject::TpDistance,
+            Box::new(|i| {
+                i.mandate.tp_max_distance_pct = Decimal::ONE_HUNDRED;
+                i.signal.intent.tps = vec![Decimal::ZERO];
+            }),
+        ),
+        (
+            Reject::SignalTooOld,
+            Box::new(|i| i.signal.posted_at_ms = NOW - 60_001),
+        ),
+        (
+            Reject::SignalFromFuture,
+            Box::new(|i| i.signal.posted_at_ms = NOW + MAX_CLOCK_SKEW_MS + 1),
+        ),
+        (
+            Reject::EntryDeviation,
+            Box::new(|i| i.signal.intent.entry = EntryPrice::Limit(d("49700"))),
+        ),
+        (
+            Reject::EntryBeyondTp,
+            Box::new(|i| {
+                i.signal.intent.entry = EntryPrice::Market;
+                i.signal.intent.tps = vec![d("50100")];
+            }),
+        ),
+        (
+            Reject::Leverage,
+            Box::new(|i| i.market.rules.as_mut().unwrap().max_leverage = 0),
+        ),
+        (Reject::SizeBelowMin, Box::new(|i| i.state.equity = d("1"))),
+        (
+            Reject::SizeBelowMin,
+            Box::new(|i| i.state.available_balance = Decimal::ZERO),
+        ),
+        (
+            Reject::LiquidationBeforeSl,
+            Box::new(|i| {
+                i.mandate.max_leverage = 20;
+                i.signal.intent.sl = d("47500");
+            }),
+        ),
+        (
+            Reject::OpenPositionsLimit,
+            Box::new(|i| {
+                i.state.open_trades = vec![
+                    trade("ETHUSDT", "chan-a", "0"),
+                    trade("ETHUSDT", "chan-b", "0"),
+                    trade("BTCUSDT", "chan-b", "0"),
+                ]
+            }),
+        ),
+        (
+            Reject::InstrumentAlreadyOpen,
+            Box::new(|i| i.state.open_trades = vec![trade("BTCUSDT", CHANNEL, "0")]),
+        ),
+        // Same instrument and side from another channel.
+        (
+            Reject::InstrumentAlreadyOpen,
+            Box::new(|i| i.state.open_trades = vec![trade("BTCUSDT", "chan-b", "0")]),
+        ),
+        (
+            Reject::DailyBudget,
+            Box::new(|i| i.state.realized_pnl_today = d("-250")),
+        ),
+        (
+            Reject::TradesPerDay,
+            Box::new(|i| i.state.trades_today = 10),
+        ),
+        (
+            Reject::Cooldown,
+            Box::new(|i| {
+                i.state.consecutive_losses = 3;
+                i.state.last_loss_at_ms = Some(NOW - 3_600_000);
+            }),
+        ),
+        (
+            Reject::Cooldown,
+            Box::new(|i| i.state.consecutive_losses = 3),
+        ),
+        (
+            Reject::WeeklyBudget,
+            Box::new(|i| i.state.realized_pnl_week = d("-750")),
+        ),
+    ];
+    for (expected, mutate) in cases {
+        let got = run(&mutate).unwrap_err();
+        assert_eq!(got, expected);
+        assert_eq!(got.auto_disable(), expected == Reject::WeeklyLimit);
+    }
+}
+
+#[test]
+fn reasons_serialise_as_snake_case_codes() {
+    assert_eq!(
+        serde_json::to_string(&Reject::InstrumentAlreadyOpen).unwrap(),
+        r#""instrument_already_open""#
+    );
+}
+
+#[test]
+fn halt_wins_over_every_later_check() {
+    let err = run(|i| {
+        i.state.halted = true;
+        i.signal.intent.sl = Decimal::ZERO;
+        i.state.trades_today = 99;
+    })
+    .unwrap_err();
+    assert_eq!(err, Reject::Halted);
+}
+
+#[test]
+fn weekly_breach_disables_even_when_today_is_over_budget_too() {
+    let err = run(|i| {
+        i.state.realized_pnl_today = d("-900");
+        i.state.realized_pnl_week = d("-900");
+    })
+    .unwrap_err();
+    assert_eq!(err, Reject::WeeklyLimit);
+    assert!(err.auto_disable());
+    assert!(weekly_limit_reached(&mandate(), &{
+        let mut s = state();
+        s.realized_pnl_week = d("-800");
+        s
+    }));
+}
+
+#[test]
+fn cooldown_ends_after_its_duration() {
+    run(|i| {
+        i.state.consecutive_losses = 3;
+        i.state.last_loss_at_ms = Some(NOW - 4 * 3_600_000);
+    })
+    .unwrap();
+    run(|i| i.state.consecutive_losses = 2).unwrap();
+}
+
+#[test]
+fn daily_budget_counts_open_risk() {
+    // 3 % of 10 000 = 300: 200 open + 100 new fits exactly.
+    run(|i| i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "200")]).unwrap();
+    let err = run(|i| i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "200.01")]);
+    assert_eq!(err.unwrap_err(), Reject::DailyBudget);
+    // Realised loss and open risk add up; profits do not extend the budget.
+    let err = run(|i| {
+        i.state.realized_pnl_today = d("-100");
+        i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "100.01")];
+    });
+    assert_eq!(err.unwrap_err(), Reject::DailyBudget);
+    let err = run(|i| {
+        i.state.realized_pnl_today = d("500");
+        i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "250")];
+    });
+    assert_eq!(err.unwrap_err(), Reject::DailyBudget);
+}
+
+#[test]
+fn opposite_side_from_another_channel_is_allowed() {
+    run(|i| {
+        let mut short = trade("BTCUSDT", "chan-b", "0");
+        short.side = PositionSide::Short;
+        i.state.open_trades = vec![short];
+    })
+    .unwrap();
+    run(|i| i.signal.posted_at_ms = NOW + MAX_CLOCK_SKEW_MS).unwrap();
+}
+
+#[test]
+fn take_profits_are_compared_as_rounded_triggers() {
+    // TP 50150.05 is sent as 50150.0, equal to the IOC cap.
+    let err = run(|i| {
+        i.signal.intent.entry = EntryPrice::Market;
+        i.signal.intent.tps = vec![d("50150.05")];
+    });
+    assert_eq!(err.unwrap_err(), Reject::EntryBeyondTp);
+}
+
+// ---- entry modes ----
+
+#[test]
+fn long_range_entry_modes() {
+    let m = market("49999.9", "50000");
+    let s = long_range();
+    let split = evaluate_entry(&with_mode(EntryMode::Split), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(
+        legs(&split),
+        vec![gtc("49800", "low"), gtc("50100", "high")]
+    );
+    assert_eq!(split.risk, d("100"));
+    assert_eq!(split.position_side, PositionSide::Long);
+    assert!(split
+        .legs
+        .iter()
+        .all(|leg| leg.sl_trigger_price == Some(d("49000"))
+            && leg.side == jarvis_weex::Side::Buy
+            && !leg.reduce_only));
+
+    let best = evaluate_entry(&with_mode(EntryMode::BestPrice), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(legs(&best), vec![gtc("49800", "low")]);
+    assert_eq!(best.risk, d("100"));
+
+    let inside =
+        evaluate_entry(&with_mode(EntryMode::MarketIfInside), &state(), &s, &m, NOW).unwrap();
+    // IOC cap: 50000 × 1.003.
+    assert_eq!(legs(&inside), vec![ioc("50150")]);
+}
+
+#[test]
+fn short_range_entry_modes() {
+    let m = market("50000", "50000.1");
+    let s = short_range();
+    let split = evaluate_entry(&with_mode(EntryMode::Split), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(
+        legs(&split),
+        vec![gtc("49900", "low"), gtc("50200", "high")]
+    );
+    assert_eq!(split.position_side, PositionSide::Short);
+    assert!(split
+        .legs
+        .iter()
+        .all(|leg| leg.side == jarvis_weex::Side::Sell));
+
+    let best = evaluate_entry(&with_mode(EntryMode::BestPrice), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(legs(&best), vec![gtc("50200", "high")]);
+
+    let inside =
+        evaluate_entry(&with_mode(EntryMode::MarketIfInside), &state(), &s, &m, NOW).unwrap();
+    // IOC cap: 50000 × 0.997.
+    assert_eq!(legs(&inside), vec![ioc("49850")]);
+}
+
+#[test]
+fn market_if_inside_outside_the_zone() {
+    let mode = with_mode(EntryMode::MarketIfInside);
+    let plan = |s: &Signal, bid: &str, ask: &str| {
+        evaluate_entry(&mode, &state(), s, &market(bid, ask), NOW)
+    };
+    // Long, price above the zone: limit at the upper level.
+    assert_eq!(
+        legs(&plan(&long_range(), "50149.9", "50150").unwrap()),
+        vec![gtc("50100", "high")]
+    );
+    // Long, price already below the zone: limit at the better (lower) level.
+    assert_eq!(
+        legs(&plan(&long_range(), "49749.9", "49750").unwrap()),
+        vec![gtc("49800", "low")]
+    );
+    // Short, price below the zone: limit at the lower level.
+    assert_eq!(
+        legs(&plan(&short_range(), "49850", "49850.1").unwrap()),
+        vec![gtc("49900", "low")]
+    );
+    // Short, price already above the zone: limit at the better (upper) level.
+    assert_eq!(
+        legs(&plan(&short_range(), "50250", "50250.1").unwrap()),
+        vec![gtc("50200", "high")]
+    );
+}
+
+#[test]
+fn market_if_inside_past_the_zone_needs_a_valid_stop_distance() {
+    let mode = with_mode(EntryMode::MarketIfInside);
+    // Long below the zone with the stop 0.1 % under the live price.
+    let mut s = long_range();
+    s.intent.sl = d("49700");
+    let err = evaluate_entry(&mode, &state(), &s, &market("49749.9", "49750"), NOW);
+    assert_eq!(err.unwrap_err(), Reject::SlDistance);
+    // Short above the zone with the stop 0.1 % over the live price.
+    let mut s = short_range();
+    s.intent.sl = d("50300");
+    let err = evaluate_entry(&mode, &state(), &s, &market("50250", "50250.1"), NOW);
+    assert_eq!(err.unwrap_err(), Reject::SlDistance);
+}
+
+#[test]
+fn zone_edges_count_as_inside() {
+    let mode = with_mode(EntryMode::MarketIfInside);
+    for (bid, ask, cap) in [
+        ("49799.9", "49800", "49949.4"),
+        ("50099.9", "50100", "50250.3"),
+    ] {
+        let plan = evaluate_entry(&mode, &state(), &long_range(), &market(bid, ask), NOW).unwrap();
+        assert_eq!(legs(&plan), vec![ioc(cap)], "{ask}");
+    }
+    for (bid, ask, cap) in [
+        ("49900", "49900.1", "49750.3"),
+        ("50200", "50200.1", "50049.4"),
+    ] {
+        let plan = evaluate_entry(&mode, &state(), &short_range(), &market(bid, ask), NOW).unwrap();
+        assert_eq!(legs(&plan), vec![ioc(cap)], "{bid}");
+    }
+}
+
+#[test]
+fn single_limit_and_market_entries() {
+    let m = market("49999.9", "50000");
+    let s = signal(
+        SignalSide::Buy,
+        EntryPrice::Limit(d("49900")),
+        "49000",
+        &["51000"],
+    );
+    let plan = evaluate_entry(&mandate(), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(legs(&plan), vec![gtc("49900", "limit")]);
+    let s = signal(SignalSide::Sell, EntryPrice::Market, "51000", &["49000"]);
+    let plan = evaluate_entry(&mandate(), &state(), &s, &m, NOW).unwrap();
+    // Sell IOC against the bid: 49999.9 × 0.997 = 49849.9003, rounded up.
+    assert_eq!(legs(&plan), vec![ioc("49850")]);
+}
+
+#[test]
+fn limit_prices_are_rounded_to_the_grid_toward_the_better_side() {
+    let m = market("49999.9", "50000");
+    let s = signal(
+        SignalSide::Buy,
+        EntryPrice::Limit(d("49900.08")),
+        "49000",
+        &["51000"],
+    );
+    let plan = evaluate_entry(&mandate(), &state(), &s, &m, NOW).unwrap();
+    assert_eq!(legs(&plan), vec![gtc("49900", "limit")]);
+}
+
+// ---- market and limit ----
+
+fn long_market_and_limit(tps: &[&str]) -> Signal {
+    signal(
+        SignalSide::Buy,
+        EntryPrice::MarketAndLimit(d("49700")),
+        "49000",
+        tps,
+    )
+}
+
+#[test]
+fn market_and_limit_split_places_both_legs() {
+    let m = market("49999.9", "50000");
+    let plan = evaluate_entry(
+        &mandate(),
+        &state(),
+        &long_market_and_limit(&["51000"]),
+        &m,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(legs(&plan), vec![ioc("50150"), gtc("49700", "limit")]);
+    assert_eq!(plan.risk, d("100"));
+    assert_eq!(plan.dropped_market_leg, None);
+}
+
+#[test]
+fn market_and_limit_drops_a_market_leg_beyond_tp1() {
+    let m = market("49999.9", "50000");
+    // The IOC cap 50150 is beyond TP1 50100.
+    let plan = evaluate_entry(
+        &mandate(),
+        &state(),
+        &long_market_and_limit(&["50100", "51000"]),
+        &m,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(legs(&plan), vec![gtc("49700", "limit")]);
+    assert_eq!(plan.dropped_market_leg, Some(Reject::EntryBeyondTp));
+    assert_eq!(plan.risk, d("50"), "the limit keeps its half of the budget");
+
+    // Short mirror: bid 50000, cap 49850 is below TP1 49900.
+    let s = signal(
+        SignalSide::Sell,
+        EntryPrice::MarketAndLimit(d("50300")),
+        "51000",
+        &["49900"],
+    );
+    let plan = evaluate_entry(&mandate(), &state(), &s, &market("50000", "50000.1"), NOW).unwrap();
+    assert_eq!(legs(&plan), vec![gtc("50300", "limit")]);
+    assert_eq!(plan.dropped_market_leg, Some(Reject::EntryBeyondTp));
+}
+
+#[test]
+fn market_and_limit_drops_a_market_leg_with_the_stop_out_of_band() {
+    // 44 800 is 10.4 % under the live price but 9.86 % under the limit.
+    let mut s = long_market_and_limit(&["51000"]);
+    s.intent.sl = d("44800");
+    let plan = evaluate_entry(&mandate(), &state(), &s, &market("49999.9", "50000"), NOW).unwrap();
+    assert_eq!(legs(&plan), vec![gtc("49700", "limit")]);
+    assert_eq!(plan.dropped_market_leg, Some(Reject::SlDistance));
+}
+
+#[test]
+fn market_and_limit_single_leg_modes() {
+    let m = market("49999.9", "50000");
+    let best = evaluate_entry(
+        &with_mode(EntryMode::BestPrice),
+        &state(),
+        &long_market_and_limit(&["51000"]),
+        &m,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(legs(&best), vec![gtc("49700", "limit")]);
+
+    let inside = with_mode(EntryMode::MarketIfInside);
+    let plan = evaluate_entry(
+        &inside,
+        &state(),
+        &long_market_and_limit(&["51000"]),
+        &m,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(legs(&plan), vec![ioc("50150")]);
+    assert_eq!(plan.risk, d("100"));
+
+    // The only (market) leg is dropped: the limit takes the full budget.
+    let plan = evaluate_entry(
+        &inside,
+        &state(),
+        &long_market_and_limit(&["50100"]),
+        &m,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(legs(&plan), vec![gtc("49700", "limit")]);
+    assert_eq!(plan.dropped_market_leg, Some(Reject::EntryBeyondTp));
+    assert_eq!(plan.risk, d("100"));
+}
+
+#[test]
+fn market_and_limit_market_leg_needs_the_minimum_stop_distance_from_the_live_price() {
+    // The stop is 0.1 % under the ask but 0.4 % under the IOC cap; the limit
+    // at 50 100 is marketable, so it would fill near the ask as well.
+    let s = signal(
+        SignalSide::Buy,
+        EntryPrice::MarketAndLimit(d("50100")),
+        "49950",
+        &["51000"],
+    );
+    let err = evaluate_entry(
+        &with_mode(EntryMode::MarketIfInside),
+        &state(),
+        &s,
+        &market("49999.9", "50000"),
+        NOW,
+    );
+    assert_eq!(err.unwrap_err(), Reject::SlDistance);
+}
+
+#[test]
+fn market_and_limit_still_rejects_a_stop_the_price_passed() {
+    let s = long_market_and_limit(&["51000"]);
+    let err = evaluate_entry(&mandate(), &state(), &s, &market("48900", "48900.1"), NOW);
+    assert_eq!(err.unwrap_err(), Reject::SlWrongSide);
+}
+
+// ---- mis-scaled signals ----
+
+#[test]
+fn distance_from_market_catches_scaled_signals() {
+    let m = market("49999.9", "50000");
+    let check = |s: Signal| evaluate_entry(&mandate(), &state(), &s, &m, NOW).unwrap_err();
+    // Every level divided by 1000 (`49.800` read with a decimal point).
+    let scaled = signal(SignalSide::Buy, range("49.8", "50.1"), "49", &["51", "52"]);
+    assert_eq!(check(scaled), Reject::SlDistance);
+    // Every level multiplied by 1000.
+    let scaled = signal(
+        SignalSide::Buy,
+        range("49800000", "50100000"),
+        "49000000",
+        &["51000000"],
+    );
+    assert_eq!(check(scaled), Reject::SlWrongSide);
+    // A market signal with a correct stop but a scaled take-profit.
+    let scaled = signal(SignalSide::Sell, EntryPrice::Market, "51000", &["49"]);
+    assert_eq!(check(scaled), Reject::TpDistance);
+    // A market-and-limit signal whose limit and stop are scaled.
+    let scaled = signal(
+        SignalSide::Buy,
+        EntryPrice::MarketAndLimit(d("49.7")),
+        "49",
+        &["51000"],
+    );
+    assert_eq!(check(scaled), Reject::EntryDeviation);
+}
+
+// ---- loss bound ----
+
+/// Tiny deterministic generator for the property test (xorshift64).
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// `base × (1 + sign × bps / 10 000)` on the price grid.
+    fn offset(&mut self, base: Decimal, bps: u64, up: bool, precision: u32) -> Decimal {
+        let fraction = Decimal::from(bps) / Decimal::from(10_000);
+        let factor = if up {
+            Decimal::ONE + fraction
+        } else {
+            Decimal::ONE - fraction
+        };
+        (base * factor).round_dp(precision)
+    }
+}
+
+#[test]
+fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let mut accepted = 0;
+    let mut dropped = 0;
+    for _ in 0..4000 {
+        let precision = 1 + rng.below(4) as u32;
+        let mut r = rules();
+        r.price_precision = precision;
+        r.quantity_precision = rng.below(5) as u32;
+        r.min_order_size = Decimal::new(1, r.quantity_precision);
+        r.taker_fee = Decimal::new(rng.below(10) as i64, 4);
+        let ask = Decimal::new(10_000 + rng.below(10_000_000) as i64, precision);
+        let tick = Decimal::new(1, precision);
+        let bid = ask - tick * Decimal::from(rng.below(3));
+        let buy = rng.below(2) == 0;
+        let reference = if buy { ask } else { bid };
+
+        let mut m = mandate();
+        m.risk_per_trade_pct = Decimal::new(1 + rng.below(20) as i64, 1);
+        m.daily_loss_pct = Decimal::from(20);
+        m.weekly_loss_pct = Decimal::from(50);
+        m.slippage_bps = rng.below(101) as u32;
+        m.max_leverage = 1 + rng.below(10) as u32;
+        m.strategy.entry_mode = match rng.below(3) {
+            0 => EntryMode::Split,
+            1 => EntryMode::BestPrice,
+            _ => EntryMode::MarketIfInside,
+        };
+
+        // Levels around the live price; the stop 0.3-9 % away on the loss
+        // side, take-profits 0.1-5 % away on the profit side.
+        let near = |rng: &mut XorShift| {
+            let up = rng.below(2) == 0;
+            let bps = rng.below(40);
+            rng.offset(reference, bps, up, precision)
+        };
+        let sl_bps = 30 + rng.below(870);
+        let sl = rng.offset(reference, sl_bps, !buy, precision);
+        let (a, b) = (near(&mut rng), near(&mut rng));
+        let (low, high) = (a.min(b), a.max(b));
+        let entry = match rng.below(4) {
+            0 => EntryPrice::Market,
+            1 => EntryPrice::Limit(a),
+            2 if low < high => EntryPrice::Range { low, high },
+            2 => EntryPrice::Limit(low),
+            _ => EntryPrice::MarketAndLimit(a),
+        };
+        let tps: Vec<Decimal> = (0..1 + rng.below(3))
+            .map(|_| {
+                let bps = 10 + rng.below(490);
+                rng.offset(reference, bps, buy, precision)
+            })
+            .collect();
+        let mut s = signal(
+            if buy {
+                SignalSide::Buy
+            } else {
+                SignalSide::Sell
+            },
+            entry,
+            "1",
+            &[],
+        );
+        s.intent.sl = sl;
+        s.intent.tps = tps;
+
+        let mut st = state();
+        st.equity = Decimal::from(100 + rng.below(100_000));
+        st.available_balance = st.equity * Decimal::new(1 + rng.below(20) as i64, 1);
+        let mk = Market {
+            environment: jarvis_weex::Environment::Simulation,
+            rules: Some(r.clone()),
+            quote: Quote { bid, ask },
+            taker_fee: Decimal::new(rng.below(10) as i64, 4),
+        };
+
+        let Ok(plan) = evaluate_entry(&m, &st, &s, &mk, NOW) else {
+            continue;
+        };
+        accepted += 1;
+        dropped += usize::from(plan.dropped_market_leg.is_some());
+        let budget = st.equity * m.risk_per_trade_pct / Decimal::ONE_HUNDRED;
+        assert!(plan.risk <= budget);
+        let fee = mk.taker_fee.max(r.taker_fee);
+        let stop_slip = Decimal::from(m.slippage_bps) / Decimal::from(10_000);
+        let stop = plan.stop_loss;
+        let worst: Decimal = plan
+            .legs
+            .iter()
+            .map(|leg| {
+                let fill = leg.price.unwrap();
+                let per_unit = if buy {
+                    let exit = stop * (Decimal::ONE - stop_slip);
+                    fill - exit + fee * (fill + exit)
+                } else {
+                    let exit = stop * (Decimal::ONE + stop_slip);
+                    exit - fill + fee * (fill + exit)
+                };
+                assert!(per_unit > Decimal::ZERO);
+                leg.quantity * per_unit
+            })
+            .sum();
+        assert!(worst <= budget, "{worst} > {budget}: {s:?} {plan:?}");
+    }
+    assert!(accepted > 1000, "only {accepted} plans accepted");
+    assert!(dropped > 0, "no market leg was dropped");
+}
+
+// ---- take-profit allocation ----
+
+fn allocation(pcts: &[&str]) -> Strategy {
+    Strategy {
+        tp_allocation_pct: pcts.iter().map(|p| d(p)).collect(),
+        ..Strategy::default()
+    }
+}
+
+fn tp_sizes(
+    strategy: &Strategy,
+    r: &SymbolRules,
+    tps: &[&str],
+    qty: &str,
+) -> Vec<(String, Decimal)> {
+    let tps: Vec<Decimal> = tps.iter().map(|tp| d(tp)).collect();
+    take_profit_orders(strategy, r, PositionSide::Long, &tps, d(qty), KEY)
+        .into_iter()
+        .map(|order| {
+            assert_eq!(order.plan_type, jarvis_weex::PlanType::TakeProfit);
+            assert_eq!(order.execute_price, None);
+            (
+                order.client_algo_id.as_str().to_owned(),
+                order.quantity.unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn tp_id(level: &str) -> String {
+    client_order_id(KEY, level).as_str().to_owned()
+}
+
+#[test]
+fn tp_allocation_splits_the_position() {
+    let r = rules();
+    assert_eq!(
+        tp_sizes(&allocation(&["20", "80"]), &r, &["51000", "52000"], "0.1"),
+        vec![(tp_id("tp1"), d("0.02")), (tp_id("tp2"), d("0.08"))]
+    );
+    // 20 % runner.
+    assert_eq!(
+        tp_sizes(&allocation(&["50", "30"]), &r, &["51000", "52000"], "0.1"),
+        vec![(tp_id("tp1"), d("0.05")), (tp_id("tp2"), d("0.03"))]
+    );
+    // Levels the signal lacks go to its last take-profit.
+    assert_eq!(
+        tp_sizes(&allocation(&["20", "80"]), &r, &["51000"], "0.1"),
+        vec![(tp_id("tp1"), d("0.1"))]
+    );
+    // A third take-profit without allocation gets no order.
+    assert_eq!(
+        tp_sizes(
+            &allocation(&["20", "80"]),
+            &r,
+            &["51000", "52000", "53000"],
+            "0.1"
+        )
+        .len(),
+        2
+    );
+    // Without take-profits or allocation everything is the runner.
+    assert!(tp_sizes(&allocation(&["20", "80"]), &r, &[], "0.1").is_empty());
+    assert!(tp_sizes(&allocation(&[]), &r, &["51000"], "0.1").is_empty());
+}
+
+#[test]
+fn tp_allocation_rounds_down_and_leaves_dust_to_the_runner() {
+    let sizes = tp_sizes(
+        &allocation(&["33", "33", "34"]),
+        &rules(),
+        &["51000", "52000", "53000"],
+        "0.001",
+    );
+    assert_eq!(
+        sizes.iter().map(|(_, q)| *q).collect::<Vec<_>>(),
+        vec![d("0.0003"), d("0.0003"), d("0.0003")]
+    );
+}
+
+#[test]
+fn tp_levels_below_the_minimum_merge_forward() {
+    let mut r = rules();
+    r.min_order_size = d("0.01");
+    // TP1's 0.005 is too small and joins TP2.
+    assert_eq!(
+        tp_sizes(
+            &allocation(&["10", "10", "80"]),
+            &r,
+            &["51000", "52000", "53000"],
+            "0.05"
+        ),
+        vec![(tp_id("tp2"), d("0.01")), (tp_id("tp3"), d("0.04"))]
+    );
+    // The last level's 0.005 is too small and stays with the runner.
+    assert_eq!(
+        tp_sizes(&allocation(&["80", "10"]), &r, &["51000", "52000"], "0.05"),
+        vec![(tp_id("tp1"), d("0.04"))]
+    );
+    // Capped at the max order size; the excess stays with the runner.
+    r.max_order_size = d("0.03");
+    assert_eq!(
+        tp_sizes(&allocation(&["80"]), &r, &["51000"], "0.05"),
+        vec![(tp_id("tp1"), d("0.03"))]
+    );
+}
+
+#[test]
+fn tp_triggers_round_toward_the_entry() {
+    let r = rules();
+    let strategy = allocation(&["100"]);
+    let long = take_profit_orders(
+        &strategy,
+        &r,
+        PositionSide::Long,
+        &[d("51000.37")],
+        d("1"),
+        KEY,
+    );
+    assert_eq!(long[0].trigger_price, d("51000.3"));
+    let short = take_profit_orders(
+        &strategy,
+        &r,
+        PositionSide::Short,
+        &[d("48999.91")],
+        d("1"),
+        KEY,
+    );
+    assert_eq!(short[0].trigger_price, d("49000.0"));
+    assert_eq!(short[0].position_side, PositionSide::Short);
+}
+
+#[test]
+fn entry_plan_carries_take_profits_for_the_planned_size() {
+    let plan = run(|i| i.mandate.strategy.tp_allocation_pct = vec![d("20"), d("80")]).unwrap();
+    let total: Decimal = plan.legs.iter().map(|leg| leg.quantity).sum();
+    let tp_total: Decimal = plan.take_profits.iter().filter_map(|tp| tp.quantity).sum();
+    assert_eq!(plan.take_profits.len(), 2);
+    assert!(tp_total <= total && total - tp_total < d("0.001"));
+}
+
+// ---- follow-ups ----
+
+fn long_trade() -> Trade {
+    trade("BTCUSDT", CHANNEL, "100")
+}
+
+fn short_trade() -> Trade {
+    Trade {
+        side: PositionSide::Short,
+        sl: d("51000"),
+        ..long_trade()
+    }
+}
+
+fn followup(trade: &Trade, actions: &[Followup]) -> Result<Vec<ManagementStep>, Reject> {
+    evaluate_followup(
+        &mandate(),
+        trade,
+        actions,
+        &rules(),
+        Quote {
+            bid: d("50400"),
+            ask: d("50400.1"),
+        },
+    )
+}
+
+fn move_sl(price: &str) -> ManagementStep {
+    ManagementStep::MoveSl {
+        symbol: Symbol::new("BTCUSDT").unwrap(),
+        position_id: 77,
+        stop_loss: d(price),
+    }
+}
+
+fn close() -> ManagementStep {
+    ManagementStep::Close {
+        symbol: Symbol::new("BTCUSDT").unwrap(),
+        position_id: 77,
+    }
+}
+
+fn cancel() -> ManagementStep {
+    ManagementStep::CancelEntry {
+        symbol: Symbol::new("BTCUSDT").unwrap(),
+        client_order_id: ClientOrderId::new("jc-pending").unwrap(),
+    }
+}
+
+fn partial(qty: &str) -> ManagementStep {
+    ManagementStep::ClosePartial {
+        symbol: Symbol::new("BTCUSDT").unwrap(),
+        position_id: 77,
+        position_side: PositionSide::Long,
+        quantity: d(qty),
+    }
+}
+
+fn act(action: Action) -> Followup {
+    Followup::from(action)
+}
+
+#[test]
+fn stop_moves_only_toward_less_risk() {
+    let t = long_trade();
+    assert_eq!(
+        followup(&t, &[act(Action::MoveSlToEntry)]).unwrap(),
+        vec![cancel(), move_sl("50000")]
+    );
+    assert_eq!(
+        followup(&t, &[act(Action::UpdateSl(d("49500")))]).unwrap(),
+        vec![cancel(), move_sl("49500")]
+    );
+    // Without pending entries only the stop moves; a second move cancels
+    // nothing again.
+    let filled = Trade {
+        pending_entries: Vec::new(),
+        ..long_trade()
+    };
+    assert_eq!(
+        followup(&filled, &[act(Action::MoveSlToEntry)]).unwrap(),
+        vec![move_sl("50000")]
+    );
+    assert_eq!(
+        followup(
+            &t,
+            &[
+                act(Action::UpdateSl(d("49500"))),
+                act(Action::MoveSlToEntry)
+            ]
+        )
+        .unwrap(),
+        vec![cancel(), move_sl("49500"), move_sl("50000")]
+    );
+    assert_eq!(
+        followup(&t, &[act(Action::UpdateSl(d("48500")))]).unwrap_err(),
+        Reject::RiskIncreasing
+    );
+    assert!(followup(&t, &[act(Action::UpdateSl(d("49000")))])
+        .unwrap()
+        .is_empty());
+    // Already past the entry: moving to the entry would add risk, so nothing.
+    let trailing = Trade {
+        sl: d("50200"),
+        ..long_trade()
+    };
+    assert!(followup(&trailing, &[act(Action::MoveSlToEntry)])
+        .unwrap()
+        .is_empty());
+
+    let s = short_trade();
+    let quote = Quote {
+        bid: d("49600"),
+        ask: d("49600.1"),
+    };
+    let short = |actions: &[Followup]| evaluate_followup(&mandate(), &s, actions, &rules(), quote);
+    assert_eq!(
+        short(&[act(Action::MoveSlToEntry)]).unwrap(),
+        vec![cancel(), move_sl("50000")]
+    );
+    assert_eq!(
+        short(&[act(Action::UpdateSl(d("51500")))]).unwrap_err(),
+        Reject::RiskIncreasing
+    );
+    assert_eq!(
+        short(&[act(Action::UpdateSl(d("50500")))]).unwrap(),
+        vec![cancel(), move_sl("50500")]
+    );
+}
+
+#[test]
+fn stop_beyond_the_live_price_is_refused() {
+    // Long with the bid at 50 400: a stop at 50 400 or above would fire.
+    let err = followup(&long_trade(), &[act(Action::UpdateSl(d("50400")))]);
+    assert_eq!(err.unwrap_err(), Reject::StopBeyondMarket);
+    let below_entry = Quote {
+        bid: d("49900"),
+        ask: d("49900.1"),
+    };
+    // A move to an entry the price already passed is skipped, so it cannot
+    // block a close in the same batch.
+    let steps = evaluate_followup(
+        &mandate(),
+        &long_trade(),
+        &[Followup::Tp1Hit, act(Action::CloseAll)],
+        &rules(),
+        below_entry,
+    );
+    assert_eq!(steps.unwrap(), vec![cancel(), close()]);
+}
+
+#[test]
+fn a_batch_is_checked_against_the_stop_it_already_moved() {
+    let err = followup(
+        &long_trade(),
+        &[
+            act(Action::MoveSlToEntry),
+            act(Action::UpdateSl(d("49800"))),
+        ],
+    );
+    assert_eq!(err.unwrap_err(), Reject::RiskIncreasing);
+}
+
+#[test]
+fn partial_closes_round_down_and_skip_dust() {
+    let t = long_trade();
+    assert_eq!(
+        followup(
+            &t,
+            &[
+                act(Action::ClosePartial(d("33"))),
+                act(Action::ClosePartial(d("50")))
+            ]
+        )
+        .unwrap(),
+        vec![partial("0.033"), partial("0.0335")]
+    );
+    let tiny = Trade {
+        quantity: d("0.0002"),
+        ..long_trade()
+    };
+    assert!(followup(&tiny, &[act(Action::ClosePartial(d("10")))])
+        .unwrap()
+        .is_empty());
+    // 100 % is a full close, pending entries included.
+    assert_eq!(
+        followup(&t, &[act(Action::ClosePartial(d("100")))]).unwrap(),
+        vec![cancel(), close()]
+    );
+    for bad in ["0", "-5", "100.1"] {
+        assert_eq!(
+            followup(&t, &[act(Action::ClosePartial(d(bad)))]).unwrap_err(),
+            Reject::InvalidFollowup
+        );
+    }
+}
+
+#[test]
+fn close_all_and_cancel() {
+    let t = long_trade();
+    assert_eq!(
+        followup(&t, &[act(Action::CloseAll), act(Action::MoveSlToEntry)]).unwrap(),
+        vec![cancel(), close()]
+    );
+    // Cancel touches pending entries only and never closes the position.
+    assert_eq!(
+        followup(&t, &[act(Action::Cancel), act(Action::Cancel)]).unwrap(),
+        vec![cancel()]
+    );
+    assert_eq!(
+        followup(&t, &[act(Action::Cancel), act(Action::CloseAll)]).unwrap(),
+        vec![cancel(), close()]
+    );
+}
+
+#[test]
+fn pending_only_trades_have_nothing_to_move_or_close() {
+    let pending = Trade {
+        quantity: Decimal::ZERO,
+        position_id: None,
+        ..long_trade()
+    };
+    assert!(followup(
+        &pending,
+        &[
+            act(Action::MoveSlToEntry),
+            act(Action::ClosePartial(d("50")))
+        ]
+    )
+    .unwrap()
+    .is_empty());
+    assert_eq!(
+        followup(&pending, &[act(Action::UpdateSl(d("48000")))]).unwrap_err(),
+        Reject::RiskIncreasing
+    );
+    assert_eq!(
+        followup(&pending, &[act(Action::CloseAll)]).unwrap(),
+        vec![cancel()]
+    );
+}
+
+#[test]
+fn tp1_and_trim_some_follow_the_strategy() {
+    let t = long_trade();
+    assert_eq!(
+        followup(&t, &[Followup::Tp1Hit, Followup::TrimSome]).unwrap(),
+        vec![cancel(), move_sl("50000")]
+    );
+    let mut m = mandate();
+    m.strategy.tp1_moves_sl_to_entry = false;
+    m.strategy.trim_some = TrimSome::Ignore;
+    let quote = Quote {
+        bid: d("50400"),
+        ask: d("50400.1"),
+    };
+    let steps = evaluate_followup(
+        &m,
+        &t,
+        &[Followup::Tp1Hit, Followup::TrimSome],
+        &rules(),
+        quote,
+    );
+    assert!(steps.unwrap().is_empty());
+}
+
+#[test]
+fn followup_inputs_are_validated() {
+    let other = Trade {
+        symbol: Symbol::new("ETHUSDT").unwrap(),
+        ..long_trade()
+    };
+    assert_eq!(
+        followup(&other, &[act(Action::CloseAll)]).unwrap_err(),
+        Reject::SymbolRulesMissing
+    );
+    assert_eq!(
+        followup(&long_trade(), &[act(Action::UpdateSl(Decimal::ZERO))]).unwrap_err(),
+        Reject::InvalidFollowup
+    );
+    let crossed = Quote {
+        bid: d("50400"),
+        ask: d("50399"),
+    };
+    let err = evaluate_followup(&mandate(), &long_trade(), &[], &rules(), crossed);
+    assert_eq!(err.unwrap_err(), Reject::InvalidMarket);
+}
+
+#[test]
+fn flatten_closes_each_position_by_id() {
+    let mut eth = trade("ETHUSDT", "chan-b", "0");
+    eth.position_id = Some(88);
+    eth.pending_entries.clear();
+    let pending = Trade {
+        position_id: None,
+        quantity: Decimal::ZERO,
+        ..long_trade()
+    };
+    assert_eq!(
+        flatten(&[long_trade(), eth, pending]),
+        vec![
+            cancel(),
+            close(),
+            ManagementStep::Close {
+                symbol: Symbol::new("ETHUSDT").unwrap(),
+                position_id: 88,
+            },
+            cancel(),
+        ]
+    );
+    assert!(flatten(&[]).is_empty());
+}
