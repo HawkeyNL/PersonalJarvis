@@ -3,17 +3,17 @@
 //!
 //! Simulation and production run side by side and share nothing: each has
 //! its own `state-<environment>.json` (halt switch, one mandate per strategy,
-//! single-use approval markers) and `ledger-<environment>.json` (the trade
-//! ledger, which only carries its schema version until orders exist). Every
-//! change is one atomic write (temp file, fsync, rename, fsync of the
-//! directory), so an approval's marker and the change it allows land
-//! together or not at all.
+//! single-use approval markers). Every change is one atomic write (temp
+//! file, fsync, rename, fsync of the directory), so an approval's marker and
+//! the change it allows land together or not at all.
 //!
 //! Fail closed: a missing, unreadable, oversized, foreign-owned or corrupt
-//! file is set aside (`<name>.corrupt`, the first copy is kept) and that
-//! environment starts halted with no mandates. Approvals issued before that
-//! fresh start are refused, so losing the markers cannot make a used approval
-//! valid again.
+//! file is set aside (`<name>.corrupt`; the first and the latest copy are
+//! kept) and that environment starts halted with no mandates. Approvals
+//! issued before that fresh start are refused, so losing the markers cannot
+//! make a used approval valid again. That cut-off is taken from the system
+//! clock, so the unit starts after `time-sync.target`: a clock that is still
+//! behind at a reset would move the cut-off back.
 
 use std::{
     collections::BTreeMap,
@@ -38,10 +38,6 @@ pub fn state_file(environment: Environment) -> String {
     format!("state-{}.json", env_name(environment))
 }
 
-pub fn ledger_file(environment: Environment) -> String {
-    format!("ledger-{}.json", env_name(environment))
-}
-
 fn env_name(environment: Environment) -> &'static str {
     match environment {
         Environment::Simulation => "simulation",
@@ -53,6 +49,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// Approvals live at most five minutes; markers are kept far longer.
 pub const MARKER_TTL_MS: u64 = 30 * 86_400_000;
+/// Markers of used approvals within [`MARKER_TTL_MS`]. When full, every
+/// signed request (Resume, SetMandate) is refused with `state_unavailable`
+/// until the oldest marker expires, up to 30 days later; Halt, Tighten and
+/// Disable keep working. One approval per user action makes this
+/// unreachable in practice: 4096 is over 130 a day for 30 days.
 pub const MAX_MARKERS: usize = 4096;
 /// Longest mandate lifetime the broker accepts from a signed approval.
 pub const MAX_MANDATE_LIFETIME_MS: u64 = 30 * 86_400_000;
@@ -93,12 +94,6 @@ pub struct Replay {
     pub since_ms: u64,
     /// Used request ids and when they were used.
     pub used: BTreeMap<Uuid, u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ledger {
-    schema_version: u32,
 }
 
 impl State {
@@ -223,19 +218,10 @@ impl EnvStore {
         environment: Environment,
         now: OffsetDateTime,
     ) -> io::Result<Self> {
-        let (state_name, ledger_name) = (state_file(environment), ledger_file(environment));
-        let ledger_ok = matches!(
-            load::<Ledger>(dir, &ledger_name, owner_uid),
-            Some(ledger) if ledger.schema_version == SCHEMA_VERSION
-        );
-        // A bad ledger discards the state too.
-        let loaded = ledger_ok
-            .then(|| load::<State>(dir, &state_name, owner_uid))
-            .flatten()
-            .filter(|state| state.is_valid(environment));
+        let state_name = state_file(environment);
+        let loaded =
+            load::<State>(dir, &state_name, owner_uid).filter(|state| state.is_valid(environment));
         let reset = loaded.is_none();
-        // The fresh, halted state goes first: a crash before the ledger
-        // write leaves a halted state and a bad ledger, which resets again.
         let state = match loaded {
             Some(state) => state,
             None => {
@@ -245,12 +231,6 @@ impl EnvStore {
                 fresh
             }
         };
-        if !ledger_ok {
-            let fresh = Ledger {
-                schema_version: SCHEMA_VERSION,
-            };
-            write_atomic(dir, &ledger_name, &serde_json::to_vec(&fresh)?)?;
-        }
         Ok(Self {
             dir: dir.to_path_buf(),
             environment,
@@ -673,7 +653,6 @@ mod tests {
 
     const DAY_MS: u64 = 86_400_000;
     const STATE_FILE: &str = "state-simulation.json";
-    const LEDGER_FILE: &str = "ledger-simulation.json";
 
     fn dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -721,10 +700,8 @@ mod tests {
         assert!(store.state().halt.halted);
         assert!(store.was_reset());
         assert!(store.state().strategies.is_empty());
-        for name in [STATE_FILE, LEDGER_FILE] {
-            let meta = fs::metadata(dir.path().join(name)).unwrap();
-            assert_eq!(meta.mode() & 0o777, 0o600, "{name}");
-        }
+        let meta = fs::metadata(dir.path().join(STATE_FILE)).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
         let again = open(dir.path());
         assert!(!again.was_reset());
         assert_eq!(again.state(), store.state());
@@ -735,12 +712,7 @@ mod tests {
         let dir = dir();
         let (key, device_id, keys) = device();
         let mut store = Store::open(dir.path(), uid(), opened()).unwrap();
-        for name in [
-            "state-simulation.json",
-            "ledger-simulation.json",
-            "state-production.json",
-            "ledger-production.json",
-        ] {
+        for name in ["state-simulation.json", "state-production.json"] {
             assert!(dir.path().join(name).is_file(), "{name}");
         }
         assert!(store.simulation.state().halt.halted && store.production.state().halt.halted);
@@ -843,7 +815,7 @@ mod tests {
             dir
         };
         type Corrupt = fn(&Path);
-        let corruptions: [(&str, Corrupt); 6] = [
+        let corruptions: [(&str, Corrupt); 5] = [
             ("truncated", |p| {
                 fs::write(p.join(STATE_FILE), b"{\"schema_version\":1").unwrap()
             }),
@@ -865,7 +837,6 @@ mod tests {
                 fs::rename(p.join(STATE_FILE), p.join("real.json")).unwrap();
                 std::os::unix::fs::symlink(p.join("real.json"), p.join(STATE_FILE)).unwrap();
             }),
-            ("ledger", |p| fs::write(p.join(LEDGER_FILE), b"[]").unwrap()),
         ];
         for (what, corrupt) in corruptions {
             let dir = prepare();

@@ -221,6 +221,10 @@ pub enum Issue {
     /// A halt holds in memory only: its write failed, and a restart would
     /// load the last written state, which may be unhalted.
     HaltNotPersisted,
+    /// An enabled production mandate exists but no production client: live
+    /// was switched off or its credentials are gone. No production order may
+    /// be placed until live is back, and Status shows why.
+    ProductionMandatesWhileLiveDisabled,
 }
 
 /// Answer to [`BrokerRequest::Status`]: states, hashes the owner signs

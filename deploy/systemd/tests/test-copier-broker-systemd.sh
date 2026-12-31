@@ -108,9 +108,19 @@ journal_has 'copier broker ready'
 [[ $(stat -c '%U:%G:%a' "$state") == jarvis-copier:jarvis-copier:700 ]]
 for env in simulation production; do
     [[ $(stat -c '%U:%a' "$state/state-$env.json") == jarvis-copier:600 ]]
-    [[ $(stat -c '%U:%a' "$state/ledger-$env.json") == jarvis-copier:600 ]]
 done
 [[ -n $(systemctl show -p IPAddressDeny --value "$unit") ]]
+
+# The hardening the service manager actually applied.
+prop() { systemctl show -p "$1" --value "$unit"; }
+[[ $(prop NoNewPrivileges) == yes ]]
+[[ -z $(prop CapabilityBoundingSet) ]]
+[[ $(prop ProtectSystem) == strict ]]
+[[ $(prop PrivateTmp) == yes ]]
+[[ $(prop RestrictAddressFamilies | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ') == 'AF_INET AF_INET6 AF_UNIX ' ]]
+[[ $(prop SocketBindDeny) == any ]]
+[[ $(prop LimitCORE) == 0 ]]
+[[ $(prop UMask) == 0117 ]]
 
 # Exactly the fixed credentials, and the broker is not in Core's group.
 pid=$(systemctl show -p MainPID --value "$unit")

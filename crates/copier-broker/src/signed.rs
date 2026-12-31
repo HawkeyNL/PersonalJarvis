@@ -77,6 +77,8 @@ pub struct SignedRequest<G> {
     pub nonce_hex: String,
     pub user_id: Uuid,
     pub device_id: Uuid,
+    /// RFC 3339 in whole seconds, like `expires_at`: the signature covers
+    /// seconds only, so a fraction is refused.
     #[serde(with = "time::serde::rfc3339")]
     pub issued_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -114,6 +116,11 @@ impl<G: Grant> SignedRequest<G> {
     /// Time window, format and signature against the pinned key of the
     /// signing device. Replay and state checks follow in the state store.
     pub fn verify(&self, keys: &PinnedKeys, now: OffsetDateTime) -> Result<(), BrokerError> {
+        // The signature covers whole seconds only; a fraction would be an
+        // unsigned part of the window and of the replay cut-off.
+        if self.issued_at.nanosecond() != 0 || self.expires_at.nanosecond() != 0 {
+            return Err(BrokerError::InvalidApproval);
+        }
         if now >= self.expires_at || now < self.issued_at - CLOCK_SKEW {
             return Err(BrokerError::ApprovalExpired);
         }
@@ -347,6 +354,21 @@ pub(crate) mod tests {
         long.signature_hex = hex::encode(key.sign(b"unused").to_bytes());
         assert!(long.message().is_err());
         assert_eq!(long.verify(&keys, now()), Err(BrokerError::InvalidApproval));
+        // Sub-second times are not covered by the signature: refused, even
+        // when the signed bytes are unchanged.
+        let mut fractional = request.clone();
+        fractional.issued_at += time::Duration::milliseconds(500);
+        assert_eq!(fractional.message(), request.message());
+        assert_eq!(
+            fractional.verify(&keys, now()),
+            Err(BrokerError::InvalidApproval)
+        );
+        let mut fractional = request.clone();
+        fractional.expires_at -= time::Duration::milliseconds(1);
+        assert_eq!(
+            fractional.verify(&keys, now()),
+            Err(BrokerError::InvalidApproval)
+        );
     }
 
     #[test]

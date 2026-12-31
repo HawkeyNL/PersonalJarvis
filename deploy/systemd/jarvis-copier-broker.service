@@ -1,7 +1,14 @@
 [Unit]
 Description=Jarvis WEEX signal-copier broker
-After=network-online.target
+After=network-online.target time-sync.target
 Wants=network-online.target
+# time-sync.target: after a state reset the broker refuses approvals issued
+# before its start time, so a clock that is still behind would let an older,
+# already used approval through again. Ordering only; no time-sync unit is
+# pulled in.
+# The pinned device keys are read once at start: `jarvis devices revoke`,
+# `trust` and `approve` run `systemctl try-restart` on this unit, so a key
+# change takes effect at once.
 # Never enabled by an install or update. The owner enables it with
 # `systemctl enable --now`. Both LoadCredential= sources must exist, or the
 # unit fails to start: /etc/jarvis/secrets/weex-sim may be an empty directory

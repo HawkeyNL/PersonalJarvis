@@ -432,7 +432,7 @@ fn worker_enable_refusal(
     None
 }
 
-fn run_systemctl(args: &[&str]) -> Result<()> {
+pub(crate) fn run_systemctl(args: &[&str]) -> Result<()> {
     validate_system_executable("/usr/bin/systemctl")?;
     let result = Command::new("/usr/bin/systemctl")
         .args(args)

@@ -31,6 +31,9 @@ use crate::{
 /// request content.
 const AUDIT: &str = "jarvis_copier_broker::audit";
 const MAX_CONNECTIONS: usize = 8;
+/// Reserved for root, so Core holding every slot cannot block an
+/// emergency Halt from the root CLI.
+const ROOT_CONNECTIONS: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// One state change: a verify and one fsynced write.
@@ -64,6 +67,11 @@ impl Broker {
         }
         if envs.iter().any(|env| !env.halt_state().persisted) {
             issues.push(Issue::HaltNotPersisted);
+        }
+        if self.clients.production.is_none()
+            && store.production.strategies().iter().any(|s| s.enabled)
+        {
+            issues.push(Issue::ProductionMandatesWhileLiveDisabled);
         }
         let (available, present) = (self.clients.available(), self.clients.present);
         let env_status = |env: &EnvStore, available, credentials| {
@@ -126,7 +134,7 @@ pub async fn serve(
     broker: Arc<Broker>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let slots = Slots::new();
     tokio::pin!(shutdown);
     let result = loop {
         let stream = tokio::select! {
@@ -144,7 +152,7 @@ pub async fn serve(
             tracing::warn!(target: AUDIT, peer_uid, outcome = "peer_refused", "copier broker request");
             continue;
         };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        let Some(permit) = slots.try_acquire(peer_uid) else {
             // Best effort and non-blocking (the std socket keeps O_NONBLOCK).
             if let Ok(mut stream) = stream.into_std() {
                 let _ = stream.write(&error_line(BrokerError::Busy));
@@ -157,11 +165,44 @@ pub async fn serve(
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
-    let drained = tokio::time::timeout(DRAIN_TIMEOUT, slots.acquire_many(MAX_CONNECTIONS as u32));
-    if drained.await.is_err() {
+    if tokio::time::timeout(DRAIN_TIMEOUT, slots.drain())
+        .await
+        .is_err()
+    {
         tracing::warn!(target: AUDIT, "copier broker stopped with requests in flight");
     }
     result
+}
+
+/// Connection slots: one pool for Core and one reserved for root.
+struct Slots {
+    core: Arc<Semaphore>,
+    root: Arc<Semaphore>,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self {
+            core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
+        }
+    }
+
+    fn try_acquire(&self, peer_uid: u32) -> Option<OwnedSemaphorePermit> {
+        let pool = if peer_uid == ROOT_UID {
+            &self.root
+        } else {
+            &self.core
+        };
+        pool.clone().try_acquire_owned().ok()
+    }
+
+    /// Resolves once every request in flight has finished.
+    async fn drain(&self) {
+        let core = self.core.acquire_many(MAX_CONNECTIONS as u32);
+        let root = self.root.acquire_many(ROOT_CONNECTIONS as u32);
+        let _ = tokio::join!(core, root);
+    }
 }
 
 /// The permit moves into the blocking task, so a state change stuck on the
@@ -315,8 +356,9 @@ mod tests {
 
     const CORE: u32 = 1234;
 
+    /// Approvals carry whole seconds.
     fn now() -> OffsetDateTime {
-        OffsetDateTime::now_utc()
+        OffsetDateTime::now_utc().replace_nanosecond(0).unwrap()
     }
 
     fn broker(state: &Path, creds: Option<&Path>, live: bool, core_uid: u32) -> Broker {
@@ -349,6 +391,45 @@ mod tests {
             Ok(line) => reply(&line),
             Err(error) => reply(&error_line(error)),
         }
+    }
+
+    #[test]
+    fn root_keeps_a_slot_when_core_holds_all_of_them() {
+        let slots = Slots::new();
+        let core: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| slots.try_acquire(CORE).unwrap())
+            .collect();
+        assert!(slots.try_acquire(CORE).is_none());
+        let root = slots.try_acquire(ROOT_UID);
+        assert!(root.is_some());
+        assert!(slots.try_acquire(ROOT_UID).is_none());
+        drop(core);
+        assert!(slots.try_acquire(CORE).is_some());
+    }
+
+    #[test]
+    fn production_mandates_while_live_is_off_are_flagged() {
+        let state = tempfile::tempdir().unwrap();
+        let creds_dir = tempfile::tempdir().unwrap();
+        creds::tests::write_weex(creds_dir.path(), creds::SIMULATION_CREDENTIAL);
+        creds::tests::write_weex(creds_dir.path(), creds::PRODUCTION_CREDENTIAL);
+        let live = broker(state.path(), Some(creds_dir.path()), true, CORE);
+        let (key, device_id, _) = device();
+        let expires = crate::state::now_ms(now()) + 86_400_000;
+        let grant = mandate_grant("alpha", Environment::Production, expires, NO_STATE);
+        let signed = sign(&key, device_id, grant, now());
+        assert_eq!(
+            run(&live, BrokerRequest::SetMandate { signed })["ok"]["enabled"],
+            true
+        );
+        let flag = serde_json::json!("production_mandates_while_live_disabled");
+        let issues =
+            |broker: &Broker| run(broker, BrokerRequest::Status {})["ok"]["issues"].clone();
+        assert!(!issues(&live).as_array().unwrap().contains(&flag));
+        drop(live);
+        // Live switched off on the host: the stored mandate is flagged.
+        let off = broker(state.path(), Some(creds_dir.path()), false, CORE);
+        assert!(issues(&off).as_array().unwrap().contains(&flag));
     }
 
     #[test]

@@ -74,7 +74,9 @@ pub fn run(command: DeviceCommand, json: bool) -> Result<()> {
         DeviceCommand::Revoke { device_id } => {
             // Independent of Core: a refused or failed revocation must not
             // leave the device trusted for privileged changes.
-            let untrusted = untrust(device_id).context("the trusted key entry was not removed");
+            let untrusted = untrust(device_id)
+                .context("the trusted key entry was not removed")
+                .and_then(|()| restart_copier_broker());
             let revoked =
                 exchange(&DeviceRequest::Revoke { device_id }).and_then(|data| print(&data));
             if let (Err(_), Err(error)) = (&revoked, &untrusted) {
@@ -146,7 +148,7 @@ fn approve(request_id: Uuid, fingerprint: String) -> Result<()> {
         .map_err(anyhow::Error::from)
     });
     pinned.context("device approved but not trusted for privileged changes; run `sudo jarvis devices trust <device-id>`")?;
-    Ok(())
+    restart_copier_broker()
 }
 
 /// Core only matched the owner-supplied fingerprint; pin exactly that key.
@@ -311,7 +313,7 @@ fn trust(device_id: Option<Uuid>, replace: bool, yes: bool) -> Result<()> {
         "Trusted {} device key(s) in {TRUSTED_DEVICE_KEYS_PATH}.",
         changes.len()
     );
-    Ok(())
+    restart_copier_broker()
 }
 
 fn untrust(device_id: Uuid) -> Result<()> {
@@ -324,6 +326,15 @@ fn untrust(device_id: Uuid) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// The copier broker reads the pinned keys once at start; restart it (only
+/// if it is running) so a revoked key stops verifying at once.
+fn restart_copier_broker() -> Result<()> {
+    crate::ai_accounts::run_systemctl(&["try-restart", "jarvis-copier-broker.service"]).context(
+        "the pinned device keys changed, but the copier broker did not restart; \
+         run `sudo systemctl restart jarvis-copier-broker.service`",
+    )
 }
 
 /// The brokers read the file as root or with group `jarvis`.
