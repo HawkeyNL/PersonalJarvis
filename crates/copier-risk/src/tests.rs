@@ -163,6 +163,47 @@ fn default_mandate_is_valid_and_round_trips() {
 }
 
 #[test]
+fn stop_slippage_defaults_to_100_bps_when_absent() {
+    let m = mandate();
+    assert_eq!(m.stop_slippage_bps, 100);
+    let mut value = serde_json::to_value(&m).unwrap();
+    value.as_object_mut().unwrap().remove("stop_slippage_bps");
+    assert_eq!(Mandate::from_json(&value.to_string()).unwrap(), m);
+    value["stop_slippage_bps"] = serde_json::json!(250);
+    assert_eq!(
+        Mandate::from_json(&value.to_string())
+            .unwrap()
+            .stop_slippage_bps,
+        250
+    );
+}
+
+#[test]
+fn stop_slippage_is_budgeted_separately_from_the_entry_cap() {
+    let s = signal(SignalSide::Buy, EntryPrice::Market, "49000", &["52000"]);
+    let plan_with = |stop_bps: u32| {
+        let mut m = mandate();
+        m.stop_slippage_bps = stop_bps;
+        evaluate_entry(&m, &state(), &s, &market("49999.9", "50000"), NOW).unwrap()
+    };
+    let (normal, wide) = (plan_with(100), plan_with(500));
+    // The entry cap still comes from slippage_bps (30 bps).
+    assert_eq!(legs(&normal), vec![ioc("50150")]);
+    assert_eq!(legs(&wide), vec![ioc("50150")]);
+    assert!(wide.legs[0].quantity < normal.legs[0].quantity);
+    // The stop triggers on the last trade price.
+    assert_eq!(
+        normal.legs[0].sl_working_type,
+        Some(jarvis_weex::WorkingType::ContractPrice)
+    );
+    // Worst case with a 500 bps stop fill: fill at the cap, exit 5 % under
+    // the stop, the higher (symbol) taker fee on both sides.
+    let (fill, exit, fee) = (d("50150"), d("49000") * d("0.95"), d("0.0006"));
+    let worst = wide.legs[0].quantity * (fill - exit + fee * (fill + exit));
+    assert!(worst <= d("100"), "{worst}");
+}
+
+#[test]
 fn mandate_json_refuses_unknown_and_missing_fields() {
     let mut value = serde_json::to_value(mandate()).unwrap();
     value["max_withdrawal"] = serde_json::json!(1);
@@ -185,7 +226,7 @@ fn mandate_json_refuses_unknown_and_missing_fields() {
 
 #[test]
 fn mandate_ranges_are_enforced() {
-    let cases: [fn(&mut Mandate); 24] = [
+    let cases: [fn(&mut Mandate); 26] = [
         |m| m.expires_at_ms = 0,
         |m| m.instruments.clear(),
         |m| m.instruments.push("btc-usdt".into()),
@@ -204,6 +245,8 @@ fn mandate_ranges_are_enforced() {
         |m| m.max_signal_age_ms = 0,
         |m| m.max_entry_deviation_bps = 0,
         |m| m.slippage_bps = 501,
+        |m| m.stop_slippage_bps = 0,
+        |m| m.stop_slippage_bps = 1001,
         |m| m.maintenance_margin_pct = Decimal::ZERO,
         |m| m.maintenance_margin_pct = d("10.1"),
         |m| m.cooldown_after_losses = 0,
@@ -528,9 +571,9 @@ fn daily_budget_counts_open_risk() {
 
 #[test]
 fn leverage_keeps_liquidation_behind_the_stop() {
-    // Ask 100, IOC cap 100.3, stop 96.3: 3.988 % from the cap. With 2.5 %
-    // maintenance margin: floor(100 / (3.988 × 1.25 + 2.5)) = 13, not the
-    // mandate's 20.
+    // Ask 100, IOC cap 100.3, stop 96.3 filled 100 bps worse at 95.337:
+    // 4.948 % from the cap. With 2.5 % maintenance margin:
+    // floor(100 / (4.948 × 1.25 + 2.5)) = 11, not the mandate's 20.
     let mut m = mandate();
     m.max_leverage = 20;
     let s = signal(SignalSide::Buy, EntryPrice::Market, "96.3", &["104"]);
@@ -540,22 +583,45 @@ fn leverage_keeps_liquidation_behind_the_stop() {
         evaluate_entry(&m, &state(), &s, &mk, NOW).unwrap()
     };
     let plan = plan_with(Some("2.5"));
-    assert_eq!(plan.leverage, 13);
+    assert_eq!(plan.leverage, 11);
     assert_eq!(legs(&plan), vec![ioc("100.3")]);
     // Liquidation after a move of 100 / L − maintenance stays at least 1.25x
-    // the stop distance away.
-    let stop_pct = (d("100.3") - d("96.3")) / d("100.3") * Decimal::ONE_HUNDRED;
+    // the distance to the slipped stop fill away.
+    let fill_pct = (d("100.3") - d("95.337")) / d("100.3") * Decimal::ONE_HUNDRED;
     let liquidation_pct = Decimal::ONE_HUNDRED / Decimal::from(plan.leverage) - d("2.5");
-    assert!(liquidation_pct >= stop_pct * d("1.25"));
+    assert!(liquidation_pct >= fill_pct * d("1.25"));
     // Unknown, or lower than the mandate's 2.5 %: the mandate rate applies.
-    assert_eq!(plan_with(None).leverage, 13);
-    assert_eq!(plan_with(Some("1")).leverage, 13);
+    assert_eq!(plan_with(None).leverage, 11);
+    assert_eq!(plan_with(Some("1")).leverage, 11);
     // A higher bracket rate lowers the leverage further.
-    assert_eq!(plan_with(Some("5")).leverage, 10);
+    assert_eq!(plan_with(Some("5")).leverage, 8);
     // The risk budget does not depend on the leverage.
     assert_eq!(plan_with(Some("5")).risk, plan.risk);
     // Tight stops are capped by the mandate.
     assert_eq!(run(|_| {}).unwrap().leverage, 5);
+}
+
+#[test]
+fn leverage_accounts_for_the_stop_fill_slippage() {
+    // Ask 50 000, cap 50 150, stop 49 000: the bare stop allows 18x, but the
+    // budgeted fill at 48 510 (100 bps worse) is 3.27 % away:
+    // floor(100 / (3.27 × 1.25 + 2.5)) = 15.
+    let mut m = mandate();
+    m.max_leverage = 20;
+    let s = signal(SignalSide::Buy, EntryPrice::Market, "49000", &["52000"]);
+    let leverage = |stop_bps: u32| {
+        let mut m = m.clone();
+        m.stop_slippage_bps = stop_bps;
+        evaluate_entry(&m, &state(), &s, &market("49999.9", "50000"), NOW)
+            .unwrap()
+            .leverage
+    };
+    assert_eq!(leverage(100), 15);
+    assert_eq!(leverage(1), 18);
+    // Short mirror: bid 50 000, cap 49 850, stop 51 000 filled at 51 510.
+    let s = signal(SignalSide::Sell, EntryPrice::Market, "51000", &["48000"]);
+    let plan = evaluate_entry(&m, &state(), &s, &market("50000", "50000.1"), NOW).unwrap();
+    assert_eq!(plan.leverage, 15);
 }
 
 #[test]
@@ -946,6 +1012,7 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
         m.daily_loss_pct = Decimal::from(20);
         m.weekly_loss_pct = Decimal::from(50);
         m.slippage_bps = rng.below(101) as u32;
+        m.stop_slippage_bps = 1 + rng.below(1000) as u32;
         m.max_leverage = 1 + rng.below(10) as u32;
         m.strategy.entry_mode = match rng.below(3) {
             0 => EntryMode::Split,
@@ -1012,7 +1079,7 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
         let budget = st.equity * m.risk_per_trade_pct / Decimal::ONE_HUNDRED;
         assert!(plan.risk <= budget);
         let fee = mk.taker_fee.max(r.taker_fee);
-        let stop_slip = Decimal::from(m.slippage_bps) / Decimal::from(10_000);
+        let stop_slip = Decimal::from(m.stop_slippage_bps) / Decimal::from(10_000);
         let stop = plan.stop_loss;
         let worst: Decimal = plan
             .legs
@@ -1031,6 +1098,26 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
             })
             .sum();
         assert!(worst <= budget, "{worst} > {budget}: {s:?} {plan:?}");
+        // Liquidation stays behind every leg's budgeted stop fill.
+        let maintenance = mk
+            .maintenance_margin_pct
+            .unwrap_or(Decimal::ZERO)
+            .max(m.maintenance_margin_pct);
+        let room = Decimal::ONE_HUNDRED / Decimal::from(plan.leverage) - maintenance;
+        for leg in &plan.legs {
+            let fill = leg.price.unwrap();
+            let exit = if buy {
+                stop * (Decimal::ONE - stop_slip)
+            } else {
+                stop * (Decimal::ONE + stop_slip)
+            };
+            let distance = (fill - exit).abs() / fill * Decimal::ONE_HUNDRED;
+            assert!(
+                distance * d("1.25") <= room,
+                "{distance} vs {room} at {}x: {plan:?}",
+                plan.leverage
+            );
+        }
     }
     assert!(accepted > 1000, "only {accepted} plans accepted");
     assert!(dropped > 0, "no market leg was dropped");

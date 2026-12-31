@@ -32,7 +32,9 @@ pub struct EntryPlan {
     /// Set isolated margin and this leverage before any leg; send no leg if
     /// either fails.
     pub leverage: u32,
-    /// The signal's stop-loss rounded toward the entry; every leg carries it.
+    /// The signal's stop-loss rounded toward the entry; every leg carries it
+    /// with trigger type `CONTRACT_PRICE` (the last trade price, the price
+    /// the loss bound is computed on), executed at market.
     pub stop_loss: Decimal,
     /// Entry orders, all LIMIT: IOC for immediate legs (the price is the
     /// slippage cap), GTC for resting limits.
@@ -180,14 +182,16 @@ impl Context<'_> {
 ///    every take-profit, and a limit must lie within `sl_max_distance_pct`
 ///    of the live price;
 /// 5. leverage (isolated): the highest that keeps liquidation behind the
-///    stop, `floor(100 / (widest stop distance % × 1.25 + maintenance
-///    margin %))`, capped by the mandate and the symbol maximum. The
+///    budgeted stop fill, `floor(100 / (widest distance % × 1.25 +
+///    maintenance margin %))`, where the distance runs from each leg's
+///    worst fill to the stop moved `stop_slippage_bps` further away; capped
+///    by the mandate and the symbol maximum. The
 ///    maintenance margin is the higher of the symbol's (when known) and the
 ///    mandate's; [`Reject::LiquidationBeforeSl`] when not even 1x is safe;
 /// 6. size per leg with [`risk_quantity`] on the leg's share of the risk
 ///    budget and of the available balance, so the legs together never lose
 ///    more than the risk per trade, even when every leg fills at its worst
-///    price and the stop fills with the budgeted slippage;
+///    price and the stop fills `stop_slippage_bps` beyond its trigger;
 /// 7. open trades below the limit, and no open or pending copied trade on
 ///    this instrument (any channel, either side);
 /// 8. today's realised loss + open risk + this signal's risk within the
@@ -326,7 +330,14 @@ pub fn evaluate_entry(
         planned.push((leg, ctx.leg_price(leg)?));
     }
 
-    // 5. Leverage, chosen so liquidation stays behind the stop.
+    // 5. Leverage, chosen so liquidation stays behind the slipped stop fill.
+    let stop_slippage = Decimal::from(mandate.stop_slippage_bps) / Decimal::from(10_000);
+    let slipped_exit = match position_side {
+        PositionSide::Long => Decimal::ONE.checked_sub(stop_slippage),
+        PositionSide::Short => Decimal::ONE.checked_add(stop_slippage),
+    }
+    .and_then(|factor| ctx.sl.checked_mul(factor))
+    .ok_or(Reject::LiquidationBeforeSl)?;
     let cap = mandate.max_leverage.min(rules.max_leverage);
     if cap == 0 {
         return Err(Reject::Leverage);
@@ -337,7 +348,7 @@ pub fn evaluate_entry(
         .max(mandate.maintenance_margin_pct);
     let mut widest_stop = Decimal::ZERO;
     for (_, price) in &planned {
-        let distance = distance_pct(ctx.sl, *price).ok_or(Reject::LiquidationBeforeSl)?;
+        let distance = distance_pct(slipped_exit, *price).ok_or(Reject::LiquidationBeforeSl)?;
         widest_stop = widest_stop.max(distance);
     }
     let leverage = liquidation_safe_leverage(widest_stop, maintenance, cap)
@@ -345,7 +356,6 @@ pub fn evaluate_entry(
 
     // 6. Size.
     let budget = pct_of(state.equity, mandate.risk_per_trade_pct).ok_or(Reject::InvalidState)?;
-    let stop_slippage = Decimal::from(mandate.slippage_bps) / Decimal::from(10_000);
     let mut sized: Vec<(Leg, Entry)> = Vec::with_capacity(planned.len());
     let mut risk = Decimal::ZERO;
     for (leg, price) in planned {
@@ -608,7 +618,7 @@ fn round_tp(side: PositionSide, tp: Decimal, price_precision: u32) -> Decimal {
 }
 
 /// Highest isolated leverage whose liquidation lies at least
-/// [`LIQUIDATION_MARGIN`] times further away than the stop. At leverage `L`
+/// [`LIQUIDATION_MARGIN`] times further away than the stop fill. At leverage `L`
 /// the position is liquidated after an adverse move of about
 /// `100 / L − maintenance` percent, so
 /// `L = floor(100 / (stop × 1.25 + maintenance))`, at most `cap`. `None`
