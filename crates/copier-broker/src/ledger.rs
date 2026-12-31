@@ -62,9 +62,12 @@ pub struct CopiedTrade {
     pub stop_loss: Decimal,
     /// Where it should move to. It replaces `stop_loss` once orders at the
     /// new trigger cover the position; only then are the old ones cancelled.
+    #[serde(default)]
     pub new_stop: Option<Decimal>,
     /// Other triggers used before: orders at these are leftovers to cancel.
+    #[serde(default)]
     pub old_stops: Vec<Decimal>,
+    #[serde(default)]
     pub tp1: Tp1,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
@@ -75,16 +78,28 @@ pub struct CopiedTrade {
     pub phase: TradePhase,
     pub legs: Vec<Leg>,
     /// Resting entries are no longer wanted.
+    #[serde(default)]
     pub cancel_entries: bool,
     /// Orders of partial closes, each sent at most once.
+    #[serde(default)]
     pub exits: Vec<Leg>,
     /// Follow-up messages already handled for this trade.
+    #[serde(default)]
     pub followups: Vec<MessageId>,
+    /// Filled quantity that went with an earlier position of this trade.
+    #[serde(default)]
+    pub gone_qty: Decimal,
     pub position_id: Option<u64>,
     /// Quantity of the position that is still open.
     pub remaining: Decimal,
-    /// Filled quantity whose position is known to be gone again.
-    pub gone_qty: Decimal,
+    /// Most of the position that can be the copier's: raised by its fills,
+    /// lowered when the position shrinks. What exceeds it was bought by
+    /// someone else.
+    pub own_qty: Decimal,
+    /// Since when a fill is waiting to show up in the position.
+    pub fill_since_ms: Option<u64>,
+    /// Own quantity last seen under `position_id`.
+    pub held_qty: Decimal,
     /// When a filled position was first not listed.
     pub absent_since_ms: Option<u64>,
     /// Since when the position is larger than the copier's own fills.
@@ -104,9 +119,10 @@ pub struct CopiedTrade {
 }
 
 /// TP1 as seen on the exchange, for a strategy that then moves the stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tp1 {
+    #[default]
     Waiting,
     /// Reached; the stop still has to move.
     Hit,
@@ -124,6 +140,10 @@ pub struct Leg {
     pub immediate: bool,
     pub state: LegState,
     pub sent_at_ms: u64,
+    /// When WEEX created it, on its clock; 0 when not reported.
+    pub created_ms: u64,
+    /// Since when it could not be read or found.
+    pub unread_since_ms: Option<u64>,
     pub order_id: Option<u64>,
     pub filled: Decimal,
     pub avg_price: Option<Decimal>,
@@ -151,8 +171,8 @@ pub struct TakeProfit {
     pub trigger_price: Decimal,
     pub quantity: Decimal,
     pub sent: bool,
-    /// WEEX refused it: it is missing, not reached.
-    pub refused: bool,
+    /// WEEX acknowledged or listed it.
+    pub confirmed: bool,
 }
 
 /// Names one signal in one environment's ledger; order ids derive from it.
@@ -174,9 +194,13 @@ impl CopiedTrade {
         self.legs.iter().map(|leg| leg.filled).sum()
     }
 
-    /// Filled quantity that should still be a position, before take-profits.
-    pub fn expected(&self) -> Decimal {
-        self.filled() - self.gone_qty
+    /// Take over fills reported since `before`, the filled quantity then.
+    pub fn add_fills(&mut self, before: Decimal, now_ms: u64) {
+        let new = self.filled() - before;
+        if new > Decimal::ZERO {
+            self.own_qty += new;
+            self.fill_since_ms = Some(now_ms);
+        }
     }
 
     /// Quantity that entry orders in `state` may still have filled.
@@ -215,6 +239,22 @@ impl CopiedTrade {
             .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
     }
 
+    fn closed_partly(&self) -> Decimal {
+        self.exits.iter().map(|leg| leg.filled).sum()
+    }
+
+    /// What partial closes sold is not ours any more, also while the position
+    /// does not show it yet.
+    pub fn take_off_exits(&mut self) {
+        let most = self.filled() - self.gone_qty - self.closed_partly();
+        self.own_qty = self.own_qty.min(most.max(Decimal::ZERO));
+    }
+
+    /// The position ended or was replaced: everything but `own_qty` is gone.
+    pub fn count_gone(&mut self) {
+        self.gone_qty = self.filled() - self.closed_partly() - self.own_qty;
+    }
+
     /// The position is smaller than the entries and partial closes explain,
     /// and a take-profit is no longer listed: it was reached. A take-profit
     /// further out implies TP1 too.
@@ -227,10 +267,9 @@ impl CopiedTrade {
                 _ => leg.filled,
             })
             .sum();
-        self.expected() - reduced > self.remaining
+        self.filled() - self.gone_qty - reduced > self.remaining
             && self.take_profits.iter().any(|tp| {
-                tp.sent
-                    && !tp.refused
+                tp.confirmed
                     && !listed
                         .iter()
                         .any(|order| order.client_algo_id == tp.client_algo_id)
@@ -252,26 +291,36 @@ impl CopiedTrade {
         if filled <= Decimal::ZERO {
             return self.legs.first().map_or(Decimal::ZERO, |leg| leg.price);
         }
-        let cost: Decimal = self
-            .legs
+        let fallback = self.legs.first().map_or(Decimal::ZERO, |leg| leg.price);
+        self.legs
             .iter()
-            .map(|leg| leg.filled * leg.avg_price.unwrap_or(leg.price))
-            .sum();
-        cost / filled
+            .try_fold(Decimal::ZERO, |sum, leg| {
+                sum.checked_add(leg.filled.checked_mul(leg.avg_price.unwrap_or(leg.price))?)
+            })
+            .and_then(|cost| cost.checked_div(filled))
+            .unwrap_or(fallback)
     }
 
     /// Exit quantity found in `orders` (at most what was filled) and the PnL
     /// of that quantity after taker fees on both sides. Funding is not in
-    /// it: WEEX reports that elsewhere.
+    /// it: WEEX reports that elsewhere. Exits from before the first entry
+    /// belong to an earlier trade. Numbers that overflow count as not found.
     pub fn realized(&self, orders: &[Order]) -> (Decimal, Decimal) {
+        self.realized_checked(orders).unwrap_or_default()
+    }
+
+    fn realized_checked(&self, orders: &[Order]) -> Option<(Decimal, Decimal)> {
         let filled = self.filled();
         let entry = self.entry();
+        let opened = self.legs.iter().filter(|leg| leg.filled > Decimal::ZERO);
+        let opened = opened.map(|leg| leg.created_ms).min().unwrap_or(0);
         let mut exits: Vec<&Order> = orders
             .iter()
             .filter(|order| {
                 order.symbol == self.symbol
                     && order.position_side == self.side
                     && order.side == self.exit_side()
+                    && (order.time == 0 || order.time >= opened)
             })
             .collect();
         exits.sort_by_key(|order| order.time);
@@ -285,13 +334,14 @@ impl CopiedTrade {
                 continue;
             }
             let gain = match self.side {
-                PositionSide::Long => price - entry,
-                PositionSide::Short => entry - price,
+                PositionSide::Long => price.checked_sub(entry)?,
+                PositionSide::Short => entry.checked_sub(price)?,
             };
+            let fees = self.taker_fee.checked_mul(entry.checked_add(price)?)?;
             quantity += part;
-            pnl += part * (gain - self.taker_fee * (entry + price));
+            pnl = pnl.checked_add(part.checked_mul(gain.checked_sub(fees)?)?)?;
         }
-        (quantity, pnl)
+        Some((quantity, pnl))
     }
 
     pub fn status(&self) -> TradeStatus {
@@ -367,19 +417,23 @@ impl CopiedTrade {
 
 impl Leg {
     /// Take over what WEEX reports. False when the report lacks the filled
-    /// quantity: the leg then stays as it was.
-    pub fn update(&mut self, order: &Order) -> bool {
+    /// quantity: the leg then stays as it was. `ended`: the order is only in
+    /// the history, so it is final whatever its status says.
+    pub fn update(&mut self, order: &Order, ended: bool) -> bool {
         let Some(executed) = order.executed_qty else {
             return false;
         };
         self.order_id = Some(order.order_id);
-        self.filled = self.filled.max(executed);
+        self.filled = self.filled.max(executed.min(self.quantity));
+        self.created_ms = order.time;
         self.avg_price = order
             .avg_price
             .filter(|price| *price > Decimal::ZERO)
+            .filter(|price| price.checked_mul(self.quantity).is_some())
             .or(self.avg_price);
         self.state = match order.status {
             OrderStatus::Filled | OrderStatus::Canceled => LegState::Done,
+            _ if ended => LegState::Done,
             _ => LegState::Live,
         };
         true
@@ -509,14 +563,22 @@ pub fn ledger_file(environment: Environment) -> String {
 }
 
 impl LedgerStore {
-    /// The caller halts the environment when [`Self::was_reset`].
-    pub fn open(dir: &Path, owner_uid: u32, environment: Environment) -> io::Result<Self> {
+    /// A missing or corrupt ledger is replaced by an empty one, but only
+    /// after `halt` succeeded: an empty ledger next to an environment that is
+    /// not halted would hide the open trades.
+    pub fn open(
+        dir: &Path,
+        owner_uid: u32,
+        environment: Environment,
+        halt: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Self> {
         let name = ledger_file(environment);
         let loaded = load::<Ledger>(dir, &name, owner_uid).filter(Ledger::is_valid);
         let reset = loaded.is_none();
         let ledger = match loaded {
             Some(ledger) => ledger,
             None => {
+                halt()?;
                 set_aside(dir, &name);
                 let empty = Ledger::empty();
                 write_atomic(dir, &name, &serde_json::to_vec(&empty)?)?;

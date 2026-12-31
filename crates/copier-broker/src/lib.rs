@@ -14,6 +14,10 @@
 //! [`BrokerRequest::Followup`] manages such a trade and can only lower its
 //! risk.
 //!
+//! Stopping the service is not a halt: positions keep their stop-loss and
+//! resting entry orders stay on the exchange, where they can fill unwatched.
+//! Halt first: the watchdog then cancels them.
+//!
 //! Who may change what:
 //! - `Halt` needs no signature and is always accepted.
 //! - `Resume` and `SetMandate` (enable or loosen) need an approval signed on a
@@ -388,8 +392,8 @@ pub enum TradeIssue {
     /// A take-profit order was refused or not confirmed. The stop-loss still
     /// covers the position.
     TakeProfitMissing,
-    /// The position is larger than what the copier bought, so it holds
-    /// someone else's quantity. The broker keeps the stop-loss in place but
+    /// The position is larger than what the copier's known orders bought, so
+    /// it holds someone else's quantity or that of an unexplained order. The broker keeps the stop-loss in place but
     /// never closes such a position; the owner must.
     ForeignQuantity,
     /// No confirmed stop-loss. The broker is closing the position, unless it
