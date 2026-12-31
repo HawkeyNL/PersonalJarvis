@@ -24,12 +24,12 @@ use jarvis_weex::Client;
 
 use crate::{
     creds::Clients,
-    exec::{pass_without_client, Desk, Trader},
+    exec::{clock_ms, pass_without_client, Desk, Trader},
     ledger::LedgerStore,
     signed::PinnedKeys,
     state::{EnvStore, Store},
-    BrokerError, BrokerRequest, EnvironmentStatus, Issue, Reply, StatusReply, MAX_REPLY_BYTES,
-    MAX_REQUEST_BYTES,
+    BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, Reply, StatusReply,
+    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -182,6 +182,7 @@ impl Broker {
                 reset: env.was_reset(),
                 halt_sha256: hex::encode(env.state().halt_sha256()),
                 reconciled: desks[i].is_reconciled(),
+                account: ledgers[i].ledger().account(desks[i].balance(), clock_ms()),
                 strategies,
                 trades: ledgers[i].ledger().status(),
             }
@@ -250,6 +251,16 @@ pub async fn serve(
                 .await;
         });
     }
+    // Only reads, so it is dropped with this function instead of drained.
+    let mut readers = tokio::task::JoinSet::new();
+    for environment in [Environment::Simulation, Environment::Production] {
+        let broker = broker.clone();
+        readers.spawn(async move {
+            if let Ok(trader) = broker.trader(environment) {
+                trader.watch_balance().await;
+            }
+        });
+    }
     tokio::pin!(shutdown);
     let result = loop {
         let stream = tokio::select! {
@@ -275,8 +286,8 @@ pub async fn serve(
             tracing::warn!(target: AUDIT, peer_uid, outcome = "busy", "copier broker request");
             continue;
         };
-        let (broker, opens) = (broker.clone(), slots.opens.clone());
-        tokio::spawn(handle(stream, broker, peer_uid, permit, opens));
+        let (broker, exchange) = (broker.clone(), slots.exchange.clone());
+        tokio::spawn(handle(stream, broker, peer_uid, permit, exchange));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
@@ -296,7 +307,15 @@ pub async fn serve(
 struct Slots {
     core: Arc<Semaphore>,
     root: Arc<Semaphore>,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
+}
+
+/// Requests that wait for WEEX. Reading the contract list has one slot of
+/// its own, so it never makes an order request busy.
+#[derive(Clone)]
+struct ExchangeSlots {
+    orders: Arc<Semaphore>,
+    symbols: Arc<Semaphore>,
 }
 
 impl Slots {
@@ -304,7 +323,10 @@ impl Slots {
         Self {
             core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
-            opens: Arc::new(Semaphore::new(MAX_ORDERS)),
+            exchange: ExchangeSlots {
+                orders: Arc::new(Semaphore::new(MAX_ORDERS)),
+                symbols: Arc::new(Semaphore::new(1)),
+            },
         }
     }
 
@@ -332,7 +354,7 @@ async fn handle(
     broker: Arc<Broker>,
     peer_uid: u32,
     permit: OwnedSemaphorePermit,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
 ) {
     let started = Instant::now();
     let (read, mut write) = stream.into_split();
@@ -349,7 +371,7 @@ async fn handle(
     };
     let reply = match request {
         Ok(request) => match authorize(peer_uid, broker.core_uid, &request) {
-            Ok(()) => run(broker, request, permit, opens).await,
+            Ok(()) => run(broker, request, permit, exchange).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -378,17 +400,19 @@ async fn run(
     broker: Arc<Broker>,
     request: BrokerRequest,
     permit: OwnedSemaphorePermit,
-    opens: Arc<Semaphore>,
+    exchange: ExchangeSlots,
 ) -> Result<Vec<u8>, BrokerError> {
-    let (timeout, open) = match request {
-        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => (
-            ORDER_TIMEOUT,
-            Some(opens.try_acquire_owned().map_err(|_| BrokerError::Busy)?),
-        ),
+    let (timeout, slot) = match request {
+        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
+            (ORDER_TIMEOUT, Some(exchange.orders))
+        }
+        BrokerRequest::Symbols { .. } => (EXECUTE_TIMEOUT, Some(exchange.symbols)),
         _ => (EXECUTE_TIMEOUT, None),
     };
+    let slot = slot.map(Semaphore::try_acquire_owned).transpose();
+    let slot = slot.map_err(|_| BrokerError::Busy)?;
     let task = tokio::task::spawn_blocking(move || {
-        let _permits = (permit, open);
+        let _permits = (permit, slot);
         execute(&broker, request, OffsetDateTime::now_utc())
     });
     tokio::time::timeout(timeout, task)
@@ -493,6 +517,19 @@ pub fn execute(
         BrokerRequest::Followup { request } => {
             let trader = broker.trader(request.environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.followup(&request))?)
+        }
+        BrokerRequest::Mandate {
+            strategy_id,
+            environment,
+        } => {
+            let mut store = store();
+            let strategies = &store.env_mut(environment).state().strategies;
+            let mandate = strategies.get(&strategy_id).map(|r| r.mandate.clone());
+            encode(MandateReply { mandate })
+        }
+        BrokerRequest::Symbols { environment } => {
+            let trader = broker.trader(environment)?;
+            encode(tokio::runtime::Handle::current().block_on(trader.symbols())?)
         }
     }
 }
@@ -646,7 +683,16 @@ mod tests {
             ),
         };
         let open = open_request("a", "simulation");
-        for request in [&status, &halt, &resume, &disable, &tighten, &set, &open] {
+        let mandate = BrokerRequest::Mandate {
+            strategy_id: "a".to_string().try_into().unwrap(),
+            environment: Environment::Simulation,
+        };
+        let symbols = BrokerRequest::Symbols {
+            environment: Environment::Simulation,
+        };
+        for request in [
+            &status, &halt, &resume, &disable, &tighten, &set, &open, &mandate, &symbols,
+        ] {
             assert_eq!(authorize(CORE, CORE, request), Ok(()), "{}", request.kind());
             assert_eq!(
                 authorize(CORE + 1, CORE, request),
@@ -663,7 +709,7 @@ mod tests {
                 request.kind()
             );
         }
-        for request in [&disable, &tighten, &set, &open] {
+        for request in [&disable, &tighten, &set, &open, &mandate, &symbols] {
             assert_eq!(
                 authorize(ROOT_UID, CORE, request),
                 Err(BrokerError::PeerNotAllowed),

@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
-    AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue, TradePhase, TradeStatus,
+    AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
+    TradePhase, TradeStatus,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -30,7 +31,7 @@ const WEEK_MS: u64 = 7 * DAY_MS;
 /// cooldown, then move to the archive.
 const KEEP_CLOSED_MS: u64 = 8 * DAY_MS;
 /// Most trades in the ledger; Open is refused when it is full.
-const MAX_TRADES: usize = 300;
+pub(crate) const MAX_TRADES: usize = 300;
 /// The archive is rotated once at this size: at most two files are kept.
 const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
 /// Closed trades listed in Status.
@@ -513,6 +514,22 @@ impl Ledger {
 
     pub fn realized_week(&self, now_ms: u64) -> Decimal {
         self.realized_since(now_ms.saturating_sub(WEEK_MS))
+    }
+
+    /// See [`AccountStatus`]; the balance is not in the ledger.
+    pub fn account(&self, balance: Option<AccountBalance>, now_ms: u64) -> AccountStatus {
+        let open = self.trades.iter().filter(|trade| trade.is_open());
+        let open_risk: Decimal = open.map(|trade| trade.risk).sum();
+        let used = |pnl: Decimal| (-pnl).max(Decimal::ZERO) + open_risk;
+        let pnl_24h = self.realized_since(now_ms.saturating_sub(DAY_MS));
+        let pnl_7d = self.realized_week(now_ms);
+        AccountStatus {
+            balance,
+            pnl_24h,
+            pnl_7d,
+            daily_used: used(pnl_24h),
+            weekly_used: used(pnl_7d),
+        }
     }
 
     /// Input of the risk checks. All limits count every copied trade of the

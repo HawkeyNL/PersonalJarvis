@@ -21,7 +21,8 @@ use crate::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for one response body, enforced while reading.
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// The contract list of all symbols is the largest reply.
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
 /// WEEX error codes that do not prove a state-changing request failed.

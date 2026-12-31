@@ -62,6 +62,13 @@ struct Fake {
     early_stops: bool,
     /// The position list is behind and shows none.
     hide_positions: bool,
+    /// Balance rows instead of 10000 USDT, and how often they were read.
+    balance: Option<Value>,
+    balance_reads: u32,
+    /// Contracts instead of the usual ones.
+    contracts: Option<Value>,
+    /// Endpoint that answers after 1.5 s.
+    slow: Option<&'static str>,
     /// Next stop-loss orders answered with a rate limit.
     rate_limits: u32,
     /// Next entry cancels answered with a rate limit.
@@ -264,6 +271,7 @@ impl Fake {
             (200, json!(found).to_string())
         };
         let endpoint = path.strip_prefix("/capi/v3/").unwrap();
+        self.balance_reads += u32::from(endpoint == "account/balance");
         if method == "GET" && self.fail.contains(&endpoint) {
             return (503, String::new());
         }
@@ -283,10 +291,17 @@ impl Fake {
                 let now = clock_ms().saturating_add_signed(self.clock_offset_ms);
                 (200, json!({ "serverTime": now }).to_string())
             }
+            ("GET", "market/exchangeInfo") if self.contracts.is_some() => {
+                (200, json!({"symbols": self.contracts}).to_string())
+            }
             ("GET", "market/exchangeInfo") => (
                 200,
                 json!({"symbols": [{
                     "symbol": "BTCUSDT", "marginAsset": "USDT", "contractType": "PERPETUAL",
+                    "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
+                    "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
+                }, {
+                    "symbol": "XYZUSDT", "marginAsset": "USDT", "contractType": "OTHER",
                     "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
                     "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
                 }]})
@@ -298,6 +313,9 @@ impl Fake {
                     "askPrice": self.price, "askQty": "1"}])
                 .to_string(),
             ),
+            ("GET", "account/balance") if self.balance.is_some() => {
+                (200, json!(self.balance).to_string())
+            }
             ("GET", "account/balance") => (
                 200,
                 json!([{"asset": "USDT", "balance": "10000", "availableBalance": "10000"}])
@@ -455,6 +473,10 @@ async fn serve(fake: Arc<Mutex<Fake>>) -> u16 {
                 let (method, target) = (words.next().unwrap(), words.next().unwrap());
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let slow = fake.lock().unwrap().slow;
+                if slow.is_some_and(|name| path.ends_with(name)) {
+                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                }
                 let (status, reply) = fake.lock().unwrap().handle(method, path, query, &body);
                 let _ = socket
                     .write_all(
@@ -489,6 +511,7 @@ const TIMING: Timing = Timing {
     gone: Duration::from_millis(200),
     tick: Duration::from_millis(10),
     max_tick: Duration::from_millis(20),
+    balance: Duration::from_millis(50),
 };
 
 fn whole_now() -> OffsetDateTime {
@@ -2466,6 +2489,123 @@ async fn a_ledger_is_only_reset_behind_a_written_halt() {
     assert!(lock(&store).simulation.halt_state().persisted);
 }
 
+#[tokio::test]
+async fn the_account_counts_losses_and_open_risk() {
+    let rig = Rig::new(|_| {}).await;
+    let now = clock_ms();
+    let hours = |n: u64| now - n * 3_600_000;
+    let mut ledger = rig.desk.ledger().ledger().clone();
+    let mut add = |id: &str, closed: Option<(u64, &str)>| {
+        let mut trade = trade_of();
+        trade.message_id = id.to_string().try_into().unwrap();
+        trade.risk = d("7");
+        if let Some((at, pnl)) = closed {
+            trade.phase = TradePhase::Closed;
+            trade.closed_at_ms = Some(at);
+            trade.realized_pnl = Some(d(pnl));
+        }
+        ledger.trades.push(trade);
+    };
+    add("1", None);
+    add("2", Some((hours(1), "5")));
+    add("3", Some((hours(30), "-20")));
+    add("4", Some((hours(24 * 7 + 1), "-100")));
+    let account = ledger.account(None, now);
+    assert_eq!((account.pnl_24h, account.pnl_7d), (d("5"), d("-15")));
+    // A gain does not lower what is used.
+    assert_eq!((account.daily_used, account.weekly_used), (d("7"), d("22")));
+}
+
+#[tokio::test]
+async fn a_failing_balance_read_is_not_repeated_at_once() {
+    let mut rig = Rig::new(|_| {}).await;
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.fake().fail = vec!["account/balance"];
+    let trader = rig.trader();
+    let before = rig.fake().balance_reads;
+    // An order sequence is running, and the passes do not read it.
+    let busy = rig.desk.sequence.lock().await;
+    let watch = tokio::time::timeout(TIMING.balance * 5, trader.watch_balance());
+    assert!(watch.await.is_err());
+    drop(busy);
+    let reads = rig.fake().balance_reads - before;
+    assert!((2..=5).contains(&reads), "{reads}");
+    assert_eq!(rig.desk.balance(), None);
+    rig.passes(3).await;
+    assert_eq!(rig.fake().balance_reads - before, reads);
+
+    rig.fake().fail.clear();
+    let _ = tokio::time::timeout(TIMING.balance, trader.watch_balance()).await;
+    assert_eq!(rig.desk.balance().unwrap().equity, d("10000"));
+}
+
+#[tokio::test]
+async fn a_reply_without_usdt_keeps_the_last_balance() {
+    let rig = Rig::new(|_| {}).await;
+    rig.trader().equity().await.unwrap();
+    let known = rig.desk.balance();
+    assert!(known.is_some());
+    let max = Decimal::MIN.to_string();
+    for rows in [
+        json!([]),
+        json!([{"asset": "BTC", "balance": "1", "availableBalance": "1"}]),
+        json!([{"asset": "USDT", "balance": max, "availableBalance": "1", "unrealizePnl": "-5"}]),
+    ] {
+        rig.fake().balance = Some(rows);
+        // Still zero for sizing, which refuses every signal.
+        let sizing = rig.trader().equity().await.unwrap();
+        assert_eq!(sizing, (Decimal::ZERO, Decimal::ZERO));
+        assert_eq!(rig.desk.balance(), known);
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_contract_does_not_hide_the_others() {
+    let rig = Rig::new(|_| {}).await;
+    let contract = |symbol: &str| {
+        json!({
+            "symbol": symbol, "marginAsset": "USDT", "contractType": "PERPETUAL",
+            "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
+            "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
+        })
+    };
+    let mut odd = contract("BTCUSDT");
+    odd.as_object_mut().unwrap().remove("takerFeeRate");
+    rig.fake().contracts = Some(json!([odd, contract("ETHUSDT")]));
+    let listed = rig.trader().symbols().await.unwrap().symbols;
+    let names: Vec<_> = listed.iter().map(|s| s.symbol.as_str()).collect();
+    assert_eq!(names, ["ETHUSDT"]);
+    // WEEX may send the whole list for one symbol too.
+    let refused = rig.trader().open(&market("1")).await;
+    let reason = Reject::SymbolRulesMissing;
+    assert_eq!(refused, Ok(OpenReply::Rejected { reason }));
+
+    rig.fake().contracts = Some(json!([odd]));
+    assert_eq!(
+        rig.trader().symbols().await,
+        Err(BrokerError::ExchangeUnavailable)
+    );
+}
+
+#[test]
+fn a_status_with_full_ledgers_fits_in_a_reply() {
+    let mut trade = trade_of();
+    trade.strategy_id = "s".repeat(64).try_into().unwrap();
+    trade.message_id = "m".repeat(64).try_into().unwrap();
+    trade.symbol = "S".repeat(32);
+    trade.tps = vec![Decimal::MIN; jarvis_copier_risk::MAX_TP_LEVELS];
+    trade.issue = Some(TradeIssue::PartialCloseFailed);
+    let mut status = trade.status();
+    let number = d("-0.1234567890123456789012345678");
+    status.moving_stop_to = Some(number);
+    status.realized_pnl = Some(number);
+    (status.filled, status.remaining) = (number, number);
+    (status.entry, status.stop_loss) = (number, number);
+    (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    let size = serde_json::to_vec(&status).unwrap().len() + 1;
+    assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
+}
+
 /// The first version had no follow-ups. An upgrade must not set its ledger
 /// aside while it names open trades.
 #[tokio::test]
@@ -2703,6 +2843,44 @@ async fn open_and_flatten_over_the_socket() {
     assert_eq!(followed["result"], "applied", "{followed}");
     assert_eq!(followed["skipped"], json!([]));
     assert_ne!(followed["trade"]["remaining"], followed["trade"]["filled"]);
+
+    let mandate =
+        |id: &str| json!({"kind": "mandate", "strategy_id": id, "environment": "simulation"});
+    let stored = ask(mandate("alpha")).await["mandate"].clone();
+    assert_eq!(stored["instruments"], json!(["BTCUSDT"]));
+    assert!(serde_json::from_value::<Mandate>(stored).is_ok());
+    assert_eq!(ask(mandate("other")).await, json!({"mandate": null}));
+    // Only what can be copied.
+    let symbols = ask(json!({"kind": "symbols", "environment": "simulation"})).await;
+    assert_eq!(
+        symbols,
+        json!({"symbols": [{
+            "symbol": "BTCUSDT", "price_precision": 1, "quantity_precision": 4,
+            "min_order_size": "0.0001", "max_order_size": "100", "max_position_size": null,
+            "max_leverage": 100, "taker_fee": "0.0006",
+        }]})
+    );
+    // A slow list keeps out only another list, however many ask for it.
+    fake.lock().unwrap().slow = Some("exchangeInfo");
+    let list = json!({"kind": "symbols", "environment": "simulation"});
+    let cancel = serde_json::to_value(reply("cancel", Action::Cancel)).unwrap();
+    let cancel = json!({"kind": "followup", "request": cancel});
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let busy = tokio::join!(ask(list.clone()), ask(list.clone()), ask(list.clone()));
+        fake.lock().unwrap().slow = None;
+        (busy, ask(cancel).await)
+    };
+    let (slow, (busy, cancelled)) = tokio::join!(ask(list.clone()), later);
+    assert_eq!(slow["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(busy, (Value::Null, Value::Null, Value::Null));
+    assert_eq!(cancelled["result"], "applied");
+
+    let account = ask(json!({"kind": "status"})).await["simulation"]["account"].clone();
+    assert_eq!(account["balance"]["equity"], "10000");
+    assert_eq!(account["daily_used"], account["weekly_used"]);
+    assert!(d(account["daily_used"].as_str().unwrap()) > Decimal::ZERO);
+
     let repeated = ask(json!({"kind": "followup", "request": request})).await;
     assert_eq!(repeated, json!({"result": "duplicate"}));
     request["message_id"] = json!("3");

@@ -406,11 +406,44 @@ pub(crate) struct ServerTime {
     pub server_time: u64,
 }
 
+/// Contracts are parsed one by one, so an odd one does not hide the others.
+/// It is an error when there are some and none can be read.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawExchangeInfo")]
 pub struct ExchangeInfo {
-    #[serde(default)]
     pub symbols: Vec<SymbolInfo>,
+    /// Names, cut to 32 characters, of contracts that could not be read.
+    pub unreadable: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawExchangeInfo {
+    #[serde(default)]
+    symbols: Vec<Value>,
+}
+
+impl TryFrom<RawExchangeInfo> for ExchangeInfo {
+    type Error = &'static str;
+
+    fn try_from(raw: RawExchangeInfo) -> Result<Self, Self::Error> {
+        let (mut symbols, mut unreadable) = (Vec::new(), Vec::new());
+        for value in raw.symbols {
+            match SymbolInfo::deserialize(&value) {
+                Ok(info) => symbols.push(info),
+                Err(_) => {
+                    let name = value["symbol"].as_str().unwrap_or("?");
+                    unreadable.push(name.chars().take(32).collect());
+                }
+            }
+        }
+        if symbols.is_empty() && !unreadable.is_empty() {
+            return Err("no readable contract");
+        }
+        Ok(Self {
+            symbols,
+            unreadable,
+        })
+    }
 }
 
 /// Raw contract configuration; see [`crate::math::SymbolRules`] for the
