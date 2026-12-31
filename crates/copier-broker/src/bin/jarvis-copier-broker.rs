@@ -6,7 +6,8 @@
 //! - `JARVIS_COPIER_BROKER_CORE_PEER`: Core's user name or uid.
 //! - `CREDENTIALS_DIRECTORY` (set by systemd, optional): `trusted_device_keys`,
 //!   `weex-sim_{key,secret,passphrase}` and, with live trading enabled,
-//!   `weex-live_{key,secret,passphrase}`.
+//!   `weex-live_{key,secret,passphrase}`. Simulation and production run side
+//!   by side; each works without the other's credentials.
 //! - `STATE_DIRECTORY` (set by systemd): defaults to `/var/lib/jarvis-copier-broker`.
 //! - `JARVIS_COPIER_LIVE_ENABLED` (optional): only `true` enables live trading.
 //! - `JARVIS_COPIER_BROKER_SOCKET` (optional): socket path.
@@ -70,7 +71,7 @@ async fn run() -> Result<(), String> {
     let keys = creds::load_pinned_keys(credentials.as_deref());
     let clients = creds::build_clients(credentials.as_deref(), live_enabled);
     let available = clients.available();
-    let halted = store.state().halt.halted;
+    let halt = store.halt_reply();
     let broker = Arc::new(Broker {
         store: Mutex::new(store),
         keys,
@@ -88,7 +89,8 @@ async fn run() -> Result<(), String> {
         simulation = available.simulation,
         production = available.production,
         trusted_keys = broker.keys.is_some(),
-        halted,
+        simulation_halted = halt.simulation.halted,
+        production_halted = halt.production.halted,
         "copier broker ready"
     );
     let shutdown = async {

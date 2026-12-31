@@ -17,8 +17,11 @@
 //! - `Resume` and `SetMandate` (enable or loosen) need an approval signed on a
 //!   pinned owner device ([`signed`]).
 //! - `Tighten` and `Disable` need no signature: they can only reduce risk.
-//! - A production mandate is accepted only when live trading is enabled on
-//!   the host ([`creds`]); simulation is the default.
+//! - Simulation and production run side by side, each with its own
+//!   credentials, mandates, halt switch and ledger ([`state`]). A production
+//!   mandate is accepted only when live trading is enabled on the host and
+//!   live credentials are present ([`creds`]); simulation never depends on
+//!   live.
 
 use jarvis_copier_risk::{Environment, Mandate};
 use serde::{Deserialize, Serialize};
@@ -79,11 +82,14 @@ impl From<StrategyId> for String {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerRequest {
     Status {},
-    /// Stop all new copier activity. `flatten` also asks to close the
-    /// copier's own positions; it is recorded, and executing it comes with
-    /// order execution.
+    /// Stop all new copier activity in one environment, or in both when
+    /// `environment` is absent. `flatten` also asks to close the copier's
+    /// own positions; it is recorded, and executing it comes with order
+    /// execution.
     Halt {
         flatten: bool,
+        #[serde(default)]
+        environment: Option<Environment>,
     },
     Resume {
         signed: SignedRequest<ResumeGrant>,
@@ -97,6 +103,7 @@ pub enum BrokerRequest {
     },
     Disable {
         strategy_id: StrategyId,
+        environment: Environment,
     },
     /// Trading requests. Their payload is defined with order execution; this
     /// version answers `not_implemented`.
@@ -127,7 +134,7 @@ impl BrokerRequest {
         match self {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
             Self::Tighten { strategy_id, .. }
-            | Self::Disable { strategy_id }
+            | Self::Disable { strategy_id, .. }
             | Self::Open { strategy_id }
             | Self::Followup { strategy_id } => Some(strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } => None,
@@ -207,9 +214,13 @@ pub enum Issue {
     CredentialsMissing,
     /// No readable or no pinned device keys: signed requests are refused.
     TrustedKeysMissing,
-    /// State was missing, unreadable or corrupt at start; it was set aside
-    /// and the broker started halted with no mandates.
+    /// An environment's state was missing, unreadable or corrupt at start;
+    /// it was set aside and that environment started halted with no
+    /// mandates.
     StateReset,
+    /// A halt holds in memory only: its write failed, and a restart would
+    /// load the last written state, which may be unhalted.
+    HaltNotPersisted,
 }
 
 /// Answer to [`BrokerRequest::Status`]: states, hashes the owner signs
@@ -217,17 +228,25 @@ pub enum Issue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReply {
     pub version: String,
-    pub halted: bool,
-    pub flatten_pending: bool,
-    /// The `expected_state_sha256` a `Resume` approval must carry.
-    pub halt_sha256: String,
     /// `JARVIS_COPIER_LIVE_ENABLED=true` on the host.
     pub live_enabled: bool,
-    /// An exchange client exists for the environment.
-    pub environments: PerEnvironment,
-    /// All three API credential files are present.
-    pub credentials: PerEnvironment,
     pub issues: Vec<Issue>,
+    pub simulation: EnvironmentStatus,
+    pub production: EnvironmentStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentStatus {
+    /// An exchange client exists for the environment.
+    pub available: bool,
+    /// All three API credential files are present.
+    pub credentials: bool,
+    pub halted: bool,
+    pub flatten_pending: bool,
+    pub halt_persisted: bool,
+    /// The `expected_state_sha256` a `Resume` approval for this environment
+    /// must carry.
+    pub halt_sha256: String,
     pub strategies: Vec<StrategyStatus>,
 }
 
@@ -242,9 +261,15 @@ pub struct StrategyStatus {
     pub mandate_sha256: String,
 }
 
-/// Answer to `Halt` and `Resume`.
+/// Answer to `Halt` and `Resume`: both environments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HaltReply {
+    pub simulation: HaltState,
+    pub production: HaltState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaltState {
     pub halted: bool,
     pub flatten_pending: bool,
     /// False when the halt holds in memory only: the state write failed, and
@@ -277,10 +302,20 @@ mod tests {
         ));
         assert!(matches!(
             parse(r#"{"kind":"halt","flatten":true}"#),
-            Ok(BrokerRequest::Halt { flatten: true })
+            Ok(BrokerRequest::Halt {
+                flatten: true,
+                environment: None
+            })
         ));
         assert!(matches!(
-            parse(r#"{"kind":"disable","strategy_id":"alpha-1"}"#),
+            parse(r#"{"kind":"halt","flatten":false,"environment":"production"}"#),
+            Ok(BrokerRequest::Halt {
+                flatten: false,
+                environment: Some(Environment::Production)
+            })
+        ));
+        assert!(matches!(
+            parse(r#"{"kind":"disable","strategy_id":"alpha-1","environment":"simulation"}"#),
             Ok(BrokerRequest::Disable { .. })
         ));
         assert!(matches!(
@@ -297,7 +332,9 @@ mod tests {
             r#"{"kind":"status","extra":1}"#,
             r#"{"kind":"halt"}"#,
             r#"{"kind":"halt","flatten":"yes"}"#,
-            r#"{"kind":"disable","strategy_id":"a","force":true}"#,
+            r#"{"kind":"disable","strategy_id":"a","environment":"simulation","force":true}"#,
+            r#"{"kind":"disable","strategy_id":"a"}"#,
+            r#"{"kind":"halt","flatten":false,"environment":"live"}"#,
             r#"{"kind":"tighten","strategy_id":"a"}"#,
             r#"{"kind":"resume","signed":{}}"#,
             r#"{"flatten":false}"#,
@@ -321,7 +358,8 @@ mod tests {
             "ä".into(),
         ] {
             assert!(StrategyId::try_from(bad.clone()).is_err(), "{bad:?}");
-            let json = serde_json::json!({"kind": "disable", "strategy_id": bad}).to_string();
+            let json = serde_json::json!({"kind": "disable", "strategy_id": bad, "environment": "simulation"})
+                .to_string();
             assert!(parse(&json).is_err(), "{json}");
         }
     }

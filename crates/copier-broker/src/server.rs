@@ -20,8 +20,11 @@ use tokio::{
 };
 
 use crate::{
-    creds::Clients, signed::PinnedKeys, state::Store, BrokerError, BrokerRequest, Issue, Reply,
-    StatusReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    creds::Clients,
+    signed::PinnedKeys,
+    state::{EnvStore, Store},
+    BrokerError, BrokerRequest, EnvironmentStatus, Issue, Reply, StatusReply, MAX_REPLY_BYTES,
+    MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -48,7 +51,7 @@ pub struct Broker {
 impl Broker {
     fn status(&self) -> StatusReply {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let state = store.state();
+        let envs = [&store.simulation, &store.production];
         let mut issues = Vec::new();
         if self.clients.simulation.is_none() {
             issues.push(Issue::CredentialsMissing);
@@ -56,19 +59,31 @@ impl Broker {
         if self.keys.as_ref().is_none_or(PinnedKeys::is_empty) {
             issues.push(Issue::TrustedKeysMissing);
         }
-        if store.was_reset() {
+        if envs.iter().any(|env| env.was_reset()) {
             issues.push(Issue::StateReset);
         }
+        if envs.iter().any(|env| !env.halt_state().persisted) {
+            issues.push(Issue::HaltNotPersisted);
+        }
+        let (available, present) = (self.clients.available(), self.clients.present);
+        let env_status = |env: &EnvStore, available, credentials| {
+            let halt = env.halt_state();
+            EnvironmentStatus {
+                available,
+                credentials,
+                halted: halt.halted,
+                flatten_pending: halt.flatten_pending,
+                halt_persisted: halt.persisted,
+                halt_sha256: hex::encode(env.state().halt_sha256()),
+                strategies: env.strategies(),
+            }
+        };
         StatusReply {
             version: env!("CARGO_PKG_VERSION").into(),
-            halted: state.halt.halted,
-            flatten_pending: state.halt.flatten_pending,
-            halt_sha256: hex::encode(state.halt_sha256()),
             live_enabled: self.live_enabled,
-            environments: self.clients.available(),
-            credentials: self.clients.present,
             issues,
-            strategies: store.strategies(),
+            simulation: env_status(&store.simulation, available.simulation, present.simulation),
+            production: env_status(&store.production, available.production, present.production),
         }
     }
 }
@@ -229,17 +244,40 @@ pub fn execute(
     let keys = broker.keys.as_ref();
     match request {
         BrokerRequest::Status {} => encode(broker.status()),
-        BrokerRequest::Halt { flatten } => encode(store().halt(flatten, now)),
-        BrokerRequest::Resume { signed } => encode(store().resume(&signed, keys, now)?),
+        BrokerRequest::Halt {
+            flatten,
+            environment,
+        } => encode(store().halt(environment, flatten, now)),
+        BrokerRequest::Resume { signed } => {
+            let mut store = store();
+            store
+                .env_mut(signed.operation.environment)
+                .resume(&signed, keys, now)?;
+            encode(store.halt_reply())
+        }
         BrokerRequest::SetMandate { signed } => {
+            // The live gate: a production mandate needs the production
+            // client, which exists only when live is enabled on the host.
             let production = broker.clients.production.is_some();
-            encode(store().set_mandate(&signed, keys, production, now)?)
+            let environment = signed.operation.mandate.environment;
+            encode(
+                store()
+                    .env_mut(environment)
+                    .set_mandate(&signed, keys, production, now)?,
+            )
         }
         BrokerRequest::Tighten {
             strategy_id,
             mandate,
-        } => encode(store().tighten(&strategy_id, &mandate, now)?),
-        BrokerRequest::Disable { strategy_id } => encode(store().disable(&strategy_id, now)?),
+        } => encode(
+            store()
+                .env_mut(mandate.environment)
+                .tighten(&strategy_id, &mandate, now)?,
+        ),
+        BrokerRequest::Disable {
+            strategy_id,
+            environment,
+        } => encode(store().env_mut(environment).disable(&strategy_id, now)?),
         BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
             Err(BrokerError::NotImplemented)
         }
@@ -315,9 +353,14 @@ mod tests {
     #[test]
     fn peer_allowlist() {
         let status = BrokerRequest::Status {};
-        let halt = BrokerRequest::Halt { flatten: false };
-        let disable: BrokerRequest =
-            serde_json::from_str(r#"{"kind":"disable","strategy_id":"a"}"#).unwrap();
+        let halt = BrokerRequest::Halt {
+            flatten: false,
+            environment: None,
+        };
+        let disable: BrokerRequest = serde_json::from_str(
+            r#"{"kind":"disable","strategy_id":"a","environment":"production"}"#,
+        )
+        .unwrap();
         let tighten = BrokerRequest::Tighten {
             strategy_id: "a".to_string().try_into().unwrap(),
             mandate: mandate_grant("a", Environment::Simulation, 1, NO_STATE).mandate,
@@ -328,6 +371,7 @@ mod tests {
                 &key,
                 device_id,
                 ResumeGrant {
+                    environment: Environment::Production,
                     expected_state_sha256: NO_STATE.into(),
                 },
                 now(),
@@ -385,10 +429,13 @@ mod tests {
         }
         let value = reply(&line);
         let ok = &value["ok"];
-        assert_eq!(ok["halted"], true);
         assert_eq!(ok["live_enabled"], true);
-        assert_eq!(ok["environments"]["production"], true);
-        assert_eq!(ok["credentials"]["simulation"], true);
+        for env in ["simulation", "production"] {
+            assert_eq!(ok[env]["halted"], true, "{env}");
+            assert_eq!(ok[env]["available"], true, "{env}");
+            assert_eq!(ok[env]["credentials"], true, "{env}");
+            assert_eq!(ok[env]["halt_persisted"], true, "{env}");
+        }
         assert_eq!(ok["issues"], serde_json::json!(["state_reset"]));
         assert_eq!(ok["version"], env!("CARGO_PKG_VERSION"));
     }
@@ -403,18 +450,30 @@ mod tests {
             status["ok"]["issues"],
             serde_json::json!(["credentials_missing", "trusted_keys_missing", "state_reset"])
         );
-        assert_eq!(status["ok"]["environments"]["simulation"], false);
-        let halt = run(&broker, BrokerRequest::Halt { flatten: true });
+        assert_eq!(status["ok"]["simulation"]["available"], false);
+        assert_eq!(status["ok"]["production"]["available"], false);
+        let halt = run(
+            &broker,
+            BrokerRequest::Halt {
+                flatten: true,
+                environment: None,
+            },
+        );
+        let both = serde_json::json!({"halted": true, "flatten_pending": true, "persisted": true});
         assert_eq!(
             halt,
-            serde_json::json!({"ok": {"halted": true, "flatten_pending": true, "persisted": true}})
+            serde_json::json!({"ok": {"simulation": both, "production": both}})
         );
         let (key, device_id, _) = device();
         let resume = sign(
             &key,
             device_id,
             ResumeGrant {
-                expected_state_sha256: status["ok"]["halt_sha256"].as_str().unwrap().into(),
+                environment: Environment::Simulation,
+                expected_state_sha256: status["ok"]["simulation"]["halt_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
             },
             now(),
         );
@@ -459,8 +518,12 @@ mod tests {
             serde_json::json!({"error": {"code": "not_implemented"}})
         );
         let status = run(&broker, BrokerRequest::Status {});
-        assert_eq!(status["ok"]["strategies"][0]["id"], "alpha");
-        assert_eq!(status["ok"]["halted"], true);
+        assert_eq!(status["ok"]["simulation"]["strategies"][0]["id"], "alpha");
+        assert_eq!(
+            status["ok"]["production"]["strategies"],
+            serde_json::json!([])
+        );
+        assert_eq!(status["ok"]["simulation"]["halted"], true);
 
         let strategy_id: StrategyId = "alpha".to_string().try_into().unwrap();
         let mut looser = signed.operation.mandate.clone();
@@ -476,10 +539,66 @@ mod tests {
         let mut tighter = signed.operation.mandate.clone();
         tighter.max_leverage = 2;
         assert_eq!(run(&broker, tighten(tighter))["ok"]["enabled"], true);
-        let disable = BrokerRequest::Disable {
+        let disable = |environment| BrokerRequest::Disable {
             strategy_id: strategy_id.clone(),
+            environment,
+        };
+        assert_eq!(
+            run(&broker, disable(Environment::Production)),
+            serde_json::json!({"error": {"code": "unknown_strategy"}})
+        );
+        assert_eq!(
+            run(&broker, disable(Environment::Simulation))["ok"]["enabled"],
+            false
+        );
+    }
+
+    #[test]
+    fn both_environments_run_side_by_side() {
+        let state = tempfile::tempdir().unwrap();
+        let creds_dir = tempfile::tempdir().unwrap();
+        creds::tests::write_weex(creds_dir.path(), creds::SIMULATION_CREDENTIAL);
+        creds::tests::write_weex(creds_dir.path(), creds::PRODUCTION_CREDENTIAL);
+        let broker = broker(state.path(), Some(creds_dir.path()), true, CORE);
+        let (key, device_id, _) = device();
+        let expires = crate::state::now_ms(now()) + 86_400_000;
+        for environment in [Environment::Simulation, Environment::Production] {
+            let grant = mandate_grant("alpha", environment, expires, NO_STATE);
+            let signed = sign(&key, device_id, grant, now());
+            let set = run(&broker, BrokerRequest::SetMandate { signed });
+            assert_eq!(set["ok"]["enabled"], true, "{environment:?}");
+        }
+        let disable = BrokerRequest::Disable {
+            strategy_id: "alpha".to_string().try_into().unwrap(),
+            environment: Environment::Production,
         };
         assert_eq!(run(&broker, disable)["ok"]["enabled"], false);
+        let halt = BrokerRequest::Halt {
+            flatten: false,
+            environment: Some(Environment::Production),
+        };
+        run(&broker, halt);
+        let status = run(&broker, BrokerRequest::Status {});
+        let ok = &status["ok"];
+        assert_eq!(ok["simulation"]["strategies"][0]["enabled"], true);
+        assert_eq!(ok["production"]["strategies"][0]["enabled"], false);
+        assert_eq!(
+            ok["production"]["strategies"][0]["environment"],
+            "production"
+        );
+        // Resuming simulation alone leaves production halted.
+        let resume = ResumeGrant {
+            environment: Environment::Simulation,
+            expected_state_sha256: ok["simulation"]["halt_sha256"].as_str().unwrap().into(),
+        };
+        let resumed = run(
+            &broker,
+            BrokerRequest::Resume {
+                signed: sign(&key, device_id, resume, now()),
+            },
+        );
+        assert_eq!(resumed["ok"]["simulation"]["halted"], false);
+        assert_eq!(resumed["ok"]["production"]["halted"], true);
     }
 
     #[test]
@@ -523,7 +642,7 @@ mod tests {
         let (stop, task) = start(uid);
         assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o660);
         let status = reply(&ask(&socket, b"{\"kind\":\"status\"}\n").await);
-        assert_eq!(status["ok"]["halted"], true);
+        assert_eq!(status["ok"]["simulation"]["halted"], true);
         for bad in [
             b"{\"kind\":\"place_order\"}\n".to_vec(),
             b"{\"kind\":\"status\"}".to_vec(),

@@ -1,16 +1,19 @@
 //! The broker's durable state in its systemd `StateDirectory=` (0700, owned
 //! by the broker's own uid; Core can neither read nor write it).
 //!
-//! `state.json` holds the halt switch, one mandate per strategy and the
-//! single-use approval markers. Every change is one atomic write (temp file,
-//! fsync, rename, fsync of the directory), so an approval's marker and the
-//! change it allows land together or not at all. `ledger.json` is the trade
-//! ledger, which only carries its schema version until orders exist.
+//! Simulation and production run side by side and share nothing: each has
+//! its own `state-<environment>.json` (halt switch, one mandate per strategy,
+//! single-use approval markers) and `ledger-<environment>.json` (the trade
+//! ledger, which only carries its schema version until orders exist). Every
+//! change is one atomic write (temp file, fsync, rename, fsync of the
+//! directory), so an approval's marker and the change it allows land
+//! together or not at all.
 //!
 //! Fail closed: a missing, unreadable, oversized, foreign-owned or corrupt
-//! file is set aside (`<name>.corrupt`) and the broker starts halted with no
-//! mandates. Approvals issued before that fresh start are refused, so losing
-//! the markers cannot make a used approval valid again.
+//! file is set aside (`<name>.corrupt`, the first copy is kept) and that
+//! environment starts halted with no mandates. Approvals issued before that
+//! fresh start are refused, so losing the markers cannot make a used approval
+//! valid again.
 
 use std::{
     collections::BTreeMap,
@@ -28,11 +31,24 @@ use uuid::Uuid;
 
 use crate::{
     signed::{Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest},
-    BrokerError, HaltReply, StrategyId, StrategyStatus, MAX_STRATEGIES,
+    BrokerError, HaltReply, HaltState, StrategyId, StrategyStatus, MAX_STRATEGIES,
 };
 
-pub const STATE_FILE: &str = "state.json";
-pub const LEDGER_FILE: &str = "ledger.json";
+pub fn state_file(environment: Environment) -> String {
+    format!("state-{}.json", env_name(environment))
+}
+
+pub fn ledger_file(environment: Environment) -> String {
+    format!("ledger-{}.json", env_name(environment))
+}
+
+fn env_name(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Simulation => "simulation",
+        Environment::Production => "production",
+    }
+}
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// Approvals live at most five minutes; markers are kept far longer.
@@ -105,14 +121,13 @@ impl State {
         }
     }
 
-    fn is_valid(&self) -> bool {
+    fn is_valid(&self, environment: Environment) -> bool {
         self.schema_version == SCHEMA_VERSION
             && self.strategies.len() <= MAX_STRATEGIES
             && self.replay.used.len() <= MAX_MARKERS
-            && self
-                .strategies
-                .values()
-                .all(|record| record.mandate.validate().is_ok())
+            && self.strategies.values().all(|record| {
+                record.mandate.environment == environment && record.mandate.validate().is_ok()
+            })
     }
 
     pub fn halt_sha256(&self) -> [u8; 32] {
@@ -137,15 +152,16 @@ pub fn now_ms(now: OffsetDateTime) -> u64 {
     u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }
 
+/// Both environments' state.
 pub struct Store {
-    dir: PathBuf,
-    state: State,
-    reset: bool,
+    pub simulation: EnvStore,
+    pub production: EnvStore,
 }
 
 impl Store {
-    /// Load the state, or start fresh and halted. Fails only when the
-    /// directory itself is unsafe or a fresh state cannot be written.
+    /// Load both environments, each fresh and halted when its files are not
+    /// usable. Fails only when the directory itself is unsafe or a fresh
+    /// state cannot be written.
     pub fn open(dir: &Path, owner_uid: u32, now: OffsetDateTime) -> io::Result<Self> {
         let meta = fs::symlink_metadata(dir)?;
         if !meta.is_dir() || meta.uid() != owner_uid || meta.mode() & 0o077 != 0 {
@@ -154,24 +170,85 @@ impl Store {
             ));
         }
         remove_stale_temp_files(dir);
+        Ok(Self {
+            simulation: EnvStore::open(dir, owner_uid, Environment::Simulation, now)?,
+            production: EnvStore::open(dir, owner_uid, Environment::Production, now)?,
+        })
+    }
+
+    pub fn env(&self, environment: Environment) -> &EnvStore {
+        match environment {
+            Environment::Simulation => &self.simulation,
+            Environment::Production => &self.production,
+        }
+    }
+
+    pub fn env_mut(&mut self, environment: Environment) -> &mut EnvStore {
+        match environment {
+            Environment::Simulation => &mut self.simulation,
+            Environment::Production => &mut self.production,
+        }
+    }
+
+    /// Halt one environment, or both when `environment` is `None`.
+    pub fn halt(
+        &mut self,
+        environment: Option<Environment>,
+        flatten: bool,
+        now: OffsetDateTime,
+    ) -> HaltReply {
+        for env in [Environment::Simulation, Environment::Production] {
+            if environment.is_none_or(|target| target == env) {
+                self.env_mut(env).halt(flatten, now);
+            }
+        }
+        self.halt_reply()
+    }
+
+    pub fn halt_reply(&self) -> HaltReply {
+        HaltReply {
+            simulation: self.simulation.halt_state(),
+            production: self.production.halt_state(),
+        }
+    }
+}
+
+/// One environment's halt switch, mandates and approval markers.
+pub struct EnvStore {
+    dir: PathBuf,
+    environment: Environment,
+    state: State,
+    reset: bool,
+    /// The last halt is held in memory only: its write failed.
+    halt_unpersisted: bool,
+}
+
+impl EnvStore {
+    fn open(
+        dir: &Path,
+        owner_uid: u32,
+        environment: Environment,
+        now: OffsetDateTime,
+    ) -> io::Result<Self> {
+        let (state_name, ledger_name) = (state_file(environment), ledger_file(environment));
         let ledger_ok = matches!(
-            load::<Ledger>(dir, LEDGER_FILE, owner_uid),
+            load::<Ledger>(dir, &ledger_name, owner_uid),
             Some(ledger) if ledger.schema_version == SCHEMA_VERSION
         );
         // A bad ledger discards the state too.
         let loaded = ledger_ok
-            .then(|| load::<State>(dir, STATE_FILE, owner_uid))
+            .then(|| load::<State>(dir, &state_name, owner_uid))
             .flatten()
-            .filter(State::is_valid);
+            .filter(|state| state.is_valid(environment));
         let reset = loaded.is_none();
         // The fresh, halted state goes first: a crash before the ledger
         // write leaves a halted state and a bad ledger, which resets again.
         let state = match loaded {
             Some(state) => state,
             None => {
-                set_aside(dir, STATE_FILE);
+                set_aside(dir, &state_name);
                 let fresh = State::fresh(now_ms(now));
-                write_atomic(dir, STATE_FILE, &serde_json::to_vec(&fresh)?)?;
+                write_atomic(dir, &state_name, &serde_json::to_vec(&fresh)?)?;
                 fresh
             }
         };
@@ -179,13 +256,19 @@ impl Store {
             let fresh = Ledger {
                 schema_version: SCHEMA_VERSION,
             };
-            write_atomic(dir, LEDGER_FILE, &serde_json::to_vec(&fresh)?)?;
+            write_atomic(dir, &ledger_name, &serde_json::to_vec(&fresh)?)?;
         }
         Ok(Self {
             dir: dir.to_path_buf(),
+            environment,
             state,
             reset,
+            halt_unpersisted: false,
         })
+    }
+
+    pub fn environment(&self) -> Environment {
+        self.environment
     }
 
     pub fn state(&self) -> &State {
@@ -198,15 +281,17 @@ impl Store {
     }
 
     /// Always accepted. The halt holds in memory even when the write fails;
-    /// the reply says whether it was written.
-    pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> HaltReply {
+    /// [`HaltState::persisted`] says whether it was written.
+    pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> HaltState {
         self.state.halt = Halt {
             halted: true,
             since_ms: now_ms(now),
             flatten_pending: self.state.halt.flatten_pending || flatten,
         };
-        let persisted = self.commit(self.state.clone()).is_ok();
-        self.halt_reply(persisted)
+        if self.commit(self.state.clone()).is_err() {
+            self.halt_unpersisted = true;
+        }
+        self.halt_state()
     }
 
     pub fn resume(
@@ -214,8 +299,11 @@ impl Store {
         signed: &SignedRequest<ResumeGrant>,
         keys: Option<&PinnedKeys>,
         now: OffsetDateTime,
-    ) -> Result<HaltReply, BrokerError> {
+    ) -> Result<HaltState, BrokerError> {
         signed.verify(keys.ok_or(BrokerError::DeviceNotTrusted)?, now)?;
+        if signed.operation.environment != self.environment {
+            return Err(BrokerError::InvalidApproval);
+        }
         if signed.expected_state()? != self.state.halt_sha256() {
             return Err(BrokerError::StateChanged);
         }
@@ -227,7 +315,7 @@ impl Store {
             flatten_pending: false,
         };
         self.commit(next)?;
-        Ok(self.halt_reply(true))
+        Ok(self.halt_state())
     }
 
     /// Enable or replace a strategy's mandate. A production mandate needs
@@ -246,7 +334,8 @@ impl Store {
             ..
         } = &signed.operation;
         let now_ms = now_ms(now);
-        if mandate.validate().is_err()
+        if mandate.environment != self.environment
+            || mandate.validate().is_err()
             || mandate.expires_at_ms <= now_ms
             || mandate.expires_at_ms - now_ms > MAX_MANDATE_LIFETIME_MS
         {
@@ -335,11 +424,11 @@ impl Store {
         Ok(status_of(id, record))
     }
 
-    fn halt_reply(&self, persisted: bool) -> HaltReply {
-        HaltReply {
+    pub fn halt_state(&self) -> HaltState {
+        HaltState {
             halted: self.state.halt.halted,
             flatten_pending: self.state.halt.flatten_pending,
-            persisted,
+            persisted: !self.halt_unpersisted,
         }
     }
 
@@ -348,11 +437,12 @@ impl Store {
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(BrokerError::StateUnavailable);
         }
-        write_atomic(&self.dir, STATE_FILE, &bytes).map_err(|error| {
+        write_atomic(&self.dir, &state_file(self.environment), &bytes).map_err(|error| {
             tracing::error!(%error, "copier broker state write failed");
             BrokerError::StateUnavailable
         })?;
         self.state = next;
+        self.halt_unpersisted = false;
         Ok(())
     }
 }
@@ -522,9 +612,13 @@ fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T
     }
 }
 
-/// Keep the last rejected copy for inspection; best effort.
+/// Keep a rejected file for inspection; best effort. The first copy wins,
+/// so a reset that repeats before anyone looked cannot overwrite it.
 fn set_aside(dir: &Path, name: &str) {
-    let _ = fs::rename(dir.join(name), dir.join(format!("{name}.corrupt")));
+    let kept = dir.join(format!("{name}.corrupt"));
+    if fs::symlink_metadata(&kept).is_err() {
+        let _ = fs::rename(dir.join(name), kept);
+    }
 }
 
 /// Temp file in the same directory, fsync, rename over `name`, fsync the
@@ -571,6 +665,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const DAY_MS: u64 = 86_400_000;
+    const STATE_FILE: &str = "state-simulation.json";
+    const LEDGER_FILE: &str = "ledger-simulation.json";
 
     fn dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -592,16 +688,21 @@ mod tests {
         now() - time::Duration::minutes(1)
     }
 
-    fn open(dir: &Path) -> Store {
-        Store::open(dir, uid(), opened()).unwrap()
+    fn open(dir: &Path) -> EnvStore {
+        open_env(dir, Environment::Simulation)
+    }
+
+    fn open_env(dir: &Path, environment: Environment) -> EnvStore {
+        EnvStore::open(dir, uid(), environment, opened()).unwrap()
     }
 
     fn id(name: &str) -> StrategyId {
         StrategyId::try_from(name.to_string()).unwrap()
     }
 
-    fn resume_grant(store: &Store) -> ResumeGrant {
+    fn resume_grant(store: &EnvStore) -> ResumeGrant {
         ResumeGrant {
+            environment: store.environment(),
             expected_state_sha256: hex::encode(store.state().halt_sha256()),
         }
     }
@@ -620,6 +721,85 @@ mod tests {
         let again = open(dir.path());
         assert!(!again.was_reset());
         assert_eq!(again.state(), store.state());
+    }
+
+    #[test]
+    fn environments_are_independent() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = Store::open(dir.path(), uid(), opened()).unwrap();
+        for name in [
+            "state-simulation.json",
+            "ledger-simulation.json",
+            "state-production.json",
+            "ledger-production.json",
+        ] {
+            assert!(dir.path().join(name).is_file(), "{name}");
+        }
+        assert!(store.simulation.state().halt.halted && store.production.state().halt.halted);
+        // Resuming simulation leaves production halted.
+        let resume = sign(&key, device_id, resume_grant(&store.simulation), now());
+        store
+            .simulation
+            .resume(&resume, Some(&keys), now())
+            .unwrap();
+        let reply = store.halt_reply();
+        assert!(!reply.simulation.halted && reply.production.halted);
+        // A simulation approval cannot lift the production halt.
+        let mut cross = resume_grant(&store.production);
+        cross.environment = Environment::Simulation;
+        let cross = sign(&key, device_id, cross, now());
+        assert_eq!(
+            store.production.resume(&cross, Some(&keys), now()),
+            Err(BrokerError::InvalidApproval)
+        );
+        // Halting one environment leaves the other; no environment halts both.
+        store.halt(Some(Environment::Production), false, now());
+        assert!(!store.simulation.state().halt.halted);
+        let reply = store.halt(None, true, now());
+        assert!(reply.simulation.halted && reply.simulation.flatten_pending);
+        assert!(reply.production.halted && reply.production.flatten_pending);
+        // A corrupt production state resets only production.
+        let resume = sign(&key, device_id, resume_grant(&store.simulation), now());
+        store
+            .simulation
+            .resume(&resume, Some(&keys), now())
+            .unwrap();
+        fs::write(dir.path().join("state-production.json"), b"corrupt").unwrap();
+        let store = Store::open(dir.path(), uid(), now()).unwrap();
+        assert!(store.production.was_reset() && !store.simulation.was_reset());
+        assert!(!store.simulation.state().halt.halted);
+        // A production mandate in the simulation file is corrupt state.
+        let mut state = store.simulation.state().clone();
+        state.strategies.insert(
+            id("alpha"),
+            StrategyRecord {
+                mandate: Mandate::with_defaults(
+                    Environment::Production,
+                    u64::MAX,
+                    vec!["BTCUSDT".into()],
+                ),
+                enabled: true,
+                updated_at_ms: 1,
+            },
+        );
+        write_atomic(dir.path(), STATE_FILE, &serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(Store::open(dir.path(), uid(), now())
+            .unwrap()
+            .simulation
+            .was_reset());
+    }
+
+    #[test]
+    fn a_kept_corrupt_copy_is_not_overwritten() {
+        let dir = dir();
+        open(dir.path());
+        fs::write(dir.path().join(STATE_FILE), b"first").unwrap();
+        open(dir.path());
+        fs::write(dir.path().join(STATE_FILE), b"second").unwrap();
+        open(dir.path());
+        let kept = dir.path().join("state-simulation.json.corrupt");
+        assert_eq!(fs::read(kept).unwrap(), b"first");
     }
 
     #[test]
@@ -679,7 +859,7 @@ mod tests {
             assert!(store.state().halt.halted, "{what}");
             assert!(store.state().strategies.is_empty(), "{what}");
             assert!(store.was_reset(), "{what}");
-            let kept = dir.path().join("state.json.corrupt");
+            let kept = dir.path().join("state-simulation.json.corrupt");
             assert!(fs::symlink_metadata(kept).is_ok(), "{what}");
         }
         // An oversized file is not even read.
@@ -687,7 +867,7 @@ mod tests {
         let file = fs::File::create(dir.path().join(STATE_FILE)).unwrap();
         file.set_len(MAX_STATE_BYTES + 1).unwrap();
         assert!(open(dir.path()).state().halt.halted);
-        assert!(dir.path().join("state.json.corrupt").exists());
+        assert!(dir.path().join("state-simulation.json.corrupt").exists());
     }
 
     #[test]
@@ -714,7 +894,7 @@ mod tests {
         assert_eq!(names, ["x.json"]);
         // A stale temp file from a crash is removed at the next start.
         fs::write(dir.path().join(".state.json.1.tmp"), b"partial").unwrap();
-        open(dir.path());
+        Store::open(dir.path(), uid(), opened()).unwrap();
         assert!(!dir.path().join(".state.json.1.tmp").exists());
         // A failed write keeps the old file.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
@@ -754,13 +934,15 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             reply,
-            HaltReply {
+            HaltState {
                 halted: true,
                 flatten_pending: false,
                 persisted: false
             }
         );
         assert!(store.state().halt.halted);
+        // The next successful write clears the flag.
+        assert!(store.halt(false, now()).persisted);
     }
 
     #[test]
@@ -787,6 +969,7 @@ mod tests {
             &key,
             device_id,
             ResumeGrant {
+                environment: Environment::Simulation,
                 expected_state_sha256: NO_STATE.into(),
             },
             now(),
@@ -831,7 +1014,7 @@ mod tests {
         // fresh marker store and is refused.
         fs::write(dir.path().join(STATE_FILE), b"corrupt").unwrap();
         let later = now() + time::Duration::seconds(10);
-        let mut store = Store::open(dir.path(), uid(), later).unwrap();
+        let mut store = EnvStore::open(dir.path(), uid(), Environment::Simulation, later).unwrap();
         assert_eq!(
             store.set_mandate(
                 &signed,
@@ -868,6 +1051,7 @@ mod tests {
         let (key, device_id, _) = device();
         let mut state = State::fresh(now_ms(opened()));
         let resume = ResumeGrant {
+            environment: Environment::Simulation,
             expected_state_sha256: NO_STATE.into(),
         };
         let signed = sign(&key, device_id, resume, now());
@@ -892,7 +1076,7 @@ mod tests {
         let (key, device_id, keys) = device();
         let mut store = open(dir.path());
         let expires = now_ms(now()) + DAY_MS;
-        let set = |store: &mut Store, grant: MandateGrant, live: bool| {
+        let set = |store: &mut EnvStore, grant: MandateGrant, live: bool| {
             store.set_mandate(
                 &sign(&key, device_id, grant, now()),
                 Some(&keys),
@@ -901,12 +1085,19 @@ mod tests {
             )
         };
 
+        // A production mandate needs live on the host, and only the
+        // production store takes it.
+        let mut live_store = open_env(dir.path(), Environment::Production);
         let live = mandate_grant("alpha", Environment::Production, expires, NO_STATE);
         assert_eq!(
-            set(&mut store, live.clone(), false),
+            set(&mut live_store, live.clone(), false),
             Err(BrokerError::EnvironmentNotEnabled)
         );
-        let status = set(&mut store, live, true).unwrap();
+        assert_eq!(
+            set(&mut store, live.clone(), true),
+            Err(BrokerError::InvalidMandate)
+        );
+        let status = set(&mut live_store, live, true).unwrap();
         assert_eq!(status.environment, Environment::Production);
         assert!(status.enabled);
 
@@ -924,6 +1115,9 @@ mod tests {
             Err(BrokerError::InvalidMandate)
         );
 
+        // The same strategy runs in simulation too, with its own mandate.
+        let sim = mandate_grant("alpha", Environment::Simulation, expires, NO_STATE);
+        set(&mut store, sim, false).unwrap();
         // Replacing needs the current record's hash.
         let stale = mandate_grant("alpha", Environment::Simulation, expires, NO_STATE);
         assert_eq!(

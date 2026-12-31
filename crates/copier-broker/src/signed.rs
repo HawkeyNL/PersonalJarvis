@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use jarvis_copier_risk::Mandate;
+use jarvis_copier_risk::{Environment, Mandate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -54,11 +54,12 @@ impl Grant for MandateGrant {
     }
 }
 
-/// Lift the halt the owner saw, and no later one.
+/// Lift the halt of one environment that the owner saw, and no later one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeGrant {
-    /// `halt_sha256` from Status.
+    pub environment: Environment,
+    /// That environment's `halt_sha256` from Status.
     pub expected_state_sha256: String,
 }
 
@@ -187,7 +188,6 @@ impl PinnedKeys {
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use jarvis_copier_risk::Environment;
 
     pub(crate) const NO_STATE: &str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -311,6 +311,7 @@ pub(crate) mod tests {
                 &key,
                 device_id,
                 ResumeGrant {
+                    environment: Environment::Simulation,
                     expected_state_sha256: NO_STATE.into()
                 },
                 now()
@@ -324,6 +325,7 @@ pub(crate) mod tests {
     fn expired_early_or_overlong_approvals_fail() {
         let (key, device_id, keys) = device();
         let grant = ResumeGrant {
+            environment: Environment::Simulation,
             expected_state_sha256: NO_STATE.into(),
         };
         let request = sign(&key, device_id, grant, now());
@@ -351,6 +353,7 @@ pub(crate) mod tests {
     fn malformed_hex_fields_fail_closed() {
         let (key, device_id, keys) = device();
         let grant = ResumeGrant {
+            environment: Environment::Simulation,
             expected_state_sha256: NO_STATE.into(),
         };
         let request = sign(&key, device_id, grant, now());
@@ -376,6 +379,7 @@ pub(crate) mod tests {
             &key,
             device_id,
             ResumeGrant {
+                environment: Environment::Simulation,
                 expected_state_sha256: NO_STATE.into(),
             },
             now(),

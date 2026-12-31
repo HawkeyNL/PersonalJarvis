@@ -106,8 +106,10 @@ journal_has 'copier broker ready'
 [[ $(stat -c '%U:%G:%a' /run/jarvis-copier-broker) == jarvis-copier:jarvis:2750 ]]
 [[ $(stat -c '%U:%G:%a' "$socket") == jarvis-copier:jarvis:660 ]]
 [[ $(stat -c '%U:%G:%a' "$state") == jarvis-copier:jarvis-copier:700 ]]
-[[ $(stat -c '%U:%a' "$state/state.json") == jarvis-copier:600 ]]
-[[ $(stat -c '%U:%a' "$state/ledger.json") == jarvis-copier:600 ]]
+for env in simulation production; do
+    [[ $(stat -c '%U:%a' "$state/state-$env.json") == jarvis-copier:600 ]]
+    [[ $(stat -c '%U:%a' "$state/ledger-$env.json") == jarvis-copier:600 ]]
+done
 [[ -n $(systemctl show -p IPAddressDeny --value "$unit") ]]
 
 # Exactly the fixed credentials, and the broker is not in Core's group.
@@ -140,16 +142,18 @@ sys.stdout.write(data.decode())
 }
 core=(--reuid=jarvis --regid=jarvis --clear-groups)
 root=(--reuid=0 --regid=0 --clear-groups)
-# Status: halted on first start, simulation client built from the loaded
-# credentials, live off, and none of the credential values.
+# Status: both environments halted on first start, the simulation client
+# built from the loaded credentials, live off (no production client), and
+# none of the credential values.
 check_status() {
     python3 -c '
 import json, sys
 status = json.loads(sys.argv[1])["ok"]
-assert status["halted"] is True, status
+sim, live = status["simulation"], status["production"]
+assert sim["halted"] is True and live["halted"] is True, status
 assert status["live_enabled"] is False, status
-assert status["environments"] == {"simulation": True, "production": False}, status
-assert status["credentials"] == {"simulation": True, "production": False}, status
+assert (sim["available"], sim["credentials"]) == (True, True), status
+assert (live["available"], live["credentials"]) == (False, False), status
 assert status["issues"] == json.loads(sys.argv[2]), status
 for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
     assert secret not in sys.argv[1], secret
@@ -158,9 +162,11 @@ for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset"]'
 check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset"]'
 # Root may halt but not change mandates; trading is not implemented yet.
-[[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == '{"ok":{"halted":true,"flatten_pending":false,"persisted":true}}' ]]
-[[ $(ask '{"kind":"disable","strategy_id":"ci"}' "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
-[[ $(ask '{"kind":"disable","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
+halted='{"halted":true,"flatten_pending":false,"persisted":true}'
+[[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == "{\"ok\":{\"simulation\":$halted,\"production\":$halted}}" ]]
+disable='{"kind":"disable","strategy_id":"ci","environment":"simulation"}'
+[[ $(ask "$disable" "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
+[[ $(ask "$disable" "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
 [[ $(ask '{"kind":"open","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"not_implemented"}}' ]]
 [[ $(ask '{"kind":"place_order"}' "${core[@]}") == '{"error":{"code":"invalid_request"}}' ]]
 # Another uid that can open the socket through the group gets nothing.
@@ -190,12 +196,17 @@ done
 python3 -c '
 import json, sys
 status = json.loads(sys.argv[1])["ok"]
-assert status["halted"] is True, status
-assert status["environments"] == {"simulation": False, "production": False}, status
-assert status["credentials"] == {"simulation": False, "production": False}, status
+for env in ("simulation", "production"):
+    assert status[env]["halted"] is True, status
+    assert (status[env]["available"], status[env]["credentials"]) == (False, False), status
 assert status["issues"] == ["credentials_missing", "trusted_keys_missing"], status
 ' "$(ask '{"kind":"status"}' "${core[@]}")"
-[[ $(ask '{"kind":"halt","flatten":true}' "${core[@]}") == '{"ok":{"halted":true,"flatten_pending":true,"persisted":true}}' ]]
+python3 -c '
+import json, sys
+reply = json.loads(sys.argv[1])["ok"]
+assert reply["simulation"] == {"halted": True, "flatten_pending": False, "persisted": True}, reply
+assert reply["production"] == {"halted": True, "flatten_pending": True, "persisted": True}, reply
+' "$(ask '{"kind":"halt","flatten":true,"environment":"production"}' "${core[@]}")"
 
 systemctl stop "$unit"
 [[ ! -e $socket ]]
