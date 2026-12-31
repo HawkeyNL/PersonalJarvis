@@ -853,6 +853,15 @@ entry, because Core cannot change the file. For a lost or replaced device,
 always also run `sudo jarvis devices revoke <device-uuid>` on the Home Node so
 its key is no longer trusted by the brokers.
 
+The copier broker reads the pinned keys once when it starts. After `revoke`
+or `trust --replace` changes the file, the CLI restarts that broker with
+`systemctl try-restart jarvis-copier-broker.service` if the unit is
+installed, so the old key stops verifying at once. If only the restart
+fails, the CLI says that the key change itself succeeded and prints
+systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
+Adding a key (`trust`, `approve`) does not restart it; the key is used
+after the broker's next start.
+
 A device paired through the app (approved from another signed-in device) or
 activated with a first-device activation code is not pinned automatically.
 Pin it once with `sudo jarvis devices trust <device-uuid>` before using it for

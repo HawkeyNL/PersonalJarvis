@@ -36,7 +36,7 @@ for range in localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 1
 done
 inaccessible=$(grep '^InaccessiblePaths=' "$service")
 for path in /etc/jarvis /var/lib/jarvis -/var/lib/jarvis-claude -/var/lib/jarvis-codex -/run/jarvis-core \
-    -/run/jarvis-ibkr-broker -/run/docker.sock; do
+    -/run/jarvis-ibkr-broker -/run/jarvis-copier-broker -/run/docker.sock; do
     [[ " ${inaccessible#InaccessiblePaths=} " == *" $path "* ]] || { echo "InaccessiblePaths lacks $path" >&2; exit 1; }
 done
 ! grep -Eq '^(SupplementaryGroups|EnvironmentFile|StateDirectory|RuntimeDirectory|AmbientCapabilities|DynamicUser|LoadCredential|SetCredential|ConditionPathExists)=' "$service"

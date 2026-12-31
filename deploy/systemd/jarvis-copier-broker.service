@@ -1,0 +1,95 @@
+[Unit]
+Description=Jarvis WEEX signal-copier broker
+After=network-online.target time-sync.target
+Wants=network-online.target
+# time-sync.target: after a state reset the broker refuses approvals issued
+# before its start time, so a clock that is still behind would let an older,
+# already used approval through again. Ordering only; no time-sync unit is
+# pulled in.
+# The pinned device keys are read once at start: `jarvis devices revoke` and
+# `trust --replace` run `systemctl try-restart` on this unit, so a removed or
+# replaced key stops verifying at once. An added key is used from the next
+# start.
+# Never enabled by an install or update. The owner enables it with
+# `systemctl enable --now`. Both LoadCredential= sources must exist, or the
+# unit fails to start: /etc/jarvis/secrets/weex-sim may be an empty directory
+# (no exchange client, Status reports credentials_missing) and
+# /etc/jarvis/trusted-device-keys may list no device (signed requests are
+# refused, Status reports trusted_keys_missing). Live trading is off: it
+# needs a host drop-in that sets JARVIS_COPIER_LIVE_ENABLED=true and adds
+# LoadCredential=weex-live:/etc/jarvis/secrets/weex-live.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# The only process holding the WEEX keys. Its own group, so it cannot reach
+# Core's other group-only sockets; the broker also checks the kernel peer uid
+# of every caller (Core, and root for status, halt and resume).
+User=jarvis-copier
+Group=jarvis-copier
+Environment=JARVIS_COPIER_BROKER_CORE_PEER=jarvis
+# Read by the service manager (as root) and exposed read-only to this service
+# only. The key directory becomes weex-sim_key, weex-sim_secret and
+# weex-sim_passphrase; the pinned owner device keys verify signed mandates.
+LoadCredential=weex-sim:/etc/jarvis/secrets/weex-sim
+LoadCredential=trusted_device_keys:/etc/jarvis/trusted-device-keys
+# Halt switch, mandates and approval markers; Core cannot read or write them.
+StateDirectory=jarvis-copier-broker
+StateDirectoryMode=0700
+# Setgid to Core's group, so the 0660 socket is Core-connectable while the
+# broker itself is not in that group. Not a RuntimeDirectory=: systemd resets
+# those to User:Group before every Exec* command.
+ExecStartPre=+/usr/bin/install -d -o jarvis-copier -g jarvis -m 2750 /run/jarvis-copier-broker
+# Optional (-): the namespace is also built for ExecStartPre, before the
+# directory exists.
+ReadWritePaths=-/run/jarvis-copier-broker
+ExecStart=/opt/jarvis/current/jarvis-copier-broker
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=20s
+TimeoutStopSec=30s
+UMask=0117
+NoNewPrivileges=true
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictSUIDSGID=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+PrivatePIDs=true
+RemoveIPC=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryDenyWriteExecute=true
+# Nothing executes except the release binary and the shared libraries it
+# loads (only the multiarch directory: /usr/lib itself holds shells).
+NoExecPaths=/
+ExecPaths=/opt/jarvis/releases /usr/lib/x86_64-linux-gnu -/usr/lib64
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Public internet only (WEEX's API): no loopback, LAN, link-local,
+# CGNAT/Tailscale, ULA, documentation, benchmarking, reserved, NAT64 or 6to4
+# ranges. 127.0.0.53 is the systemd-resolved stub.
+IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 240.0.0.0/4 ::/128 ::ffff:0:0/96 64:ff9b::/96 64:ff9b:1::/48 100::/64 2001::/23 2001:db8::/32 2002::/16 3fff::/20 fc00::/7 fec0::/10
+IPAddressAllow=127.0.0.53
+# It only connects out; it never listens on an IP socket.
+SocketBindDeny=any
+InaccessiblePaths=/etc/jarvis /var/lib/jarvis -/var/lib/jarvis-claude -/var/lib/jarvis-codex -/var/lib/jarvis-codex-chat -/var/lib/jarvis-codex-broker -/var/lib/jarvis-config-broker -/var/lib/jarvis-engineering -/var/lib/jarvis-codex-repositories -/var/lib/jarvis-housekeeping -/var/lib/jarvis-app-updates -/run/jarvis-core -/run/jarvis-codex -/run/jarvis-codex-broker -/run/jarvis-config-broker -/run/jarvis-claude -/run/jarvis-codex-chat -/var/lib/jarvis-laya -/var/lib/jarvis-agents-source -/var/backups/jarvis-dr -/var/backups/jarvis-migrations -/run/jarvis-ibkr-broker -/run/jarvis-page-reader -/run/jarvis-core-db-password -/run/jarvis-core-admin -/run/jarvis-model-catalog -/run/jarvis-backup -/run/docker.sock
+LimitCORE=0
+TasksMax=64
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

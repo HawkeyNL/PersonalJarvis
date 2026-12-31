@@ -1961,6 +1961,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "jarvis-copier-broker"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "jarvis-client-core",
+ "jarvis-copier-risk",
+ "jarvis-observability",
+ "jarvis-privileged",
+ "jarvis-weex",
+ "libc",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "jarvis-copier-risk"
 version = "0.1.0"
 dependencies = [
