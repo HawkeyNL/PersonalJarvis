@@ -299,20 +299,19 @@ while IFS= read -r schema; do
   sha256sum "schema/surreal/$schema"
 done < <(find schema/surreal -type f -name '*.surql' -printf '%P\n' | LC_ALL=C sort) > "$schema_manifest"
 schema_sha256=$(sha256sum "$schema_manifest" | awk '{print $1}')
-# Schema 27 comes with the switch from SurrealDB 2.6 (RocksDB) to 4.1
-# (SurrealKV): migration contract version 2. It converts only from schema 26
-# as released (v0.0.100; 0010 changed since, so the hash cannot be recomputed
-# from these files), and only between these two official images.
-schema_target=27
-legacy_schema_sha256=c34ac9af02996e18e585de7d2210fcb80a1c2af9290871a5e4650547348342a2
-engine_from_image=surrealdb/surrealdb@sha256:d653f6c8a89e81f865ee31cd2f587c50f50ace922175e04150b1e385d2f86011
-engine_to_image=surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e
+# Schema 28 only adds tables: migration contract version 1. It migrates only
+# from schema 27 as released (v0.0.102), which already runs the
+# SurrealDB image below. The updater of a release that accepts version 1 for
+# target 28 must be installed first.
+schema_target=28
+legacy_schema_sha256=5da57b370d4a988ba784630246446742df96f1a884b5046309b27ce7f82db395
+engine_image=surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e
 grep -qxF "    image: \${SURREALDB_IMAGE:?set an immutable SurrealDB image digest}" deploy/surrealdb/docker-compose.yml || {
   echo "production compose file does not take its image from SURREALDB_IMAGE" >&2
   exit 1
 }
-grep -qxF "readonly pinned_image='$engine_to_image'" deploy/surrealdb/initialize-production-surrealdb.sh || {
-  echo "fresh installs must pin the engine switch target image" >&2
+grep -qxF "readonly pinned_image='$engine_image'" deploy/surrealdb/initialize-production-surrealdb.sh || {
+  echo "fresh installs must pin the SurrealDB image this release runs on" >&2
   exit 1
 }
 if [ "$(wc -l < "$schema_manifest")" -ne "$schema_target" ]; then
@@ -326,8 +325,8 @@ jq -n \
   --arg core_version "$core_version" \
   --arg cli_version "$cli_version" \
   --arg core_admin_version "$core_admin_version" \
-  --arg legacy_schema "$legacy_schema_sha256" --arg engine_from "$engine_from_image" --arg engine_to "$engine_to_image" --argjson schema_target "$schema_target" \
-  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 2, target: $schema_target, from_sha256: [$legacy_schema], engine: {from_image: $engine_from, to_image: $engine_to}}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
+  --arg legacy_schema "$legacy_schema_sha256" --argjson schema_target "$schema_target" \
+  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$legacy_schema]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
   > "$temporary_release/release.json"
 
 (

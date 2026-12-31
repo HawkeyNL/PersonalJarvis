@@ -67,6 +67,7 @@ jarvis-sandbox.workspace = true
 jarvis-policy.workspace = true
 jarvis-onchain.workspace = true
 jarvis-market-data.workspace = true
+jarvis-signal-template = { path = "../crates/signal-template" }
 rust_decimal.workspace = true
 rand.workspace = true
 time.workspace = true

@@ -33,6 +33,7 @@ pub mod budget_gate;
 #[allow(dead_code)]
 mod chat_search;
 mod chat_summary;
+pub mod copier;
 pub mod crypto;
 mod error;
 mod extract;
