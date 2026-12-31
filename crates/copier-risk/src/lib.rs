@@ -21,7 +21,7 @@ mod manage;
 mod tests;
 
 pub use entry::{evaluate_entry, take_profit_orders, EntryPlan, MAX_CLOCK_SKEW_MS};
-pub use manage::{evaluate_followup, flatten, Followup, ManagementStep};
+pub use manage::{evaluate_followup, flatten, Followup, FollowupPlan, ManagementStep};
 
 /// Largest mandate JSON accepted by [`Mandate::from_json`].
 pub const MAX_MANDATE_BYTES: usize = 16 * 1024;
@@ -91,6 +91,10 @@ pub struct Mandate {
     /// Price cap of immediate entries, which are sent as IOC limits, and the
     /// adverse slippage budgeted for the stop-loss fill (0-500 bps).
     pub slippage_bps: u32,
+    /// Maintenance margin assumed when choosing the leverage, in percent of
+    /// the position (above 0, at most 10). The symbol's rate from its
+    /// leverage bracket is used instead when it is higher.
+    pub maintenance_margin_pct: Decimal,
     /// Consecutive losses that start a cooldown (1-50).
     pub cooldown_after_losses: u32,
     /// Cooldown length after the last loss (at most 7 days).
@@ -161,8 +165,8 @@ impl Mandate {
     /// A mandate with the default limits: 1 % risk per trade, 3 % daily and
     /// 8 % weekly loss, 3 open trades, 10 trades a day, 5x isolated, stop
     /// distance 0.2-10 %, take-profits within 50 %, 60 s signal age, 50 bps
-    /// entry deviation, 30 bps slippage, a 4 h cooldown after 3 losses in a
-    /// row, and the default [`Strategy`].
+    /// entry deviation, 30 bps slippage, 2.5 % assumed maintenance margin, a
+    /// 4 h cooldown after 3 losses in a row, and the default [`Strategy`].
     pub fn with_defaults(
         environment: Environment,
         expires_at_ms: u64,
@@ -184,6 +188,7 @@ impl Mandate {
             max_signal_age_ms: 60_000,
             max_entry_deviation_bps: 50,
             slippage_bps: 30,
+            maintenance_margin_pct: Decimal::new(25, 1),
             cooldown_after_losses: 3,
             cooldown_ms: 4 * 3_600_000,
             strategy: Strategy::default(),
@@ -258,6 +263,10 @@ impl Mandate {
         )?;
         check(self.slippage_bps <= 500, "slippage_bps")?;
         check(
+            pct(self.maintenance_margin_pct, 10),
+            "maintenance_margin_pct",
+        )?;
+        check(
             (1..=50).contains(&self.cooldown_after_losses),
             "cooldown_after_losses",
         )?;
@@ -318,6 +327,10 @@ pub struct Trade {
     pub position_id: Option<u64>,
     /// Client order ids of entry orders that are not filled yet.
     pub pending_entries: Vec<jarvis_weex::ClientOrderId>,
+    /// WEEX order id of the position's stop-loss order, when known.
+    pub sl_order_id: Option<u64>,
+    /// WEEX order ids of the trade's open take-profit orders.
+    pub tp_order_ids: Vec<u64>,
 }
 
 /// Best bid and ask of one symbol, at the symbol's price precision.
@@ -348,6 +361,9 @@ pub struct Market {
     pub quote: Quote,
     /// The account's taker fee; the symbol's fee is used when it is higher.
     pub taker_fee: Decimal,
+    /// Maintenance margin rate of the symbol's first leverage bracket, in
+    /// percent, when known. The mandate's rate applies when it is higher.
+    pub maintenance_margin_pct: Option<Decimal>,
 }
 
 /// A parsed entry signal with what the broker knows about its message.
@@ -397,6 +413,10 @@ pub enum Reject {
     SignalTooOld,
     #[error("signal post time is ahead of the clock")]
     SignalFromFuture,
+    #[error("more take-profits than supported")]
+    TooManyTakeProfits,
+    #[error("entry levels are inconsistent")]
+    InvalidLevels,
     #[error("entry is too far from the live price")]
     EntryDeviation,
     #[error("entry fill would be beyond the first take-profit")]

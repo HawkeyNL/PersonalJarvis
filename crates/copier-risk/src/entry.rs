@@ -10,15 +10,15 @@ use jarvis_weex::{
     OrderRequest, OrderType, PlanType, PositionSide, Side, Symbol, TimeInForce, TpSlRequest,
     WorkingType,
 };
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::{
     distance_pct, loss, pct_of, weekly_limit_reached, EntryMode, Mandate, Market, Reject,
-    RiskState, Signal, Strategy,
+    RiskState, Signal, Strategy, MAX_TP_LEVELS,
 };
 
-/// The stop must sit this many times closer than the furthest possible
-/// liquidation distance.
+/// Liquidation must be at least this many times further away than the stop.
 const LIQUIDATION_MARGIN: Decimal = Decimal::from_parts(125, 0, 0, false, 2);
 
 /// How far a signal's post time may lie ahead of the broker's clock.
@@ -164,33 +164,36 @@ impl Context<'_> {
 /// Runs the broker checks on an entry signal, in order, and plans its
 /// orders. The first failing check is the reason:
 ///
-/// 1. mandate valid, not halted, not expired, environment matches, weekly
-///    loss limit not reached (checked before the budgets so a breach is not
-///    hidden behind them; the broker should also call
+/// 1. mandate valid, not halted, not expired, environment matches, equity
+///    positive, weekly loss limit not reached (checked before the budgets
+///    so a breach is not hidden behind them; the broker should also call
 ///    [`weekly_limit_reached`] after every realised loss), account state
 ///    usable;
 /// 2. instrument allowed, symbol rules present, quote valid;
 /// 3. stop-loss present, beyond the live price and inside the distance band
-///    from it; every take-profit within `tp_max_distance_pct` of it;
-/// 4. signal age, and a post time at most [`MAX_CLOCK_SKEW_MS`] ahead; live price within `max_entry_deviation_bps` of the limit or
-///    of the zone; then the entry mode picks the legs and each leg's worst
+///    from it; at most [`MAX_TP_LEVELS`] take-profits, each positive and
+///    within `tp_max_distance_pct` of it;
+/// 4. signal age, and a post time at most [`MAX_CLOCK_SKEW_MS`] ahead; a
+///    range with `0 < low < high`; live price within
+///    `max_entry_deviation_bps` of the limit or of the zone; then the entry mode picks the legs and each leg's worst
 ///    fill must keep the stop on the right side and in band, stay short of
 ///    every take-profit, and a limit must lie within `sl_max_distance_pct`
 ///    of the live price;
-/// 5. leverage: the mandate cap or the symbol maximum if lower, isolated;
+/// 5. leverage (isolated): the highest that keeps liquidation behind the
+///    stop, `floor(100 / (widest stop distance % × 1.25 + maintenance
+///    margin %))`, capped by the mandate and the symbol maximum. The
+///    maintenance margin is the higher of the symbol's (when known) and the
+///    mandate's; [`Reject::LiquidationBeforeSl`] when not even 1x is safe;
 /// 6. size per leg with [`risk_quantity`] on the leg's share of the risk
 ///    budget and of the available balance, so the legs together never lose
 ///    more than the risk per trade, even when every leg fills at its worst
 ///    price and the stop fills with the budgeted slippage;
-/// 7. liquidation: the stop distance times 1.25 must be inside `1 /
-///    leverage`, the furthest an isolated liquidation can be (the exact
-///    distance needs leverage brackets, which are not an input);
-/// 8. open trades below the limit, none on this instrument from this
+/// 7. open trades below the limit, none on this instrument from this
 ///    channel, and none on this instrument and side from any channel;
-/// 9. today's realised loss + open risk + this signal's risk within the
+/// 8. today's realised loss + open risk + this signal's risk within the
 ///    daily limit;
-/// 10. trades today, cooldown after consecutive losses;
-/// 11. the week's realised loss + open risk + this signal's risk within the
+/// 9. trades today, cooldown after consecutive losses;
+/// 10. the week's realised loss + open risk + this signal's risk within the
 ///     weekly limit.
 ///
 /// The market leg of a [`EntryPrice::MarketAndLimit`] signal is checked
@@ -220,6 +223,9 @@ pub fn evaluate_entry(
     if !mandate.environment.is(market.environment) {
         return Err(Reject::EnvironmentMismatch);
     }
+    if state.equity <= Decimal::ZERO {
+        return Err(Reject::InvalidState);
+    }
     if weekly_limit_reached(mandate, state) {
         return Err(Reject::WeeklyLimit);
     }
@@ -234,7 +240,13 @@ pub fn evaluate_entry(
         .as_ref()
         .filter(|rules| rules.symbol.as_str() == intent.instrument)
         .ok_or(Reject::SymbolRulesMissing)?;
-    if !market.quote.is_valid(rules.price_precision) || market.taker_fee < Decimal::ZERO {
+    let maintenance_ok = market
+        .maintenance_margin_pct
+        .is_none_or(|pct| pct >= Decimal::ZERO && pct < Decimal::ONE_HUNDRED);
+    if !market.quote.is_valid(rules.price_precision)
+        || market.taker_fee < Decimal::ZERO
+        || !maintenance_ok
+    {
         return Err(Reject::InvalidMarket);
     }
     let (side, position_side, reference) = match intent.side {
@@ -263,6 +275,9 @@ pub fn evaluate_entry(
         Err(Reject::SlDistance) if market_and_limit => {}
         result => result?,
     }
+    if intent.tps.len() > MAX_TP_LEVELS {
+        return Err(Reject::TooManyTakeProfits);
+    }
     for tp in &intent.tps {
         let near = *tp > Decimal::ZERO
             && distance_pct(*tp, reference).is_some_and(|d| d <= mandate.tp_max_distance_pct);
@@ -277,6 +292,11 @@ pub fn evaluate_entry(
     }
     if now_ms.saturating_sub(signal.posted_at_ms) > mandate.max_signal_age_ms {
         return Err(Reject::SignalTooOld);
+    }
+    if let EntryPrice::Range { low, high } = intent.entry {
+        if low <= Decimal::ZERO || low >= high {
+            return Err(Reject::InvalidLevels);
+        }
     }
     let nearest_level = match intent.entry {
         // A market leg has no signal price; the limit of a market-and-limit
@@ -306,11 +326,22 @@ pub fn evaluate_entry(
         planned.push((leg, ctx.leg_price(leg)?));
     }
 
-    // 5. Leverage.
-    let leverage = mandate.max_leverage.min(rules.max_leverage);
-    if leverage == 0 {
+    // 5. Leverage, chosen so liquidation stays behind the stop.
+    let cap = mandate.max_leverage.min(rules.max_leverage);
+    if cap == 0 {
         return Err(Reject::Leverage);
     }
+    let maintenance = market
+        .maintenance_margin_pct
+        .unwrap_or(Decimal::ZERO)
+        .max(mandate.maintenance_margin_pct);
+    let mut widest_stop = Decimal::ZERO;
+    for (_, price) in &planned {
+        let distance = distance_pct(ctx.sl, *price).ok_or(Reject::LiquidationBeforeSl)?;
+        widest_stop = widest_stop.max(distance);
+    }
+    let leverage = liquidation_safe_leverage(widest_stop, maintenance, cap)
+        .ok_or(Reject::LiquidationBeforeSl)?;
 
     // 6. Size.
     let budget = pct_of(state.equity, mandate.risk_per_trade_pct).ok_or(Reject::InvalidState)?;
@@ -346,17 +377,7 @@ pub fn evaluate_entry(
         sized.push((leg, entry));
     }
 
-    // 7. Liquidation.
-    for (_, entry) in &sized {
-        let safe = distance_pct(ctx.sl, entry.limit_price)
-            .and_then(|d| d.checked_mul(LIQUIDATION_MARGIN * Decimal::from(leverage)))
-            .is_some_and(|scaled| scaled <= Decimal::ONE_HUNDRED);
-        if !safe {
-            return Err(Reject::LiquidationBeforeSl);
-        }
-    }
-
-    // 8. Open trades.
+    // 7. Open trades.
     if state.open_trades.len() >= mandate.max_open_positions as usize {
         return Err(Reject::OpenPositionsLimit);
     }
@@ -370,7 +391,7 @@ pub fn evaluate_entry(
         return Err(Reject::InstrumentAlreadyOpen);
     }
 
-    // 9. Daily budget, open risk included.
+    // 8. Daily budget, open risk included.
     let within = |realized: Decimal, pct: Decimal| -> Result<bool, Reject> {
         let limit = pct_of(state.equity, pct).ok_or(Reject::InvalidState)?;
         let committed = loss(realized)
@@ -383,7 +404,7 @@ pub fn evaluate_entry(
         return Err(Reject::DailyBudget);
     }
 
-    // 10. Trades per day and cooldown.
+    // 9. Trades per day and cooldown.
     if state.trades_today >= mandate.max_trades_per_day {
         return Err(Reject::TradesPerDay);
     }
@@ -397,7 +418,7 @@ pub fn evaluate_entry(
         }
     }
 
-    // 11. Weekly budget.
+    // 10. Weekly budget.
     if !within(state.realized_pnl_week, mandate.weekly_loss_pct)? {
         return Err(Reject::WeeklyBudget);
     }
@@ -583,4 +604,22 @@ fn round_tp(side: PositionSide, tp: Decimal, price_precision: u32) -> Decimal {
         PositionSide::Short => RoundingStrategy::ToPositiveInfinity,
     };
     tp.round_dp_with_strategy(price_precision, toward_entry)
+}
+
+/// Highest isolated leverage whose liquidation lies at least
+/// [`LIQUIDATION_MARGIN`] times further away than the stop. At leverage `L`
+/// the position is liquidated after an adverse move of about
+/// `100 / L − maintenance` percent, so
+/// `L = floor(100 / (stop × 1.25 + maintenance))`, at most `cap`. `None`
+/// below 1x.
+fn liquidation_safe_leverage(stop_pct: Decimal, maintenance_pct: Decimal, cap: u32) -> Option<u32> {
+    let needed = stop_pct
+        .checked_mul(LIQUIDATION_MARGIN)?
+        .checked_add(maintenance_pct)?;
+    let leverage = Decimal::ONE_HUNDRED
+        .checked_div(needed)?
+        .floor()
+        .min(Decimal::from(cap))
+        .to_u32()?;
+    (leverage >= 1).then_some(leverage)
 }

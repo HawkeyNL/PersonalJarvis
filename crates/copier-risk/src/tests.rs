@@ -60,6 +60,7 @@ fn market(bid: &str, ask: &str) -> Market {
             ask: d(ask),
         },
         taker_fee: d("0.0005"),
+        maintenance_margin_pct: None,
     }
 }
 
@@ -120,6 +121,8 @@ fn trade(symbol: &str, channel: &str, open_risk: &str) -> Trade {
         open_risk: d(open_risk),
         position_id: Some(77),
         pending_entries: vec![ClientOrderId::new("jc-pending").unwrap()],
+        sl_order_id: Some(501),
+        tp_order_ids: vec![601],
     }
 }
 
@@ -182,7 +185,7 @@ fn mandate_json_refuses_unknown_and_missing_fields() {
 
 #[test]
 fn mandate_ranges_are_enforced() {
-    let cases: [fn(&mut Mandate); 22] = [
+    let cases: [fn(&mut Mandate); 24] = [
         |m| m.expires_at_ms = 0,
         |m| m.instruments.clear(),
         |m| m.instruments.push("btc-usdt".into()),
@@ -201,6 +204,8 @@ fn mandate_ranges_are_enforced() {
         |m| m.max_signal_age_ms = 0,
         |m| m.max_entry_deviation_bps = 0,
         |m| m.slippage_bps = 501,
+        |m| m.maintenance_margin_pct = Decimal::ZERO,
+        |m| m.maintenance_margin_pct = d("10.1"),
         |m| m.cooldown_after_losses = 0,
         |m| m.strategy.tp_allocation_pct = vec![d("60"), d("50")],
         |m| m.strategy.tp_allocation_pct = vec![d("-1")],
@@ -284,10 +289,12 @@ fn every_reject_reason_is_reachable() {
             Reject::WeeklyLimit,
             Box::new(|i| i.state.realized_pnl_week = d("-800")),
         ),
-        // No equity at all disables as well.
         (
-            Reject::WeeklyLimit,
-            Box::new(|i| i.state.equity = Decimal::ZERO),
+            Reject::InvalidState,
+            Box::new(|i| {
+                i.state.equity = Decimal::ZERO;
+                i.state.realized_pnl_week = d("-800");
+            }),
         ),
         (
             Reject::InstrumentNotAllowed,
@@ -312,6 +319,26 @@ fn every_reject_reason_is_reachable() {
         (
             Reject::InvalidMarket,
             Box::new(|i| i.market.taker_fee = d("-0.1")),
+        ),
+        (
+            Reject::InvalidMarket,
+            Box::new(|i| i.market.maintenance_margin_pct = Some(d("100"))),
+        ),
+        (
+            Reject::TooManyTakeProfits,
+            Box::new(|i| {
+                i.signal.intent.tps = ["51000", "51100", "51200", "51300", "51400", "51500"]
+                    .map(d)
+                    .to_vec()
+            }),
+        ),
+        (
+            Reject::InvalidLevels,
+            Box::new(|i| i.signal.intent.entry = range("50100", "49800")),
+        ),
+        (
+            Reject::InvalidLevels,
+            Box::new(|i| i.signal.intent.entry = range("50000", "50000")),
         ),
         (
             Reject::SlMissing,
@@ -375,10 +402,8 @@ fn every_reject_reason_is_reachable() {
         ),
         (
             Reject::LiquidationBeforeSl,
-            Box::new(|i| {
-                i.mandate.max_leverage = 20;
-                i.signal.intent.sl = d("47500");
-            }),
+            // Not even 1x keeps liquidation behind the stop.
+            Box::new(|i| i.market.maintenance_margin_pct = Some(d("98"))),
         ),
         (
             Reject::OpenPositionsLimit,
@@ -492,6 +517,38 @@ fn daily_budget_counts_open_risk() {
         i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "250")];
     });
     assert_eq!(err.unwrap_err(), Reject::DailyBudget);
+}
+
+#[test]
+fn leverage_keeps_liquidation_behind_the_stop() {
+    // Ask 100, IOC cap 100.3, stop 96.3: 3.988 % from the cap. With 2.5 %
+    // maintenance margin: floor(100 / (3.988 × 1.25 + 2.5)) = 13, not the
+    // mandate's 20.
+    let mut m = mandate();
+    m.max_leverage = 20;
+    let s = signal(SignalSide::Buy, EntryPrice::Market, "96.3", &["104"]);
+    let plan_with = |maintenance: Option<&str>| {
+        let mut mk = market("99.9", "100");
+        mk.maintenance_margin_pct = maintenance.map(d);
+        evaluate_entry(&m, &state(), &s, &mk, NOW).unwrap()
+    };
+    let plan = plan_with(Some("2.5"));
+    assert_eq!(plan.leverage, 13);
+    assert_eq!(legs(&plan), vec![ioc("100.3")]);
+    // Liquidation after a move of 100 / L − maintenance stays at least 1.25x
+    // the stop distance away.
+    let stop_pct = (d("100.3") - d("96.3")) / d("100.3") * Decimal::ONE_HUNDRED;
+    let liquidation_pct = Decimal::ONE_HUNDRED / Decimal::from(plan.leverage) - d("2.5");
+    assert!(liquidation_pct >= stop_pct * d("1.25"));
+    // Unknown, or lower than the mandate's 2.5 %: the mandate rate applies.
+    assert_eq!(plan_with(None).leverage, 13);
+    assert_eq!(plan_with(Some("1")).leverage, 13);
+    // A higher bracket rate lowers the leverage further.
+    assert_eq!(plan_with(Some("5")).leverage, 10);
+    // The risk budget does not depend on the leverage.
+    assert_eq!(plan_with(Some("5")).risk, plan.risk);
+    // Tight stops are capped by the mandate.
+    assert_eq!(run(|_| {}).unwrap().leverage, 5);
 }
 
 #[test]
@@ -926,6 +983,10 @@ fn worst_case_loss_of_all_legs_never_exceeds_the_risk_per_trade() {
             rules: Some(r.clone()),
             quote: Quote { bid, ask },
             taker_fee: Decimal::new(rng.below(10) as i64, 4),
+            maintenance_margin_pct: match rng.below(3) {
+                0 => None,
+                _ => Some(Decimal::new(rng.below(100) as i64, 1)),
+            },
         };
 
         let Ok(plan) = evaluate_entry(&m, &st, &s, &mk, NOW) else {
@@ -1115,44 +1176,69 @@ fn short_trade() -> Trade {
     }
 }
 
-fn followup(trade: &Trade, actions: &[Followup]) -> Result<Vec<ManagementStep>, Reject> {
-    evaluate_followup(
-        &mandate(),
-        trade,
-        actions,
-        &rules(),
-        Quote {
-            bid: d("50400"),
-            ask: d("50400.1"),
-        },
-    )
+fn quote(bid: &str, ask: &str) -> Quote {
+    Quote {
+        bid: d(bid),
+        ask: d(ask),
+    }
+}
+
+fn followup_at(trade: &Trade, actions: &[Followup], q: Quote) -> FollowupPlan {
+    evaluate_followup(&mandate(), trade, actions, &rules(), q).unwrap()
+}
+
+/// Follow-ups with the bid at 50 400.
+fn followup(trade: &Trade, actions: &[Followup]) -> FollowupPlan {
+    followup_at(trade, actions, quote("50400", "50400.1"))
+}
+
+fn btc() -> Symbol {
+    Symbol::new("BTCUSDT").unwrap()
 }
 
 fn move_sl(price: &str) -> ManagementStep {
     ManagementStep::MoveSl {
-        symbol: Symbol::new("BTCUSDT").unwrap(),
+        symbol: btc(),
         position_id: 77,
         stop_loss: d(price),
+        sl_order_id: Some(501),
     }
 }
 
-fn close() -> ManagementStep {
-    ManagementStep::Close {
-        symbol: Symbol::new("BTCUSDT").unwrap(),
-        position_id: 77,
-    }
+/// Close by position id, then cancel the trade's stop and take-profit.
+fn close() -> Vec<ManagementStep> {
+    vec![
+        ManagementStep::Close {
+            symbol: btc(),
+            position_id: 77,
+        },
+        ManagementStep::CancelConditional {
+            symbol: btc(),
+            order_id: 501,
+        },
+        ManagementStep::CancelConditional {
+            symbol: btc(),
+            order_id: 601,
+        },
+    ]
 }
 
 fn cancel() -> ManagementStep {
     ManagementStep::CancelEntry {
-        symbol: Symbol::new("BTCUSDT").unwrap(),
+        symbol: btc(),
         client_order_id: ClientOrderId::new("jc-pending").unwrap(),
     }
 }
 
+fn cancel_and_close() -> Vec<ManagementStep> {
+    let mut steps = vec![cancel()];
+    steps.extend(close());
+    steps
+}
+
 fn partial(qty: &str) -> ManagementStep {
     ManagementStep::ClosePartial {
-        symbol: Symbol::new("BTCUSDT").unwrap(),
+        symbol: btc(),
         position_id: 77,
         position_side: PositionSide::Long,
         quantity: d(qty),
@@ -1163,26 +1249,58 @@ fn act(action: Action) -> Followup {
     Followup::from(action)
 }
 
+fn steps(steps: Vec<ManagementStep>) -> FollowupPlan {
+    FollowupPlan {
+        steps,
+        skipped: Vec::new(),
+    }
+}
+
+fn skipped(followup: Followup, reason: Reject) -> FollowupPlan {
+    FollowupPlan {
+        steps: Vec::new(),
+        skipped: vec![(followup, reason)],
+    }
+}
+
 #[test]
 fn stop_moves_only_toward_less_risk() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[act(Action::MoveSlToEntry)]).unwrap(),
-        vec![cancel(), move_sl("50000")]
+        followup(&t, &[act(Action::MoveSlToEntry)]),
+        steps(vec![cancel(), move_sl("50000")])
     );
     assert_eq!(
-        followup(&t, &[act(Action::UpdateSl(d("49500")))]).unwrap(),
-        vec![cancel(), move_sl("49500")]
+        followup(&t, &[act(Action::UpdateSl(d("49500")))]),
+        steps(vec![cancel(), move_sl("49500")])
     );
-    // Without pending entries only the stop moves; a second move cancels
-    // nothing again.
+    let wider = act(Action::UpdateSl(d("48500")));
+    assert_eq!(
+        followup(&t, &[wider]),
+        skipped(wider, Reject::RiskIncreasing)
+    );
+    assert_eq!(
+        followup(&t, &[act(Action::UpdateSl(d("49000")))]),
+        steps(Vec::new())
+    );
+    // Already past the entry: moving to the entry would add risk, so nothing.
+    let trailing = Trade {
+        sl: d("50200"),
+        ..long_trade()
+    };
+    assert_eq!(
+        followup(&trailing, &[act(Action::MoveSlToEntry)]),
+        steps(Vec::new())
+    );
+    // Without pending entries only the stop moves; a second move in the
+    // batch cancels nothing again.
     let filled = Trade {
         pending_entries: Vec::new(),
         ..long_trade()
     };
     assert_eq!(
-        followup(&filled, &[act(Action::MoveSlToEntry)]).unwrap(),
-        vec![move_sl("50000")]
+        followup(&filled, &[act(Action::MoveSlToEntry)]),
+        steps(vec![move_sl("50000")])
     );
     assert_eq!(
         followup(
@@ -1191,77 +1309,84 @@ fn stop_moves_only_toward_less_risk() {
                 act(Action::UpdateSl(d("49500"))),
                 act(Action::MoveSlToEntry)
             ]
-        )
-        .unwrap(),
-        vec![cancel(), move_sl("49500"), move_sl("50000")]
+        ),
+        steps(vec![cancel(), move_sl("49500"), move_sl("50000")])
     );
-    assert_eq!(
-        followup(&t, &[act(Action::UpdateSl(d("48500")))]).unwrap_err(),
-        Reject::RiskIncreasing
-    );
-    assert!(followup(&t, &[act(Action::UpdateSl(d("49000")))])
-        .unwrap()
-        .is_empty());
-    // Already past the entry: moving to the entry would add risk, so nothing.
-    let trailing = Trade {
-        sl: d("50200"),
-        ..long_trade()
-    };
-    assert!(followup(&trailing, &[act(Action::MoveSlToEntry)])
-        .unwrap()
-        .is_empty());
 
     let s = short_trade();
-    let quote = Quote {
-        bid: d("49600"),
-        ask: d("49600.1"),
-    };
-    let short = |actions: &[Followup]| evaluate_followup(&mandate(), &s, actions, &rules(), quote);
+    let below = quote("49600", "49600.1");
     assert_eq!(
-        short(&[act(Action::MoveSlToEntry)]).unwrap(),
-        vec![cancel(), move_sl("50000")]
+        followup_at(&s, &[act(Action::MoveSlToEntry)], below),
+        steps(vec![cancel(), move_sl("50000")])
+    );
+    let wider = act(Action::UpdateSl(d("51500")));
+    assert_eq!(
+        followup_at(&s, &[wider], below),
+        skipped(wider, Reject::RiskIncreasing)
     );
     assert_eq!(
-        short(&[act(Action::UpdateSl(d("51500")))]).unwrap_err(),
-        Reject::RiskIncreasing
-    );
-    assert_eq!(
-        short(&[act(Action::UpdateSl(d("50500")))]).unwrap(),
-        vec![cancel(), move_sl("50500")]
+        followup_at(&s, &[act(Action::UpdateSl(d("50500")))], below),
+        steps(vec![cancel(), move_sl("50500")])
     );
 }
 
 #[test]
-fn stop_beyond_the_live_price_is_refused() {
+fn stop_beyond_the_live_price_is_skipped() {
     // Long with the bid at 50 400: a stop at 50 400 or above would fire.
-    let err = followup(&long_trade(), &[act(Action::UpdateSl(d("50400")))]);
-    assert_eq!(err.unwrap_err(), Reject::StopBeyondMarket);
-    let below_entry = Quote {
-        bid: d("49900"),
-        ask: d("49900.1"),
-    };
-    // A move to an entry the price already passed is skipped, so it cannot
-    // block a close in the same batch.
-    let steps = evaluate_followup(
-        &mandate(),
-        &long_trade(),
-        &[Followup::Tp1Hit, act(Action::CloseAll)],
-        &rules(),
-        below_entry,
+    let through = act(Action::UpdateSl(d("50400")));
+    assert_eq!(
+        followup(&long_trade(), &[through]),
+        skipped(through, Reject::StopBeyondMarket)
     );
-    assert_eq!(steps.unwrap(), vec![cancel(), close()]);
+    // TP1 with the price already back under the entry.
+    assert_eq!(
+        followup_at(
+            &long_trade(),
+            &[Followup::Tp1Hit],
+            quote("49900", "49900.1")
+        ),
+        skipped(Followup::Tp1Hit, Reject::StopBeyondMarket)
+    );
+}
+
+#[test]
+fn a_refused_stop_change_never_blocks_a_close() {
+    let t = long_trade();
+    for bad in [
+        act(Action::UpdateSl(d("48000"))),
+        act(Action::UpdateSl(d("50400"))),
+        act(Action::UpdateSl(Decimal::ZERO)),
+        act(Action::ClosePartial(d("150"))),
+    ] {
+        // Refused change first: the close still happens.
+        let plan = followup(&t, &[bad, act(Action::CloseAll)]);
+        assert_eq!(plan.steps, cancel_and_close(), "{bad:?}");
+        assert_eq!(plan.skipped.len(), 1, "{bad:?}");
+        // Close first: the batch ends there.
+        assert_eq!(
+            followup(&t, &[act(Action::CloseAll), bad]),
+            steps(cancel_and_close()),
+            "{bad:?}"
+        );
+        // A partial close and a cancel go through as well.
+        let plan = followup(
+            &t,
+            &[bad, act(Action::ClosePartial(d("50"))), act(Action::Cancel)],
+        );
+        assert_eq!(plan.steps, vec![partial("0.05"), cancel()], "{bad:?}");
+    }
 }
 
 #[test]
 fn a_batch_is_checked_against_the_stop_it_already_moved() {
-    let err = followup(
-        &long_trade(),
-        &[
-            act(Action::MoveSlToEntry),
-            act(Action::UpdateSl(d("49800"))),
-        ],
+    let lower = act(Action::UpdateSl(d("49800")));
+    assert_eq!(
+        followup(&long_trade(), &[act(Action::MoveSlToEntry), lower]),
+        FollowupPlan {
+            steps: vec![cancel(), move_sl("50000")],
+            skipped: vec![(lower, Reject::RiskIncreasing)],
+        }
     );
-    assert_eq!(err.unwrap_err(), Reject::RiskIncreasing);
 }
 
 #[test]
@@ -1274,27 +1399,26 @@ fn partial_closes_round_down_and_skip_dust() {
                 act(Action::ClosePartial(d("33"))),
                 act(Action::ClosePartial(d("50")))
             ]
-        )
-        .unwrap(),
-        vec![partial("0.033"), partial("0.0335")]
+        ),
+        steps(vec![partial("0.033"), partial("0.0335")])
     );
     let tiny = Trade {
         quantity: d("0.0002"),
         ..long_trade()
     };
-    assert!(followup(&tiny, &[act(Action::ClosePartial(d("10")))])
-        .unwrap()
-        .is_empty());
-    // 100 % is a full close, pending entries included.
+    let dust = act(Action::ClosePartial(d("10")));
     assert_eq!(
-        followup(&t, &[act(Action::ClosePartial(d("100")))]).unwrap(),
-        vec![cancel(), close()]
+        followup(&tiny, &[dust]),
+        skipped(dust, Reject::SizeBelowMin)
+    );
+    // 100 % is a full close, pending entries and conditional orders included.
+    assert_eq!(
+        followup(&t, &[act(Action::ClosePartial(d("100")))]),
+        steps(cancel_and_close())
     );
     for bad in ["0", "-5", "100.1"] {
-        assert_eq!(
-            followup(&t, &[act(Action::ClosePartial(d(bad)))]).unwrap_err(),
-            Reject::InvalidFollowup
-        );
+        let bad = act(Action::ClosePartial(d(bad)));
+        assert_eq!(followup(&t, &[bad]), skipped(bad, Reject::InvalidFollowup));
     }
 }
 
@@ -1302,17 +1426,17 @@ fn partial_closes_round_down_and_skip_dust() {
 fn close_all_and_cancel() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[act(Action::CloseAll), act(Action::MoveSlToEntry)]).unwrap(),
-        vec![cancel(), close()]
+        followup(&t, &[act(Action::CloseAll), act(Action::MoveSlToEntry)]),
+        steps(cancel_and_close())
     );
     // Cancel touches pending entries only and never closes the position.
     assert_eq!(
-        followup(&t, &[act(Action::Cancel), act(Action::Cancel)]).unwrap(),
-        vec![cancel()]
+        followup(&t, &[act(Action::Cancel), act(Action::Cancel)]),
+        steps(vec![cancel()])
     );
     assert_eq!(
-        followup(&t, &[act(Action::Cancel), act(Action::CloseAll)]).unwrap(),
-        vec![cancel(), close()]
+        followup(&t, &[act(Action::Cancel), act(Action::CloseAll)]),
+        steps(cancel_and_close())
     );
 }
 
@@ -1321,24 +1445,28 @@ fn pending_only_trades_have_nothing_to_move_or_close() {
     let pending = Trade {
         quantity: Decimal::ZERO,
         position_id: None,
+        sl_order_id: None,
+        tp_order_ids: Vec::new(),
         ..long_trade()
     };
-    assert!(followup(
-        &pending,
-        &[
-            act(Action::MoveSlToEntry),
-            act(Action::ClosePartial(d("50")))
-        ]
-    )
-    .unwrap()
-    .is_empty());
     assert_eq!(
-        followup(&pending, &[act(Action::UpdateSl(d("48000")))]).unwrap_err(),
-        Reject::RiskIncreasing
+        followup(
+            &pending,
+            &[
+                act(Action::MoveSlToEntry),
+                act(Action::ClosePartial(d("50")))
+            ]
+        ),
+        steps(Vec::new())
+    );
+    let wider = act(Action::UpdateSl(d("48000")));
+    assert_eq!(
+        followup(&pending, &[wider]),
+        skipped(wider, Reject::RiskIncreasing)
     );
     assert_eq!(
-        followup(&pending, &[act(Action::CloseAll)]).unwrap(),
-        vec![cancel()]
+        followup(&pending, &[act(Action::CloseAll)]),
+        steps(vec![cancel()])
     );
 }
 
@@ -1346,69 +1474,81 @@ fn pending_only_trades_have_nothing_to_move_or_close() {
 fn tp1_and_trim_some_follow_the_strategy() {
     let t = long_trade();
     assert_eq!(
-        followup(&t, &[Followup::Tp1Hit, Followup::TrimSome]).unwrap(),
-        vec![cancel(), move_sl("50000")]
+        followup(&t, &[Followup::Tp1Hit, Followup::TrimSome]),
+        steps(vec![cancel(), move_sl("50000")])
     );
     let mut m = mandate();
     m.strategy.tp1_moves_sl_to_entry = false;
     m.strategy.trim_some = TrimSome::Ignore;
-    let quote = Quote {
-        bid: d("50400"),
-        ask: d("50400.1"),
-    };
-    let steps = evaluate_followup(
+    let plan = evaluate_followup(
         &m,
         &t,
         &[Followup::Tp1Hit, Followup::TrimSome],
         &rules(),
-        quote,
+        quote("50400", "50400.1"),
     );
-    assert!(steps.unwrap().is_empty());
+    assert_eq!(plan.unwrap(), steps(Vec::new()));
 }
 
 #[test]
-fn followup_inputs_are_validated() {
+fn unusable_followup_inputs_are_errors() {
     let other = Trade {
         symbol: Symbol::new("ETHUSDT").unwrap(),
         ..long_trade()
     };
+    let close_all = [act(Action::CloseAll)];
+    let eval = |trade: &Trade, q: Quote| {
+        evaluate_followup(&mandate(), trade, &close_all, &rules(), q).unwrap_err()
+    };
     assert_eq!(
-        followup(&other, &[act(Action::CloseAll)]).unwrap_err(),
+        eval(&other, quote("50400", "50400.1")),
         Reject::SymbolRulesMissing
     );
     assert_eq!(
-        followup(&long_trade(), &[act(Action::UpdateSl(Decimal::ZERO))]).unwrap_err(),
-        Reject::InvalidFollowup
+        eval(&long_trade(), quote("50400", "50399")),
+        Reject::InvalidMarket
     );
-    let crossed = Quote {
-        bid: d("50400"),
-        ask: d("50399"),
-    };
-    let err = evaluate_followup(&mandate(), &long_trade(), &[], &rules(), crossed);
-    assert_eq!(err.unwrap_err(), Reject::InvalidMarket);
-}
-
-#[test]
-fn flatten_closes_each_position_by_id() {
-    let mut eth = trade("ETHUSDT", "chan-b", "0");
-    eth.position_id = Some(88);
-    eth.pending_entries.clear();
-    let pending = Trade {
-        position_id: None,
-        quantity: Decimal::ZERO,
+    let broken = Trade {
+        sl: Decimal::ZERO,
         ..long_trade()
     };
     assert_eq!(
-        flatten(&[long_trade(), eth, pending]),
-        vec![
-            cancel(),
-            close(),
-            ManagementStep::Close {
-                symbol: Symbol::new("ETHUSDT").unwrap(),
-                position_id: 88,
-            },
-            cancel(),
-        ]
+        eval(&broken, quote("50400", "50400.1")),
+        Reject::InvalidState
     );
+}
+
+#[test]
+fn flatten_closes_each_position_by_id_and_clears_its_orders() {
+    let mut eth = trade("ETHUSDT", "chan-b", "0");
+    eth.position_id = Some(88);
+    eth.pending_entries.clear();
+    eth.sl_order_id = None;
+    eth.tp_order_ids = vec![701, 702];
+    let pending = Trade {
+        position_id: None,
+        quantity: Decimal::ZERO,
+        sl_order_id: None,
+        tp_order_ids: Vec::new(),
+        ..long_trade()
+    };
+    let eth_symbol = Symbol::new("ETHUSDT").unwrap();
+    let mut expected = cancel_and_close();
+    expected.extend([
+        ManagementStep::Close {
+            symbol: eth_symbol.clone(),
+            position_id: 88,
+        },
+        ManagementStep::CancelConditional {
+            symbol: eth_symbol.clone(),
+            order_id: 701,
+        },
+        ManagementStep::CancelConditional {
+            symbol: eth_symbol,
+            order_id: 702,
+        },
+        cancel(),
+    ]);
+    assert_eq!(flatten(&[long_trade(), eth, pending]), expected);
     assert!(flatten(&[]).is_empty());
 }
