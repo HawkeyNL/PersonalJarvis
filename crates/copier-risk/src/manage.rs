@@ -29,11 +29,11 @@ impl From<Action> for Followup {
 /// One exchange operation for a copied trade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagementStep {
-    /// Move the position's stop-loss to `stop_loss`. Modify `sl_order_id`
-    /// in place; if it has to be replaced instead, cancel it only once the
-    /// new stop is confirmed, so the position is never left with two stops
-    /// or none. `None`: no stop order id is known, place a full-position
-    /// stop.
+    /// Move a stop-loss of the position to `stop_loss`. One step per stop
+    /// order of the trade. Modify `sl_order_id` in place; if it has to be
+    /// replaced instead, cancel it only once the new stop is confirmed, so
+    /// the position is never left without a stop. `None`: no stop order id is
+    /// known, place a full-position stop.
     MoveSl {
         symbol: Symbol,
         position_id: u64,
@@ -48,7 +48,9 @@ pub enum ManagementStep {
         quantity: Decimal,
     },
     /// Close the whole position with `closePositions`, always naming both
-    /// the symbol and the position id.
+    /// the symbol and the position id. If the close fails or its outcome is
+    /// unknown, stop and reconcile: do not run the steps after it, which
+    /// cancel the position's stop-loss and take-profit orders.
     Close { symbol: Symbol, position_id: u64 },
     /// Cancel an entry order that has not filled.
     CancelEntry {
@@ -172,12 +174,18 @@ pub fn evaluate_followup(
                     cancel_entries(trade, &mut plan.steps);
                     cancelled = true;
                 }
-                plan.steps.push(ManagementStep::MoveSl {
-                    symbol: trade.symbol.clone(),
-                    position_id,
-                    stop_loss: new_sl,
-                    sl_order_id: trade.sl_order_id,
-                });
+                let ids: Vec<Option<u64>> = if trade.sl_order_ids.is_empty() {
+                    vec![None]
+                } else {
+                    trade.sl_order_ids.iter().copied().map(Some).collect()
+                };
+                plan.steps
+                    .extend(ids.into_iter().map(|sl_order_id| ManagementStep::MoveSl {
+                        symbol: trade.symbol.clone(),
+                        position_id,
+                        stop_loss: new_sl,
+                        sl_order_id,
+                    }));
                 sl = new_sl;
             }
             Ok(None) => {}
@@ -273,7 +281,7 @@ fn close_all(trade: &Trade, cancelled: bool, steps: &mut Vec<ManagementStep>) {
     }
     steps.extend(
         trade
-            .sl_order_id
+            .sl_order_ids
             .iter()
             .chain(&trade.tp_order_ids)
             .map(|&order_id| ManagementStep::CancelConditional {

@@ -121,7 +121,7 @@ fn trade(symbol: &str, channel: &str, open_risk: &str) -> Trade {
         open_risk: d(open_risk),
         position_id: Some(77),
         pending_entries: vec![ClientOrderId::new("jc-pending").unwrap()],
-        sl_order_id: Some(501),
+        sl_order_ids: vec![501],
         tp_order_ids: vec![601],
     }
 }
@@ -488,6 +488,13 @@ fn weekly_breach_disables_even_when_today_is_over_budget_too() {
         s.realized_pnl_week = d("-800");
         s
     }));
+    // A bad equity read is not a breach.
+    assert!(!weekly_limit_reached(&mandate(), &{
+        let mut s = state();
+        s.equity = Decimal::ZERO;
+        s.realized_pnl_week = d("-800");
+        s
+    }));
 }
 
 #[test]
@@ -552,13 +559,21 @@ fn leverage_keeps_liquidation_behind_the_stop() {
 }
 
 #[test]
-fn opposite_side_from_another_channel_is_allowed() {
-    run(|i| {
+fn any_copied_trade_on_the_instrument_blocks_a_new_entry() {
+    // The isolated leverage a plan sets applies to both sides of the symbol,
+    // so even an opposite-side trade from another channel blocks.
+    let opposite = |position_id: Option<u64>| {
         let mut short = trade("BTCUSDT", "chan-b", "0");
         short.side = PositionSide::Short;
-        i.state.open_trades = vec![short];
-    })
-    .unwrap();
+        short.position_id = position_id;
+        short
+    };
+    for trade in [opposite(Some(9)), opposite(None)] {
+        let err = run(|i| i.state.open_trades = vec![trade.clone()]);
+        assert_eq!(err.unwrap_err(), Reject::InstrumentAlreadyOpen);
+    }
+    // Another instrument does not.
+    run(|i| i.state.open_trades = vec![trade("ETHUSDT", "chan-b", "0")]).unwrap();
     run(|i| i.signal.posted_at_ms = NOW + MAX_CLOCK_SKEW_MS).unwrap();
 }
 
@@ -1331,6 +1346,45 @@ fn stop_moves_only_toward_less_risk() {
 }
 
 #[test]
+fn every_stop_order_moves_and_is_cancelled() {
+    // Split entries: one stop per filled leg.
+    let two_stops = Trade {
+        sl_order_ids: vec![501, 502],
+        pending_entries: Vec::new(),
+        tp_order_ids: Vec::new(),
+        ..long_trade()
+    };
+    let moved = |id: Option<u64>| ManagementStep::MoveSl {
+        symbol: btc(),
+        position_id: 77,
+        stop_loss: d("50000"),
+        sl_order_id: id,
+    };
+    assert_eq!(
+        followup(&two_stops, &[act(Action::MoveSlToEntry)]),
+        steps(vec![moved(Some(501)), moved(Some(502))])
+    );
+    let cancel_stop = |order_id| ManagementStep::CancelConditional {
+        symbol: btc(),
+        order_id,
+    };
+    assert_eq!(
+        followup(&two_stops, &[act(Action::CloseAll)]),
+        steps(vec![close()[0].clone(), cancel_stop(501), cancel_stop(502)])
+    );
+    // No stop order id known: one full-position stop.
+    let unknown = Trade {
+        sl_order_ids: Vec::new(),
+        pending_entries: Vec::new(),
+        ..long_trade()
+    };
+    assert_eq!(
+        followup(&unknown, &[act(Action::MoveSlToEntry)]),
+        steps(vec![moved(None)])
+    );
+}
+
+#[test]
 fn stop_beyond_the_live_price_is_skipped() {
     // Long with the bid at 50 400: a stop at 50 400 or above would fire.
     let through = act(Action::UpdateSl(d("50400")));
@@ -1445,7 +1499,7 @@ fn pending_only_trades_have_nothing_to_move_or_close() {
     let pending = Trade {
         quantity: Decimal::ZERO,
         position_id: None,
-        sl_order_id: None,
+        sl_order_ids: Vec::new(),
         tp_order_ids: Vec::new(),
         ..long_trade()
     };
@@ -1523,12 +1577,12 @@ fn flatten_closes_each_position_by_id_and_clears_its_orders() {
     let mut eth = trade("ETHUSDT", "chan-b", "0");
     eth.position_id = Some(88);
     eth.pending_entries.clear();
-    eth.sl_order_id = None;
+    eth.sl_order_ids.clear();
     eth.tp_order_ids = vec![701, 702];
     let pending = Trade {
         position_id: None,
         quantity: Decimal::ZERO,
-        sl_order_id: None,
+        sl_order_ids: Vec::new(),
         tp_order_ids: Vec::new(),
         ..long_trade()
     };

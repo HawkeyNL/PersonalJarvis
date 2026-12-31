@@ -327,8 +327,9 @@ pub struct Trade {
     pub position_id: Option<u64>,
     /// Client order ids of entry orders that are not filled yet.
     pub pending_entries: Vec<jarvis_weex::ClientOrderId>,
-    /// WEEX order id of the position's stop-loss order, when known.
-    pub sl_order_id: Option<u64>,
+    /// WEEX order ids of the trade's stop-loss orders (one per filled leg
+    /// when the legs carried their own stop).
+    pub sl_order_ids: Vec<u64>,
     /// WEEX order ids of the trade's open take-profit orders.
     pub tp_order_ids: Vec<u64>,
 }
@@ -429,7 +430,7 @@ pub enum Reject {
     LiquidationBeforeSl,
     #[error("too many open copied trades")]
     OpenPositionsLimit,
-    #[error("channel already has a trade on this instrument")]
+    #[error("a copied trade on this instrument is already open")]
     InstrumentAlreadyOpen,
     #[error("daily loss budget exhausted")]
     DailyBudget,
@@ -457,7 +458,12 @@ impl Reject {
 
 /// True when the week's realised loss reached the weekly limit. The broker
 /// should also check this after every realised loss, not only on signals.
+/// A non-positive equity is a bad read, not a breach: it returns `false`, and
+/// [`evaluate_entry`] refuses entries with it as [`Reject::InvalidState`].
 pub fn weekly_limit_reached(mandate: &Mandate, state: &RiskState) -> bool {
+    if state.equity <= Decimal::ZERO {
+        return false;
+    }
     match pct_of(state.equity, mandate.weekly_loss_pct) {
         Some(limit) => loss(state.realized_pnl_week) >= limit,
         None => true,

@@ -188,8 +188,8 @@ impl Context<'_> {
 ///    budget and of the available balance, so the legs together never lose
 ///    more than the risk per trade, even when every leg fills at its worst
 ///    price and the stop fills with the budgeted slippage;
-/// 7. open trades below the limit, none on this instrument from this
-///    channel, and none on this instrument and side from any channel;
+/// 7. open trades below the limit, and no open or pending copied trade on
+///    this instrument (any channel, either side);
 /// 8. today's realised loss + open risk + this signal's risk within the
 ///    daily limit;
 /// 9. trades today, cooldown after consecutive losses;
@@ -381,13 +381,14 @@ pub fn evaluate_entry(
     if state.open_trades.len() >= mandate.max_open_positions as usize {
         return Err(Reject::OpenPositionsLimit);
     }
-    // One trade per instrument per channel, and one per instrument and side
-    // over all channels: WEEX may merge same-side orders into one position,
-    // whose stop and close would then cover both trades.
-    if state.open_trades.iter().any(|trade| {
-        trade.symbol == rules.symbol
-            && (trade.channel == signal.channel || trade.side == position_side)
-    }) {
+    // One copied trade per instrument over all channels and both sides:
+    // WEEX may merge same-side orders into one position, and the isolated
+    // leverage this plan sets applies to both sides of the symbol.
+    if state
+        .open_trades
+        .iter()
+        .any(|trade| trade.symbol == rules.symbol)
+    {
         return Err(Reject::InstrumentAlreadyOpen);
     }
 
