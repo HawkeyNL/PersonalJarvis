@@ -360,9 +360,11 @@ convert() {
         fail 'the export does not hold the expected checkpoint field definition exactly once'
     awk -v from="$export_line" -v to="$import_line" '$0 == from { print to; next } { print }' \
         "$convert_work/out/export.surql" > "$convert_work/out/import.surql"
-    (( $(stat -c %s "$convert_work/out/import.surql") == $(stat -c %s "$convert_work/out/export.surql") + 9 )) && \
-        [[ $(diff "$convert_work/out/export.surql" "$convert_work/out/import.surql" | grep -c '^[<>]') == 2 ]] || \
+    # Negated, not inverted: an arithmetic error (empty stat) must still fail.
+    if ! (( $(stat -c %s "$convert_work/out/import.surql") == $(stat -c %s "$convert_work/out/export.surql") + 9 )) ||
+        ! [[ $(diff "$convert_work/out/export.surql" "$convert_work/out/import.surql" | grep -c '^[<>]') == 2 ]]; then
         fail 'normalising the export changed more than the checkpoint field definition'
+    fi
     rm -f -- "$convert_work/out/export.surql"
     [[ $fault != bad-export ]] || printf 'DEFINE TABLE ;\n' >> "$convert_work/out/import.surql"
 
