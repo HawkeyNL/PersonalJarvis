@@ -74,6 +74,7 @@ impl Broker {
                 halted: halt.halted,
                 flatten_pending: halt.flatten_pending,
                 halt_persisted: halt.persisted,
+                reset: env.was_reset(),
                 halt_sha256: hex::encode(env.state().halt_sha256()),
                 strategies: env.strategies(),
             }
@@ -435,6 +436,7 @@ mod tests {
             assert_eq!(ok[env]["available"], true, "{env}");
             assert_eq!(ok[env]["credentials"], true, "{env}");
             assert_eq!(ok[env]["halt_persisted"], true, "{env}");
+            assert_eq!(ok[env]["reset"], true, "{env}");
         }
         assert_eq!(ok["issues"], serde_json::json!(["state_reset"]));
         assert_eq!(ok["version"], env!("CARGO_PKG_VERSION"));

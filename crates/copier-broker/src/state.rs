@@ -176,13 +176,6 @@ impl Store {
         })
     }
 
-    pub fn env(&self, environment: Environment) -> &EnvStore {
-        match environment {
-            Environment::Simulation => &self.simulation,
-            Environment::Production => &self.production,
-        }
-    }
-
     pub fn env_mut(&mut self, environment: Environment) -> &mut EnvStore {
         match environment {
             Environment::Simulation => &mut self.simulation,
@@ -612,12 +605,26 @@ fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T
     }
 }
 
-/// Keep a rejected file for inspection; best effort. The first copy wins,
-/// so a reset that repeats before anyone looked cannot overwrite it.
+/// Move a rejected file out of the way and keep it for inspection; best
+/// effort. The first copy is never overwritten; a repeated reset replaces
+/// only the latest one, so at most two copies are kept.
 fn set_aside(dir: &Path, name: &str) {
-    let kept = dir.join(format!("{name}.corrupt"));
-    if fs::symlink_metadata(&kept).is_err() {
-        let _ = fs::rename(dir.join(name), kept);
+    let source = dir.join(name);
+    if fs::symlink_metadata(&source).is_err() {
+        return;
+    }
+    let first = dir.join(format!("{name}.corrupt"));
+    let target = match fs::symlink_metadata(&first) {
+        Err(_) => first,
+        Ok(_) => {
+            let last = dir.join(format!("{name}.corrupt.last"));
+            // A rename cannot replace a file with a directory or the reverse.
+            let _ = fs::remove_file(&last).or_else(|_| fs::remove_dir(&last));
+            last
+        }
+    };
+    if let Err(error) = fs::rename(source, target) {
+        tracing::warn!(%error, file = name, "could not set aside a rejected state file");
     }
 }
 
@@ -800,6 +807,14 @@ mod tests {
         open(dir.path());
         let kept = dir.path().join("state-simulation.json.corrupt");
         assert_eq!(fs::read(kept).unwrap(), b"first");
+        let last = dir.path().join("state-simulation.json.corrupt.last");
+        assert_eq!(fs::read(&last).unwrap(), b"second");
+        // A rejected directory is moved aside too, so a fresh state fits.
+        fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
+        fs::create_dir(dir.path().join(STATE_FILE)).unwrap();
+        let store = open(dir.path());
+        assert!(store.was_reset() && store.state().halt.halted);
+        assert!(last.is_dir());
     }
 
     #[test]

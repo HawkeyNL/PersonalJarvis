@@ -20,8 +20,8 @@
 //! - Simulation and production run side by side, each with its own
 //!   credentials, mandates, halt switch and ledger ([`state`]). A production
 //!   mandate is accepted only when live trading is enabled on the host and
-//!   live credentials are present ([`creds`]); simulation never depends on
-//!   live.
+//!   live credentials are present ([`creds`]); simulation never needs live
+//!   to be enabled or configured.
 
 use jarvis_copier_risk::{Environment, Mandate};
 use serde::{Deserialize, Serialize};
@@ -244,6 +244,8 @@ pub struct EnvironmentStatus {
     pub halted: bool,
     pub flatten_pending: bool,
     pub halt_persisted: bool,
+    /// This environment's state was reset at start (see [`Issue::StateReset`]).
+    pub reset: bool,
     /// The `expected_state_sha256` a `Resume` approval for this environment
     /// must carry.
     pub halt_sha256: String,
