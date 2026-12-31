@@ -192,7 +192,9 @@ open_line() {
 [[ $(ask "$(open_line simulation)" "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
 [[ $(ask "$(open_line production)" "${core[@]}") == '{"error":{"code":"environment_not_enabled"}}' ]]
 [[ $(ask "$(open_line simulation)" "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
-[[ $(ask '{"kind":"followup","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"not_implemented"}}' ]]
+followup='{"kind":"followup","request":{"strategy_id":"ci","environment":"simulation","message_id":"2","posted_at_ms":1,"target_message_id":"1","link":"reply","actions":["close_all"]}}'
+[[ $(ask "$followup" "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
+[[ $(ask "$followup" "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
 [[ $(ask '{"kind":"place_order"}' "${core[@]}") == '{"error":{"code":"invalid_request"}}' ]]
 # Another uid that can open the socket through the group gets nothing.
 [[ -z $(ask '{"kind":"status"}' --reuid=nobody --regid=jarvis --clear-groups) ]]

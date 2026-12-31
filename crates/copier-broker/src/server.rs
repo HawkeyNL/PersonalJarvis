@@ -41,14 +41,14 @@ const MAX_CONNECTIONS: usize = 8;
 const ROOT_CONNECTIONS: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Opens in flight or waiting for each other. Half of Core's connections, so
-/// slow orders never keep Core from sending a Halt.
-const MAX_OPENS: usize = 4;
+/// Order requests in flight or waiting for each other. Half of Core's
+/// connections, so slow orders never keep Core from sending a Halt.
+const MAX_ORDERS: usize = 4;
 /// One state change: a verify and one fsynced write.
 const EXECUTE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a caller waits for an Open. The orders are not interrupted by
-/// this: the sequence runs on and its trade shows in Status.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a caller waits for an order request. The orders are not
+/// interrupted by this: the sequence runs on and its trade shows in Status.
+const ORDER_TIMEOUT: Duration = Duration::from_secs(45);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const ROOT_UID: u32 = 0;
 
@@ -89,16 +89,16 @@ impl Broker {
 
     /// See [`Trader::cancel_unwanted_entries`]; on a blocking thread because
     /// it waits for locks that are held during file writes.
-    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) {
+    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) -> Option<Duration> {
         let broker = self.clone();
         let done = tokio::task::spawn_blocking(move || {
-            if let Ok(trader) = broker.trader(environment) {
-                tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries());
-            }
+            let trader = broker.trader(environment).ok()?;
+            tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries())
         });
-        if let Err(error) = done.await {
+        done.await.unwrap_or_else(|error| {
             tracing::error!(%error, "cancelling unwanted entries failed");
-        }
+            None
+        })
     }
 
     /// One watchdog pass; runs on a blocking thread like every sequence.
@@ -304,7 +304,7 @@ impl Slots {
         Self {
             core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
-            opens: Arc::new(Semaphore::new(MAX_OPENS)),
+            opens: Arc::new(Semaphore::new(MAX_ORDERS)),
         }
     }
 
@@ -381,8 +381,8 @@ async fn run(
     opens: Arc<Semaphore>,
 ) -> Result<Vec<u8>, BrokerError> {
     let (timeout, open) = match request {
-        BrokerRequest::Open { .. } => (
-            OPEN_TIMEOUT,
+        BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => (
+            ORDER_TIMEOUT,
             Some(opens.try_acquire_owned().map_err(|_| BrokerError::Busy)?),
         ),
         _ => (EXECUTE_TIMEOUT, None),
@@ -490,7 +490,10 @@ pub fn execute(
             let trader = broker.trader(request.environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.open(&request))?)
         }
-        BrokerRequest::Followup { .. } => Err(BrokerError::NotImplemented),
+        BrokerRequest::Followup { request } => {
+            let trader = broker.trader(request.environment)?;
+            encode(tokio::runtime::Handle::current().block_on(trader.followup(&request))?)
+        }
     }
 }
 
@@ -779,12 +782,6 @@ mod tests {
                 serde_json::json!({"error": {"code": code}})
             );
         }
-        let followup: BrokerRequest =
-            serde_json::from_str(r#"{"kind":"followup","strategy_id":"alpha"}"#).unwrap();
-        assert_eq!(
-            run(&broker, followup),
-            serde_json::json!({"error": {"code": "not_implemented"}})
-        );
         let status = run(&broker, BrokerRequest::Status {});
         assert_eq!(status["ok"]["simulation"]["strategies"][0]["id"], "alpha");
         assert_eq!(

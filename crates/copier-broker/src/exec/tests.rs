@@ -9,9 +9,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::{
+    creds::{self, Clients},
     ledger::ledger_file,
+    server::{self, Broker},
     signed::tests::{device, mandate_grant, sign, NO_STATE},
     signed::ResumeGrant,
+    BrokerRequest,
 };
 
 fn d(text: &str) -> Decimal {
@@ -61,10 +64,16 @@ struct Fake {
     hide_positions: bool,
     /// Next stop-loss orders answered with a rate limit.
     rate_limits: u32,
+    /// Next entry cancels answered with a rate limit.
+    cancel_limits: u32,
     /// Stop-loss orders cancelled while their side had a position.
     stops_lost: u32,
+    /// A stop was cancelled while the others did not cover the position.
+    unprotected: bool,
     /// State-changing calls, in order.
     log: Vec<String>,
+    /// Bodies of the conditional orders sent.
+    conditionals: Vec<Value>,
     next_id: u64,
 }
 
@@ -140,6 +149,20 @@ impl Fake {
         }));
     }
 
+    /// The take-profit nearest to the entry triggers.
+    fn hit_take_profit(&mut self) {
+        let of = |o: &Value| d(o["triggerPrice"].as_str().unwrap());
+        let targets = self.algos.iter().enumerate();
+        let (i, price) = targets
+            .map(|(i, o)| (i, of(o)))
+            .filter(|(_, trigger)| *trigger > self.price)
+            .min_by_key(|(_, trigger)| *trigger)
+            .unwrap();
+        let order = self.algos.remove(i);
+        self.price = price;
+        self.reduce(d(order["quantity"].as_str().unwrap()), "");
+    }
+
     /// `quantity` of the only position is sold.
     fn reduce(&mut self, quantity: Decimal, client: &str) -> u64 {
         let id = self.id();
@@ -155,6 +178,16 @@ impl Fake {
         id
     }
 
+    /// Triggers and quantities of the stops below the price.
+    fn stops(&self) -> Vec<(Decimal, Decimal)> {
+        self.algos
+            .iter()
+            .map(|o| (&o["triggerPrice"], &o["quantity"]))
+            .map(|(t, q)| (d(t.as_str().unwrap()), d(q.as_str().unwrap())))
+            .filter(|(trigger, _)| *trigger < self.price)
+            .collect()
+    }
+
     fn is_open(order: &Value) -> bool {
         order["status"] == "NEW"
     }
@@ -168,6 +201,19 @@ impl Fake {
             Place::Reject => return (400, REJECTED.into()),
             Place::LoseOrder => return (500, String::new()),
             _ => {}
+        }
+        if body["type"] == "MARKET" {
+            assert_eq!(body["reduceOnly"], true);
+            assert_eq!(
+                (&body["side"], &body["positionSide"]),
+                (&json!("SELL"), &json!("LONG"))
+            );
+            let quantity = d(body["quantity"].as_str().unwrap());
+            let id = self.reduce(quantity, body["newClientOrderId"].as_str().unwrap());
+            return match mode {
+                Place::Normal => (200, format!(r#"{{"success":true,"orderId":"{id}"}}"#)),
+                _ => (500, String::new()),
+            };
         }
         let id = self.id();
         self.orders.push(json!({
@@ -307,6 +353,7 @@ impl Fake {
                     self.rate_limits -= 1;
                     return (429, String::new());
                 }
+                self.conditionals.push(body.clone());
                 let quantity = d(body["quantity"].as_str().unwrap());
                 let (symbol, side) = (
                     body["symbol"].as_str().unwrap(),
@@ -318,6 +365,10 @@ impl Fake {
                     200,
                     json!([{"success": true, "orderId": self.next_id}]).to_string(),
                 )
+            }
+            ("DELETE", "order") if self.cancel_limits > 0 => {
+                self.cancel_limits -= 1;
+                (429, String::new())
             }
             ("DELETE", "order") => {
                 let by_client = param("origClientOrderId");
@@ -339,6 +390,8 @@ impl Fake {
                     .iter()
                     .position(|o| o["algoId"].as_u64() == order_id);
                 let algo = self.algos.remove(algo.unwrap());
+                let covered: Decimal = self.stops().iter().map(|(_, quantity)| quantity).sum();
+                self.unprotected |= self.positions.iter().any(|p| p.2 > covered);
                 if algo["orderType"] == "STOP_MARKET"
                     && self
                         .positions
@@ -569,6 +622,20 @@ impl Rig {
             .copied()
     }
 
+    async fn follow(&self, request: &FollowupRequest) -> Result<FollowupReply, BrokerError> {
+        self.trader().followup(request).await
+    }
+
+    /// The follow-up is applied; returns what was left out.
+    async fn applied(&self, request: &FollowupRequest) -> Vec<(Action, SkipReason)> {
+        match self.follow(request).await {
+            Ok(FollowupReply::Applied { skipped, .. }) => {
+                skipped.iter().map(|s| (s.action, s.reason)).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     async fn passes(&self, n: usize) {
         for _ in 0..n {
             self.trader().pass().await;
@@ -578,9 +645,13 @@ impl Rig {
 
     /// The open trade's whole position is covered by listed stops.
     fn assert_covered(&self) {
+        self.assert_covered_while(TradePhase::Open);
+    }
+
+    fn assert_covered_while(&self, phase: TradePhase) {
         let (trade, fake) = (self.trade(), self.fake());
         let size: Decimal = fake.positions.iter().map(|p| p.2).sum();
-        assert_eq!((trade.phase, trade.remaining), (TradePhase::Open, size));
+        assert_eq!((trade.phase, trade.remaining), (phase, size));
         assert!(
             size > Decimal::ZERO && trade.status().protected,
             "{trade:?}"
@@ -667,6 +738,23 @@ fn trade_of() -> CopiedTrade {
 fn range(message: &str) -> OpenRequest {
     let (low, high) = (d("49800"), d("49900"));
     signal(message, EntryPrice::Range { low, high })
+}
+
+/// A follow-up `id` on the trade opened from message 1.
+fn followup(id: &str, link: Link, actions: &[Action]) -> FollowupRequest {
+    FollowupRequest {
+        strategy_id: strategy(),
+        environment: Environment::Simulation,
+        message_id: id.to_string().try_into().unwrap(),
+        posted_at_ms: clock_ms(),
+        target_message_id: "1".to_string().try_into().unwrap(),
+        link,
+        actions: actions.to_vec(),
+    }
+}
+
+fn reply(id: &str, action: Action) -> FollowupRequest {
+    followup(id, Link::Reply, &[action])
 }
 
 // ---- open ----
@@ -909,7 +997,7 @@ async fn the_stop_of_an_unfilled_entry_covers_nothing() {
     let listed = |trade: &CopiedTrade| {
         let mut order: AlgoOrder = serde_json::from_value(rig.fake().algos[0].clone()).unwrap();
         order.quantity = Some(trade.legs[1].quantity);
-        covered(trade, &[order])
+        covered(trade, &[order], trade.stop_loss)
     };
     assert_eq!(listed(&cancelled), Decimal::ZERO);
     cancelled.legs[1].state = LegState::NotPlaced;
@@ -1014,6 +1102,8 @@ async fn a_second_position_of_the_trade_is_adopted() {
     }
     let trade = rig.trade();
     assert_eq!((trade.remaining, trade.issue), (size, None));
+    // The first position's take-profits say nothing about this one.
+    assert_eq!((trade.stop_loss, trade.tp1), (d("49000"), Tp1::Waiting));
     assert_eq!(trade.position_id, Some(rig.fake().positions[0].0));
     // Its take-profits are placed too, and both results are booked.
     assert_eq!(rig.count("TAKE_PROFIT"), 4);
@@ -1193,6 +1283,139 @@ async fn a_flatten_after_downtime_leaves_what_the_owner_added() {
     let trade = rig.trade();
     assert_eq!(trade.issue, Some(TradeIssue::ForeignQuantity));
     assert!(trade.status().protected);
+}
+
+#[tokio::test]
+async fn an_exit_that_is_listed_twice_counts_once() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = (rig.trade().filled() / Decimal::TWO).round_dp(4);
+    rig.fake().reduce(half, "");
+    let copy = rig.fake().orders.last().unwrap().clone();
+    // An older report of the same order, first in the list.
+    let mut early = copy.clone();
+    early["executedQty"] = json!("0.0001");
+    rig.fake().orders.insert(0, early);
+    rig.fake().orders.push(copy);
+    rig.passes(2).await;
+    let trade = rig.trade();
+    let symbol = Symbol::new("BTCUSDT").unwrap();
+    assert_eq!(rig.trader().exits(&trade, &symbol).await.unwrap().0, half);
+    rig.halt(true);
+    let trade = rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty() && trade.issue.is_none());
+}
+
+#[tokio::test]
+async fn a_close_goes_on_when_the_exits_cannot_be_read() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().fail = vec!["order/history"];
+    rig.halt(true);
+    rig.passes(3).await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST closePositions"), 1);
+    // Its result is only booked once they can be.
+    assert!(rig.trade().is_open());
+    rig.fake().fail.clear();
+    assert_eq!(rig.until_closed().await.issue, None);
+}
+
+#[tokio::test]
+async fn a_missing_stop_does_not_close_what_the_owner_added() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = (rig.trade().filled() / Decimal::TWO).round_dp(4);
+    rig.fake().reduce(half, "");
+    rig.fake().position("BTCUSDT", "LONG", half);
+    rig.fake().algos.clear();
+    rig.fake().reject_stops = true;
+    rig.passes(20).await;
+    assert_eq!(rig.count("POST closePositions"), 0);
+    assert_eq!(rig.fake().positions.len(), 1);
+    assert_eq!(rig.disabled_reason(), Some(AutoDisable::StopFailed));
+    let trade = rig.trade();
+    assert_eq!(trade.issue, Some(TradeIssue::StopMissing));
+    assert!(trade.is_mixed() && !trade.status().protected);
+}
+
+#[tokio::test]
+async fn a_close_counts_entries_that_may_have_filled_as_ours() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let size = rig.trade().legs[0].quantity;
+    rig.fake().fill_order(0, size);
+    // No report of the fill, but the exits are readable.
+    rig.fake().fail = vec!["order", "openOrders"];
+    rig.halt(true);
+    rig.passes(3).await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST closePositions"), 1);
+
+    let mut trade = trade_of();
+    assert_eq!((most(&trade, true), most(&trade, false)), (d("0"), d("1")));
+    trade.legs[0].state = LegState::Sent;
+    assert_eq!((most(&trade, true), most(&trade, false)), (d("1"), d("1")));
+}
+
+#[tokio::test]
+async fn a_position_keeps_its_stop_past_the_deadline_for_reading_orders() {
+    for hidden in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let size = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, size);
+        for i in 0..2 {
+            rig.fake().orders[i]["status"] = json!("CANCELED");
+        }
+        rig.fake().orders[0]["executedQty"] = json!("0");
+        rig.fake().hide_positions = hidden;
+        rig.passes(1).await;
+        rig.fake().fail = vec!["order", "order/history", "openOrders"];
+        for _ in 0..3 {
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+        }
+        assert_eq!(rig.trade().issue, Some(TradeIssue::OrderUnresolved));
+        assert_eq!(rig.disabled_reason(), Some(AutoDisable::OrderUnresolved));
+        assert_eq!(rig.count("POST closePositions"), 0);
+        assert!(rig.trade().is_open() && rig.fake().stops_lost == 0);
+
+        rig.fake().fail.clear();
+        rig.fake().hide_positions = false;
+        rig.fake().orders[0]["executedQty"] = json!(size.to_string());
+        rig.passes(5).await;
+        rig.assert_covered();
+        rig.halt(true);
+        if hidden {
+            rig.until_closed().await;
+            assert!(rig.fake().positions.is_empty() && rig.fake().algos.is_empty());
+        } else {
+            // What nothing explained for that long stays the owner's.
+            assert_eq!(rig.trade().issue, Some(TradeIssue::ForeignQuantity));
+            rig.passes(5).await;
+            assert_eq!(rig.count("POST closePositions"), 0);
+            rig.assert_covered_while(TradePhase::Closing);
+        }
+    }
+}
+
+#[test]
+fn a_final_order_that_reports_more_starts_its_wait_again() {
+    let mut leg = trade_of().legs.remove(0);
+    let mut report = |status: &str, executed: &str, now| {
+        let order = serde_json::from_value(json!({
+            "orderId": 1, "clientOrderId": "jc1", "symbol": "BTCUSDT", "side": "BUY",
+            "positionSide": "LONG", "status": status, "executedQty": executed,
+        }));
+        assert!(leg.update(&order.unwrap(), false, now));
+        leg.final_since_ms
+    };
+    assert_eq!(report("NEW", "0", 1), None);
+    assert_eq!(report("CANCELED", "0", 2), Some(2));
+    assert_eq!(report("CANCELED", "0", 3), Some(2));
+    assert_eq!(report("CANCELED", "0.5", 4), Some(4));
+    assert_eq!(report("CANCELED", "0.5", 5), Some(4));
 }
 
 /// Fills, exits, restarts and, with `owner`, one purchase by the owner in a
@@ -1456,6 +1679,33 @@ fn only_this_trades_exits_are_booked_and_nothing_overflows() {
     assert_eq!((leg.filled, leg.avg_price), (d("2"), Some(d("50000"))));
 }
 
+#[test]
+fn a_partial_close_is_counted_once_and_is_no_take_profit() {
+    // `trade_of` is a trade as part 1 wrote it, without the newer fields.
+    let mut trade = trade_of();
+    trade.legs[0].filled = d("1");
+    trade.add_fills(Decimal::ZERO, 1);
+    trade.remaining = d("0.5");
+    let mut exit = trade.legs[0].clone();
+    (exit.quantity, exit.filled) = (d("0.5"), d("0.5"));
+    trade.exits.push(exit);
+    // The position still shows the whole quantity: half is not ours.
+    for _ in 0..2 {
+        trade.take_off_exits();
+        assert_eq!(trade.own_qty, d("0.5"));
+    }
+    trade.take_profits.push(TakeProfit {
+        client_algo_id: "jc2".into(),
+        trigger_price: d("51000"),
+        quantity: d("0.5"),
+        sent: true,
+        confirmed: true,
+    });
+    assert!(!trade.take_profit_hit(&[]));
+    trade.remaining = d("0.4");
+    assert!(trade.take_profit_hit(&[]));
+}
+
 // ---- unknown outcomes ----
 
 #[tokio::test]
@@ -1651,7 +1901,7 @@ async fn waking_cancels_entries_without_waiting_for_a_tick() {
     let calls = std::cell::Cell::new(0);
     let count = || {
         calls.set(calls.get() + 1);
-        std::future::ready(())
+        std::future::ready(None)
     };
     let wake = async {
         tokio::task::yield_now().await;
@@ -1666,6 +1916,536 @@ async fn waking_cancels_entries_without_waiting_for_a_tick() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn the_service_cancels_entries_at_once_while_a_pass_is_blocked() {
+    for kind in ["halt", "disable", "tighten"] {
+        let rig = Rig::new(|m| m.instruments.push("ETHUSDT".into())).await;
+        rig.accepted(&range("1")).await;
+        let Rig {
+            dir,
+            fake,
+            store,
+            mut desk,
+            client,
+        } = rig;
+        desk.timing.tick = Duration::from_secs(60);
+        let mut state = store.into_inner().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let now = whole_now();
+        let production =
+            Desk::open(dir.path(), uid, Environment::Production, &mut state, now).unwrap();
+        let mut mandate = state.simulation.state().strategies[&strategy()]
+            .mandate
+            .clone();
+        let broker = Arc::new(Broker {
+            store: Mutex::new(state),
+            keys: None,
+            clients: Clients {
+                simulation: Some(client),
+                ..creds::build_clients(None, false)
+            },
+            live_enabled: false,
+            core_uid: uid,
+            simulation: desk,
+            production,
+        });
+        let busy = broker.simulation.sequence.lock().await;
+        let listener = tokio::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = tokio::spawn(server::serve(listener, broker.clone(), async {
+            let _ = stopped.await;
+        }));
+        // Past the round at the start; the next one is a minute away.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fake.lock().unwrap().orders.iter().any(Fake::is_open));
+        let request = match kind {
+            "halt" => BrokerRequest::Halt {
+                flatten: false,
+                environment: None,
+            },
+            "disable" => BrokerRequest::Disable {
+                strategy_id: strategy(),
+                environment: Environment::Simulation,
+            },
+            // The instrument of the resting entries is no longer allowed.
+            _ => {
+                mandate.instruments.remove(0);
+                BrokerRequest::Tighten {
+                    strategy_id: strategy(),
+                    mandate,
+                }
+            }
+        };
+        server::execute(&broker, request, now).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fake.lock().unwrap().orders.iter().any(Fake::is_open) {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("entries still rest after {kind}"));
+        drop(busy);
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_entries_stops_at_a_rate_limit_and_waits() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    rig.halt(false);
+    rig.fake().cancel_limits = 1;
+    let trader = rig.trader();
+    let second = Some(Duration::from_secs(1));
+    assert_eq!(trader.cancel_unwanted_entries().await, second);
+    // The other entry was not tried.
+    assert_eq!(rig.count("DELETE order"), 1);
+    assert_eq!(trader.cancel_unwanted_entries().await, None);
+    assert_eq!(rig.count("DELETE order"), 3);
+
+    // Being woken does not shorten the wait; stopping does.
+    let calls = std::cell::Cell::new(0);
+    let limited = || {
+        calls.set(calls.get() + 1);
+        std::future::ready(Some(Duration::from_secs(60)))
+    };
+    let owner = async {
+        for _ in 0..5 {
+            rig.desk.wake();
+            tokio::time::sleep(TIMING.poll).await;
+        }
+        assert_eq!(calls.get(), 1);
+        rig.desk.stop();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(rig.desk.watch_entries(limited), owner)
+    })
+    .await
+    .unwrap();
+}
+
+// ---- follow-ups ----
+
+#[tokio::test]
+async fn a_stop_moves_without_a_gap_and_only_once() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    let calls = rig.fake().log.len();
+    let move_sl = reply("2", Action::UpdateSl(d("49500")));
+    assert_eq!(rig.applied(&move_sl).await, []);
+    let trade = rig.trade();
+    assert_eq!((trade.stop_loss, trade.new_stop), (d("49500"), None));
+    assert_eq!(rig.fake().stops(), [(d("49500"), trade.remaining)]);
+    // The new one is there before the old one goes.
+    assert_eq!(
+        rig.fake().log[calls..],
+        ["STOP_LOSS", "DELETE algoOrder"],
+        "{:?}",
+        rig.fake().log
+    );
+    assert!(!rig.fake().unprotected && trade.status().protected);
+
+    // Repeated, edited and repeated after a restart: nothing more happens.
+    let mut edited = reply("2-e1700000000000", Action::CloseAll);
+    for request in [&move_sl, &edited] {
+        assert_eq!(rig.follow(request).await, Ok(FollowupReply::Duplicate));
+    }
+    // A looser stop is refused, and says so.
+    edited = reply("3", Action::UpdateSl(d("49100")));
+    assert_eq!(
+        rig.applied(&edited).await,
+        [(
+            Action::UpdateSl(d("49100")),
+            SkipReason::Risk(Reject::RiskIncreasing)
+        )]
+    );
+    assert!(rig.trader().pass().await);
+    assert_eq!(rig.fake().log.len(), calls + 2);
+}
+
+#[tokio::test]
+async fn a_stop_that_cannot_move_stays() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    rig.fake().reject_stops = true;
+    assert_eq!(rig.applied(&reply("2", Action::MoveSlToEntry)).await, []);
+    let trade = rig.trade();
+    assert_eq!(trade.issue, Some(TradeIssue::StopMoveFailed));
+    assert_eq!((trade.stop_loss, trade.new_stop), (d("49000"), None));
+    assert_eq!(trade.phase, TradePhase::Open);
+    assert_eq!(rig.fake().stops(), [(d("49000"), trade.remaining)]);
+    assert!(rig.enabled() && rig.count("DELETE algoOrder") == 0);
+}
+
+#[tokio::test]
+async fn a_stop_move_survives_a_restart_halfway() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    // The goal was written, then the broker stopped.
+    let mut trade = rig.trade();
+    trade.new_stop = Some(d("49500"));
+    assert!(rig.trader().save(&trade));
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.trader().pass().await;
+    // And again after the switch, before the old stop was cancelled.
+    assert_eq!(rig.fake().stops().len(), 2);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.trader().pass().await;
+    assert_eq!(rig.fake().stops(), [(d("49500"), rig.trade().remaining)]);
+    assert!(!rig.fake().unprotected && rig.count("STOP_LOSS") == 1);
+}
+
+#[tokio::test]
+async fn a_partial_close_happens_once() {
+    let mut rig = Rig::new(|_| {}).await;
+    let opened = rig.accepted(&market("1")).await.remaining;
+    let half = Action::ClosePartial(d("50"));
+    // Executed, but the answer is lost: found again by its client order id.
+    rig.fake().place.push_back(Place::LoseReply);
+    assert_eq!(rig.applied(&reply("2", half)).await, []);
+    let left = rig.fake().positions[0].2;
+    assert!(left < opened && left >= opened / Decimal::TWO, "{left}");
+    let trade = rig.trade();
+    assert_eq!(trade.remaining, left);
+    assert_eq!(trade.exits[0].state, LegState::Done);
+    assert!(trade.status().protected && !trade.is_mixed() && trade.issue.is_none());
+    // Our own close is not a take-profit that was hit.
+    assert_eq!(trade.tp1, Tp1::Waiting);
+
+    let edited = reply("2-e1700000000000", Action::ClosePartial(d("75")));
+    for request in [&reply("2", half), &edited] {
+        assert_eq!(rig.follow(request).await, Ok(FollowupReply::Duplicate));
+    }
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert_eq!(
+        rig.follow(&reply("2", half)).await,
+        Err(BrokerError::NotReconciled)
+    );
+    assert!(rig.trader().pass().await);
+    assert_eq!(
+        rig.follow(&reply("2", half)).await,
+        Ok(FollowupReply::Duplicate)
+    );
+    assert_eq!(
+        (rig.count("POST order"), rig.fake().positions[0].2),
+        (2, left)
+    );
+
+    // The whole result is booked, partial close included.
+    let id = trade.position_id.unwrap();
+    rig.fake().exit(id, d("51000"));
+    let trade = rig.until_closed().await;
+    assert!(trade.issue.is_none() && trade.realized_pnl.unwrap() > Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn a_partial_close_that_fails_is_not_sent_again() {
+    for (place, issue) in [
+        (Place::Reject, TradeIssue::PartialCloseFailed),
+        (Place::LoseOrder, TradeIssue::OrderUnresolved),
+    ] {
+        let rig = Rig::new(|_| {}).await;
+        let opened = rig.accepted(&market("1")).await.remaining;
+        rig.fake().place.push_back(place);
+        let half = Action::ClosePartial(d("50"));
+        assert_eq!(rig.applied(&reply("2", half)).await, []);
+        if place == Place::LoseOrder {
+            // Its share is unknown until the first one is settled.
+            assert_eq!(rig.follow(&reply("3", half)).await, Err(BrokerError::Busy));
+        }
+        tokio::time::sleep(TIMING.unresolved).await;
+        rig.trader().pass().await;
+        let trade = rig.trade();
+        assert_eq!(trade.issue, Some(issue));
+        assert_eq!(trade.exits[0].state, LegState::NotPlaced);
+        assert_eq!((trade.remaining, rig.count("POST order")), (opened, 2));
+        assert!(trade.status().protected && trade.phase == TradePhase::Open);
+    }
+}
+
+/// Take-profits are not resized, so together they exceed what a partial close
+/// leaves. What the broker can guarantee is that each one names the position
+/// side it closes. That WEEX then closes at most the open quantity is an
+/// assumption, which `Fake::reduce` models; the simulation has to confirm it.
+#[tokio::test]
+async fn take_profits_larger_than_the_rest_only_close() {
+    let rig = Rig::new(|_| {}).await;
+    let trade = rig.accepted(&market("1")).await;
+    assert_eq!(trade.take_profits, [d("51000"), d("52000")]);
+    assert_eq!(trade.leverage, Some(rig.fake().leverage));
+    let most = Action::ClosePartial(d("80"));
+    assert_eq!(rig.applied(&reply("2", most)).await, []);
+    let left = rig.trade().remaining;
+    let sent = rig.fake().conditionals.clone();
+    let targets = sent.iter().filter(|o| o["planType"] == "TAKE_PROFIT");
+    let first = targets.clone().next().unwrap();
+    assert!(d(first["quantity"].as_str().unwrap()) > left);
+    for order in targets {
+        assert_eq!(order["positionSide"], "LONG");
+        assert_eq!(order["symbol"], "BTCUSDT");
+    }
+
+    // The first one closes the rest; the broker then removes the other.
+    rig.fake().hit_take_profit();
+    assert!(rig.fake().positions.is_empty());
+    let trade = rig.until_closed().await;
+    assert_eq!(trade.issue, None);
+    assert!(trade.realized_pnl.unwrap() > Decimal::ZERO);
+    let fake = rig.fake();
+    assert!(fake.positions.is_empty());
+    // Nothing is left that could still trigger.
+    assert!(fake.algos.is_empty());
+}
+
+#[tokio::test]
+async fn tp1_moves_the_stop_to_the_entry_once() {
+    // Seen on the exchange, announced in the channel, in either order.
+    for announced_first in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&market("1")).await;
+        rig.fake().price = d("50400");
+        let announced = reply("2", Action::Tp1Hit);
+        if announced_first {
+            assert_eq!(rig.applied(&announced).await, []);
+        }
+        rig.fake().hit_take_profit();
+        rig.trader().pass().await;
+        rig.trader().pass().await;
+        if !announced_first {
+            assert_eq!(rig.applied(&announced).await, []);
+        }
+        let trade = rig.trade();
+        assert_eq!((trade.stop_loss, trade.tp1), (d("50000"), Tp1::Handled));
+        assert_eq!(rig.count("STOP_LOSS"), 1);
+        assert_eq!(rig.fake().stops().len(), 1);
+        assert!(!rig.fake().unprotected && trade.status().protected);
+    }
+}
+
+#[tokio::test]
+async fn tp1_waits_for_the_price_and_follows_the_setting() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().hit_take_profit();
+    // Back below the entry before the broker looked.
+    rig.fake().price = d("49900");
+    rig.trader().pass().await;
+    assert_eq!(rig.trade().tp1, Tp1::Hit);
+    assert_eq!(rig.count("STOP_LOSS"), 0);
+    rig.fake().price = d("50400");
+    rig.trader().pass().await;
+    assert_eq!(rig.trade().stop_loss, d("50000"));
+
+    let rig = Rig::new(|m| m.strategy.tp1_moves_sl_to_entry = false).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().hit_take_profit();
+    rig.trader().pass().await;
+    assert_eq!(rig.applied(&reply("2", Action::Tp1Hit)).await, []);
+    assert_eq!(rig.trade().stop_loss, d("49000"));
+
+    // A take-profit WEEX refused is missing, not reached.
+    let mut trade = rig.trade();
+    trade
+        .take_profits
+        .iter_mut()
+        .for_each(|tp| tp.confirmed = false);
+    assert!(!trade.take_profit_hit(&[]));
+}
+
+#[tokio::test]
+async fn a_followup_reaches_only_the_trade_it_names() {
+    let rig = Rig::new(|_| {}).await;
+    let close = |link| followup("2", link, &[Action::CloseAll]);
+    assert_eq!(
+        rig.follow(&close(Link::Reply)).await,
+        Ok(FollowupReply::NoOpenTrade)
+    );
+    rig.accepted(&market("1")).await;
+    let mut other = close(Link::LastSignal);
+    other.target_message_id = "9".to_string().try_into().unwrap();
+    assert_eq!(rig.follow(&other).await, Ok(FollowupReply::NoOpenTrade));
+    let mut unknown = close(Link::Reply);
+    unknown.strategy_id = StrategyId::try_from("beta".to_string()).unwrap();
+    assert_eq!(
+        rig.follow(&unknown).await,
+        Err(BrokerError::UnknownStrategy)
+    );
+
+    // A second open trade of the strategy: only a reply is clear enough.
+    let mut second = rig.trade();
+    second.message_id = "8".to_string().try_into().unwrap();
+    rig.desk
+        .ledger()
+        .update(|ledger| ledger.trades.insert(0, second))
+        .unwrap();
+    assert_eq!(
+        rig.follow(&close(Link::LastSignal)).await,
+        Ok(FollowupReply::NotUnique)
+    );
+    assert!(!rig.fake().positions.is_empty());
+    rig.desk
+        .ledger()
+        .update(|ledger| ledger.trades.remove(0))
+        .unwrap();
+    assert_eq!(rig.applied(&close(Link::LastSignal)).await, []);
+    assert_eq!(rig.until_closed().await.issue, None);
+    // Closed: a repeat is known, anything new finds no trade.
+    assert_eq!(
+        rig.follow(&close(Link::Reply)).await,
+        Ok(FollowupReply::Duplicate)
+    );
+    assert_eq!(
+        rig.follow(&reply("3", Action::CloseAll)).await,
+        Ok(FollowupReply::NoOpenTrade)
+    );
+    assert_eq!(rig.count("POST closePositions"), 1);
+}
+
+#[tokio::test]
+async fn malformed_followups_are_refused() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let half = Action::ClosePartial(d("50"));
+    let twice = [half, Action::ClosePartial(d("40"))];
+    let mut early = reply("2", half);
+    early.posted_at_ms -= 60_000;
+    let mut late = reply("2", half);
+    late.posted_at_ms += 60_000;
+    for bad in [
+        followup("2", Link::Reply, &[]),
+        followup("2", Link::Reply, &twice),
+        early,
+        late,
+    ] {
+        assert_eq!(rig.follow(&bad).await, Err(BrokerError::InvalidRequest));
+    }
+    assert_eq!(rig.count("POST order"), 1);
+}
+
+#[tokio::test]
+async fn an_edited_or_deleted_signal_only_lowers_risk() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let filled = rig.trade().legs[0].quantity;
+    rig.fake().fill_order(0, filled);
+    rig.trader().pass().await;
+    rig.fake().price = d("50400");
+    let denied = |action| (action, SkipReason::NotAllowedForLink);
+    // Deleted: the other limit goes, the position stays.
+    let deleted = [Action::Cancel, Action::CloseAll, Action::MoveSlToEntry];
+    assert_eq!(
+        rig.applied(&followup("1-d", Link::Delete, &deleted)).await,
+        [denied(Action::CloseAll), denied(Action::MoveSlToEntry)]
+    );
+    assert!(!rig.fake().orders.iter().any(Fake::is_open));
+    assert_eq!(rig.fake().positions[0].2, filled);
+    assert_eq!(rig.trade().phase, TradePhase::Open);
+
+    let edit = |id, sl| {
+        let actions = [Action::UpdateSl(d(sl)), Action::ClosePartial(d("50"))];
+        followup(id, Link::Edit, &actions)
+    };
+    let half = denied(Action::ClosePartial(d("50")));
+    let looser = (
+        Action::UpdateSl(d("48000")),
+        SkipReason::Risk(Reject::RiskIncreasing),
+    );
+    assert_eq!(rig.applied(&edit("1-e1", "48000")).await, [half, looser]);
+    assert_eq!(rig.applied(&edit("1-e2", "49500")).await, [half]);
+    assert_eq!(rig.fake().stops(), [(d("49500"), filled)]);
+    assert!(rig.count("POST order") == 2 && !rig.fake().unprotected);
+}
+
+#[tokio::test]
+async fn a_followup_before_the_fill_can_only_cancel() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let sl = Action::UpdateSl(d("49500"));
+    let half = Action::ClosePartial(d("50"));
+    let request = followup("2", Link::Reply, &[sl, half]);
+    assert_eq!(
+        rig.applied(&request).await,
+        [(sl, SkipReason::NoPosition), (half, SkipReason::NoPosition)]
+    );
+    assert_eq!(rig.count("DELETE order"), 0);
+    assert_eq!(rig.applied(&reply("3", Action::Cancel)).await, []);
+    let trade = rig.until_closed().await;
+    assert_eq!((trade.realized_pnl, trade.issue), (Some(d("0")), None));
+    assert_eq!(rig.count("DELETE order"), 2);
+}
+
+#[tokio::test]
+async fn during_a_halt_a_followup_protects_and_closes_but_sends_no_order() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    rig.halt(false);
+    let half = Action::ClosePartial(d("50"));
+    let request = followup("2", Link::Reply, &[half, Action::MoveSlToEntry]);
+    assert_eq!(
+        rig.applied(&request).await,
+        [(half, SkipReason::Risk(Reject::Halted))]
+    );
+    assert_eq!(rig.trade().stop_loss, d("50000"));
+    assert_eq!(rig.count("POST order"), 1);
+    assert_eq!(rig.applied(&reply("3", Action::CloseAll)).await, []);
+    rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty());
+}
+
+#[tokio::test]
+async fn a_followup_never_sells_the_owners_quantity() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().position("BTCUSDT", "LONG", d("0.5"));
+    let half = Action::ClosePartial(d("50"));
+    assert_eq!(
+        rig.applied(&reply("2", half)).await,
+        [(half, SkipReason::ForeignQuantity)]
+    );
+    assert_eq!(rig.count("POST order"), 1);
+}
+
+#[tokio::test]
+async fn too_many_followups_leave_only_close_all() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let mut trade = rig.trade();
+    trade.followups = (0..MAX_FOLLOWUPS)
+        .map(|i| format!("f{i}").try_into().unwrap())
+        .collect();
+    assert!(rig.trader().save(&trade));
+    let half = Action::ClosePartial(d("50"));
+    assert_eq!(
+        rig.applied(&reply("2", half)).await,
+        [(half, SkipReason::TooManyFollowups)]
+    );
+    assert_eq!(rig.applied(&reply("3", Action::CloseAll)).await, []);
+    rig.until_closed().await;
+    assert_eq!(rig.count("POST order"), 1);
+}
+
+#[tokio::test]
+async fn an_unwritten_followup_sends_nothing() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root ignores the directory mode
+    }
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let mode = |mode| fs::set_permissions(rig.dir.path(), fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let half = reply("2", Action::ClosePartial(d("50")));
+    let refused = rig.follow(&half).await;
+    mode(0o700).unwrap();
+    assert_eq!(refused, Err(BrokerError::StateUnavailable));
+    assert!(rig.trade().exits.is_empty() && rig.trade().followups.is_empty());
+    assert_eq!(rig.count("POST order"), 1);
 }
 
 // ---- ledger ----
@@ -1684,6 +2464,44 @@ async fn a_ledger_is_only_reset_behind_a_written_halt() {
     let (store, desk) = load(rig.dir.path());
     assert!(desk.halted.load(Ordering::SeqCst) && desk.ledger().was_reset());
     assert!(lock(&store).simulation.halt_state().persisted);
+}
+
+/// The first version had no follow-ups. An upgrade must not set its ledger
+/// aside while it names open trades.
+#[tokio::test]
+async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
+    let first = [
+        "strategy_id message_id posted_at_ms edited_at_ms opened_at_ms symbol side strategy",
+        "stop_loss tps risk taker_fee phase legs position_id remaining own_qty fill_since_ms",
+        "held_qty absent_since_ms excess_since_ms foreign protected_qty stop_attempts",
+        "close_attempts tp_planned_qty take_profits closed_at_ms realized_pnl issue",
+    ]
+    .join(" ");
+    let first: Vec<_> = first.split(' ').collect();
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let before = rig.trade();
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let trade = ledger["trades"][0].as_object_mut().unwrap();
+    let all = trade.len();
+    trade.retain(|name, _| first.contains(&name.as_str()));
+    assert_eq!(trade.len(), first.len());
+    assert!(all > first.len());
+    fs::write(&path, ledger.to_string()).unwrap();
+
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!rig.desk.halted.load(Ordering::SeqCst) && !rig.desk.ledger().was_reset());
+    let loaded = CopiedTrade {
+        leverage: before.leverage,
+        ..rig.trade()
+    };
+    assert_eq!(loaded, before);
+    assert!(rig.trader().pass().await);
+    assert!(rig.trade().status().protected);
+    let close = reply("2", Action::ClosePartial(d("50")));
+    assert_eq!(rig.applied(&close).await, []);
+    assert!(rig.trade().remaining < before.remaining);
 }
 
 #[tokio::test]
@@ -1880,6 +2698,20 @@ async fn open_and_flatten_over_the_socket() {
     let opened = ask(json!({"kind": "open", "request": request})).await;
     assert_eq!(opened["result"], "accepted", "{opened}");
     assert_eq!(opened["trade"]["protected"], true);
+    let mut request = serde_json::to_value(reply("2", Action::ClosePartial(d("50")))).unwrap();
+    let followed = ask(json!({"kind": "followup", "request": request})).await;
+    assert_eq!(followed["result"], "applied", "{followed}");
+    assert_eq!(followed["skipped"], json!([]));
+    assert_ne!(followed["trade"]["remaining"], followed["trade"]["filled"]);
+    let repeated = ask(json!({"kind": "followup", "request": request})).await;
+    assert_eq!(repeated, json!({"result": "duplicate"}));
+    request["message_id"] = json!("3");
+    request["actions"] = json!([{"update_sl": "48000"}]);
+    let loosened = ask(json!({"kind": "followup", "request": request})).await;
+    assert_eq!(
+        loosened["skipped"],
+        json!([{"action": {"update_sl": "48000"}, "reason": "risk_increasing"}])
+    );
     let halted = ask(json!({"kind": "halt", "flatten": true})).await;
     assert_eq!(halted["simulation"]["flatten_pending"], true);
     let status = loop {

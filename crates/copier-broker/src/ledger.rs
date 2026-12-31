@@ -14,7 +14,7 @@ use std::{
 };
 
 use jarvis_copier_risk::{Environment, RiskState, Strategy, Trade};
-use jarvis_weex::{ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
+use jarvis_weex::{AlgoOrder, ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -58,7 +58,17 @@ pub struct CopiedTrade {
     pub side: PositionSide,
     /// Exit settings from the mandate the trade was opened under.
     pub strategy: Strategy,
+    /// Trigger of the stop-loss that protects the position now.
     pub stop_loss: Decimal,
+    /// Where it should move to. It replaces `stop_loss` once orders at the
+    /// new trigger cover the position; only then are the old ones cancelled.
+    #[serde(default)]
+    pub new_stop: Option<Decimal>,
+    /// Other triggers used before: orders at these are leftovers to cancel.
+    #[serde(default)]
+    pub old_stops: Vec<Decimal>,
+    #[serde(default)]
+    pub tp1: Tp1,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
     /// Worst-case loss budgeted at entry. Counted as open risk until closed.
@@ -67,6 +77,20 @@ pub struct CopiedTrade {
     pub taker_fee: Decimal,
     pub phase: TradePhase,
     pub legs: Vec<Leg>,
+    #[serde(default)]
+    pub leverage: Option<u32>,
+    /// Resting entries are no longer wanted.
+    #[serde(default)]
+    pub cancel_entries: bool,
+    /// Orders of partial closes, each sent at most once.
+    #[serde(default)]
+    pub exits: Vec<Leg>,
+    /// Follow-up messages already handled for this trade.
+    #[serde(default)]
+    pub followups: Vec<MessageId>,
+    /// Filled quantity that went with an earlier position of this trade.
+    #[serde(default)]
+    pub gone_qty: Decimal,
     pub position_id: Option<u64>,
     /// Quantity of the position that is still open.
     pub remaining: Decimal,
@@ -96,7 +120,19 @@ pub struct CopiedTrade {
     pub issue: Option<TradeIssue>,
 }
 
-/// One entry order.
+/// TP1 as seen on the exchange, for a strategy that then moves the stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tp1 {
+    #[default]
+    Waiting,
+    /// Reached; the stop still has to move.
+    Hit,
+    /// The stop was sent to the entry, or was there or better already.
+    Handled,
+}
+
+/// One entry order or partial close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Leg {
@@ -200,6 +236,50 @@ impl CopiedTrade {
             .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
     }
 
+    /// A partial close has no final outcome yet.
+    pub fn exit_pending(&self) -> bool {
+        self.exits
+            .iter()
+            .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
+    }
+
+    fn closed_partly(&self) -> Decimal {
+        self.exits.iter().map(|leg| leg.filled).sum()
+    }
+
+    /// What partial closes sold is not ours any more, also while the position
+    /// does not show it yet.
+    pub fn take_off_exits(&mut self) {
+        let most = self.filled() - self.gone_qty - self.closed_partly();
+        self.own_qty = self.own_qty.min(most.max(Decimal::ZERO));
+    }
+
+    /// The position ended or was replaced: everything but `own_qty` is gone.
+    pub fn count_gone(&mut self) {
+        self.gone_qty = self.filled() - self.closed_partly() - self.own_qty;
+    }
+
+    /// The position is smaller than the entries and partial closes explain,
+    /// and a take-profit is no longer listed: it was reached. A take-profit
+    /// further out implies TP1 too.
+    pub fn take_profit_hit(&self, listed: &[AlgoOrder]) -> bool {
+        let reduced: Decimal = self
+            .exits
+            .iter()
+            .map(|leg| match leg.state {
+                LegState::Sent | LegState::Live => leg.quantity,
+                _ => leg.filled,
+            })
+            .sum();
+        self.filled() - self.gone_qty - reduced > self.remaining
+            && self.take_profits.iter().any(|tp| {
+                tp.confirmed
+                    && !listed
+                        .iter()
+                        .any(|order| order.client_algo_id == tp.client_algo_id)
+            })
+    }
+
     /// The side that closes the position.
     pub fn exit_side(&self) -> Side {
         match self.side {
@@ -228,7 +308,9 @@ impl CopiedTrade {
     /// Exit quantity found in `orders` (at most what was filled) and the PnL
     /// of that quantity after taker fees on both sides. Funding is not in
     /// it: WEEX reports that elsewhere. Exits from before the first entry
-    /// belong to an earlier trade. Numbers that overflow count as not found.
+    /// belong to an earlier trade. An order listed twice counts once, with
+    /// the largest quantity reported. Numbers that overflow count as not
+    /// found.
     pub fn realized(&self, orders: &[Order]) -> (Decimal, Decimal) {
         self.realized_checked(orders).unwrap_or_default()
     }
@@ -247,6 +329,8 @@ impl CopiedTrade {
                     && (order.time == 0 || order.time >= opened)
             })
             .collect();
+        exits.sort_by_key(|order| (order.order_id, std::cmp::Reverse(order.executed_qty)));
+        exits.dedup_by_key(|order| order.order_id);
         exits.sort_by_key(|order| order.time);
         let (mut quantity, mut pnl) = (Decimal::ZERO, Decimal::ZERO);
         for order in exits {
@@ -275,12 +359,19 @@ impl CopiedTrade {
             symbol: self.symbol.clone(),
             side: self.side,
             phase: self.phase,
-            reconciling: self.legs.iter().any(|leg| leg.state == LegState::Sent),
+            reconciling: self
+                .legs
+                .iter()
+                .chain(&self.exits)
+                .any(|leg| leg.state == LegState::Sent),
             protected: self.remaining > Decimal::ZERO && self.protected_qty >= self.remaining,
             filled: self.filled(),
             remaining: self.remaining,
             entry: self.entry().round_dp(10),
             stop_loss: self.stop_loss,
+            moving_stop_to: self.new_stop,
+            take_profits: self.tps.clone(),
+            leverage: self.leverage,
             opened_at_ms: self.opened_at_ms,
             closed_at_ms: self.closed_at_ms,
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
@@ -290,7 +381,7 @@ impl CopiedTrade {
 
     /// The trade as the risk checks see it. The whole entry budget counts as
     /// open risk until the trade is closed.
-    fn for_risk(&self) -> Option<Trade> {
+    pub fn for_risk(&self) -> Option<Trade> {
         Some(Trade {
             symbol: Symbol::new(&self.symbol).ok()?,
             channel: self.strategy_id.as_str().to_owned(),
@@ -300,7 +391,12 @@ impl CopiedTrade {
             quantity: self.remaining,
             open_risk: self.risk,
             position_id: self.position_id,
-            pending_entries: Vec::new(),
+            pending_entries: self
+                .legs
+                .iter()
+                .filter(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
+                .map(|leg| ClientOrderId::new(&leg.client_order_id).ok())
+                .collect::<Option<_>>()?,
             sl_order_ids: Vec::new(),
             tp_order_ids: Vec::new(),
         })
@@ -314,7 +410,8 @@ impl CopiedTrade {
             && self.remaining >= Decimal::ZERO
             && self.is_open() == self.closed_at_ms.is_none()
             && self.is_open() == self.realized_pnl.is_none()
-            && self.legs.iter().all(|leg| {
+            && self.new_stop.is_none_or(|stop| stop > Decimal::ZERO)
+            && self.legs.iter().chain(&self.exits).all(|leg| {
                 ClientOrderId::new(&leg.client_order_id).is_ok()
                     && leg.quantity > Decimal::ZERO
                     && leg.price > Decimal::ZERO
@@ -382,6 +479,16 @@ impl Ledger {
 
     pub fn find(&self, key: &str) -> Option<&CopiedTrade> {
         self.trades.iter().find(|trade| trade.key() == key)
+    }
+
+    /// This follow-up was handled before. With `base` an edited version of
+    /// one counts as the same message.
+    pub fn is_handled(&self, strategy_id: &StrategyId, id: &MessageId, base: bool) -> bool {
+        self.trades
+            .iter()
+            .filter(|trade| trade.strategy_id == *strategy_id)
+            .flat_map(|trade| &trade.followups)
+            .any(|seen| seen == id || (base && seen.base() == id.base()))
     }
 
     pub fn is_full(&self) -> bool {
