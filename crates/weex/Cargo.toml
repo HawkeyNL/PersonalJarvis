@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# `Client::loopback` for tests of dependent crates; never in a release build.
+test-util = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

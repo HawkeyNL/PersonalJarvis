@@ -15,28 +15,32 @@
 use std::{
     ffi::CString,
     path::PathBuf,
-    process::ExitCode,
     sync::{Arc, Mutex},
 };
 
 use jarvis_copier_broker::{
     creds,
+    exec::Desk,
     server::{self, Broker},
     state::Store,
     DEFAULT_SOCKET, DEFAULT_STATE_DIR,
 };
+use jarvis_copier_risk::Environment;
 use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn main() {
     jarvis_observability::init(true);
-    match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+    let code = match run().await {
+        Ok(()) => 0,
         Err(error) => {
             tracing::error!(%error, "copier broker stopped");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    // Not a return: dropping the runtime would wait for an order sequence
+    // that `serve` already gave up on. The next start reconciles it.
+    std::process::exit(code)
 }
 
 async fn run() -> Result<(), String> {
@@ -66,8 +70,15 @@ async fn run() -> Result<(), String> {
     }
     let live_enabled = creds::live_enabled(env(creds::LIVE_ENABLED_ENV).as_deref());
 
-    let store = Store::open(&state_dir, uid, time::OffsetDateTime::now_utc())
-        .map_err(|e| format!("open broker state: {e}"))?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut store =
+        Store::open(&state_dir, uid, now).map_err(|e| format!("open broker state: {e}"))?;
+    let mut desk = |environment| {
+        Desk::open(&state_dir, uid, environment, &mut store, now)
+            .map_err(|e| format!("open broker ledger: {e}"))
+    };
+    let simulation = desk(Environment::Simulation)?;
+    let production = desk(Environment::Production)?;
     let keys = creds::load_pinned_keys(credentials.as_deref());
     let clients = creds::build_clients(credentials.as_deref(), live_enabled);
     let available = clients.available();
@@ -78,6 +89,8 @@ async fn run() -> Result<(), String> {
         clients,
         live_enabled,
         core_uid,
+        simulation,
+        production,
     });
 
     let listener = server::bind(&socket).map_err(|e| format!("bind broker socket: {e}"))?;

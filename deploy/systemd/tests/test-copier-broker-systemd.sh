@@ -24,6 +24,13 @@ repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 unit=jarvis-copier-broker.service
 socket=/run/jarvis-copier-broker/broker.sock
 state=/var/lib/jarvis-copier-broker
+# systemd ignores a missing optional path, so two entries fused by a lost
+# space would drop both protections without an error.
+inaccessible=" $(sed -n 's/^InaccessiblePaths=//p' "$repo_dir/deploy/systemd/$unit") "
+for path in -/run/jarvis-page-reader -/run/jarvis-core-db-password; do
+    [[ $inaccessible == *" $path "* ]] || { echo "InaccessiblePaths lacks $path" >&2; exit 1; }
+done
+[[ ! $inaccessible =~ [^\ ]-/ ]] || { echo "InaccessiblePaths has fused entries" >&2; exit 1; }
 [[ -z $(systemctl list-unit-files --no-legend "$unit") && ! -e /run/jarvis-copier-broker && ! -e $state ]] || {
     echo "refusing to run on a host with a broker install" >&2
     exit 1
@@ -108,6 +115,7 @@ journal_has 'copier broker ready'
 [[ $(stat -c '%U:%G:%a' "$state") == jarvis-copier:jarvis-copier:700 ]]
 for env in simulation production; do
     [[ $(stat -c '%U:%a' "$state/state-$env.json") == jarvis-copier:600 ]]
+    [[ $(stat -c '%U:%a' "$state/ledger-$env.json") == jarvis-copier:600 ]]
 done
 [[ -n $(systemctl show -p IPAddressDeny --value "$unit") ]]
 
@@ -169,15 +177,22 @@ for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
     assert secret not in sys.argv[1], secret
 ' "$1" "$2"
 }
-check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset"]'
-check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset"]'
-# Root may halt but not change mandates; trading is not implemented yet.
+check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset","ledger_reset"]'
+check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset","ledger_reset"]'
+# Root may halt but not change mandates or trade.
 halted='{"halted":true,"flatten_pending":false,"persisted":true}'
 [[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == "{\"ok\":{\"simulation\":$halted,\"production\":$halted}}" ]]
 disable='{"kind":"disable","strategy_id":"ci","environment":"simulation"}'
 [[ $(ask "$disable" "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
 [[ $(ask "$disable" "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
-[[ $(ask '{"kind":"open","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"not_implemented"}}' ]]
+# No mandate and no live client: refused before any request to WEEX.
+open_line() {
+    printf '{"kind":"open","request":{"strategy_id":"ci","environment":"%s","message_id":"1","posted_at_ms":1,"intent":{"instrument":"BTCUSDT","side":"buy","entry":"market","sl":"1","tps":[]}}}' "$1"
+}
+[[ $(ask "$(open_line simulation)" "${core[@]}") == '{"error":{"code":"unknown_strategy"}}' ]]
+[[ $(ask "$(open_line production)" "${core[@]}") == '{"error":{"code":"environment_not_enabled"}}' ]]
+[[ $(ask "$(open_line simulation)" "${root[@]}") == '{"error":{"code":"peer_not_allowed"}}' ]]
+[[ $(ask '{"kind":"followup","strategy_id":"ci"}' "${core[@]}") == '{"error":{"code":"not_implemented"}}' ]]
 [[ $(ask '{"kind":"place_order"}' "${core[@]}") == '{"error":{"code":"invalid_request"}}' ]]
 # Another uid that can open the socket through the group gets nothing.
 [[ -z $(ask '{"kind":"status"}' --reuid=nobody --regid=jarvis --clear-groups) ]]

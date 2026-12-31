@@ -64,6 +64,19 @@ impl Client {
         )
     }
 
+    /// Client for a fake WEEX on this machine: plain HTTP to
+    /// `127.0.0.1:port` and nothing else.
+    #[cfg(feature = "test-util")]
+    pub fn loopback(
+        environment: Environment,
+        credentials: Credentials,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Self, WeexError> {
+        let base_url = format!("http://127.0.0.1:{port}");
+        Self::build(environment, base_url, credentials, false, timeout)
+    }
+
     fn build(
         environment: Environment,
         base_url: String,

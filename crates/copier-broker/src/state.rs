@@ -21,6 +21,10 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use jarvis_copier_risk::{Environment, Mandate};
@@ -38,7 +42,7 @@ pub fn state_file(environment: Environment) -> String {
     format!("state-{}.json", env_name(environment))
 }
 
-fn env_name(environment: Environment) -> &'static str {
+pub(crate) fn env_name(environment: Environment) -> &'static str {
     match environment {
         Environment::Simulation => "simulation",
         Environment::Production => "production",
@@ -209,6 +213,10 @@ pub struct EnvStore {
     reset: bool,
     /// The last halt is held in memory only: its write failed.
     halt_unpersisted: bool,
+    /// Mirror of `state.halt.halted` that order execution reads without the
+    /// store lock, immediately before every order. The server also raises
+    /// it before it waits for that lock; only a signed Resume lowers it.
+    halt_flag: Arc<AtomicBool>,
 }
 
 impl EnvStore {
@@ -234,10 +242,15 @@ impl EnvStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             environment,
+            halt_flag: Arc::new(AtomicBool::new(state.halt.halted)),
             state,
             reset,
             halt_unpersisted: false,
         })
+    }
+
+    pub fn halt_flag(&self) -> Arc<AtomicBool> {
+        self.halt_flag.clone()
     }
 
     pub fn environment(&self) -> Environment {
@@ -256,6 +269,7 @@ impl EnvStore {
     /// Always accepted. The halt holds in memory even when the write fails;
     /// [`HaltState::persisted`] says whether it was written.
     pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> HaltState {
+        self.halt_flag.store(true, Ordering::SeqCst);
         self.state.halt = Halt {
             halted: true,
             since_ms: now_ms(now),
@@ -280,6 +294,9 @@ impl EnvStore {
         if signed.expected_state()? != self.state.halt_sha256() {
             return Err(BrokerError::StateChanged);
         }
+        if self.state.halt.flatten_pending {
+            return Err(BrokerError::FlattenPending);
+        }
         let mut next = self.state.clone();
         consume(&mut next, signed, now)?;
         next.halt = Halt {
@@ -288,7 +305,19 @@ impl EnvStore {
             flatten_pending: false,
         };
         self.commit(next)?;
+        self.halt_flag.store(false, Ordering::SeqCst);
         Ok(self.halt_state())
+    }
+
+    /// Every copied trade is closed: the flatten asked for by the halt of
+    /// `since_ms` is done. A later halt keeps its own pending flatten.
+    pub fn flatten_done(&mut self, since_ms: u64) -> Result<(), BrokerError> {
+        let mut next = self.state.clone();
+        if !next.halt.flatten_pending || next.halt.since_ms != since_ms {
+            return Ok(());
+        }
+        next.halt.flatten_pending = false;
+        self.commit(next)
     }
 
     /// Enable or replace a strategy's mandate. A production mandate needs
@@ -427,6 +456,7 @@ fn status_of(id: &StrategyId, record: &StrategyRecord) -> StrategyStatus {
         environment: record.mandate.environment,
         expires_at_ms: record.mandate.expires_at_ms,
         mandate_sha256: hex::encode(record_sha256(Some(record))),
+        disabled_reason: None,
     }
 }
 
@@ -552,7 +582,7 @@ pub fn check_tighter(current: &Mandate, new: &Mandate) -> Result<(), &'static st
 
 /// `None` for a missing file and for anything unsafe or unparsable, which
 /// is then set aside as `<name>.corrupt`.
-fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T> {
+pub(crate) fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T> {
     let path = dir.join(name);
     let read = || -> io::Result<T> {
         let file = fs::OpenOptions::new()
@@ -588,7 +618,7 @@ fn load<T: DeserializeOwned>(dir: &Path, name: &str, owner_uid: u32) -> Option<T
 /// Move a rejected file out of the way and keep it for inspection; best
 /// effort. The first copy is never overwritten; a repeated reset replaces
 /// only the latest one, so at most two copies are kept.
-fn set_aside(dir: &Path, name: &str) {
+pub(crate) fn set_aside(dir: &Path, name: &str) {
     let source = dir.join(name);
     if fs::symlink_metadata(&source).is_err() {
         return;
@@ -739,6 +769,8 @@ mod tests {
         assert!(reply.simulation.halted && reply.simulation.flatten_pending);
         assert!(reply.production.halted && reply.production.flatten_pending);
         // A corrupt production state resets only production.
+        let since = store.simulation.state().halt.since_ms;
+        store.simulation.flatten_done(since).unwrap();
         let resume = sign(&key, device_id, resume_grant(&store.simulation), now());
         store
             .simulation
@@ -903,6 +935,28 @@ mod tests {
         // A later halt without flatten keeps the pending flatten.
         let mut store = reloaded;
         assert!(store.halt(false, now()).flatten_pending);
+    }
+
+    #[test]
+    fn resume_waits_for_the_flatten() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let flag = store.halt_flag();
+        store.halt(true, now());
+        let resume = |store: &mut EnvStore| {
+            let resume = sign(&key, device_id, resume_grant(store), now());
+            store.resume(&resume, Some(&keys), now())
+        };
+        assert_eq!(resume(&mut store), Err(BrokerError::FlattenPending));
+        // A flatten of an earlier halt does not clear a later one.
+        let since = store.state().halt.since_ms;
+        store.flatten_done(since - 1).unwrap();
+        assert!(store.state().halt.flatten_pending);
+        store.flatten_done(since).unwrap();
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(!resume(&mut store).unwrap().halted);
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]

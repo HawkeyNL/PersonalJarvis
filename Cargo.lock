@@ -1971,6 +1971,7 @@ dependencies = [
  "jarvis-copier-risk",
  "jarvis-observability",
  "jarvis-privileged",
+ "jarvis-signal-template",
  "jarvis-weex",
  "libc",
  "rust_decimal",
@@ -2221,6 +2222,29 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jarvis-signal-ingest"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "jarvis-observability",
+ "libc",
+ "log",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
