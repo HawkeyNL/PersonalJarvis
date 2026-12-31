@@ -1,7 +1,8 @@
-//! Client for the local `jarvis-signal-ingest`: servers, channels and message
-//! history over its peer-uid checked Unix socket (docs/SIGNAL_INGEST.md). One
+//! Client for the local `jarvis-signal-ingest`: servers, channels, message
+//! history and the live stream over its peer-uid checked Unix socket (docs/SIGNAL_INGEST.md). One
 //! JSON request line, then one or more JSON reply lines.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::net::UnixStream;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
+use uuid::Uuid;
 
 /// Below the app's own 60 s. The ingest may wait longer for Discord's rate
 /// limit; a list then fails and a history stops early.
 const DEADLINE: Duration = Duration::from_secs(50);
 /// Everything read for one request. 5000 ordinary messages are about 2 MB.
 const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
+/// The stream sends a ping after 15 quiet seconds, so this is a dead one.
+const MAX_SILENCE: Duration = Duration::from_secs(45);
 pub const MAX_MESSAGES: usize = 5000;
 pub const MAX_GUILDS: usize = 200;
 pub const MAX_CHANNELS: usize = 500;
@@ -59,9 +63,9 @@ pub struct HistoryMessage {
     /// The ingest does not send it.
     author_name: Option<String>,
     pub content: String,
-    created_at_ms: i64,
+    pub(super) created_at_ms: i64,
     /// Set when the text is not the one first posted.
-    edited_at_ms: Option<i64>,
+    pub(super) edited_at_ms: Option<i64>,
     pub has_attachments: bool,
     /// `content` is only what the author added, if anything.
     pub forwarded: bool,
@@ -98,10 +102,10 @@ pub struct History {
 }
 
 #[derive(Deserialize)]
-struct WireMessage {
-    message_id: String,
-    channel_id: String,
-    author_id: Option<String>,
+pub(super) struct WireMessage {
+    pub message_id: String,
+    pub channel_id: String,
+    pub author_id: Option<String>,
     content: Option<String>,
     content_truncated: bool,
     reply_to: Option<String>,
@@ -124,6 +128,110 @@ enum Line<T> {
     Error(IngestError),
     Message(WireMessage),
     End(End),
+    Event(Event),
+    Gap(WireGap),
+    Ping(IgnoredAny),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EventKind {
+    Create,
+    Update,
+    Delete,
+}
+
+/// A message in the live stream.
+#[derive(Deserialize)]
+pub(super) struct Event {
+    pub seq: u64,
+    pub kind: EventKind,
+    /// Fetched or replayed after a lost connection.
+    pub backfilled: bool,
+    #[serde(flatten)]
+    pub message: WireMessage,
+}
+
+/// Messages may be missing up to and including `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct WireGap {
+    pub seq: u64,
+    reason: GapReason,
+    channel_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GapReason {
+    BackfillIncomplete,
+    Undecodable,
+    /// Every other reason, known or not.
+    #[serde(other)]
+    Everywhere,
+}
+
+impl WireGap {
+    /// The one channel it is about, or `None` when it counts for all. A lost
+    /// session is reported per channel but concerns them all.
+    pub fn only_in(&self) -> Option<&str> {
+        match self.reason {
+            GapReason::BackfillIncomplete | GapReason::Undecodable => self.channel_id.as_deref(),
+            GapReason::Everywhere => None,
+        }
+    }
+}
+
+pub(super) enum Streamed {
+    Event(Event),
+    Gap(WireGap),
+    Ping,
+}
+
+/// A channel in the ingest's allowlist.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct Followed {
+    pub guild_id: String,
+    pub channel_id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Status {
+    pub instance_id: Uuid,
+    pub channels: Vec<Followed>,
+    pub next_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct SetReply {
+    channels: Vec<Followed>,
+}
+
+#[derive(Deserialize)]
+struct SubscribeReply {
+    instance_id: Uuid,
+}
+
+/// The live stream. Dropping it ends the subscription.
+pub(super) struct Subscription {
+    pub instance_id: Uuid,
+    lines: Lines,
+}
+
+impl Subscription {
+    /// Safe to cancel: a half-read line is continued by the next call.
+    pub async fn next(&mut self) -> Result<Streamed, IngestError> {
+        self.lines.reader.get_mut().set_limit(MAX_REPLY_BYTES);
+        let line = timeout(MAX_SILENCE, self.lines.next::<IgnoredAny>())
+            .await
+            .map_err(|_| IngestError::Timeout)??;
+        match line {
+            Some(Line::Event(event)) => Ok(Streamed::Event(event)),
+            Some(Line::Gap(gap)) => Ok(Streamed::Gap(gap)),
+            Some(Line::Ping(_)) => Ok(Streamed::Ping),
+            Some(Line::Error(error)) => Err(error),
+            _ => Err(IngestError::Unavailable),
+        }
+    }
 }
 
 /// A Discord id: 1 to 20 digits.
@@ -156,15 +264,7 @@ impl IngestClient {
     }
 
     async fn list(&self, request: Value, max: usize) -> Result<Vec<Named>, IngestError> {
-        let mut listed: Vec<Named> = tokio::time::timeout(DEADLINE, async {
-            match self.send(request).await?.next().await? {
-                Some(Line::Ok(listed)) => Ok(listed),
-                Some(Line::Error(error)) => Err(error),
-                _ => Err(IngestError::Unavailable),
-            }
-        })
-        .await
-        .map_err(|_| IngestError::Timeout)??;
+        let mut listed: Vec<Named> = self.call(request, DEADLINE).await?;
         if !listed.iter().all(|entry| is_id(&entry.id)) {
             return Err(IngestError::Unavailable);
         }
@@ -174,6 +274,67 @@ impl IngestClient {
             entry.name = entry.name.chars().take(MAX_NAME_CHARS).collect();
         }
         Ok(listed)
+    }
+
+    pub(super) async fn status(&self, limit: Duration) -> Result<Status, IngestError> {
+        self.call(json!({"kind": "status"}), limit).await
+    }
+
+    /// Replace the allowlist. After an error it may still be applied.
+    pub(super) async fn set_channels(
+        &self,
+        channels: &BTreeSet<Followed>,
+        limit: Duration,
+    ) -> Result<(), IngestError> {
+        let request = json!({"kind": "set_channels", "channels": channels});
+        let reply: SetReply = self.call(request, limit).await?;
+        if reply.channels.into_iter().collect::<BTreeSet<_>>() != *channels {
+            return Err(IngestError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Follow the stream after `position`, an instance and its `seq`.
+    pub(super) async fn subscribe(
+        &self,
+        position: Option<(Uuid, u64)>,
+    ) -> Result<Subscription, IngestError> {
+        let request = json!({
+            "kind": "subscribe",
+            "after_seq": position.map_or(0, |(_, seq)| seq),
+            "instance_id": position.map(|(instance_id, _)| instance_id),
+        });
+        let (lines, reply): (_, SubscribeReply) = self.open(request, DEADLINE).await?;
+        Ok(Subscription {
+            instance_id: reply.instance_id,
+            lines,
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        request: Value,
+        limit: Duration,
+    ) -> Result<T, IngestError> {
+        self.open(request, limit).await.map(|(_, reply)| reply)
+    }
+
+    /// Send a request and read its `ok` line. More lines may follow.
+    async fn open<T: DeserializeOwned>(
+        &self,
+        request: Value,
+        limit: Duration,
+    ) -> Result<(Lines, T), IngestError> {
+        timeout(limit, async {
+            let mut lines = self.send(request).await?;
+            match lines.next().await? {
+                Some(Line::Ok(reply)) => Ok((lines, reply)),
+                Some(Line::Error(error)) => Err(error),
+                _ => Err(IngestError::Unavailable),
+            }
+        })
+        .await
+        .map_err(|_| IngestError::Timeout)?
     }
 
     /// At most [`MAX_MESSAGES`]. When time or space runs out, or the ingest
@@ -236,23 +397,30 @@ impl IngestClient {
         }
         // A busy ingest may answer and close before it reads the request.
         let _ = stream.write_all(format!("{request}\n").as_bytes()).await;
-        Ok(Lines(BufReader::new(stream.take(MAX_REPLY_BYTES))))
+        Ok(Lines {
+            reader: BufReader::new(stream.take(MAX_REPLY_BYTES)),
+            line: Vec::new(),
+        })
     }
 }
 
-struct Lines(BufReader<Take<UnixStream>>);
+struct Lines {
+    reader: BufReader<Take<UnixStream>>,
+    /// The part of the current line that was read.
+    line: Vec<u8>,
+}
 
 impl Lines {
     /// The next line, or `None` when [`MAX_REPLY_BYTES`] were read. An answer
     /// that just stops is an error.
     async fn next<T: DeserializeOwned>(&mut self) -> Result<Option<Line<T>>, IngestError> {
-        let mut line = Vec::new();
-        self.0
-            .read_until(b'\n', &mut line)
+        self.reader
+            .read_until(b'\n', &mut self.line)
             .await
             .map_err(|_| IngestError::Unavailable)?;
+        let line = std::mem::take(&mut self.line);
         if line.last() != Some(&b'\n') {
-            return match self.0.get_ref().limit() {
+            return match self.reader.get_ref().limit() {
                 0 => Ok(None),
                 _ => Err(IngestError::Unavailable),
             };
@@ -266,7 +434,7 @@ impl Lines {
 
 impl WireMessage {
     /// `None` for a message the copier cannot use.
-    fn checked(self) -> Option<HistoryMessage> {
+    pub(super) fn checked(self) -> Option<HistoryMessage> {
         let mut content = self.content.unwrap_or_default();
         let mut truncated = self.content_truncated;
         let mut units = 0;
@@ -494,6 +662,68 @@ mod tests {
         let guild = serde_json::to_value(guild).unwrap();
         assert_eq!(guild, json!({"id": "1", "name": "n"}));
 
+        same_fields::<Status>(
+            real::gateway::Shared::new(None, vec![], "/".into(), false).status(),
+            &[
+                "version",
+                "state",
+                "issues",
+                "connected_since_ms",
+                "last_disconnect",
+                "last_close_code",
+            ],
+        );
+        same_fields::<Followed>(
+            real::Channel {
+                guild_id: id("1"),
+                channel_id: id("2"),
+            },
+            &[],
+        );
+        let reply = real::SubscribeReply {
+            instance_id: Uuid::nil(),
+            next_seq: 1,
+        };
+        same_fields::<SubscribeReply>(reply, &["next_seq"]);
+        same_fields::<SetReply>(real::ChannelsReply { channels: vec![] }, &[]);
+        let gap = |reason, channel_id| real::Gap {
+            seq: 7,
+            reason,
+            channel_id,
+        };
+        same_fields::<WireGap>(gap(real::GapReason::Overflow, None), &[]);
+        // `Event` is flattened, so its own fields are compared by hand.
+        let event = real::Event {
+            seq: 7,
+            kind: real::EventKind::Update,
+            backfilled: true,
+            message: real_message(),
+        };
+        let event = serde_json::to_value(event).unwrap();
+        let message = serde_json::to_value(real_message()).unwrap();
+        let own = event.as_object().unwrap().keys();
+        let own: Vec<_> = own.filter(|key| message.get(*key).is_none()).collect();
+        assert_eq!(own, ["backfilled", "kind", "seq"]);
+
+        // Which gaps count for one channel only. No wildcard here either.
+        for reason in [
+            real::GapReason::Restarted,
+            real::GapReason::Overflow,
+            real::GapReason::SessionLost,
+            real::GapReason::BackfillIncomplete,
+            real::GapReason::Undecodable,
+        ] {
+            let one = match reason {
+                real::GapReason::Restarted
+                | real::GapReason::Overflow
+                | real::GapReason::SessionLost => None,
+                real::GapReason::BackfillIncomplete | real::GapReason::Undecodable => Some("2"),
+            };
+            let sent = serde_json::to_value(gap(reason, Some(id("2")))).unwrap();
+            let read: WireGap = serde_json::from_value(sent).unwrap();
+            assert_eq!(read.only_in(), one, "{reason:?}");
+        }
+
         // No wildcard: a new code has to be placed here.
         let core = |error| match error {
             real::IngestError::Busy => IngestError::Busy,
@@ -613,5 +843,85 @@ mod tests {
                 "forwarded": true,
             })
         );
+    }
+
+    /// Against the ingest's real server, without Discord behind it.
+    #[tokio::test]
+    async fn the_live_stream_is_followed_and_resumed() {
+        use jarvis_signal_ingest::{gateway::Shared, server, EventKind as Kind, GapReason};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("ingest.sock");
+        let shared = Shared::new(None, vec![], dir.path().into(), false);
+        let shared = std::sync::Arc::new(shared);
+        tokio::spawn(server::serve(
+            server::bind(&socket).unwrap(),
+            shared.clone(),
+            own_uid(),
+            std::future::pending(),
+        ));
+        let client = IngestClient::new(socket, own_uid());
+        let limit = Duration::from_secs(5);
+
+        let list = BTreeSet::from([Followed {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+        }]);
+        client.set_channels(&list, limit).await.unwrap();
+        let status = client.status(limit).await.unwrap();
+        assert_eq!(status.channels, Vec::from_iter(list));
+        assert_eq!(
+            (status.instance_id, status.next_seq),
+            (shared.hub.instance_id, 1)
+        );
+
+        let mut stream = client.subscribe(None).await.unwrap();
+        assert_eq!(stream.instance_id, status.instance_id);
+        // A cancelled wait loses nothing.
+        let wait = timeout(Duration::from_millis(20), stream.next()).await;
+        assert!(wait.is_err());
+        shared.hub.publish(Kind::Create, true, real_message());
+        let Ok(Streamed::Event(event)) = stream.next().await else {
+            panic!("no event");
+        };
+        assert_eq!((event.seq, event.kind), (1, EventKind::Create));
+        assert!(event.backfilled && event.message.forwarded);
+        // Its place is free once the first one is gone.
+        assert!(matches!(
+            client.subscribe(None).await.map(drop),
+            Err(IngestError::Busy)
+        ));
+        drop(stream);
+
+        let channel = real_message().channel_id;
+        shared.hub.gap(GapReason::Undecodable, channel);
+        let position = Some((status.instance_id, 1));
+        let mut stream = loop {
+            match client.subscribe(position).await {
+                Err(IngestError::Busy) => tokio::task::yield_now().await,
+                other => break other.unwrap(),
+            }
+        };
+        let Ok(Streamed::Gap(gap)) = stream.next().await else {
+            panic!("no gap");
+        };
+        assert_eq!((gap.seq, gap.only_in()), (2, Some("2")));
+    }
+
+    /// The reader stops waiting halfway a line when the channels change.
+    #[tokio::test]
+    async fn a_cancelled_wait_keeps_half_a_line() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut stream = Subscription {
+            instance_id: Uuid::nil(),
+            lines: Lines {
+                reader: BufReader::new(ours.take(MAX_REPLY_BYTES)),
+                line: Vec::new(),
+            },
+        };
+        theirs.write_all(b"{\"ping\":{\"st").await.unwrap();
+        let wait = timeout(Duration::from_millis(20), stream.next()).await;
+        assert!(wait.is_err());
+        theirs.write_all(b"ate\":\"idle\"}}\n").await.unwrap();
+        assert!(matches!(stream.next().await, Ok(Streamed::Ping)));
     }
 }

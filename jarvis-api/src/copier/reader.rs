@@ -1,0 +1,323 @@
+//! The one reader of the ingest stream. It keeps the ingest's channel list
+//! equal to the active channels and records what each message was read as. It
+//! sends nothing anywhere: no order follows from a recorded signal here.
+//!
+//! The cursor moves only after an event is recorded. On any failure the reader
+//! reconnects from the saved cursor, so an event can come twice but is never
+//! lost without a gap.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jarvis_signal_template::{Outcome, SkipReason};
+use jarvis_store::Database;
+use time::OffsetDateTime;
+use tokio::time::{sleep, timeout, Instant};
+use uuid::Uuid;
+
+use super::config::ApprovedConfig;
+use super::ingest::{Event, EventKind, Followed, IngestError, Streamed, WireGap};
+use super::store::{self, CopierStoreError, Cursor, Gap, Signal};
+use super::{link, Copier};
+
+/// For the database work of one step.
+const DB_TIMEOUT: Duration = Duration::from_secs(10);
+/// For the ingest to apply a channel list. Until then a new channel may still
+/// miss messages, so its gap ends this much later.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Between two tries to bring the channel list up to date.
+const SYNC_RETRY: Duration = Duration::from_secs(30);
+const MIN_WAIT: Duration = Duration::from_secs(1);
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// An event that fails this often while the database works is given up.
+const MAX_FAILURES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadError {
+    Ingest(IngestError),
+    Database,
+}
+
+impl From<IngestError> for ReadError {
+    fn from(error: IngestError) -> Self {
+        Self::Ingest(error)
+    }
+}
+
+impl From<CopierStoreError> for ReadError {
+    fn from(_: CopierStoreError) -> Self {
+        Self::Database
+    }
+}
+
+struct Reader {
+    db: Database,
+    copier: Arc<Copier>,
+    /// Channels being added whose list may be applied late: their gap has to
+    /// be saved again.
+    unconfirmed: BTreeSet<Followed>,
+    /// The event that failed last, and how often.
+    failed: (Uuid, u64, u32),
+}
+
+/// Start the reader; one per process and ingest.
+pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
+    let reader = Reader {
+        db,
+        copier,
+        unconfirmed: BTreeSet::new(),
+        failed: (Uuid::nil(), 0, 0),
+    };
+    tokio::spawn(reader.run())
+}
+
+async fn bounded<T, E: Into<ReadError>>(
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, ReadError> {
+    match timeout(DB_TIMEOUT, work).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(ReadError::Database),
+    }
+}
+
+impl Reader {
+    async fn run(mut self) {
+        let mut wait = MIN_WAIT;
+        let mut logged = None;
+        loop {
+            let started = Instant::now();
+            let Err(error) = self.follow().await;
+            if started.elapsed() > MAX_WAIT {
+                wait = MIN_WAIT;
+                logged = None;
+            }
+            // Once per kind of failure, not once per try.
+            if logged != Some(error) {
+                tracing::warn!(?error, "the copier does not read signals; trying again");
+                logged = Some(error);
+            }
+            sleep(wait).await;
+            wait = (wait * 2).min(MAX_WAIT);
+        }
+    }
+
+    /// Follow the stream until something fails.
+    async fn follow(&mut self) -> Result<std::convert::Infallible, ReadError> {
+        let copier = self.copier.clone();
+        // A list that cannot be set does not stop the channels already in it.
+        let mut stale = !self.try_sync().await;
+        let mut retry_at = Instant::now() + SYNC_RETRY;
+
+        let stored = bounded(store::cursor(&self.db)).await?;
+        let position = stored.map(|cursor| (cursor.instance_id, cursor.seq));
+        let mut stream = copier.ingest.subscribe(position).await?;
+        let mut cursor = match stored {
+            Some(cursor) if cursor.instance_id == stream.instance_id => cursor,
+            _ => {
+                let cursor = Cursor {
+                    instance_id: stream.instance_id,
+                    seq: 0,
+                    last_gap_seq: 0,
+                    last_gap_at: later(stored.as_ref()),
+                };
+                bounded(store::save_cursor(&self.db, &cursor)).await?;
+                cursor
+            }
+        };
+        tracing::info!("the copier reads signals");
+        loop {
+            tokio::select! {
+                line = stream.next() => match line? {
+                    Streamed::Event(event) => self.event(&mut cursor, event).await?,
+                    Streamed::Gap(gap) => self.gap(&mut cursor, &gap).await?,
+                    // At least every 15 s, so a stale list is retried.
+                    Streamed::Ping => {}
+                },
+                () = copier.changed.notified() => {
+                    stale = true;
+                    retry_at = Instant::now();
+                }
+            }
+            if stale && Instant::now() >= retry_at {
+                stale = !self.try_sync().await;
+                retry_at = Instant::now() + SYNC_RETRY;
+            }
+        }
+    }
+
+    async fn try_sync(&mut self) -> bool {
+        let synced = self.sync_channels().await;
+        if let Err(error) = &synced {
+            tracing::warn!(?error, "the copier's channel list is not applied yet");
+        }
+        synced.is_ok()
+    }
+
+    /// Make the ingest follow exactly the active channels. What was posted in
+    /// a channel before it is followed is never fetched and no gap line says
+    /// so. The gap is saved first and ends only when the call has, so a crash
+    /// in between leaves no hole.
+    async fn sync_channels(&mut self) -> Result<(), ReadError> {
+        let wanted: BTreeSet<Followed> = bounded(store::channels(&self.db))
+            .await?
+            .into_iter()
+            .filter(|channel| channel.active_version.is_some())
+            .map(|channel| Followed {
+                guild_id: channel.guild_id,
+                channel_id: channel.id,
+            })
+            .collect();
+        let status = self.copier.ingest.status(APPLY_TIMEOUT).await?;
+        let current: BTreeSet<Followed> = status.channels.into_iter().collect();
+        self.unconfirmed
+            .extend(wanted.difference(&current).cloned());
+        let deadline = Instant::now() + APPLY_TIMEOUT;
+        let gap = Gap {
+            instance_id: status.instance_id,
+            seq: status.next_seq.saturating_sub(1),
+            at: OffsetDateTime::now_utc() + APPLY_TIMEOUT,
+        };
+        for channel in &self.unconfirmed {
+            bounded(store::save_gap(&self.db, &channel.channel_id, &gap)).await?;
+        }
+        if wanted != current {
+            // The time the gaps took to save counts too.
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.copier.ingest.set_channels(&wanted, left).await?;
+        }
+        self.unconfirmed.clear();
+        Ok(())
+    }
+
+    async fn gap(&self, cursor: &mut Cursor, gap: &WireGap) -> Result<(), ReadError> {
+        match gap.only_in() {
+            Some(channel) => self.channel_gap(cursor, channel, gap.seq).await?,
+            None => {
+                cursor.last_gap_seq = gap.seq;
+                cursor.last_gap_at = later(Some(cursor));
+            }
+        }
+        cursor.seq = gap.seq;
+        bounded(store::save_cursor(&self.db, cursor)).await
+    }
+
+    async fn channel_gap(
+        &self,
+        cursor: &Cursor,
+        channel_id: &str,
+        seq: u64,
+    ) -> Result<(), ReadError> {
+        let gap = Gap {
+            instance_id: cursor.instance_id,
+            seq,
+            at: OffsetDateTime::now_utc(),
+        };
+        bounded(store::save_gap(&self.db, channel_id, &gap)).await
+    }
+
+    async fn event(&mut self, cursor: &mut Cursor, event: Event) -> Result<(), ReadError> {
+        let seq = event.seq;
+        let channel_id = event.message.channel_id.clone();
+        if let Err(error) = bounded(self.record(cursor, event)).await {
+            let (instance_id, failed, times) = self.failed;
+            let again = (instance_id, failed) == (cursor.instance_id, seq);
+            let times = if again { times + 1 } else { 1 };
+            self.failed = (cursor.instance_id, seq, times);
+            if times < MAX_FAILURES {
+                return Err(error);
+            }
+            // Only when the database takes this is the event itself at fault.
+            self.channel_gap(cursor, &channel_id, seq).await?;
+            tracing::error!(
+                seq,
+                "a copier message could not be stored; skipped with a gap"
+            );
+        }
+        cursor.seq = seq;
+        // ponytail: one write per message in the followed channels, also those
+        // of other people. Save less often if a channel is ever that busy.
+        bounded(store::save_cursor(&self.db, cursor)).await
+    }
+
+    /// Record what the message says. One that should have been read but was
+    /// not leaves a gap in its channel.
+    async fn record(&self, cursor: &Cursor, event: Event) -> Result<(), ReadError> {
+        // A signal stays the last one after it is deleted: a follow-up then
+        // finds a trade that is gone, not an older one.
+        if event.kind == EventKind::Delete {
+            return Ok(());
+        }
+        let mut message = event.message;
+        let channel_id = message.channel_id.clone();
+        let unread = || self.channel_gap(cursor, &channel_id, event.seq);
+        // ponytail: verified and compiled again for every message. Measure
+        // before caching: a cache must notice a revoked device.
+        let config = match ApprovedConfig::load(&self.db, &channel_id).await {
+            Ok(Some(config)) => config,
+            Err(error) if error.is_unavailable() => return Err(ReadError::Database),
+            Ok(None) | Err(_) => return unread().await,
+        };
+        if message.author_id.is_none() {
+            // A partial edit. An allowed author's message is stored already,
+            // or it is from before a gap.
+            let known = store::signal(&self.db, &message.message_id).await?;
+            let Some(known) = known else { return Ok(()) };
+            message.author_id = Some(known.signal.author_id);
+        }
+        let Some(mut message) = message.checked() else {
+            return unread().await;
+        };
+        let outcome = link::read(config.config().template(), &mut message);
+        if outcome == Outcome::Skipped(SkipReason::AuthorNotAllowed) {
+            return Ok(());
+        }
+        let Some(posted_at) = from_ms(message.created_at_ms) else {
+            return unread().await;
+        };
+        let mut target = None;
+        let mut reason = None;
+        if let Outcome::Followup { reply_to, .. } = &outcome {
+            let author = &message.author_id;
+            let candidate = link::stored_candidate(
+                &self.db,
+                &channel_id,
+                author,
+                posted_at,
+                reply_to.as_deref(),
+            );
+            match link::target(candidate.await?) {
+                Ok(entry) => target = Some(entry),
+                Err(none) => reason = Some(none.code().to_owned()),
+            }
+        }
+        let signal = Signal {
+            id: message.message_id,
+            channel_id,
+            author_id: message.author_id,
+            seq: event.seq,
+            instance_id: cursor.instance_id,
+            posted_at,
+            edited_at: message.edited_at_ms.and_then(from_ms),
+            received_at: OffsetDateTime::now_utc(),
+            backfilled: event.backfilled,
+            signal_like: link::is_signal_like(&outcome),
+            outcome,
+            reason,
+            target_message_id: target,
+            config_version: config.version(),
+        };
+        Ok(store::record_signal(&self.db, &signal).await?)
+    }
+}
+
+/// Now, but never before the last gap: the clock can be set back.
+fn later(cursor: Option<&Cursor>) -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    cursor.map_or(now, |cursor| cursor.last_gap_at.max(now))
+}
+
+fn from_ms(ms: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+}
