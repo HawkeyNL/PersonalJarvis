@@ -96,7 +96,8 @@ DEFINE TABLE IF NOT EXISTS copier_cursor SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_cursor TYPE string ASSERT record::id($value) = 'ingest';
 DEFINE FIELD instance_id ON copier_cursor TYPE string ASSERT $value = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 DEFINE FIELD seq ON copier_cursor TYPE int ASSERT $value >= 0;
-DEFINE FIELD last_gap_seq ON copier_cursor TYPE option<int> ASSERT $value = NONE OR $value >= 0;
+DEFINE FIELD last_gap_seq ON copier_cursor TYPE int ASSERT $value >= 0;
+DEFINE FIELD last_gap_at ON copier_cursor TYPE datetime;
 DEFINE FIELD updated_at ON copier_cursor TYPE datetime;
 
 UPDATE schema_version:baseline SET version = 28, applied_at = time::now();
