@@ -7,7 +7,10 @@ use std::{
     io::Write as _,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,12 +27,12 @@ use jarvis_weex::Client;
 
 use crate::{
     creds::Clients,
-    exec::{clock_ms, pass_without_client, Desk, Trader},
-    ledger::{signal_key, LedgerStore},
+    exec::{clock_ms, lock, pass_without_client, Desk, Trader},
+    ledger::{signal_key, CopiedTrade, LedgerStore},
     signed::PinnedKeys,
     state::{EnvStore, Store},
-    BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, Reply, StatusReply,
-    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, MessageId, Reply,
+    StatusReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -62,6 +65,69 @@ pub struct Broker {
     pub core_uid: u32,
     pub simulation: Desk,
     pub production: Desk,
+    pub requests: Requests,
+}
+
+/// Requests that can still change a trade.
+#[derive(Default)]
+pub struct Requests {
+    /// Accepted connections whose request is not read yet.
+    reading: AtomicUsize,
+    /// Signals that an Open or a follow-up is waiting or running for. A
+    /// signal is listed once for each request.
+    running: Mutex<Vec<(Environment, String)>>,
+}
+
+/// Counts in [`Requests::reading`] for as long as it lives.
+struct Reading(Arc<Broker>);
+
+impl Reading {
+    fn new(broker: &Arc<Broker>) -> Self {
+        broker.requests.reading.fetch_add(1, Ordering::SeqCst);
+        Self(broker.clone())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.requests.reading.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Is listed in [`Requests::running`] for as long as it lives.
+struct Running {
+    broker: Arc<Broker>,
+    signal: (Environment, String),
+}
+
+impl Running {
+    fn new(broker: &Arc<Broker>, request: &BrokerRequest) -> Option<Self> {
+        let signal = match request {
+            BrokerRequest::Open { request } => (
+                request.environment,
+                signal_key(&request.strategy_id, &request.message_id),
+            ),
+            BrokerRequest::Followup { request } => (
+                request.environment,
+                signal_key(&request.strategy_id, &request.target_message_id),
+            ),
+            _ => return None,
+        };
+        lock(&broker.requests.running).push(signal.clone());
+        Some(Self {
+            broker: broker.clone(),
+            signal,
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = lock(&self.broker.requests.running);
+        if let Some(i) = running.iter().position(|signal| *signal == self.signal) {
+            running.swap_remove(i);
+        }
+    }
 }
 
 impl Broker {
@@ -69,6 +135,29 @@ impl Broker {
         match environment {
             Environment::Simulation => (&self.simulation, self.clients.simulation.as_ref()),
             Environment::Production => (&self.production, self.clients.production.as_ref()),
+        }
+    }
+
+    /// What became of a signal. The order matters: a request is counted as
+    /// being read until it is listed as running, and is listed until the
+    /// ledger has what it did.
+    fn trade(
+        &self,
+        environment: Environment,
+        key: String,
+        followup_id: Option<&MessageId>,
+    ) -> TradeReply {
+        let reading = self.requests.reading.load(Ordering::SeqCst) > 0;
+        let signal = (environment, key);
+        let running = reading || lock(&self.requests.running).contains(&signal);
+        let ledger = self.desk(environment).0.ledger();
+        let trade = ledger.ledger().find(&signal.1);
+        TradeReply {
+            trade: trade.map(CopiedTrade::status),
+            running,
+            followup_handled: trade
+                .zip(followup_id)
+                .is_some_and(|(trade, id)| trade.followups.contains(id)),
         }
     }
 
@@ -287,7 +376,10 @@ pub async fn serve(
             continue;
         };
         let (broker, exchange) = (broker.clone(), slots.exchange.clone());
-        tokio::spawn(handle(stream, broker, peer_uid, permit, exchange));
+        // Here and not in the task: connections are accepted in order, so a
+        // later request sees every earlier one.
+        let reading = Reading::new(&broker);
+        tokio::spawn(handle(stream, broker, peer_uid, permit, exchange, reading));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
@@ -355,10 +447,13 @@ async fn handle(
     peer_uid: u32,
     permit: OwnedSemaphorePermit,
     exchange: ExchangeSlots,
+    reading: Reading,
 ) {
     let started = Instant::now();
     let (read, mut write) = stream.into_split();
     let request = read_request(read).await;
+    let running = request.as_ref().ok().and_then(|r| Running::new(&broker, r));
+    drop(reading);
     let (kind, strategy, device) = match &request {
         Ok(request) => (
             request.kind(),
@@ -371,7 +466,7 @@ async fn handle(
     };
     let reply = match request {
         Ok(request) => match authorize(peer_uid, broker.core_uid, &request) {
-            Ok(()) => run(broker, request, permit, exchange).await,
+            Ok(()) => run(broker, request, permit, exchange, running).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -401,6 +496,7 @@ async fn run(
     request: BrokerRequest,
     permit: OwnedSemaphorePermit,
     exchange: ExchangeSlots,
+    running: Option<Running>,
 ) -> Result<Vec<u8>, BrokerError> {
     let (timeout, slot) = match request {
         BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
@@ -412,7 +508,7 @@ async fn run(
     let slot = slot.map(Semaphore::try_acquire_owned).transpose();
     let slot = slot.map_err(|_| BrokerError::Busy)?;
     let task = tokio::task::spawn_blocking(move || {
-        let _permits = (permit, slot);
+        let _until_done = (permit, slot, running);
         execute(&broker, request, OffsetDateTime::now_utc())
     });
     tokio::time::timeout(timeout, task)
@@ -531,12 +627,11 @@ pub fn execute(
             strategy_id,
             environment,
             message_id,
-        } => encode(
-            broker
-                .desk(environment)
-                .0
-                .trade(&signal_key(&strategy_id, &message_id)),
-        ),
+            followup_id,
+        } => {
+            let key = signal_key(&strategy_id, &message_id);
+            encode(broker.trade(environment, key, followup_id.as_ref()))
+        }
         BrokerRequest::Symbols { environment } => {
             let trader = broker.trader(environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.symbols())?)
@@ -594,6 +689,7 @@ mod tests {
             clients: creds::build_clients(creds, live),
             live_enabled: live,
             core_uid,
+            requests: Requests::default(),
         }
     }
 
@@ -701,6 +797,7 @@ mod tests {
             strategy_id: "a".to_string().try_into().unwrap(),
             environment: Environment::Simulation,
             message_id: "1".to_string().try_into().unwrap(),
+            followup_id: None,
         };
         let symbols = BrokerRequest::Symbols {
             environment: Environment::Simulation,

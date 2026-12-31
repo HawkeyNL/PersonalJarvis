@@ -55,7 +55,6 @@ use crate::{
     state::{now_ms, Store},
     AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link, MessageId,
     OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue, TradePhase,
-    TradeReply,
 };
 
 /// Largest accepted difference between the local and the WEEX clock.
@@ -135,8 +134,6 @@ pub struct Desk {
     sequence: tokio::sync::Mutex<()>,
     wake: Notify,
     wake_entries: Notify,
-    /// Keys of the signals an Open is waiting or running for.
-    opening: Mutex<Vec<String>>,
     /// The last one with a USDT row. For Status only: every order is sized
     /// on a balance read for it.
     balance: Mutex<Option<AccountBalance>>,
@@ -173,7 +170,6 @@ impl Desk {
             sequence: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             wake_entries: Notify::new(),
-            opening: Mutex::new(Vec::new()),
             balance: Mutex::new(None),
             timing: Timing::default(),
         })
@@ -181,14 +177,6 @@ impl Desk {
 
     pub fn ledger(&self) -> MutexGuard<'_, LedgerStore> {
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// What became of a signal. An Open writes its trade before it stops
-    /// being listed as running, so that list is read first.
-    pub fn trade(&self, key: &str) -> TradeReply {
-        let opening = lock(&self.opening).iter().any(|k| k == key);
-        let trade = self.ledger().ledger().find(key).map(CopiedTrade::status);
-        TradeReply { trade, opening }
     }
 
     /// The balance as last read.
@@ -305,7 +293,7 @@ pub fn pass_without_client(store: &Mutex<Store>, desk: &Desk) -> bool {
     true
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -426,9 +414,8 @@ impl Trader<'_> {
     // ---- open ----
 
     pub async fn open(&self, request: &OpenRequest) -> Result<OpenReply, BrokerError> {
-        let key = signal_key(&request.strategy_id, &request.message_id);
-        let _opening = Opening::new(&self.desk.opening, &key);
         let _sequence = self.desk.sequence.lock().await;
+        let key = signal_key(&request.strategy_id, &request.message_id);
         {
             let mut store = lock(self.store);
             let state = store.env_mut(self.desk.environment).state();
@@ -1908,30 +1895,6 @@ fn move_stop_to(trade: &mut CopiedTrade, stop: Decimal) {
         (Some(other), PositionSide::Long) => other.max(stop),
         (Some(other), PositionSide::Short) => other.min(stop),
     });
-}
-
-/// Lists a signal as being opened for as long as this lives. A repeated
-/// request lists it twice.
-struct Opening<'a> {
-    list: &'a Mutex<Vec<String>>,
-    key: String,
-}
-
-impl<'a> Opening<'a> {
-    fn new(list: &'a Mutex<Vec<String>>, key: &str) -> Self {
-        let key = key.to_owned();
-        lock(list).push(key.clone());
-        Self { list, key }
-    }
-}
-
-impl Drop for Opening<'_> {
-    fn drop(&mut self) {
-        let mut list = lock(self.list);
-        if let Some(i) = list.iter().position(|key| *key == self.key) {
-            list.swap_remove(i);
-        }
-    }
 }
 
 fn drop_planned(trade: &mut CopiedTrade) {

@@ -240,7 +240,11 @@ pub enum BrokerRequest {
     Trade {
         strategy_id: StrategyId,
         environment: Environment,
+        /// The message of the `Open`.
         message_id: MessageId,
+        /// Also tell whether this follow-up on it was handled.
+        #[serde(default)]
+        followup_id: Option<MessageId>,
     },
     /// Read which contracts can be copied and their limits, from WEEX.
     Symbols {
@@ -568,10 +572,16 @@ pub struct TradeReply {
     /// `None` when the message opened no trade here, not yet, or one that
     /// left the ledger: closed trades stay for 8 days.
     pub trade: Option<TradeStatus>,
-    /// An `Open` for this message is waiting or running, so the answer can
-    /// still change. Without it and without a trade nothing was opened, and
-    /// only a new `Open` can change that.
-    pub opening: bool,
+    /// An `Open` for this message or a follow-up on it is waiting or
+    /// running, also when its caller is gone, so the answer can still
+    /// change. Also set while any request is still being read, as that could
+    /// be one. When it is false and there is no trade, no earlier request
+    /// will open one.
+    pub running: bool,
+    /// `followup_id` itself is recorded on the trade and will not be carried
+    /// out again. A follow-up is not recorded when its link allows none of
+    /// its actions or when the trade has had too many; repeating it is safe.
+    pub followup_handled: bool,
 }
 
 /// Answer to [`BrokerRequest::Symbols`]: only contracts the broker accepts.

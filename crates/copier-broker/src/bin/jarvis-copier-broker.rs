@@ -91,6 +91,7 @@ async fn run() -> Result<(), String> {
         core_uid,
         simulation,
         production,
+        requests: Default::default(),
     });
 
     let listener = server::bind(&socket).map_err(|e| format!("bind broker socket: {e}"))?;
