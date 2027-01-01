@@ -908,11 +908,13 @@ impl Trader<'_> {
         let mut usable = Vec::new();
         for &action in actions {
             let partial = matches!(action, Action::ClosePartial(_));
-            if partial && trade.exit_pending() {
+            // First: one that is skipped anyway does not hold up the others.
+            let halted = partial && self.desk.halted.load(Ordering::SeqCst);
+            if partial && !halted && trade.exit_pending() {
                 // The quantity is a share of what the previous one leaves.
                 return Err(BrokerError::Busy);
             }
-            if partial && trade.remaining > Decimal::ZERO && !trade.is_mixed() {
+            if partial && !halted && trade.remaining > Decimal::ZERO && !trade.is_mixed() {
                 self.check_share(trade)
                     .await
                     .map_err(|_| BrokerError::ExchangeUnavailable)?;
@@ -921,7 +923,7 @@ impl Trader<'_> {
                 SkipReason::NoPosition
             } else if partial && trade.is_mixed() {
                 SkipReason::ForeignQuantity
-            } else if partial && self.desk.halted.load(Ordering::SeqCst) {
+            } else if halted {
                 SkipReason::Risk(Reject::Halted)
             } else {
                 usable.push(action);
@@ -1203,13 +1205,22 @@ impl Trader<'_> {
                 return self.close(trade, &symbol).await;
             }
             let (stop, grace) = (trade.stop_loss, self.desk.timing.stop_grace);
-            let Some(listed) = self.cover(trade, &symbol, stop, grace).await? else {
+            let mut listed = self.cover(trade, &symbol, stop, grace).await?;
+            if listed.is_none() {
                 // A stop that triggered after the positions were read is not
-                // missing. An unreadable list does not hold up the close.
-                let positions = self.client.positions().await;
-                if positions.is_ok_and(|p| OnSymbol::find(trade, &p).size < trade.remaining) {
+                // missing, but what it left needs one now. An unreadable list
+                // does not hold up the close.
+                let before = trade.remaining;
+                let seen = self.observe(trade, &symbol).await;
+                if seen.is_ok() && trade.remaining.is_zero() {
                     return Ok(false);
                 }
+                if seen.is_ok() && trade.remaining < before {
+                    fresh &= seen.is_ok_and(|fresh| fresh);
+                    listed = self.cover(trade, &symbol, stop, Duration::ZERO).await?;
+                }
+            }
+            let Some(listed) = listed else {
                 trade.phase = TradePhase::Closing;
                 trade.issue = Some(TradeIssue::StopMissing);
                 self.save(trade);
@@ -1505,6 +1516,7 @@ impl Trader<'_> {
         let current = trigger == trade.stop_loss;
         let started = Instant::now();
         let mut placed: Option<Instant> = None;
+        let mut late_before = trade.late_stop;
         let mut waits = 0..MAX_RATE_WAITS;
         loop {
             let listed = match self.algo_orders(trade).await {
@@ -1521,6 +1533,12 @@ impl Trader<'_> {
                     Vec::new()
                 }
             };
+            if placed.is_some() {
+                let sent = stop_id(trade, trade.stop_attempts);
+                if listed.iter().any(|o| o.client_algo_id == sent.as_str()) {
+                    trade.late_stop = late_before;
+                }
+            }
             let covered = covered(trade, &listed, trigger);
             if current {
                 trade.protected_qty = covered;
@@ -1531,6 +1549,9 @@ impl Trader<'_> {
             match placed {
                 None if started.elapsed() >= grace => {
                     trade.stop_attempts += 1;
+                    // Until it is seen, whatever stops us from looking.
+                    late_before = trade.late_stop;
+                    trade.late_stop = true;
                     self.save(trade);
                     let request = TpSlRequest {
                         symbol: symbol.clone(),
@@ -1544,6 +1565,9 @@ impl Trader<'_> {
                     };
                     if let Err(error) = self.client.place_tp_sl(&request).await {
                         tracing::error!(%error, "stop-loss order not confirmed");
+                        if error.definitely_not_executed() {
+                            trade.late_stop = late_before;
+                        }
                         if let Some(wait) = rate_wait(&error).filter(|_| waits.next().is_some()) {
                             tokio::time::sleep(wait.max(timing.poll)).await;
                             continue;
@@ -1554,10 +1578,7 @@ impl Trader<'_> {
                     }
                     placed = Some(Instant::now());
                 }
-                Some(at) if at.elapsed() >= timing.confirm => {
-                    trade.late_stop = true;
-                    return Ok(None);
-                }
+                Some(at) if at.elapsed() >= timing.confirm => return Ok(None),
                 _ => tokio::time::sleep(timing.poll).await,
             }
         }

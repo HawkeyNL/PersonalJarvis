@@ -19,6 +19,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    exec::clock_ms,
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
     AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
     TradePhase, TradeStatus,
@@ -41,6 +42,11 @@ const STATUS_CLOSED: usize = 10;
 #[serde(deny_unknown_fields)]
 pub struct Ledger {
     schema_version: u32,
+    /// Every trade of a signal sent after this is in `trades`. Moves forward
+    /// when a trade goes to the archive. A ledger from before this field
+    /// cannot tell whether it was ever reset, so it starts now.
+    #[serde(default = "clock_ms")]
+    complete_since_ms: u64,
     /// Oldest first.
     pub trades: Vec<CopiedTrade>,
     /// Why the broker disabled a strategy, until a new mandate is signed.
@@ -469,6 +475,7 @@ impl Ledger {
     fn empty() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            complete_since_ms: clock_ms(),
             trades: Vec::new(),
             disabled: BTreeMap::new(),
         }
@@ -483,6 +490,10 @@ impl Ledger {
                 .iter()
                 .enumerate()
                 .all(|(i, t)| self.trades[..i].iter().all(|other| other.key() != t.key()))
+    }
+
+    pub fn complete_since_ms(&self) -> u64 {
+        self.complete_since_ms
     }
 
     pub fn find(&self, key: &str) -> Option<&CopiedTrade> {
@@ -691,7 +702,12 @@ impl LedgerStore {
         // loses it.
         match self.append_archive(&lines) {
             Ok(()) => {
-                let _ = self.update(|ledger| ledger.trades.retain(|trade| !old(trade)));
+                let _ = self.update(|ledger| {
+                    let gone = ledger.trades.iter().filter(|trade| old(trade));
+                    let latest = gone.filter_map(|trade| trade.closed_at_ms).max();
+                    ledger.complete_since_ms = ledger.complete_since_ms.max(latest.unwrap_or(0));
+                    ledger.trades.retain(|trade| !old(trade));
+                });
             }
             Err(error) => tracing::error!(%error, "copier broker archive write failed"),
         }

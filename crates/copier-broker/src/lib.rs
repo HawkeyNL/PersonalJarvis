@@ -569,15 +569,22 @@ pub struct MandateReply {
 /// Answer to [`BrokerRequest::Trade`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradeReply {
-    /// `None` when the message opened no trade here, not yet, or one that
-    /// left the ledger: closed trades stay for 8 days.
+    /// `None` when the ledger has no trade for this message. What that
+    /// means depends on the two fields below.
     pub trade: Option<TradeStatus>,
     /// An `Open` for this message or a follow-up on it is waiting or
     /// running, also when its caller is gone, so the answer can still
     /// change. Also set while any request is still being read, as that could
     /// be one. When it is false and there is no trade, no earlier request
-    /// will open one.
+    /// will open one any more; whether one did depends on `ledger_since_ms`.
     pub running: bool,
+    /// The ledger has every trade whose `Open` was sent after this time, on
+    /// the clock of this machine. No trade means "did not open" only for
+    /// those; for an earlier `Open` it means unknown, and there may be a
+    /// position. It is the time at which the ledger was last started empty,
+    /// or later: closed trades leave the ledger after 8 days, and this then
+    /// becomes the closing time of the last one that left.
+    pub ledger_since_ms: u64,
     /// `followup_id` itself is recorded on the trade and will not be carried
     /// out again. A follow-up is not recorded when its link allows none of
     /// its actions or when the trade has had too many; repeating it is safe.

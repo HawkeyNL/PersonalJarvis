@@ -155,6 +155,7 @@ impl Broker {
         TradeReply {
             trade: trade.map(CopiedTrade::status),
             running,
+            ledger_since_ms: ledger.ledger().complete_since_ms(),
             followup_handled: trade
                 .zip(followup_id)
                 .is_some_and(|(trade, id)| trade.followups.contains(id)),
