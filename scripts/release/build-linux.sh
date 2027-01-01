@@ -78,6 +78,11 @@ verify_systemd_unit_candidate() {
     echo "release candidate does not declare page reader capability 1" >&2
     exit 1
   }
+  jq -e '.tooling.signal_copier == 1 and (.tooling.signal_copier | type) == "number"' \
+    "$release/release.json" >/dev/null || {
+    echo "release candidate does not declare signal copier capability 1" >&2
+    exit 1
+  }
   jq -e '.tooling.model_policy_directory == 1 and (.tooling.model_policy_directory | type) == "number"' \
     "$release/release.json" >/dev/null || {
     echo "release candidate does not declare model-policy directory capability 1" >&2
@@ -205,13 +210,29 @@ core_admin_version=$(jq -er '.packages[] | select(.name == "jarvis-core-admin") 
 
 # One Cargo invocation produces every release executable. Later steps copy and
 # test these exact bytes; nothing recompiles between acceptance and packaging.
-cargo build --locked --release \
-  -p jarvis-api --bins \
-  -p jarvis-codex --bin jarvis-codex-runtime \
-  -p jarvis-core --bin jarvis-agent-bundle \
-  -p jarvis-ibkr --bin jarvis-ibkr-broker \
-  -p jarvis-page-reader --bin jarvis-page-reader \
-  -p jarvis-admin --bin jarvis
+release_packages=(
+  -p jarvis-api
+  -p jarvis-codex
+  -p jarvis-core
+  -p jarvis-ibkr
+  -p jarvis-page-reader
+  -p jarvis-copier-broker
+  -p jarvis-signal-ingest
+  -p jarvis-admin
+)
+# The WEEX client has a feature for tests, with which it can only reach this
+# machine. Cargo unifies features over all packages of one build, so the check
+# and the build use the same list.
+release_features=$(cargo tree --locked "${release_packages[@]}" -e no-dev,features --prefix none)
+grep -q '^jarvis-weex v' <<<"$release_features" || {
+  echo "the release build does not contain the WEEX client" >&2
+  exit 1
+}
+if grep -q '^jarvis-weex feature "test-util"' <<<"$release_features"; then
+  echo "the release build has the WEEX client for tests" >&2
+  exit 1
+fi
+cargo build --locked --release "${release_packages[@]}" --bins
 
 # The Linux graphical administrator is a separate Tauri workspace. Its Vue
 # assets and Rust executable are built once here; the exact executable is then
@@ -238,8 +259,19 @@ install -m 0755 "$release_target_dir/release/jarvis-codex-chat-worker" "$tempora
 install -m 0755 "$release_target_dir/release/jarvis-agent-bundle" "$temporary_release/jarvis-agent-bundle"
 install -m 0755 "$release_target_dir/release/jarvis-ibkr-broker" "$temporary_release/jarvis-ibkr-broker"
 install -m 0755 "$release_target_dir/release/jarvis-page-reader" "$temporary_release/jarvis-page-reader"
+install -m 0755 "$release_target_dir/release/jarvis-copier-broker" "$temporary_release/jarvis-copier-broker"
+install -m 0755 "$release_target_dir/release/jarvis-signal-ingest" "$temporary_release/jarvis-signal-ingest"
 install -m 0755 "$release_target_dir/release/jarvis" "$temporary_release/jarvis"
 install -m 0755 "$release_target_dir/release/jarvis-core-admin" "$temporary_release/jarvis-core-admin"
+# A broker with the WEEX client for tests knows no WEEX host. Knowing the live
+# host does not enable live trading: that needs a switch and a key which the
+# unit does not have.
+for weex_host in api-sim.weex.com api-contract.weex.com; do
+  grep -aFq "https://$weex_host" "$temporary_release/jarvis-copier-broker" || {
+    echo "the copier broker was built without the WEEX host $weex_host" >&2
+    exit 1
+  }
+done
 # A production Core Admin App must serve its embedded Vue assets through
 # Tauri's custom protocol. Tauri retains the devUrl in compiled configuration,
 # so inspect the compile-time feature selection instead of grepping strings.
@@ -285,7 +317,8 @@ for unit in \
   jarvis-codex-chat.service jarvis-codex-chat.socket \
   jarvis-backup.service jarvis-backup.timer \
   jarvis-housekeeping.service jarvis-housekeeping.timer \
-  jarvis-ibkr-broker.service jarvis-page-reader.service; do
+  jarvis-ibkr-broker.service jarvis-page-reader.service \
+  jarvis-copier-broker.service jarvis-signal-ingest.service; do
   install -m 0644 "deploy/systemd/$unit" "$temporary_release/systemd-$unit"
 done
 install -m 0644 deploy/systemd/pricing-registry.json "$temporary_release/pricing-registry.json"
@@ -326,12 +359,12 @@ jq -n \
   --arg cli_version "$cli_version" \
   --arg core_admin_version "$core_admin_version" \
   --arg legacy_schema "$legacy_schema_sha256" --argjson schema_target "$schema_target" \
-  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$legacy_schema]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
+  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$legacy_schema]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, signal_copier: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
   > "$temporary_release/release.json"
 
 (
   cd "$temporary_release"
-  sha256sum jarvis-api jarvis-config-broker jarvis-codex-broker jarvis-codex-runtime jarvis-claude-worker jarvis-codex-chat-worker jarvis-agent-bundle jarvis-ibkr-broker jarvis-page-reader \
+  sha256sum jarvis-api jarvis-config-broker jarvis-codex-broker jarvis-codex-runtime jarvis-claude-worker jarvis-codex-chat-worker jarvis-agent-bundle jarvis-ibkr-broker jarvis-page-reader jarvis-copier-broker jarvis-signal-ingest \
     jarvis jarvis-core-admin jarvis-core-admin.desktop jarvis-core-admin.png \
     jarvis-core-admin.version update-core-release jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping \
     com.hawkeynl.jarvis.devices.policy \
