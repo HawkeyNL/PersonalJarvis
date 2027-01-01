@@ -830,6 +830,7 @@ impl Keeper {
         }
         for (environment, reported) in accounts {
             if let Some(reported) = reported {
+                self.check_released(reported);
                 self.find_unknown(environment, reported).await?;
             }
         }
@@ -879,6 +880,17 @@ impl Keeper {
                 false => CopierAlert::HaltUnanswered,
             };
             self.tell(alert, &about);
+        }
+    }
+
+    /// The broker does not touch a trade that the owner ended, so only he can
+    /// act on what shows up later. Told once for each trade, because the issue
+    /// can come and go.
+    fn check_released(&mut self, reported: &EnvironmentStatus) {
+        for trade in &reported.trades {
+            if trade.issue == Some(TradeIssue::AppearedAfterRelease) {
+                self.tell(CopierAlert::AppearedAfterRelease, trade.message_id.as_str());
+            }
         }
     }
 
@@ -1037,6 +1049,20 @@ pub(super) mod tests {
             .unwrap()
         };
         let mut keeper = Keeper::new(desk(), Limits::default());
+        // Of a trade that the owner ended, something shows up once.
+        const APPEARED: CopierAlert = CopierAlert::AppearedAfterRelease;
+        let mut released = account(true, false, false);
+        for (issue, told) in [
+            (None, false),
+            (Some(TradeIssue::AppearedAfterRelease), true),
+            (None, false),
+            (Some(TradeIssue::AppearedAfterRelease), false),
+        ] {
+            (released.trades[0].phase, released.trades[0].issue) = (TradePhase::Closed, issue);
+            keeper.check_released(&released);
+            assert_eq!(keeper.due.remove(&APPEARED), told);
+        }
+
         let soon = Duration::from_secs(100);
         let mut too_new = account(true, false, false);
         (too_new.ledger_too_new, too_new.trades) = (true, Vec::new());

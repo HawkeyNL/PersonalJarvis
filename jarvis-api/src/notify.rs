@@ -96,6 +96,8 @@ pub enum CopierAlert {
     /// The limits of a channel or the last resume were signed by a device that
     /// the broker no longer trusts.
     SignerNotTrusted,
+    /// The exchange shows something of a trade that the owner ended by hand.
+    AppearedAfterRelease,
     /// A position that the broker has to close is still there.
     CloseFailed,
     /// An instruction about a trade was not carried out, or not surely.
@@ -198,6 +200,7 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
             Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
             Self::Copier(CopierAlert::SignerNotTrusted) => "copier_signer",
+            Self::Copier(CopierAlert::AppearedAfterRelease) => "copier_appeared",
             Self::Copier(CopierAlert::CloseFailed) => "copier_close",
             Self::Copier(CopierAlert::Followup(alert)) => match alert {
                 FollowupAlert::Late => "copier_followup_late",
@@ -355,6 +358,9 @@ impl NotifyEvent {
                     }
                     CopierAlert::SignerNotTrusted => {
                         "A device that signed trading limits or a resume is no longer trusted. The copier opens nothing new on its signature. Open trades keep their stop-loss and are still followed. To go on, sign the limits again and resume."
+                    }
+                    CopierAlert::AppearedAfterRelease => {
+                        "The exchange shows an order or a position of a copied trade that you ended by hand. The broker leaves it alone. Check it on the exchange and close it there."
                     }
                     CopierAlert::CloseFailed => {
                         "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."
