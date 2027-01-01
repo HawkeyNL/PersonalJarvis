@@ -161,7 +161,7 @@ fi
 grep -Fq 'managed unit is missing or unsafe: jarvis-config-broker.service' \
     "$fixture/bad-unit.stderr"
 
-for defect in missing tampered symlink capability missing-backup unsupported-schema oversized-migration-sources missing-migration unsafe-migration unsupported-layout missing-catalog-service missing-catalog-timer unsupported-catalog missing-laya-unit missing-laya-socket missing-laya-wrapper unsupported-laya missing-claude-worker missing-claude-socket unsupported-subscription missing-codex-chat-worker tampered-codex-chat-worker missing-codex-chat-socket unsupported-codex-chat undeclared-codex-chat missing-ibkr-broker tampered-ibkr-broker missing-ibkr-unit unsupported-ibkr-broker undeclared-ibkr-broker missing-page-reader tampered-page-reader missing-page-reader-unit unsupported-page-reader undeclared-page-reader tampered-copier-broker tampered-signal-ingest unsafe-copier-broker unsupported-signal-copier undeclared-signal-copier missing-codex-runtime tampered-codex-runtime symlink-codex-runtime unsupported-codex-runtime missing-backup-service missing-backup-timer unsupported-backup-timer undeclared-backup-timer unsafe-backup-helper missing-housekeeping-helper missing-housekeeping-service missing-housekeeping-timer unsupported-housekeeping-timer undeclared-housekeeping-timer unsafe-housekeeping-helper tampered-housekeeping-helper; do
+for defect in missing tampered symlink capability missing-backup unsupported-schema oversized-migration-sources missing-migration unsafe-migration unsupported-layout missing-catalog-service missing-catalog-timer unsupported-catalog missing-laya-unit missing-laya-socket missing-laya-wrapper unsupported-laya missing-claude-worker missing-claude-socket unsupported-subscription missing-codex-chat-worker tampered-codex-chat-worker missing-codex-chat-socket unsupported-codex-chat undeclared-codex-chat missing-ibkr-broker tampered-ibkr-broker missing-ibkr-unit unsupported-ibkr-broker undeclared-ibkr-broker missing-page-reader tampered-page-reader missing-page-reader-unit unsupported-page-reader undeclared-page-reader missing-copier-broker missing-signal-ingest missing-copier-broker-unit missing-signal-ingest-unit tampered-copier-broker tampered-signal-ingest unsafe-copier-broker unsupported-signal-copier undeclared-signal-copier missing-codex-runtime tampered-codex-runtime symlink-codex-runtime unsupported-codex-runtime missing-backup-service missing-backup-timer unsupported-backup-timer undeclared-backup-timer unsafe-backup-helper missing-housekeeping-helper missing-housekeeping-service missing-housekeeping-timer unsupported-housekeeping-timer undeclared-housekeeping-timer unsafe-housekeeping-helper tampered-housekeeping-helper; do
     write_candidate v9.8.10
     policy="$fixture/candidate/jarvis-core-v9.8.10/com.hawkeynl.jarvis.devices.policy"
     case $defect in
@@ -213,6 +213,10 @@ for defect in missing tampered symlink capability missing-backup unsupported-sch
             jq 'del(.tooling.page_reader)' "$fixture/candidate/jarvis-core-v9.8.10/release.json" > "$fixture/manifest"
             cp "$fixture/manifest" "$fixture/candidate/jarvis-core-v9.8.10/release.json"
             ;;
+        missing-copier-broker) rm -- "$fixture/candidate/jarvis-core-v9.8.10/jarvis-copier-broker" ;;
+        missing-signal-ingest) rm -- "$fixture/candidate/jarvis-core-v9.8.10/jarvis-signal-ingest" ;;
+        missing-copier-broker-unit) rm -- "$fixture/candidate/jarvis-core-v9.8.10/systemd-jarvis-copier-broker.service" ;;
+        missing-signal-ingest-unit) rm -- "$fixture/candidate/jarvis-core-v9.8.10/systemd-jarvis-signal-ingest.service" ;;
         tampered-copier-broker) printf 'tamper\n' >> "$fixture/candidate/jarvis-core-v9.8.10/jarvis-copier-broker" ;;
         tampered-signal-ingest) printf 'tamper\n' >> "$fixture/candidate/jarvis-core-v9.8.10/jarvis-signal-ingest" ;;
         unsafe-copier-broker) chmod 0777 "$fixture/candidate/jarvis-core-v9.8.10/jarvis-copier-broker" ;;
@@ -315,6 +319,10 @@ for defect in missing tampered symlink capability missing-backup unsupported-sch
         missing-page-reader) expected='page reader is missing or unsafe' ;;
         tampered-page-reader) expected='release artifact checksum verification failed' ;;
         missing-page-reader-unit) expected='managed unit is missing or unsafe: jarvis-page-reader.service' ;;
+        missing-copier-broker) expected='signal copier binary is missing or unsafe: jarvis-copier-broker' ;;
+        missing-signal-ingest) expected='signal copier binary is missing or unsafe: jarvis-signal-ingest' ;;
+        missing-copier-broker-unit) expected='managed unit is missing or unsafe: jarvis-copier-broker.service' ;;
+        missing-signal-ingest-unit) expected='managed unit is missing or unsafe: jarvis-signal-ingest.service' ;;
         tampered-copier-broker|tampered-signal-ingest) expected='release artifact checksum verification failed' ;;
         unsafe-copier-broker) expected='signal copier binary permissions are unsafe: jarvis-copier-broker' ;;
         unsupported-signal-copier|undeclared-signal-copier) expected='release candidate does not declare signal copier capability 1' ;;
