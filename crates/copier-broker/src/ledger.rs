@@ -122,6 +122,8 @@ pub struct CopiedTrade {
     pub legs: Vec<Leg>,
     #[serde(default)]
     pub leverage: Option<u32>,
+    #[serde(default)]
+    pub weex_maintenance_margin_pct: Option<Decimal>,
     /// Resting entries are no longer wanted.
     #[serde(default)]
     pub cancel_entries: bool,
@@ -434,6 +436,7 @@ impl CopiedTrade {
             moving_stop_to: self.new_stop,
             take_profits: self.tps.clone(),
             leverage: self.leverage,
+            weex_maintenance_margin_pct: self.weex_maintenance_margin_pct,
             opened_at_ms: self.opened_at_ms,
             closed_at_ms: self.closed_at_ms,
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
@@ -479,6 +482,7 @@ impl CopiedTrade {
             phase: TradePhase::Open,
             legs: Vec::new(),
             leverage: None,
+            weex_maintenance_margin_pct: None,
             cancel_entries: false,
             exits: Vec::new(),
             followups: Vec::new(),

@@ -39,6 +39,7 @@ const TIMING: Timing = Timing {
     release_stuck: Duration::from_millis(450),
     release_gap: Duration::from_millis(50),
     release_valid: Duration::from_millis(1_000),
+    risk_limits: Duration::from_millis(1_000),
 };
 
 fn whole_now() -> OffsetDateTime {
@@ -2866,6 +2867,89 @@ async fn the_account_counts_losses_and_open_risk() {
 }
 
 #[tokio::test]
+async fn the_higher_maintenance_margin_picks_the_leverage() {
+    // A stop 2 % away and 2.5 % from the mandate allow more than 5x.
+    let of = |ratios: [&str; 2], cap: &str| {
+        json!([{"symbol": "BTCUSDT", "brackets": [
+            {"notionalFloor": "0", "notionalCap": cap, "maintMarginRatio": ratios[0]},
+            {"notionalFloor": cap, "notionalCap": "9000000", "maintMarginRatio": ratios[1]},
+        ]}])
+    };
+    for (limits, known, leverage) in [
+        // Never lower than the mandate's.
+        (of(["0.0015", "0.002"], "100"), Some("0.2"), 5),
+        (of(["0.2", "0.3"], "2000000"), Some("20"), 4),
+        // The largest position here is worth 50000, and a short of that 55000
+        // at the widest stop.
+        (of(["0.0015", "0.3"], "55001"), Some("0.15"), 5),
+        (of(["0.0015", "0.3"], "55000"), Some("30"), 2),
+        // Another contract comes first.
+        (
+            json!([{"symbol": "ETHUSDT", "brackets": []}, of(["0.2", "0.3"], "2000000")[0]]),
+            Some("20"),
+            4,
+        ),
+        // Not as documented: 10 % counts, and it shows.
+        (of(["0.3", "1.5"], "100"), None, 5),
+        (of(["0.3", "0"], "100"), None, 5),
+        (of(["0.3", "x"], "100"), None, 5),
+        (of(["0.3", "0.3"], "0"), None, 5),
+        (json!([]), None, 5),
+        (json!([{"symbol": "ETHUSDT", "brackets": []}]), None, 5),
+        (json!([{"symbol": "BTCUSDT", "brackets": []}]), None, 5),
+        (json!({"data": of(["0.3", "0.3"], "100")}), None, 5),
+    ] {
+        let rig = Rig::new(|_| {}).await;
+        rig.fake().risk_limits = limits.clone();
+        let trade = rig.accepted(&market("1")).await;
+        assert_eq!(trade.weex_maintenance_margin_pct, known.map(d), "{limits}");
+        assert_eq!(trade.leverage, Some(leverage), "{limits}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_rate_of_weex_a_high_one_counts() {
+    // With a stop this far away, 2.5 % from the mandate would allow 5x.
+    let mut wide = market("1");
+    wide.intent.sl = d("45200");
+    for is_slow in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        if is_slow {
+            rig.fake().slow = Some("market/riskLimits");
+        } else {
+            rig.fake().fail = vec!["market/riskLimits"];
+        }
+        let trade = rig.accepted(&wide).await;
+        assert_eq!(trade.weex_maintenance_margin_pct, None);
+        assert_eq!(trade.leverage, Some(4));
+    }
+
+    let rig = Rig::new(|_| {}).await;
+    let trade = rig.accepted(&wide).await;
+    assert_eq!(trade.leverage, Some(5));
+
+    // Production opens nothing then.
+    let (uid, env) = (unsafe { libc::geteuid() }, Environment::Production);
+    let production = {
+        let mut store = lock(&rig.store);
+        Desk::open(rig.dir.path(), uid, env, &mut store, whole_now()).unwrap()
+    };
+    let trader = Trader {
+        desk: &production,
+        ..rig.trader()
+    };
+    let mandate = rig.trader().mandate(&strategy()).unwrap();
+    let rules = trader.rules(&Symbol::new("BTCUSDT").unwrap()).await;
+    let rules = rules.unwrap_or_else(|_| panic!("no rules"));
+    let rate = async || trader.maintenance(&mandate, &rules, d("10000")).await;
+    assert!(rate().await.is_ok_and(|rate| rate.is_some()));
+    rig.fake().fail = vec!["market/riskLimits"];
+    let refused = rate().await;
+    let unavailable = BrokerError::ExchangeUnavailable;
+    assert!(matches!(refused, Err(Refused::Broker(error)) if error == unavailable));
+}
+
+#[tokio::test]
 async fn a_key_that_weex_refuses_opens_nothing() {
     let rig = Rig::new(|_| {}).await;
     for (read, status, expected) in [
@@ -3239,6 +3323,7 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     (status.filled, status.remaining) = (number, number);
     (status.entry, status.stop_loss) = (number, number);
     (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    status.weex_maintenance_margin_pct = Some(number);
     (status.stop_confirmed_at_ms, status.read_at_ms) = (Some(u64::MAX), Some(u64::MAX));
     let size = serde_json::to_vec(&status).unwrap().len() + 1;
     assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
@@ -3272,6 +3357,7 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     assert!(!rig.desk.halted.is_up() && !rig.desk.ledger().was_reset());
     let loaded = CopiedTrade {
         leverage: before.leverage,
+        weex_maintenance_margin_pct: before.weex_maintenance_margin_pct,
         read_since_start: true,
         read_at_ms: before.read_at_ms,
         stop_confirmed_at_ms: before.stop_confirmed_at_ms,
@@ -3589,7 +3675,8 @@ fn every_field_of_the_ledger_is_listed_here() {
              gone_qty held_qty issue late_stop legs leverage message_id new_stop \
              old_stops opened_at_ms own_qty phase position_id posted_at_ms protected_qty \
              realized_pnl remaining risk side stop_attempts stop_loss strategy \
-             strategy_id symbol take_profits taker_fee tp1 tp1_moves tp_planned_qty tps",
+             strategy_id symbol take_profits taker_fee tp1 tp1_moves tp_planned_qty tps \
+             weex_maintenance_margin_pct",
         ),
         (
             "Leg",
