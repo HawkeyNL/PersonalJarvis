@@ -218,6 +218,11 @@ impl Rig {
     }
 
     async fn approve(&self) -> (StatusCode, Value) {
+        self.approve_as(1, &self.document, b"").await
+    }
+
+    /// Approve a version, seen while `active` was the active document.
+    async fn approve_as(&self, version: u32, document: &str, active: &[u8]) -> (StatusCode, Value) {
         let id = |key: &str| -> Uuid { self.me[key].as_str().unwrap().parse().unwrap() };
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let approval = CopierConfigApproval {
@@ -229,9 +234,9 @@ impl Rig {
             expires_at: now + 120,
             operation: ConfigOperation::new(
                 "11".into(),
-                1,
-                self.document.as_bytes(),
-                hex::encode(sha2::Sha256::digest(b"")),
+                version,
+                document.as_bytes(),
+                hex::encode(sha2::Sha256::digest(active)),
             ),
         };
         let signature = self.signing.sign(&approval.message().unwrap());
@@ -928,5 +933,209 @@ async fn what_the_owner_asked_goes_on_without_the_app() -> Result<(), Box<dyn st
     assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
     rig.is_told("The copier was halted, but it is not confirmed")
         .await;
+    Ok(())
+}
+
+/// Every follow-up gets a row that says what has to be sent or why not, and
+/// none of it reaches the broker.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn follow_ups_are_recorded_and_not_sent() -> Result<(), Box<dyn std::error::Error>> {
+    const MOVE: &str = "sl to entry";
+    let rig = Rig::new().await?;
+    let seconds = std::time::Duration::from_secs;
+    rig.start(LATER);
+    // Adding the channel is a gap that ends later than the call can take.
+    tokio::time::sleep(seconds(17)).await;
+    let publish = |kind, backfilled, message| rig.ingest.hub.publish(kind, backfilled, message);
+    let says = |id: u64, text: &str, reply_to: Option<u64>| Message {
+        content: Some(text.into()),
+        reply_to: reply_to.map(snowflake),
+        ..message(id)
+    };
+    let edit = |id: u64, text: &str, reply_to: Option<u64>| {
+        let at = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let message = Message {
+            edited_at_ms: Some(at),
+            ..says(id, text, reply_to)
+        };
+        publish(EventKind::Update, false, message);
+        format!("{id}-e{at}")
+    };
+    let post = |id, text: &str, reply_to| {
+        publish(EventKind::Create, false, says(id, text, reply_to));
+    };
+    // Target, link, version, result and reason.
+    let row = |id: String| {
+        let db = rig.db.clone();
+        async move {
+            let rows: Vec<Value> = db
+                .query(
+                    "SELECT target_message_id, link, config_version, actions, result, reason \
+                     FROM copier_followups WHERE record::id(id) = $id",
+                )
+                .bind_vars(json!({"id": format!("simulation:{id}")}))
+                .await
+                .unwrap()
+                .check()
+                .unwrap()
+                .take_serde(0)
+                .unwrap();
+            let row = rows.into_iter().next()?;
+            let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+            assert_eq!(text("actions"), r#"["move_sl_to_entry"]"#);
+            let version = row["config_version"].as_u64().unwrap();
+            Some(format!(
+                "{} {} v{version} {} {}",
+                text("target_message_id"),
+                text("link"),
+                text("result"),
+                text("reason")
+            ))
+        }
+    };
+    let is = |id: &str, expected: &'static str| {
+        let (id, row) = (id.to_owned(), &row);
+        async move {
+            eventually(&format!("{id} is {expected}"), || async {
+                (row(id.clone()).await?.trim_end() == expected).then_some(())
+            })
+            .await
+        }
+    };
+
+    rig.post(101);
+    rig.becomes("101", "accepted", "").await;
+    // The posts here have whole seconds.
+    tokio::time::sleep(seconds(1)).await;
+    post(102, MOVE, None);
+    is("102", "101 last_signal v1 pending").await;
+    post(103, MOVE, Some(102));
+    is("103", "101 reply v1 pending").await;
+    // Too old, or fetched later: kept, and not for sending.
+    let old = OffsetDateTime::now_utc() - Duration::seconds(700);
+    let old = Message {
+        created_at_ms: old.unix_timestamp() * 1000,
+        ..says(104, MOVE, Some(101))
+    };
+    publish(EventKind::Create, false, old);
+    is("104", "101 reply v1 skipped late").await;
+    publish(EventKind::Create, true, says(105, MOVE, Some(101)));
+    is("105", "101 reply v1 skipped late").await;
+    // Nobody else has a say.
+    let stranger = Message {
+        author_id: Some(snowflake(99)),
+        ..says(106, MOVE, Some(101))
+    };
+    publish(EventKind::Create, false, stranger);
+
+    // Changed before it was sent. Chatter can become one too.
+    let edited = edit(103, MOVE, Some(102));
+    is(&edited, "101 reply v1 pending").await;
+    is("103", "101 reply v1 skipped superseded").await;
+    edit(103, "never mind", Some(102));
+    is(&edited, "101 reply v1 skipped superseded").await;
+    publish(EventKind::Delete, false, message(102));
+    is("102", "101 last_signal v1 skipped deleted").await;
+    post(107, "good morning", None);
+    let edited = edit(107, MOVE, None);
+    is(&edited, "101 last_signal v1 pending").await;
+
+    // An entry that did not leave is given up, and was never a trade. One that
+    // is edited into a follow-up is not about the trade before it.
+    rig.ledger().refusing.insert("110".into(), "busy");
+    rig.post(110);
+    eventually("110 waits", || rig.row("110")).await;
+    tokio::time::sleep(seconds(1)).await;
+    post(111, MOVE, None);
+    is("111", "110 last_signal v1 pending").await;
+    rig.becomes("110", "skipped", "followed_up").await;
+    post(112, MOVE, Some(110));
+    is("112", "110 reply v1 skipped target_not_traded").await;
+    let changed = edit(101, MOVE, None);
+    // Without a target there is no row either.
+    post(113, MOVE, Some(99));
+    post(114, MOVE, Some(101));
+    is("114", "101 reply v1 pending").await;
+    for id in ["106", &changed, "113"] {
+        assert_eq!(row(id.to_owned()).await, None, "{id}");
+    }
+    let none = store::signal(&rig.db, "113").await?.ok_or("no signal")?;
+    assert_eq!(none.signal.reason.as_deref(), Some("reply_not_a_signal"));
+
+    // Version 2 has other words for everything. The trade is still that of
+    // version 1, and what is an entry for one and a follow-up for the other is
+    // neither.
+    let mut document: Value = serde_json::from_str(&rig.document)?;
+    document["template"]["entry_patterns"] =
+        json!(["(?P<side>long) (?P<instrument>gold) sl (?P<sl>[0-9.]+) tp (?P<tp1>[0-9.]+)"]);
+    document["template"]["side_words"]["buy"] = json!(["long"]);
+    document["template"]["followups"][0]["pattern"] = "break even".into();
+    let document = Config::parse(&document.to_string())?.canonical()?;
+    let draft = store::Draft {
+        channel_id: "11".into(),
+        guild_id: "1".into(),
+        name: "signals".into(),
+        parent_version: Some(1),
+        author: store::Author::Owner,
+        config: document.clone(),
+        changed_by: "test".into(),
+    };
+    assert_eq!(store::insert_version(&rig.db, &draft).await?, 2);
+    let active = rig.document.as_bytes();
+    let approved = rig.approve_as(2, &document, active).await;
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    tokio::time::sleep(seconds(6)).await;
+    const LONG: &str = "long gold sl 2400 tp 2500";
+    post(120, MOVE, Some(101));
+    is("120", "101 reply v1 pending").await;
+    post(121, "break even", Some(101));
+    is("121", "101 reply v2 skipped not_read_by_trade").await;
+    post(122, &format!("{LONG}, {MOVE}"), Some(101));
+    is("122", "101 reply v1 skipped versions_disagree").await;
+    post(123, LONG, None);
+    rig.becomes("123", "accepted", "").await;
+    assert_eq!(rig.row("122").await, None);
+    assert_eq!(rig.opened().last().map(String::as_str), Some("123"));
+    assert!(rig.ledger().sent.iter().all(|r| r["kind"] == "open"));
+
+    // Stopped: still read for the trades that are open, and no entry leaves.
+    assert_eq!(rig.stop().await.0, StatusCode::OK);
+    let followed = || rig.ingest.channels.borrow().len();
+    post(130, LONG, None);
+    post(131, MOVE, Some(101));
+    is("131", "101 reply v1 pending").await;
+    post(132, "break even", Some(123));
+    is("132", "123 reply v2 pending").await;
+    assert_eq!(followed(), 1);
+    assert_eq!(rig.row("130").await, None);
+    assert!(store::signal(&rig.db, "130").await?.is_some());
+
+    // The device that approved both versions is revoked: nothing is read.
+    let (_, key, token) = rig.device().await;
+    let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
+    let revoked = rig.revoke(approver, &key, &token).await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    post(133, MOVE, Some(101));
+    tokio::time::sleep(seconds(2)).await;
+    assert_eq!(row("133".into()).await, None);
+    assert_eq!(store::signal(&rig.db, "133").await?, None);
+
+    // The channel is followed until its last trade has ended.
+    for trade in rig.ledger().trades.values_mut() {
+        trade["phase"] = "closed".into();
+    }
+    eventually("the channel is not followed any more", || async {
+        rig.copier.channels_changed();
+        (followed() == 0).then_some(())
+    })
+    .await;
+
+    // All the broker ever got are the entries and the cancels after the stop.
+    let sent = rig.ledger().sent.clone();
+    for request in sent.iter().filter(|r| r["kind"] != "open") {
+        assert_eq!(request["request"]["link"], "delete", "{request}");
+        assert_eq!(request["request"]["actions"], json!(["cancel"]));
+    }
     Ok(())
 }

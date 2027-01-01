@@ -33,9 +33,9 @@ use super::store::{self, CopierStoreError, Dispatch, Environment, NewDispatch, S
 use super::{Copier, CLOCK_DIFFERENCE};
 use crate::notify::{CopierAlert, Notifier, NotifyEvent};
 
-/// The age at which a message is no entry any more, also after an edit. The
+/// The age at which a message is not sent any more, also after an edit. The
 /// broker applies the limit of the mandate, which may be lower.
-const MAX_AGE: time::Duration = time::Duration::seconds(600);
+pub(super) const MAX_AGE: time::Duration = time::Duration::seconds(600);
 /// When an attempt is this old, its message is too old to be sent again.
 const ATTEMPT_OVER: time::Duration =
     time::Duration::seconds(MAX_AGE.whole_seconds() + 2 * CLOCK_DIFFERENCE.whole_seconds());
@@ -85,11 +85,15 @@ pub(super) struct Entry {
 
 impl Entry {
     fn row_id(&self) -> String {
-        let id = &self.message_id;
-        match self.edited_at {
-            Some(at) => format!("simulation:{id}-e{}", ms(at)),
-            None => format!("simulation:{id}"),
-        }
+        row_id(&self.message_id, self.edited_at)
+    }
+}
+
+/// The id of the row for one text of a message.
+pub(super) fn row_id(message_id: &str, edited_at: Option<OffsetDateTime>) -> String {
+    match edited_at {
+        Some(at) => format!("simulation:{message_id}-e{}", ms(at)),
+        None => format!("simulation:{message_id}"),
     }
 }
 
