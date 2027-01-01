@@ -73,9 +73,10 @@ DEFINE INDEX IF NOT EXISTS copier_signals_id ON copier_signals FIELDS id UNIQUE;
 DEFINE INDEX IF NOT EXISTS copier_signals_author_posted ON copier_signals FIELDS channel_id, author_id, posted_at;
 DEFINE INDEX IF NOT EXISTS copier_signals_posted ON copier_signals FIELDS posted_at;
 
--- One request to the copier broker and its answer, keyed
--- `<environment>:<message id>`, with `-e<ms>` for an edit and `-d` for a
--- delete. `trade` is the broker's typed trade status as JSON.
+-- One entry for the copier broker and its answer, keyed
+-- `<environment>:<message id>`, with `-e<ms>` for an edit. `intent` is the
+-- typed entry as JSON and `config_version` the version that read it. `trade`
+-- is the broker's typed trade status as JSON.
 DEFINE TABLE IF NOT EXISTS copier_dispatches SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_dispatches TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
 DEFINE FIELD message_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
@@ -83,6 +84,8 @@ DEFINE FIELD channel_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]
 DEFINE FIELD environment ON copier_dispatches TYPE string ASSERT $value IN ['simulation', 'production'];
 DEFINE FIELD result ON copier_dispatches TYPE string ASSERT $value = /^[a-z0-9_]{1,64}$/;
 DEFINE FIELD reason ON copier_dispatches TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD config_version ON copier_dispatches TYPE int ASSERT $value >= 1;
+DEFINE FIELD intent ON copier_dispatches TYPE string ASSERT string::len($value) <= 4096;
 DEFINE FIELD trade ON copier_dispatches TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
 DEFINE FIELD t_sent ON copier_dispatches TYPE datetime;
 DEFINE FIELD t_reply ON copier_dispatches TYPE option<datetime>;
@@ -90,6 +93,34 @@ DEFINE FIELD updated_at ON copier_dispatches TYPE datetime;
 DEFINE INDEX IF NOT EXISTS copier_dispatches_id ON copier_dispatches FIELDS id UNIQUE;
 DEFINE INDEX IF NOT EXISTS copier_dispatches_message ON copier_dispatches FIELDS message_id;
 DEFINE INDEX IF NOT EXISTS copier_dispatches_environment_sent ON copier_dispatches FIELDS environment, t_sent;
+DEFINE INDEX IF NOT EXISTS copier_dispatches_result ON copier_dispatches FIELDS result;
+
+-- One follow-up of an entry, keyed like a dispatch, with `-d` for a deletion
+-- of the entry. Also one that is not sent. `actions` is exactly what the
+-- broker is asked, and `left_out` what it did not do, both typed JSON.
+DEFINE TABLE IF NOT EXISTS copier_followups SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD id ON copier_followups TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
+DEFINE FIELD message_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD target_message_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD channel_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD environment ON copier_followups TYPE string ASSERT $value IN ['simulation', 'production'];
+DEFINE FIELD link ON copier_followups TYPE string ASSERT $value IN ['reply', 'last_signal', 'edit', 'delete'];
+DEFINE FIELD actions ON copier_followups TYPE string ASSERT string::len($value) <= 1024;
+DEFINE FIELD config_version ON copier_followups TYPE int ASSERT $value >= 1;
+DEFINE FIELD result ON copier_followups TYPE string ASSERT $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD reason ON copier_followups TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD left_out ON copier_followups TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 2048;
+DEFINE FIELD posted_at ON copier_followups TYPE datetime;
+DEFINE FIELD edited_at ON copier_followups TYPE option<datetime>;
+DEFINE FIELD t_added ON copier_followups TYPE datetime;
+DEFINE FIELD t_sent ON copier_followups TYPE option<datetime>;
+DEFINE FIELD t_reply ON copier_followups TYPE option<datetime>;
+DEFINE FIELD updated_at ON copier_followups TYPE datetime;
+DEFINE INDEX IF NOT EXISTS copier_followups_id ON copier_followups FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS copier_followups_message ON copier_followups FIELDS message_id;
+DEFINE INDEX IF NOT EXISTS copier_followups_target ON copier_followups FIELDS target_message_id;
+DEFINE INDEX IF NOT EXISTS copier_followups_result ON copier_followups FIELDS result;
+DEFINE INDEX IF NOT EXISTS copier_followups_added ON copier_followups FIELDS t_added;
 
 -- How far Core has handled the ingest stream, and the last gap that concerns
 -- every channel: one row, `ingest`.

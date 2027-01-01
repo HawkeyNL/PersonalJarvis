@@ -1218,7 +1218,8 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     let config = format!("CREATE copier_configs SET id = '11:2', channel_id = '11', version = 2, parent_version = 1, author = 'jarvis', config = '{{}}', config_sha256 = '{sha}', created_at = time::now();");
     let approval = format!("CREATE copier_approvals SET id = '{r}', channel_id = '11', version = 2, config_sha256 = '{sha}', signed = '{{}}', approved_at = time::now();");
     let copier_signal = format!("CREATE copier_signals SET id = '21', channel_id = '11', author_id = '31', seq = 0, instance_id = '{r}', posted_at = time::now(), received_at = time::now(), backfilled = false, kind = 'skipped', signal_like = false, outcome = '{{}}', reason = 'no_match', config_version = 2;");
-    let dispatch = "CREATE copier_dispatches SET id = 'simulation:21-e1700000000000', message_id = '21', channel_id = '11', environment = 'simulation', result = 'opened', t_sent = time::now(), updated_at = time::now();";
+    let dispatch = "CREATE copier_dispatches SET id = 'simulation:21-e1700000000000', message_id = '21', channel_id = '11', environment = 'simulation', config_version = 2, intent = '{}', result = 'opened', t_sent = time::now(), updated_at = time::now();";
+    let followup = "CREATE copier_followups SET id = 'simulation:23', message_id = '23', target_message_id = '21', channel_id = '11', environment = 'simulation', link = 'reply', actions = '[]', config_version = 2, result = 'pending', posted_at = time::now(), t_added = time::now(), updated_at = time::now();";
     let cursor = format!("CREATE copier_cursor SET id = 'ingest', instance_id = '{r}', seq = 0, last_gap_seq = 0, last_gap_at = time::now(), updated_at = time::now();");
     let gap = format!("CREATE copier_gaps SET id = '11', instance_id = '{r}', seq = 0, at = time::now(), updated_at = time::now();");
     for good in [
@@ -1227,6 +1228,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         &approval,
         &copier_signal,
         dispatch,
+        followup,
         &cursor,
         &gap,
     ] {
@@ -1241,6 +1243,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
     // Each case breaks exactly one rule.
     let other_signal = copier_signal.replace("'21'", "'22'");
     let other_dispatch = dispatch.replace("simulation:21-e1700000000000", "simulation:22");
+    let other_followup = followup.replace("simulation:23", "simulation:24");
     for bad in [
         channel.replace("'11'", "'general'"),
         channel
@@ -1271,6 +1274,15 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_dispatch.replace("simulation:22", "live:22"),
         other_dispatch.replace("simulation:22", "simulation:22-x1"),
         other_dispatch.replace("'opened'", "'It was opened'"),
+        other_dispatch.replace("intent = '{}', ", ""),
+        other_dispatch.replace("config_version = 2, ", ""),
+        followup.into(),
+        other_followup.replace("simulation:24", "simulation:24-x1"),
+        other_followup.replace("target_message_id = '21', ", ""),
+        other_followup.replace("'reply'", "'guess'"),
+        other_followup.replace("'pending'", "'Close gold now!'"),
+        other_followup.replace("'[]'", &format!("'{}'", "x".repeat(1025))),
+        other_followup.replace("link =", "text = 'Close gold now!', link ="),
         cursor.replace("'ingest'", "'other'"),
         "UPDATE copier_cursor SET last_gap_at = NONE;".into(),
         gap.replace("'11'", "'general'"),

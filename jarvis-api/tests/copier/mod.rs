@@ -366,6 +366,10 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         message_id: "21".into(),
         channel_id: "11".into(),
         environment: store::Environment::Simulation,
+        config_version: 1,
+        intent: serde_json::from_value(json!({
+            "instrument": "XAUUSD", "side": "buy", "entry": "market", "sl": "2400", "tps": ["2500"],
+        }))?,
     };
     assert!(store::add_entry(&db, &entry).await?);
     let sent_at = OffsetDateTime::now_utc();

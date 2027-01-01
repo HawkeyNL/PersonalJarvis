@@ -376,6 +376,10 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         message_id: "36".into(),
         channel_id: "11".into(),
         environment: store::Environment::Simulation,
+        config_version: 1,
+        intent: serde_json::from_value(json!({
+            "instrument": "XAUUSD", "side": "buy", "entry": "market", "sl": "2400", "tps": ["2500"],
+        }))?,
     };
     assert!(store::add_entry(db, &sent_before).await?);
     assert!(store::mark_sent(db, &sent_before.id, OffsetDateTime::now_utc()).await?);
