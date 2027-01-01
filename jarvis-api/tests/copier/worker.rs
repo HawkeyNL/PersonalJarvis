@@ -2001,6 +2001,7 @@ async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error:
     rig.say(707, "sl 2407", Some(701));
     rig.ends("707", "applied").await;
     rig.post(708);
+    pause(1).await;
     rig.say(709, "sl 2409", None);
     rig.ends("709", "skipped target_not_traded").await;
     assert_eq!(rig.row("708").await, None);
