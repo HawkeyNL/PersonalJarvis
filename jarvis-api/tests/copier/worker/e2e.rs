@@ -276,6 +276,14 @@ impl Both {
         self.resume().await;
         self.rig.follow_channel().await;
         self.rig.start(limits);
+        // A reader that starts may have missed something, and the owner hears
+        // that when there is a trade by then.
+        eventually("the reader has started", || async {
+            let cursor = store::cursor(&self.rig.db).await.unwrap()?;
+            let quiet = cursor.last_gap_at + time::Duration::seconds(1);
+            (OffsetDateTime::now_utc() > quiet).then_some(())
+        })
+        .await;
     }
 
     /// Sign the default limits. The trades here close at the entry price, a
