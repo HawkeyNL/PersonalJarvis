@@ -102,7 +102,11 @@ pub(crate) async fn voice_enroll(
          engine = $engine, created_at = time::now(), updated_at = time::now() RETURN NONE",
     ).bind_vars(VoiceBindings { user_id: authed.user.id.to_string(), embedding: bytes,
         dims: embedding.len() as i64, engine: state.speech.label().to_string() }).await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"}))))?;
+        .and_then(|response| response.check())
+        .map_err(|error| {
+            tracing::warn!(kind = error.kind_str(), "failed to store voice profile");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal error"})))
+        })?;
     Ok(Json(
         json!({ "status": "enrolled", "dims": embedding.len() }),
     ))

@@ -800,8 +800,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         state.cleanup_epoch.fetch_add(1, Ordering::SeqCst);
         state.cleanup_healthy.store(false, Ordering::SeqCst);
         state.authority.revoke_run(run_id, false);
-        let _ = state.db.query("UPDATE coding_runs SET failure_category='cleanup_required',updated_at=time::now() WHERE record::id(id)=$run AND status IN ['preparing','running','cancelling'] RETURN NONE")
-            .bind_vars(json!({"run":run_id.to_string()})).await;
+        note_run_status(&state.db, run_id, "cleanup required", "UPDATE coding_runs SET failure_category='cleanup_required',updated_at=time::now() WHERE record::id(id)=$run AND status IN ['preparing','running','cancelling'] RETURN NONE").await;
         state
             .active
             .lock()
@@ -929,8 +928,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
             .await;
         }
     }
-    let _ = state.db.query("UPDATE coding_runs SET status='cancelled',failure_category='owner_cancelled',reservation_status='released',updated_at=time::now(),completed_at=time::now() WHERE record::id(id)=$run AND status='cancelling' RETURN NONE")
-        .bind_vars(json!({"run":run_id.to_string()})).await;
+    note_run_status(&state.db, run_id, "cancelled", "UPDATE coding_runs SET status='cancelled',failure_category='owner_cancelled',reservation_status='released',updated_at=time::now(),completed_at=time::now() WHERE record::id(id)=$run AND status='cancelling' RETURN NONE").await;
     state.authority.revoke_run(run_id, false);
     let reservation_id = match &signed.operation {
         CodingOperation::StartCodingRun {
@@ -948,8 +946,7 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         coding_reservations::finish(&state.db, reservation_id, run_id, settled).await,
         Ok(true)
     ) {
-        let _ = state.db.query("UPDATE coding_runs SET reservation_status='released' WHERE record::id(id)=$run AND reservation_status='active' RETURN NONE")
-            .bind_vars(json!({"run":run_id.to_string()})).await;
+        note_run_status(&state.db, run_id, "reservation released", "UPDATE coding_runs SET reservation_status='released' WHERE record::id(id)=$run AND reservation_status='active' RETURN NONE").await;
     }
     state
         .active
@@ -963,6 +960,28 @@ async fn run_worker(state: Arc<BrokerState>, job: RunJob) {
         "bounded coding run",
     )
     .await;
+}
+
+/// Run `update` for `$run`. The worker has to end whatever the database says,
+/// so a refusal is only logged; `status` names it there.
+async fn note_run_status(
+    db: &jarvis_store::Database,
+    run_id: uuid::Uuid,
+    status: &str,
+    update: &str,
+) {
+    let stored = db
+        .query(update)
+        .bind_vars(json!({"run":run_id.to_string()}))
+        .await
+        .and_then(|response| response.check());
+    if let Err(error) = stored {
+        tracing::warn!(
+            kind = error.kind_str(),
+            status,
+            "coding run status not stored"
+        );
+    }
 }
 
 fn discard_artifacts(root: &Path, run_id: uuid::Uuid) {

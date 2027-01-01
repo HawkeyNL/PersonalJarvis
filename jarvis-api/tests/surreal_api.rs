@@ -615,6 +615,15 @@ async fn a_second_voice_enrolment_replaces_the_first() -> Result<(), Box<dyn std
     let second = profiles().await?;
     assert_eq!(second.len(), 1);
     assert_ne!(second, first, "the second enrolment is the stored one");
+
+    // A refused enrolment says so and keeps the profile.
+    db.query("DEFINE FIELD OVERWRITE dims ON voice_profiles TYPE int ASSERT false")
+        .await?
+        .check()?;
+    let refused = enrol(300.0).await;
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(refused).await, json!({"error": "internal error"}));
+    assert_eq!(profiles().await?, second);
     Ok(())
 }
 
