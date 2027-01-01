@@ -69,7 +69,8 @@ pub enum NotifyEvent {
     Copier(CopierAlert),
 }
 
-/// Fixed texts without a name, amount or message.
+/// Fixed texts without a name, amount or message. One says for how many
+/// minutes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CopierAlert {
     /// The broker does not confirm that the entry orders of a stopped channel
@@ -98,6 +99,11 @@ pub enum CopierAlert {
     SignerNotTrusted,
     /// A position that the broker has to close is still there.
     CloseFailed,
+    /// The broker has not confirmed the stop-loss of open trades, or not read
+    /// whether their entries were filled, for this many minutes.
+    Unconfirmed(u64),
+    /// It has again, for all of them.
+    ConfirmedAgain,
     /// An instruction about a trade was not carried out, or not surely.
     Followup(FollowupAlert),
 }
@@ -199,6 +205,8 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
             Self::Copier(CopierAlert::SignerNotTrusted) => "copier_signer",
             Self::Copier(CopierAlert::CloseFailed) => "copier_close",
+            Self::Copier(CopierAlert::Unconfirmed(_)) => "copier_unconfirmed",
+            Self::Copier(CopierAlert::ConfirmedAgain) => "copier_confirmed",
             Self::Copier(CopierAlert::Followup(alert)) => match alert {
                 FollowupAlert::Late => "copier_followup_late",
                 FollowupAlert::NoTrade => "copier_followup_no_trade",
@@ -320,6 +328,14 @@ impl NotifyEvent {
                 "Signal copier needs you",
                 format!("An instruction to close a copied trade was {minutes} minutes late, and the trade is not surely closed. Check it on the exchange and close it there."),
             ),
+            Self::Copier(CopierAlert::Unconfirmed(minutes)) => (
+                "Signal copier needs you",
+                format!("The broker has not been able to confirm one or more copied trades for at least {minutes} minutes. A position may have no stop-loss, or a waiting entry order may have been filled. Check them on the exchange."),
+            ),
+            Self::Copier(CopierAlert::ConfirmedAgain) => (
+                "Signal copier",
+                "The open copied trades are confirmed again, each position with its stop-loss. Trades that are being closed are not part of this message.".into(),
+            ),
             Self::Copier(alert) => (
                 "Signal copier needs you",
                 match alert {
@@ -359,6 +375,8 @@ impl NotifyEvent {
                     CopierAlert::CloseFailed => {
                         "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."
                     }
+                    // Above.
+                    CopierAlert::Unconfirmed(_) | CopierAlert::ConfirmedAgain => "",
                     CopierAlert::Followup(alert) => match alert {
                         FollowupAlert::Late => {
                             "An instruction about a copied trade came in too late and was not carried out. Check the open trades."
@@ -423,7 +441,9 @@ impl NotifyEvent {
 
     fn priority(&self) -> &'static str {
         match self {
-            Self::BudgetNinetyPercent | Self::JobResult(_) => "default",
+            Self::BudgetNinetyPercent
+            | Self::JobResult(_)
+            | Self::Copier(CopierAlert::ConfirmedAgain) => "default",
             Self::PairingRequested(_)
             | Self::PairingAgain
             | Self::UnlockRequested(_)
@@ -1086,7 +1106,13 @@ mod tests {
         fast(&url).notify(NotifyEvent::Copier(CopierAlert::HaltUnconfirmed));
         let request = next(&mut requests).await;
         assert!(request.contains("title: Signal copier needs you\r\n"));
+        assert!(request.contains("priority: high\r\n"));
         assert!(!request.contains("click:"), "{request}");
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::Copier(CopierAlert::ConfirmedAgain));
+        let request = next(&mut requests).await;
+        assert!(request.contains("title: Signal copier\r\n"));
+        assert!(request.contains("priority: default\r\n"));
 
         let (url, mut requests) = mock(Some(200)).await;
         fast(&url).notify(unlock());

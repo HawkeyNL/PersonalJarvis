@@ -402,7 +402,8 @@ pub enum Issue {
     /// the owner signs again, and for a halt also when halted again.
     SignerNotTrusted,
     /// An open trade carries a [`TradeIssue`], or is not watched because its
-    /// environment has no exchange client or WEEX refuses the key.
+    /// environment has no exchange client or WEEX refuses the key for
+    /// positions or orders.
     TradeNeedsAttention,
 }
 
