@@ -326,7 +326,7 @@ impl NotifyEvent {
             ),
             Self::Copier(CopierAlert::ConfirmedAgain) => (
                 "Signal copier",
-                "The copied trades that the broker still has open are confirmed again, each position with its stop-loss.".into(),
+                "The open copied trades are confirmed again, each position with its stop-loss. Trades that are being closed are not part of this message.".into(),
             ),
             Self::Copier(alert) => (
                 "Signal copier needs you",
@@ -427,7 +427,9 @@ impl NotifyEvent {
 
     fn priority(&self) -> &'static str {
         match self {
-            Self::BudgetNinetyPercent | Self::JobResult(_) => "default",
+            Self::BudgetNinetyPercent
+            | Self::JobResult(_)
+            | Self::Copier(CopierAlert::ConfirmedAgain) => "default",
             Self::PairingRequested(_)
             | Self::PairingAgain
             | Self::UnlockRequested(_)
@@ -1090,7 +1092,13 @@ mod tests {
         fast(&url).notify(NotifyEvent::Copier(CopierAlert::HaltUnconfirmed));
         let request = next(&mut requests).await;
         assert!(request.contains("title: Signal copier needs you\r\n"));
+        assert!(request.contains("priority: high\r\n"));
         assert!(!request.contains("click:"), "{request}");
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::Copier(CopierAlert::ConfirmedAgain));
+        let request = next(&mut requests).await;
+        assert!(request.contains("title: Signal copier\r\n"));
+        assert!(request.contains("priority: default\r\n"));
 
         let (url, mut requests) = mock(Some(200)).await;
         fast(&url).notify(unlock());
