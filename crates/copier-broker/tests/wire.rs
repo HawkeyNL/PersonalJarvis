@@ -246,6 +246,14 @@ fn replies() {
     same::<TradeReply>(&format!(
         r#"{{"trade":{OPEN_TRADE},"running":false,"ledger_since_ms":1,"followup_handled":true}}"#
     ));
+    let read = OPEN_TRADE.replace(
+        r#""issue":null"#,
+        r#""issue":null,"stop_confirmed_at_ms":3,"read_at_ms":4"#,
+    );
+    assert_ne!(read, OPEN_TRADE);
+    same::<TradeReply>(&format!(
+        r#"{{"trade":{read},"running":false,"ledger_since_ms":1,"followup_handled":true}}"#
+    ));
     same::<TradeReply>(
         r#"{"trade":null,"running":true,"ledger_since_ms":1,"followup_handled":false}"#,
     );

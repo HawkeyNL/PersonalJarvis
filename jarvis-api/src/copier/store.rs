@@ -859,7 +859,8 @@ pub async fn signals(
 /// edited text was fetched first and the live copy of the first text comes
 /// after that. It is not queued, and nothing changes.
 ///
-/// None is added either once another message followed this one up, sent or not:
+/// None is added either once this message was edited into a cancel, or once
+/// another message followed this one up, sent or not:
 /// it was given up then, and an edit must not bring it back. Nor when the
 /// message was sent as a follow-up itself. This and [`add_followup`] rely on
 /// the one reader that calls both, one message after the other.
@@ -883,9 +884,10 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                  WHERE message_id = $d.message_id AND environment = $d.environment \
                  AND result != 'skipped' LIMIT 1)) = 0 \
                  AND array::len((SELECT VALUE result FROM copier_followups \
-                 WHERE link != 'edit' \
-                 AND (target_message_id = $d.message_id \
-                   OR (message_id = $d.message_id AND result != 'skipped')) \
+                 WHERE ((link != 'edit' AND (target_message_id = $d.message_id \
+                     OR (message_id = $d.message_id AND result != 'skipped'))) \
+                   OR (message_id = $d.message_id AND string::contains(actions, $cancel) \
+                     AND (link = 'edit' OR reason = 'edited_entry'))) \
                  AND environment = $d.environment LIMIT 1)) = 0 { \
                  CREATE $rid SET id = $d.id, message_id = $d.message_id, \
                    channel_id = $d.channel_id, environment = $d.environment, \
@@ -899,7 +901,7 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
              SELECT result FROM $rid WHERE !$old; \
              COMMIT TRANSACTION;",
         )
-        .bind_vars(json!({"d": entry, "intent": intent}))
+        .bind_vars(json!({"d": entry, "intent": intent, "cancel": "\"cancel\""}))
         .bind_vars(("rid", RecordId::new("copier_dispatches", entry.id.clone())))
         .bind_vars((
             "signal",
@@ -1340,14 +1342,14 @@ pub async fn followups_of(db: &Database, message_id: &str) -> Result<Vec<Followu
     .await
 }
 
-/// The follow-ups of the last day the owner was not told about, at most
-/// [`MAX_LIST`].
+/// The follow-ups that changed in the last day and that the owner was not told
+/// about, at most [`MAX_LIST`].
 pub async fn untold_followups(db: &Database) -> Result<Vec<Followup>> {
     rows(
         db,
         &format!(
             "SELECT {FOLLOWUP_FIELDS} FROM copier_followups \
-             WHERE t_added > time::now() - 1d AND notified_at = NONE \
+             WHERE updated_at > time::now() - 1d AND notified_at = NONE \
              ORDER BY t_added, id LIMIT {MAX_LIST}"
         ),
         json!({}),
@@ -2564,6 +2566,22 @@ mod tests {
         };
         add_followup(&db, &change, Some("target_not_traded")).await?;
         assert!(add_entry(&db, &entry("14-e6")).await?);
+        // One that cancels it does, whether there was anything to cancel yet.
+        let cancel = |id: &str, target: &str| NewFollowup {
+            link: Link::Edit,
+            actions: vec![Action::Cancel],
+            ..reply(id, target, now)
+        };
+        add_followup(&db, &cancel("15-e5", "15"), None).await?;
+        assert!(!add_entry(&db, &entry("15-e6")).await?);
+        assert!(skip_followup(&db, "simulation:15-e5", "target_not_traded").await?);
+        let unsent = NewFollowup {
+            target_message_id: None,
+            link: Link::LastSignal,
+            ..cancel("16-e5", "16")
+        };
+        add_followup(&db, &unsent, Some("edited_entry")).await?;
+        assert!(!add_entry(&db, &entry("16-e6")).await?);
 
         // An edit takes the place of what did not leave, and its actions are
         // the ones that are sent, also when the first text is read again.
