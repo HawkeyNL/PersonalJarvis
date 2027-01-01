@@ -1383,7 +1383,7 @@ mod tests {
             (
                 "weekly_loss_pct",
                 |m| m.weekly_loss_pct = Decimal::from(5),
-                |m| m.weekly_loss_pct = Decimal::TEN,
+                |m| m.weekly_loss_pct = Decimal::from(11),
             ),
             (
                 "max_open_positions",
