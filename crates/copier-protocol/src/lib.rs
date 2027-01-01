@@ -329,6 +329,9 @@ pub enum BrokerError {
     /// See [`Issue::LedgerTooNew`].
     #[error("the ledger of copied trades is from a newer broker; install that version again")]
     LedgerTooNew,
+    /// See [`Issue::TrustedKeysMissing`].
+    #[error("the broker has no usable list of trusted devices; nothing new is opened")]
+    TrustedKeysMissing,
     #[error("strategy is disabled")]
     StrategyDisabled,
     #[error("open trades are not reconciled with the exchange yet")]
@@ -368,7 +371,7 @@ pub enum Issue {
     TrustedKeysMissing,
     /// An environment's state was missing, unreadable or corrupt at start;
     /// it was set aside and that environment started halted with no
-    /// mandates.
+    /// mandates. A first start, with no ledger either, does not count.
     StateReset,
     /// A halt holds in memory only: its write failed, and a restart would
     /// load the last written state, which may be unhalted.
@@ -674,7 +677,8 @@ pub struct EnvironmentStatus {
     pub halted: bool,
     pub flatten_pending: bool,
     pub halt_persisted: bool,
-    /// This environment's state was reset at start (see [`Issue::StateReset`]).
+    /// This environment's state was reset at start (see [`Issue::StateReset`]),
+    /// and the owner has not resumed since.
     pub reset: bool,
     /// See [`Issue::LedgerTooNew`]: `trades` and `account` are then not those
     /// of the ledger, and say nothing.

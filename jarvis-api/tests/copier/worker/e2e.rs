@@ -1139,6 +1139,41 @@ async fn e2e_the_owner_ends_a_trade_the_broker_lost() -> Result<(), Box<dyn std:
     .await
 }
 
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_the_broker_loses_its_files() -> Result<(), Box<dyn std::error::Error>> {
+    let limits = worker::Limits {
+        compare: Duration::ZERO,
+        ..LATER
+    };
+    with_both(limits, async |both: &Both| {
+        const RESET: &str = "The copier was reset and is halted.";
+        const GONE: &str = "The broker no longer knows one or more copied trades.";
+        let rig = &both.rig;
+        both.say(931, ENTRY, None).await;
+        rig.becomes("931", "accepted", "").await;
+        both.is_covered(931).await;
+        let lose = |state: &Path, name: &str| std::fs::remove_file(state.join(name)).unwrap();
+
+        both.step("the broker loses its state, and keeps its trades");
+        both.restart_broker_after(|state| lose(state, "state-simulation.json"))
+            .await;
+        rig.is_told(RESET).await;
+        both.is_covered(931).await;
+
+        both.step("it loses its trades as well, like a first start");
+        both.restart_broker_after(|state| {
+            lose(state, "state-simulation.json");
+            lose(state, "ledger-simulation.json");
+        })
+        .await;
+        rig.is_told(GONE).await;
+        rig.becomes("931", "gone_from_ledger", "").await;
+        both.owner_heard(&[RESET, GONE]);
+    })
+    .await
+}
+
 const HALT: &str = "The copier was halted, but it is not confirmed";
 
 #[tokio::test]

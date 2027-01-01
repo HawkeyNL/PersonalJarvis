@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use jarvis_copier_protocol::{
     BrokerError, EnvironmentStatus, FollowupReply, Issue, MessageId, OpenReply, OpenRequest,
-    StrategyId, TradeIssue, TradePhase, TradeReply, TradeStatus,
+    StatusReply, StrategyId, TradeIssue, TradePhase, TradeReply, TradeStatus,
 };
 use jarvis_signal_template::Intent;
 use jarvis_store::Database;
@@ -929,10 +929,12 @@ impl Keeper {
             self.check_halt(index, environment, reported);
         }
         if let Some(status) = &status {
-            self.check_signers(&status.issues);
+            self.check_signers(status);
         }
         for (environment, reported) in accounts {
             if let Some(reported) = reported {
+                self.check_reset(environment, reported);
+                self.check_released(environment, reported);
                 self.find_unknown(environment, reported).await?;
             }
         }
@@ -985,14 +987,49 @@ impl Keeper {
         }
     }
 
-    /// The broker disabled or halted what a revoked device had signed.
-    fn check_signers(&mut self, issues: &[Issue]) {
-        let alert = CopierAlert::SignerNotTrusted;
-        if issues.contains(&Issue::SignerNotTrusted) {
-            self.tell(alert, "");
-        } else {
+    /// The broker says it until the owner resumes, or until its next start.
+    fn check_reset(&mut self, environment: Environment, reported: &EnvironmentStatus) {
+        let about = format!("{environment:?}");
+        if !reported.reset {
             // Later it is news again.
-            self.told.remove(&(alert, String::new()));
+            self.told.remove(&(CopierAlert::StateReset, about));
+        } else if reported.halted {
+            self.tell(CopierAlert::StateReset, &about);
+        }
+    }
+
+    /// The broker does not touch a trade that the owner ended, so only he can
+    /// act on what shows up later. Told once for each trade, because the issue
+    /// can come and go.
+    fn check_released(&mut self, environment: Environment, reported: &EnvironmentStatus) {
+        for trade in &reported.trades {
+            if trade.issue == Some(TradeIssue::AppearedAfterRelease) {
+                let about = format!("{environment:?} {}", trade.message_id.as_str());
+                self.tell(CopierAlert::AppearedAfterRelease, &about);
+            }
+        }
+    }
+
+    /// The broker disabled or halted what a revoked device had signed, or it
+    /// cannot check who signed. Before the first limits are signed the latter
+    /// stops nothing.
+    fn check_signers(&mut self, status: &StatusReply) {
+        let accounts = [&status.simulation, &status.production];
+        let signed = accounts.iter().any(|a| !a.strategies.is_empty());
+        let has = |issue| status.issues.contains(&issue);
+        for (alert, stands) in [
+            (CopierAlert::SignerNotTrusted, has(Issue::SignerNotTrusted)),
+            (
+                CopierAlert::TrustedKeysMissing,
+                has(Issue::TrustedKeysMissing) && signed,
+            ),
+        ] {
+            if stands {
+                self.tell(alert, "");
+            } else {
+                // Later it is news again.
+                self.told.remove(&(alert, String::new()));
+            }
         }
     }
 
@@ -1228,16 +1265,51 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_signer_that_is_not_trusted_is_told_once() {
+        let status = |issue, signed: bool| -> StatusReply {
+            let strategies = match signed {
+                true => json!([{
+                    "id": "dc-11", "enabled": true, "environment": "simulation",
+                    "expires_at_ms": 1, "mandate_sha256": "", "disabled_reason": null,
+                }]),
+                false => json!([]),
+            };
+            let account = |strategies: Value| {
+                json!({
+                    "available": true, "credentials": true, "halted": false,
+                    "flatten_pending": false, "halt_persisted": true, "reset": false,
+                    "halt_sha256": "", "reconciled": true,
+                    "account": {
+                        "balance": null, "pnl_24h": "0", "pnl_7d": "0", "daily_used": "0",
+                        "weekly_used": "0",
+                    },
+                    "strategies": strategies, "trades": [],
+                })
+            };
+            serde_json::from_value(json!({
+                "version": "1", "live_enabled": false, "issues": [issue],
+                "simulation": account(strategies), "production": account(json!([])),
+            }))
+            .unwrap()
+        };
         let mut keeper = Keeper::new(desk(), Limits::default());
-        for (issue, told) in [
-            (Issue::SignerNotTrusted, true),
-            (Issue::SignerNotTrusted, false),
-            (Issue::StateReset, false),
-            (Issue::SignerNotTrusted, true),
+        for (issue, alert) in [
+            (Issue::SignerNotTrusted, CopierAlert::SignerNotTrusted),
+            (Issue::TrustedKeysMissing, CopierAlert::TrustedKeysMissing),
         ] {
-            keeper.check_signers(&[issue]);
-            assert_eq!(keeper.due.remove(&CopierAlert::SignerNotTrusted), told);
+            for (issue, told) in [
+                (issue, true),
+                (issue, false),
+                (Issue::StateReset, false),
+                (issue, true),
+            ] {
+                keeper.check_signers(&status(issue, true));
+                assert_eq!(keeper.due.remove(&alert), told);
+            }
         }
+        // Before the owner signed anything, no device is missed.
+        keeper.told.clear();
+        keeper.check_signers(&status(Issue::TrustedKeysMissing, false));
+        assert!(keeper.due.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1265,6 +1337,49 @@ pub(super) mod tests {
             .unwrap()
         };
         let mut keeper = Keeper::new(desk(), Limits::default());
+        // Of a trade that the owner ended, something shows up once.
+        const APPEARED: CopierAlert = CopierAlert::AppearedAfterRelease;
+        let mut released = account(true, false, false);
+        for (environment, issue, told) in [
+            (Environment::Simulation, None, false),
+            (
+                Environment::Simulation,
+                Some(TradeIssue::AppearedAfterRelease),
+                true,
+            ),
+            (Environment::Simulation, None, false),
+            (
+                Environment::Simulation,
+                Some(TradeIssue::AppearedAfterRelease),
+                false,
+            ),
+            (
+                Environment::Production,
+                Some(TradeIssue::AppearedAfterRelease),
+                true,
+            ),
+        ] {
+            (released.trades[0].phase, released.trades[0].issue) = (TradePhase::Closed, issue);
+            keeper.check_released(environment, &released);
+            assert_eq!(keeper.due.remove(&APPEARED), told);
+        }
+
+        // So is a reset of an account, until the broker reports none.
+        for (environment, reset, halted, told) in [
+            (Environment::Simulation, false, true, false),
+            (Environment::Simulation, true, true, true),
+            (Environment::Simulation, true, true, false),
+            (Environment::Production, true, true, true),
+            (Environment::Simulation, false, true, false),
+            (Environment::Simulation, true, false, false),
+            (Environment::Simulation, true, true, true),
+        ] {
+            let mut status = account(halted, false, false);
+            status.reset = reset;
+            keeper.check_reset(environment, &status);
+            assert_eq!(keeper.due.remove(&CopierAlert::StateReset), told);
+        }
+
         let soon = Duration::from_secs(100);
         let mut too_new = account(true, false, false);
         (too_new.ledger_too_new, too_new.trades) = (true, Vec::new());

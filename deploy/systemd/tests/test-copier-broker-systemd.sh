@@ -194,8 +194,8 @@ for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
     assert secret not in sys.argv[1], secret
 ' "$1" "$2"
 }
-check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset","ledger_reset"]'
-check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset","ledger_reset"]'
+check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["ledger_reset"]'
+check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["ledger_reset"]'
 # WEEX cannot be reached: not by the balance read at the start, and not when
 # Core asks for the contracts.
 no_weex() {

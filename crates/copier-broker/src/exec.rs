@@ -525,9 +525,15 @@ impl Trader<'_> {
     }
 
     async fn open_new(&self, request: &OpenRequest, key: &str) -> Result<CopiedTrade, Refused> {
-        let mandate = self
-            .mandate(&request.strategy_id)
-            .ok_or(BrokerError::StrategyDisabled)?;
+        let Some(mandate) = self.mandate(&request.strategy_id) else {
+            let mut store = lock(self.store);
+            let env = store.env_mut(self.desk.environment);
+            return Err(match env.are_signers_unknown() {
+                true => BrokerError::TrustedKeysMissing,
+                false => BrokerError::StrategyDisabled,
+            }
+            .into());
+        };
         if !self.desk.is_reconciled() {
             return Err(BrokerError::NotReconciled.into());
         }
@@ -1067,7 +1073,8 @@ impl Trader<'_> {
             let reason = if let Some(stop) = other_stop {
                 trade.cancel_entries = true;
                 // For what fills before the cancel, when that lowers its risk.
-                if is_tighter(trade, stop) {
+                // A stop past an entry is a mistake: the old one stays.
+                if is_tighter(trade, stop) && is_before_entries(trade, stop) {
                     move_stop_to(trade, stop);
                 }
                 SkipReason::EntryCancelled
@@ -2157,6 +2164,14 @@ fn is_tighter(trade: &CopiedTrade, stop: Decimal) -> bool {
         PositionSide::Long => stop > trade.stop_loss,
         PositionSide::Short => stop < trade.stop_loss,
     }
+}
+
+/// Whether the stop is on the losing side of every entry order.
+fn is_before_entries(trade: &CopiedTrade, stop: Decimal) -> bool {
+    trade.legs.iter().all(|leg| match trade.side {
+        PositionSide::Long => stop < leg.price,
+        PositionSide::Short => stop > leg.price,
+    })
 }
 
 fn drop_planned(trade: &mut CopiedTrade) {
