@@ -322,7 +322,7 @@ impl NotifyEvent {
                         "The copier broker has not answered for 5 minutes while copied trades may be open."
                     }
                     CopierAlert::ApprovalRevoked => {
-                        "A copied channel has an open trade, but the device that approved it was revoked. Its messages are not followed any more. Check the open trades, and approve the channel again."
+                        "The device that approved a copied channel was revoked. New signals are not copied. Instructions about its open trades still are. To copy it again, approve the channel again."
                     }
                     CopierAlert::ApprovalInvalid => {
                         "A copied channel has an open trade, but its approval does not verify. Its messages are not followed. Check the open trades and the settings of your channels."

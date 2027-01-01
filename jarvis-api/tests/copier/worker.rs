@@ -1180,15 +1180,14 @@ async fn follow_ups_are_recorded_with_what_they_are_about() -> Result<(), Box<dy
     assert_eq!(rig.row("130").await, None);
     assert!(store::signal(&rig.db, "130").await?.is_some());
 
-    // The device that approved both versions is revoked: nothing is read.
+    // The device that approved both versions is revoked: still read for the
+    // trades that are open.
     let (_, key, token) = rig.device().await;
     let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
     let revoked = rig.revoke(approver, &key, &token).await;
     assert_eq!(revoked.status(), StatusCode::OK);
     post(133, MOVE, Some(101));
-    tokio::time::sleep(seconds(2)).await;
-    assert_eq!(row("133".into()).await, None);
-    assert_eq!(store::signal(&rig.db, "133").await?, None);
+    is("133", "101 reply v1 pending").await;
 
     // The channel is followed until its last trade has ended.
     for trade in rig.ledger().trades.values_mut() {
@@ -1944,8 +1943,7 @@ async fn what_the_exchange_refused_is_told_once() -> Result<(), Box<dyn std::err
 
 #[tokio::test]
 #[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
-async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error::Error>> {
     let rig = Rig::new().await?;
     rig.start(worker::Limits {
         compare: std::time::Duration::ZERO,
@@ -1993,20 +1991,43 @@ async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn
     let revoked = rig.revoke(approver, &key, &token).await;
     assert_eq!(revoked.status(), StatusCode::OK);
     rig.ledger().running.clear();
-    for (id, times) in [("705", 1), ("706", 0)] {
-        rig.ends(id, "skipped config_refused").await;
+    for (id, times) in [("705", 2), ("706", 1)] {
+        rig.ends(id, "applied").await;
         assert_eq!(rig.times(id), times, "{id}");
     }
-    rig.is_told("approval its trade was opened with no longer counts")
-        .await;
-    const REVOKED: &str = "the device that approved it was revoked";
+    const REVOKED: &str = "The device that approved a copied channel was revoked";
     rig.is_told(REVOKED).await;
+    // Also one from after it. A new entry is read, and does not leave.
+    rig.say(707, "sl 2407", Some(701));
+    rig.ends("707", "applied").await;
+    rig.post(708);
+    rig.say(709, "sl 2409", None);
+    rig.ends("709", "skipped target_not_traded").await;
+    assert_eq!(rig.row("708").await, None);
+    assert_eq!(rig.opened(), ["701", "702"]);
 
     // A close that fails only after the broker answered.
     rig.ledger().trades.get_mut("701").ok_or("trade")?["issue"] = "close_failed".into();
     rig.is_told("could not close a copied trade").await;
     assert_eq!(rig.told(REVOKED), 1);
-    assert_eq!(rig.told("its approval does not verify"), 0);
+    const INVALID: &str = "its approval does not verify";
+    assert_eq!(rig.told(INVALID), 0);
+
+    // Without a good signature nothing leaves, and nothing is read.
+    rig.ledger().no_cancel = Some("busy");
+    rig.say(710, "sl 2410", Some(702));
+    rig.arrives("710").await;
+    rig.db
+        .query("UPDATE copier_approvals SET signed = '{}'")
+        .await?
+        .check()?;
+    rig.ends("710", "skipped config_refused").await;
+    rig.say(711, "sl 2411", Some(702));
+    rig.is_told("approval its trade was opened with no longer counts")
+        .await;
+    rig.is_told(INVALID).await;
+    assert_eq!(rig.followup("711").await, None);
+    assert_eq!(rig.told(REVOKED), 1);
     Ok(())
 }
 
