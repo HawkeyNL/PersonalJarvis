@@ -1,6 +1,6 @@
 //! Read-only crypto wallets of the owner (schema 0023): the list with EUR
 //! values, add, remove and refresh. Owner session like every `/v1` route;
-//! write bodies are capped by the router at [`BODY_LIMIT`]. Every error text
+//! write bodies are capped at [`BODY_LIMIT`]. Every error text
 //! is fixed and never carries the request: a refused body may hold a private
 //! key or recovery phrase. The wallet routes answer 503 while the feature is
 //! off. Until a wallet's first good refresh it is `pending` and counts for
@@ -8,109 +8,101 @@
 //! balances still count. Optional fields are absent, never null.
 //! `GET /v1/trading/total` adds the wallets to the IBKR net liquidation and
 //! also answers while either is off.
+//!
+//! Only HTTP lives here. The rules are in `crypto.rs`, the database queries in
+//! `crypto/store.rs`.
 
 use std::time::Duration;
 
 use axum::{
     extract::{
         rejection::{JsonRejection, PathRejection},
-        Path, State,
+        DefaultBodyLimit, Path, State,
     },
     http::StatusCode,
-    Json,
+    routing::{self, get, post},
+    Json, Router,
 };
 use jarvis_client_core::realtime::Event;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use jarvis_market_data::balances::PRICE_MAX_AGE;
-use jarvis_market_data::wallet::{
-    evm_checksum, is_key_material, AddressError, Asset, Chain, WalletKind, ASSETS,
-};
-use jarvis_store::Database;
+use jarvis_market_data::wallet::{evm_checksum, AddressError, Chain, WalletKind};
 
 use crate::crypto::store::{self, CryptoStoreError, NewWallet, StoredBalance, StoredPrice, Wallet};
+use crate::crypto::{
+    self, checked_add, holds_key_material, kind_name, price_of, status, valuation, CryptoHandle,
+    Line, OutOfRange, Total, CHAINS, CRYPTO, IBKR,
+};
+use crate::error::{api_error, bad_request, internal_error, not_found, ApiError, ApiResult};
+use crate::time_text::ts;
 use crate::{AppState, Authed};
 
 /// Request bodies of the wallet routes.
-pub(crate) const BODY_LIMIT: usize = 4 * 1024;
+const BODY_LIMIT: usize = 4 * 1024;
 const DB_TIMEOUT: Duration = Duration::from_secs(10);
-/// A wallet whose last good refresh is older than this is `stale`.
-const STALE_AFTER: time::Duration = time::Duration::hours(1);
-/// EUR values have at most 20 integer digits, like the stored amounts.
-const MAX_EUR: Decimal = Decimal::from_parts(0x6310_0000, 0x6BC7_5E2D, 0x5, false, 0);
-/// Display order of chains.
-pub(crate) const CHAINS: [Chain; 7] = [
-    Chain::Bitcoin,
-    Chain::Ethereum,
-    Chain::Base,
-    Chain::Arbitrum,
-    Chain::Optimism,
-    Chain::Polygon,
-    Chain::Solana,
-];
 
-type Failure = (StatusCode, Json<Value>);
-type ApiResult = Result<Json<Value>, Failure>;
-
-fn error(status: StatusCode, message: &str) -> Failure {
-    (status, Json(json!({ "error": message })))
+/// The crypto routes. `build_router` adds them to the rest, under the layers
+/// every route shares.
+pub(crate) fn router() -> Router<AppState> {
+    let body_limit = DefaultBodyLimit::max(BODY_LIMIT);
+    Router::new()
+        .route("/v1/trading/total", get(portfolio_total))
+        .route("/v1/trading/crypto", get(overview))
+        .route("/v1/trading/crypto/wallets", post(create).layer(body_limit))
+        .route(
+            "/v1/trading/crypto/wallets/{id}",
+            routing::delete(delete).layer(body_limit),
+        )
+        .route(
+            "/v1/trading/crypto/refresh",
+            post(refresh).layer(body_limit),
+        )
 }
 
-fn failure(refused: CryptoStoreError) -> Failure {
+/// The answer for each way the store can refuse.
+fn store_failure(refused: CryptoStoreError) -> ApiError {
     match refused {
         CryptoStoreError::Address(_) | CryptoStoreError::Invalid(_) => {
-            error(StatusCode::BAD_REQUEST, &refused.to_string())
+            bad_request(&refused.to_string())
         }
         CryptoStoreError::Duplicate | CryptoStoreError::Full => {
-            error(StatusCode::CONFLICT, &refused.to_string())
+            api_error(StatusCode::CONFLICT, &refused.to_string())
         }
-        CryptoStoreError::NotFound => error(StatusCode::NOT_FOUND, "not found"),
+        CryptoStoreError::NotFound => not_found("not found"),
         CryptoStoreError::Database | CryptoStoreError::InvalidData => {
             // Fixed text: the store keeps no database detail.
             tracing::warn!(error = %refused, "crypto wallet operation failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            internal_error()
         }
     }
 }
 
-/// Every route answers this while the feature is off.
-fn require_enabled(state: &AppState) -> Result<(), Failure> {
+/// Every wallet route answers 503 while the feature is off.
+fn require_enabled(state: &AppState) -> ApiResult<()> {
     if state.crypto.enabled() {
         Ok(())
     } else {
-        Err(error(
+        Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "crypto wallets are not enabled",
         ))
     }
 }
 
+/// Run one store call, for at most [`DB_TIMEOUT`].
 async fn bounded<T>(
     future: impl std::future::Future<Output = Result<T, CryptoStoreError>>,
-) -> Result<T, Failure> {
+) -> ApiResult<T> {
     match tokio::time::timeout(DB_TIMEOUT, future).await {
-        Ok(result) => result.map_err(failure),
+        Ok(result) => result.map_err(store_failure),
         Err(_) => {
             tracing::warn!("crypto wallet operation timed out");
-            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+            Err(internal_error())
         }
-    }
-}
-
-fn ts(at: OffsetDateTime) -> String {
-    at.format(&Rfc3339).unwrap_or_default()
-}
-
-fn kind_name(kind: WalletKind) -> &'static str {
-    match kind {
-        WalletKind::Bitcoin => "bitcoin",
-        WalletKind::Evm => "evm",
-        WalletKind::Solana => "solana",
     }
 }
 
@@ -122,86 +114,13 @@ async fn audit(state: &AppState, authed: &Authed, event: &str, wallet: &Wallet) 
         .await;
 }
 
-fn status(wallet: &Wallet, now: OffsetDateTime) -> &'static str {
-    match wallet.last_ok_at {
-        _ if wallet.error.is_some() => "error",
-        None => "pending",
-        Some(at) if now - at > STALE_AFTER => "stale",
-        Some(_) => "ok",
-    }
-}
-
-/// A sum or product beyond [`MAX_EUR`].
-#[derive(Debug)]
-pub(crate) struct OutOfRange;
-
-fn add(a: Decimal, b: Decimal) -> Result<Decimal, OutOfRange> {
-    a.checked_add(b)
-        .filter(|sum| sum.abs() < MAX_EUR)
-        .ok_or(OutOfRange)
-}
-
+/// A EUR value in whole cents, without trailing zeros: `"4090"`, `"0.5"`.
 fn eur(value: Decimal) -> String {
     value.round_dp(2).normalize().to_string()
 }
 
-/// One stored balance with its EUR price and value, when priced.
-struct Line {
-    chain: Chain,
-    asset: &'static Asset,
-    amount: Decimal,
-    price: Option<Decimal>,
-    value: Option<Decimal>,
-}
-
-/// The price of `asset` if it is younger than [`PRICE_MAX_AGE`].
-fn price_of(prices: &[StoredPrice], asset: &str, now: OffsetDateTime) -> Option<Decimal> {
-    prices
-        .iter()
-        .find(|price| price.asset == asset && now - price.as_of <= PRICE_MAX_AGE)
-        .map(|price| price.eur)
-}
-
-/// The balances of `wallet_id` on the allowlist, in display order.
-fn lines(
-    wallet_id: &str,
-    balances: &[StoredBalance],
-    prices: &[StoredPrice],
-    now: OffsetDateTime,
-) -> Result<Vec<Line>, OutOfRange> {
-    let mut lines = Vec::new();
-    for balance in balances.iter().filter(|b| b.wallet_id == wallet_id) {
-        let Some(asset) = ASSETS.iter().find(|a| a.key == balance.asset) else {
-            continue;
-        };
-        let price = price_of(prices, asset.key, now);
-        let value = price
-            .map(|price| {
-                balance
-                    .amount
-                    .checked_mul(price)
-                    .filter(|value| *value < MAX_EUR)
-                    .ok_or(OutOfRange)
-            })
-            .transpose()?;
-        lines.push(Line {
-            chain: balance.chain,
-            asset,
-            amount: balance.amount,
-            price,
-            value,
-        });
-    }
-    lines.sort_by_key(|line| {
-        (
-            CHAINS.iter().position(|chain| *chain == line.chain),
-            ASSETS.iter().position(|a| a.key == line.asset.key),
-        )
-    });
-    Ok(lines)
-}
-
-fn priced(body: &mut Map<String, Value>, price: Option<Decimal>, value: Option<Decimal>) {
+/// Add the price and the value to `body`, each only when known.
+fn insert_price(body: &mut Map<String, Value>, price: Option<Decimal>, value: Option<Decimal>) {
     if let Some(price) = price {
         body.insert("price_eur".into(), price.normalize().to_string().into());
     }
@@ -237,13 +156,13 @@ fn wallet_body(wallet: &Wallet, lines: &[Line], now: OffsetDateTime) -> Result<V
     let mut value = Decimal::ZERO;
     let mut balances = Vec::new();
     for line in lines {
-        value = add(value, line.value.unwrap_or_default())?;
+        value = checked_add(value, line.value.unwrap_or_default())?;
         let mut row = Map::new();
         row.insert("chain".into(), json!(line.chain));
         row.insert("asset".into(), line.asset.key.into());
         row.insert("symbol".into(), line.asset.symbol.into());
         row.insert("amount".into(), line.amount.normalize().to_string().into());
-        priced(&mut row, line.price, line.value);
+        insert_price(&mut row, line.price, line.value);
         balances.push(Value::Object(row));
     }
     body.insert("value_eur".into(), eur(value).into());
@@ -251,65 +170,9 @@ fn wallet_body(wallet: &Wallet, lines: &[Line], now: OffsetDateTime) -> Result<V
     Ok(Value::Object(body))
 }
 
-/// Every stored balance valued in EUR.
-pub(crate) struct Valuation {
-    /// The lines of each wallet, in the order of the wallets.
-    lines: Vec<Vec<Line>>,
-    pub total: Decimal,
-    /// Per asset over every wallet: amount and value; largest value first,
-    /// unpriced last, then allowlist order.
-    pub assets: Vec<(&'static Asset, Decimal, Option<Decimal>)>,
-    /// The oldest good refresh; `None` while every wallet is pending.
-    pub as_of: Option<OffsetDateTime>,
-}
-
-/// Value the balances of `wallets` with the prices younger than an hour.
-pub(crate) fn valuation(
-    wallets: &[Wallet],
-    balances: &[StoredBalance],
-    prices: &[StoredPrice],
-    now: OffsetDateTime,
-) -> Result<Valuation, OutOfRange> {
-    let mut total = Decimal::ZERO;
-    let mut per_wallet = Vec::new();
-    let mut assets: Vec<(&'static Asset, Decimal, Option<Decimal>)> = Vec::new();
-    for wallet in wallets {
-        let lines = lines(&wallet.id, balances, prices, now)?;
-        for line in &lines {
-            total = add(total, line.value.unwrap_or_default())?;
-            match assets
-                .iter_mut()
-                .find(|(asset, ..)| asset.key == line.asset.key)
-            {
-                Some((_, amount, value)) => {
-                    *amount = add(*amount, line.amount)?;
-                    *value = match (*value, line.value) {
-                        (Some(a), Some(b)) => Some(add(a, b)?),
-                        (a, b) => a.or(b),
-                    };
-                }
-                None => assets.push((line.asset, line.amount, line.value)),
-            }
-        }
-        per_wallet.push(lines);
-    }
-    assets.sort_by_key(|(asset, _, value)| {
-        (
-            std::cmp::Reverse(*value),
-            ASSETS.iter().position(|a| a.key == asset.key),
-        )
-    });
-    Ok(Valuation {
-        lines: per_wallet,
-        total,
-        assets,
-        as_of: wallets.iter().filter_map(|wallet| wallet.last_ok_at).min(),
-    })
-}
-
 /// `GET /v1/trading/crypto`. `as_of` is the oldest good refresh, or now
 /// while no wallet has one.
-pub(crate) fn overview_body(
+fn overview_body(
     wallets: &[Wallet],
     balances: &[StoredBalance],
     prices: &[StoredPrice],
@@ -318,7 +181,8 @@ pub(crate) fn overview_body(
 ) -> Result<Value, OutOfRange> {
     let valuation = valuation(wallets, balances, prices, now)?;
     let total = valuation.total;
-    let bodies = wallets
+    // `valuation.lines` has one entry per wallet, in the same order.
+    let wallet_bodies = wallets
         .iter()
         .zip(&valuation.lines)
         .map(|(wallet, lines)| wallet_body(wallet, lines, now))
@@ -331,7 +195,7 @@ pub(crate) fn overview_body(
             row.insert("asset".into(), asset.key.into());
             row.insert("symbol".into(), asset.symbol.into());
             row.insert("amount".into(), amount.normalize().to_string().into());
-            priced(&mut row, price_of(prices, asset.key, now), value);
+            insert_price(&mut row, price_of(prices, asset.key, now), value);
             if let Some(weight) = value
                 .and_then(|value| value.checked_mul(Decimal::ONE_HUNDRED))
                 .and_then(|value| value.checked_div(total))
@@ -351,105 +215,14 @@ pub(crate) fn overview_body(
         "base_currency": "EUR",
         "total_eur": eur(total),
         "chains_available": chains_available,
-        "wallets": bodies,
+        "wallets": wallet_bodies,
         "assets": assets,
     }))
 }
 
-/// The stored wallets and their valuation at `now`. `None` when a read
-/// fails or takes longer than `timeout`.
-pub(crate) async fn valued(
-    db: &Database,
-    timeout: Duration,
-    now: OffsetDateTime,
-) -> Option<Result<(Vec<Wallet>, Valuation), OutOfRange>> {
-    let read = async {
-        Ok::<_, CryptoStoreError>((
-            store::list(db).await?,
-            store::balances(db).await?,
-            store::prices(db).await?,
-        ))
-    };
-    match tokio::time::timeout(timeout, read).await {
-        Ok(Ok((wallets, balances, prices))) => {
-            Some(valuation(&wallets, &balances, &prices, now).map(|valuation| (wallets, valuation)))
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "crypto wallet read failed");
-            None
-        }
-        Err(_) => {
-            tracing::warn!("crypto wallet read timed out");
-            None
-        }
-    }
-}
-
-/// One part of the portfolio total.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Part {
-    /// Not set up, or nothing held: the total is whole without it.
-    Off,
-    /// Set up, but without a value now: the total is partial.
-    Unavailable,
-    Valued {
-        value: Decimal,
-        as_of: OffsetDateTime,
-    },
-}
-
-impl Part {
-    /// The crypto part of enabled wallets: off without wallets, unavailable
-    /// while every wallet is pending. A pending wallet next to refreshed ones
-    /// counts for nothing, as in `GET /v1/trading/crypto`.
-    pub(crate) fn crypto(wallets: &[Wallet], valuation: &Valuation) -> Self {
-        match valuation.as_of {
-            _ if wallets.is_empty() => Self::Off,
-            None => Self::Unavailable,
-            Some(as_of) => Self::Valued {
-                value: valuation.total,
-                as_of,
-            },
-        }
-    }
-}
-
-/// IBKR plus crypto wallets.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Total {
-    pub value: Decimal,
-    /// The valued parts: source, value and as_of.
-    pub parts: Vec<(&'static str, Decimal, OffsetDateTime)>,
-    /// The sources without a value now.
-    pub missing: Vec<&'static str>,
-}
-
-pub(crate) const IBKR: &str = "IBKR";
-pub(crate) const CRYPTO: &str = "crypto";
-
-/// Sum the parts, each named by its source, with checked arithmetic.
-pub(crate) fn total(parts: [(&'static str, Part); 2]) -> Result<Total, OutOfRange> {
-    let mut total = Total {
-        value: Decimal::ZERO,
-        parts: Vec::new(),
-        missing: Vec::new(),
-    };
-    for (source, part) in parts {
-        match part {
-            Part::Off => {}
-            Part::Unavailable => total.missing.push(source),
-            Part::Valued { value, as_of } => {
-                total.value = add(total.value, value)?;
-                total.parts.push((source, value, as_of));
-            }
-        }
-    }
-    Ok(total)
-}
-
 /// `GET /v1/trading/total`. `as_of` is the oldest part's, or now without
 /// one; `partial` when a part that is set up has no value now.
-pub(crate) fn total_body(total: &Total, now: OffsetDateTime) -> Value {
+fn total_body(total: &Total, now: OffsetDateTime) -> Value {
     let as_of = total
         .parts
         .iter()
@@ -473,24 +246,25 @@ pub(crate) fn total_body(total: &Total, now: OffsetDateTime) -> Value {
     })
 }
 
-fn out_of_range(_: OutOfRange) -> Failure {
+fn out_of_range(_: OutOfRange) -> ApiError {
     tracing::warn!("crypto wallet value out of range");
-    error(
+    api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "crypto value out of range",
     )
 }
 
 /// Tell the apps the wallets changed.
-fn changed(state: &AppState) {
+fn notify_apps(state: &AppState) {
     state.realtime.publish_all(Event::CryptoUpdated {
         as_of: OffsetDateTime::now_utc(),
     });
 }
 
+/// The body of `POST /v1/trading/crypto/wallets`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CreateWallet {
+struct CreateWallet {
     kind: WalletKind,
     address: String,
     #[serde(default)]
@@ -501,31 +275,41 @@ pub(crate) struct CreateWallet {
 
 /// A body axum could not read, as a fixed text: its own message may quote
 /// the body.
-fn unreadable(rejection: JsonRejection) -> Failure {
+fn unreadable_body(rejection: JsonRejection) -> ApiError {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+        api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
     } else {
-        error(StatusCode::BAD_REQUEST, "invalid request body")
+        bad_request("invalid request body")
     }
 }
 
-/// Whether any key or string in the body looks like key material, or an
-/// array of 32+ numbers does (a Solana keypair file's bytes).
-fn holds_key_material(value: &Value) -> bool {
-    match value {
-        Value::String(text) => is_key_material(text),
-        Value::Array(items) => {
-            (items.len() >= 32 && items.iter().all(Value::is_u64))
-                || items.iter().any(holds_key_material)
-        }
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| is_key_material(key) || holds_key_material(value)),
-        _ => false,
+/// The checked wallet in a request body, on chains this Core can read.
+fn parse_new_wallet(
+    body: Result<Json<Value>, JsonRejection>,
+    crypto: &CryptoHandle,
+) -> ApiResult<NewWallet> {
+    let Json(body) = body.map_err(unreadable_body)?;
+    // Key material first, wherever it is in the body, before any other check.
+    if holds_key_material(&body) {
+        return Err(store_failure(AddressError::KeyMaterial.into()));
     }
+    let input: CreateWallet =
+        serde_json::from_value(body).map_err(|_| bad_request("invalid request body"))?;
+    let wallet = NewWallet::parse(
+        input.kind,
+        &input.address,
+        input.chains,
+        input.label.as_deref(),
+    )
+    .map_err(store_failure)?;
+    if !crypto.offers(&wallet.chains) {
+        return Err(bad_request("a chosen chain is not available on this Core"));
+    }
+    Ok(wallet)
 }
 
-pub(crate) async fn overview(_authed: Authed, State(state): State<AppState>) -> ApiResult {
+/// `GET /v1/trading/crypto`: every wallet and asset with its EUR value.
+async fn overview(_authed: Authed, State(state): State<AppState>) -> ApiResult {
     require_enabled(&state)?;
     let wallets = bounded(store::list(&state.db)).await?;
     let balances = bounded(store::balances(&state.db)).await?;
@@ -544,52 +328,25 @@ pub(crate) async fn overview(_authed: Authed, State(state): State<AppState>) -> 
 /// `GET /v1/trading/total`: the IBKR net liquidation plus the crypto
 /// wallets, in EUR. Answers while either is off; a part that cannot be read
 /// is left out and marks the total partial.
-pub(crate) async fn portfolio_total(_authed: Authed, State(state): State<AppState>) -> ApiResult {
+async fn portfolio_total(_authed: Authed, State(state): State<AppState>) -> ApiResult {
     let now = OffsetDateTime::now_utc();
-    let ibkr = async {
-        if state.ibkr.is_none() {
-            return Part::Off;
-        }
-        match tokio::time::timeout(DB_TIMEOUT, crate::ibkr::store::load_portfolio(&state.db)).await
-        {
-            Ok(Ok(Some(portfolio))) => Part::Valued {
-                value: portfolio.net_liquidation,
-                as_of: portfolio.as_of,
-            },
-            Ok(Ok(None)) => Part::Unavailable,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "IBKR portfolio read failed");
-                Part::Unavailable
-            }
-            Err(_) => {
-                tracing::warn!("IBKR portfolio read timed out");
-                Part::Unavailable
-            }
-        }
-    };
-    let crypto = async {
-        if !state.crypto.enabled() {
-            return Ok(Part::Off);
-        }
-        match valued(&state.db, DB_TIMEOUT, now).await {
-            Some(valued) => valued.map(|(wallets, valuation)| Part::crypto(&wallets, &valuation)),
-            None => Ok(Part::Unavailable),
-        }
-    };
-    let (ibkr, crypto) = tokio::join!(ibkr, crypto);
-    let crypto = crypto.map_err(out_of_range)?;
-    let total = total([(IBKR, ibkr), (CRYPTO, crypto)]).map_err(|_| {
+    let (ibkr, wallets) = tokio::join!(
+        crypto::ibkr_part(&state.db, state.ibkr.is_some()),
+        crypto::wallets_part(&state.db, state.crypto.enabled(), now),
+    );
+    let wallets = wallets.map_err(out_of_range)?;
+    let total = crypto::total([(IBKR, ibkr), (CRYPTO, wallets)]).map_err(|_| {
         tracing::warn!("portfolio total out of range");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "value out of range")
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "value out of range")
     })?;
     Ok(Json(total_body(&total, now)))
 }
 
 /// `POST /v1/trading/crypto/refresh`: 202, or 429 within the cooldown.
-pub(crate) async fn refresh(
+async fn refresh(
     _authed: Authed,
     State(state): State<AppState>,
-) -> Result<(StatusCode, Json<Value>), Failure> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     require_enabled(&state)?;
     match state.crypto.request_refresh() {
         Ok(()) => Ok((StatusCode::ACCEPTED, Json(json!({ "queued": true })))),
@@ -603,62 +360,43 @@ pub(crate) async fn refresh(
     }
 }
 
-pub(crate) async fn create(
+/// `POST /v1/trading/crypto/wallets`: 201 with the new wallet.
+async fn create(
     authed: Authed,
     State(state): State<AppState>,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<(StatusCode, Json<Value>), Failure> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     require_enabled(&state)?;
-    let Json(body) = body.map_err(unreadable)?;
-    // Key material first, wherever it is in the body, before any other check.
-    if holds_key_material(&body) {
-        return Err(failure(AddressError::KeyMaterial.into()));
-    }
-    let input: CreateWallet = serde_json::from_value(body)
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid request body"))?;
-    let wallet = NewWallet::parse(
-        input.kind,
-        &input.address,
-        input.chains,
-        input.label.as_deref(),
-    )
-    .map_err(failure)?;
-    if !wallet
-        .chains
-        .iter()
-        .all(|chain| state.crypto.chains().contains(chain))
-    {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "a chosen chain is not available on this Core",
-        ));
-    }
-    let created = bounded(store::create(&state.db, &wallet)).await?;
-    audit(&state, &authed, "crypto.wallet_added", &created).await;
-    // Read it right away, or as soon as the cooldown allows.
+    let new_wallet = parse_new_wallet(body, &state.crypto)?;
+    let wallet = bounded(store::create(&state.db, &new_wallet)).await?;
+    audit(&state, &authed, "crypto.wallet_added", &wallet).await;
+    // Read its balances right away, or as soon as the cooldown allows.
     state.crypto.refresh_soon();
-    changed(&state);
-    let body = wallet_body(&created, &[], OffsetDateTime::now_utc()).map_err(out_of_range)?;
+    notify_apps(&state);
+    // No balances yet, so the new wallet has no lines.
+    let body = wallet_body(&wallet, &[], OffsetDateTime::now_utc()).map_err(out_of_range)?;
     Ok((StatusCode::CREATED, Json(body)))
 }
 
-/// Remove the wallet and its balances.
-pub(crate) async fn delete(
+/// `DELETE /v1/trading/crypto/wallets/{id}`: remove the wallet and its
+/// balances.
+async fn delete(
     authed: Authed,
     State(state): State<AppState>,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> ApiResult {
     require_enabled(&state)?;
-    let Path(id) = id.map_err(|_| error(StatusCode::BAD_REQUEST, "invalid wallet id"))?;
-    let gone = bounded(store::delete(&state.db, &id.to_string())).await?;
-    audit(&state, &authed, "crypto.wallet_removed", &gone).await;
-    changed(&state);
+    let Path(id) = id.map_err(|_| bad_request("invalid wallet id"))?;
+    let removed = bounded(store::delete(&state.db, &id.to_string())).await?;
+    audit(&state, &authed, "crypto.wallet_removed", &removed).await;
+    notify_apps(&state);
     Ok(Json(json!({ "deleted": true })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{total, Part};
 
     fn wallet(kind: WalletKind, address: &str) -> Wallet {
         Wallet {

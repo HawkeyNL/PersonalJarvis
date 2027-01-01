@@ -10,6 +10,12 @@ use jarvis_identity as identity;
 use jarvis_portfolio as portfolio;
 use jarvis_speech as speech;
 
+/// A refused request: the status and a JSON body with an `error` text.
+pub(crate) type ApiError = (StatusCode, Json<Value>);
+/// What a handler returns. A plain JSON body, unless `T` says otherwise,
+/// answers 200.
+pub(crate) type ApiResult<T = Json<Value>> = Result<T, ApiError>;
+
 pub(crate) fn unauthorized() -> (StatusCode, Json<Value>) {
     (
         StatusCode::UNAUTHORIZED,
@@ -36,6 +42,20 @@ pub(crate) fn portfolio_err(_e: portfolio::PortfolioError) -> (StatusCode, Json<
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "error": "internal error" })),
     )
+}
+
+/// `message` goes to the client as it is, so it may hold no internal detail.
+pub(crate) fn api_error(status: StatusCode, message: &str) -> ApiError {
+    (status, Json(json!({ "error": message })))
+}
+
+pub(crate) fn not_found(message: &str) -> ApiError {
+    api_error(StatusCode::NOT_FOUND, message)
+}
+
+/// Log the cause first: the client learns only that something failed.
+pub(crate) fn internal_error() -> ApiError {
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
 pub(crate) fn speech_err(e: speech::SpeechError) -> (StatusCode, Json<Value>) {
