@@ -5,7 +5,8 @@
 //! signature before it writes one, and again whenever it loads a config. All
 //! values are bound parameters; only constants are formatted into queries.
 
-use jarvis_signal_template::Outcome;
+use jarvis_copier_protocol::{Link, Skipped};
+use jarvis_signal_template::{Action, Intent, Outcome};
 use jarvis_store::serde_bridge::{BindExt, CheckCause, TakeExt};
 use jarvis_store::Database;
 use serde::de::DeserializeOwned;
@@ -255,11 +256,10 @@ pub struct StoredSignal {
     pub signal: Signal<Json>,
 }
 
-/// One broker request and its answer.
+/// One entry for the broker and its answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dispatch {
-    /// `<environment>:<message id>`, with `-e<ms>` for an edit and `-d` for
-    /// a delete.
+    /// `<environment>:<message id>`, with `-e<ms>` for an edit.
     pub id: String,
     pub message_id: String,
     pub channel_id: String,
@@ -268,6 +268,11 @@ pub struct Dispatch {
     pub result: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The version that read this text. Follow-ups of the trade are read with
+    /// it too.
+    pub config_version: u32,
+    /// The [`Intent`] of this text as JSON.
+    pub intent: String,
     /// The broker's typed trade status as JSON.
     #[serde(default)]
     pub trade: Option<String>,
@@ -290,6 +295,69 @@ pub struct NewDispatch {
     pub message_id: String,
     pub channel_id: String,
     pub environment: Environment,
+    pub config_version: u32,
+    pub intent: Intent,
+}
+
+/// A follow-up to add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewFollowup {
+    /// `<environment>:<message id>`, with `-e<ms>` for an edit and `-d` for
+    /// the deletion of an entry.
+    pub id: String,
+    /// The message that asks for it: of an edited or deleted entry the entry.
+    pub message_id: String,
+    pub target_message_id: String,
+    pub channel_id: String,
+    pub environment: Environment,
+    pub link: Link,
+    /// Exactly what the broker is asked, also after a restart.
+    #[serde(with = "json_text")]
+    pub actions: Vec<Action>,
+    /// The version that read it.
+    pub config_version: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub posted_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub edited_at: Option<OffsetDateTime>,
+}
+
+/// A follow-up as stored. [`PENDING`] and [`OUTCOME_UNKNOWN`] mean what they
+/// mean for a [`Dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Followup {
+    #[serde(flatten)]
+    pub request: NewFollowup,
+    /// Fixed codes.
+    pub result: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// What the broker did not do, as JSON of [`Skipped`].
+    #[serde(default)]
+    pub left_out: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub t_added: OffsetDateTime,
+    /// The last attempt.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub t_sent: Option<OffsetDateTime>,
+}
+
+/// A value kept as JSON text.
+mod json_text {
+    use serde::de::{DeserializeOwned, Error as _};
+    use serde::{ser::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(value: &T, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&serde_json::to_string(value).map_err(S::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<T, D::Error> {
+        // Never quotes the text.
+        serde_json::from_str(&String::deserialize(from)?)
+            .map_err(|_| D::Error::custom("invalid JSON column"))
+    }
 }
 
 /// How far a stop has got in one environment.
@@ -397,7 +465,10 @@ const OPEN: &str = "result IN ['pending', 'outcome_unknown'] \
      OR (trade != NONE AND result != 'gone_from_ledger' \
        AND !string::contains(trade, '\"phase\":\"closed\"'))";
 const DISPATCH_FIELDS: &str = "record::id(id) AS id, message_id, channel_id, environment, \
-     result, reason, trade, t_sent, t_reply";
+     result, reason, config_version, intent, trade, t_sent, t_reply";
+const FOLLOWUP_FIELDS: &str = "record::id(id) AS id, message_id, target_message_id, channel_id, \
+     environment, link, actions, config_version, posted_at, edited_at, result, reason, left_out, \
+     t_added, t_sent";
 
 /// Run `query` with the record `$rid` and `bindings`, and check every
 /// statement.
@@ -767,7 +838,12 @@ pub async fn signals(
 /// A new row replaces what is still pending of an earlier text of the message.
 /// None is added when an earlier text was sent: a message opens at most one
 /// trade. That text is then not sent again, see [`mark_unsent`].
+///
+/// None is added either once a follow-up of this message exists, sent or not:
+/// it was given up then, and an edit must not bring it back. Nor when the
+/// message was sent as a follow-up itself.
 pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
+    let intent = serde_json::to_string(&entry.intent).map_err(|_| CopierStoreError::InvalidData)?;
     let mut response = db
         .query(
             "BEGIN TRANSACTION; \
@@ -781,9 +857,14 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                  AND result = 'outcome_unknown' RETURN NONE; \
                IF array::len((SELECT VALUE result FROM copier_dispatches \
                  WHERE message_id = $d.message_id AND environment = $d.environment \
-                 AND result != 'skipped' LIMIT 1)) = 0 { \
+                 AND result != 'skipped' LIMIT 1)) = 0 \
+                 AND array::len((SELECT VALUE result FROM copier_followups \
+                 WHERE (target_message_id = $d.message_id \
+                   OR (message_id = $d.message_id AND result != 'skipped')) \
+                 AND environment = $d.environment LIMIT 1)) = 0 { \
                  CREATE $rid SET id = $d.id, message_id = $d.message_id, \
                    channel_id = $d.channel_id, environment = $d.environment, \
+                   config_version = $d.config_version, intent = $intent, \
                    result = 'pending', t_sent = time::now(), updated_at = time::now() \
                    RETURN NONE; \
                  UPDATE $signal SET dispatched = true RETURN NONE; \
@@ -792,7 +873,7 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
              SELECT result FROM $rid; \
              COMMIT TRANSACTION;",
         )
-        .bind_vars(json!({"d": entry}))
+        .bind_vars(json!({"d": entry, "intent": intent}))
         .bind_vars(("rid", RecordId::new("copier_dispatches", entry.id.clone())))
         .bind_vars((
             "signal",
@@ -809,12 +890,23 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
 
 /// Change one dispatch, only while `state` holds. Returns whether it did.
 async fn change(db: &Database, id: &str, set: &str, state: &str, bindings: Value) -> Result<bool> {
+    change_in(db, "copier_dispatches", id, set, state, bindings).await
+}
+
+async fn change_in(
+    db: &Database,
+    table: &str,
+    id: &str,
+    set: &str,
+    state: &str,
+    bindings: Value,
+) -> Result<bool> {
     let changed: Vec<String> = run(
         db,
         &format!(
             "UPDATE $rid SET {set}, updated_at = time::now() WHERE {state} RETURN VALUE message_id"
         ),
-        RecordId::new("copier_dispatches", id.to_owned()),
+        RecordId::new(table, id.to_owned()),
         bindings,
     )
     .await?
@@ -993,6 +1085,153 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
     .await
 }
 
+/// Add a follow-up and return its row; one that is known already stays as it
+/// is. With a `reason` it is stored as skipped and never sent. Record the
+/// signal first, and call it again after a [`CopierStoreError::Conflict`].
+///
+/// For a message of its own (a reply, or about the last signal)
+/// - its entry is given up when it did not leave, also when this follow-up is
+///   not sent. One that is on its way is not sent again;
+/// - an edit takes the place of a text that did not leave. After one that did,
+///   it is skipped as `already_sent`.
+///
+/// An edit of the entry replaces an earlier edit of it that did not leave.
+pub async fn add_followup(
+    db: &Database,
+    followup: &NewFollowup,
+    reason: Option<&str>,
+) -> Result<Followup> {
+    let mut response = db
+        .query(format!(
+            "BEGIN TRANSACTION; \
+             LET $known = (SELECT result FROM $rid)[0].result; \
+             LET $own = $f.link IN ['reply', 'last_signal']; \
+             LET $sent = $own AND array::len((SELECT VALUE result FROM copier_followups \
+               WHERE message_id = $f.message_id AND environment = $f.environment \
+               AND result NOT IN ['pending', 'skipped'] LIMIT 1)) > 0; \
+             LET $why = $reason ?? (IF $sent THEN 'already_sent' ELSE NONE END); \
+             IF $known = NONE {{ \
+               UPDATE copier_followups SET result = 'skipped', reason = 'superseded', \
+                 updated_at = time::now() WHERE message_id = $f.message_id \
+                 AND environment = $f.environment AND link = $f.link \
+                 AND result = 'pending' RETURN NONE; \
+               IF $own {{ \
+                 UPDATE copier_dispatches SET result = 'skipped', reason = 'followed_up', \
+                   updated_at = time::now() WHERE message_id = $f.target_message_id \
+                   AND environment = $f.environment AND result = 'pending' RETURN NONE; \
+                 UPDATE copier_dispatches SET reason = 'followed_up', updated_at = time::now() \
+                   WHERE message_id = $f.target_message_id AND environment = $f.environment \
+                   AND result = 'outcome_unknown' RETURN NONE; \
+               }}; \
+               CREATE $rid SET id = $f.id, message_id = $f.message_id, \
+                 target_message_id = $f.target_message_id, channel_id = $f.channel_id, \
+                 environment = $f.environment, link = $f.link, actions = $f.actions, \
+                 config_version = $f.config_version, \
+                 result = IF $why = NONE THEN 'pending' ELSE 'skipped' END, reason = $why, \
+                 posted_at = <datetime>$f.posted_at, \
+                 edited_at = IF $f.edited_at = NONE THEN NONE ELSE <datetime>$f.edited_at END, \
+                 t_added = time::now(), updated_at = time::now() RETURN NONE; \
+               UPDATE $signal SET dispatched = true RETURN NONE; \
+             }}; \
+             SELECT {FOLLOWUP_FIELDS} FROM $rid; \
+             COMMIT TRANSACTION;"
+        ))
+        .bind_vars(json!({"f": followup, "reason": reason}))
+        .bind_vars((
+            "rid",
+            RecordId::new("copier_followups", followup.id.clone()),
+        ))
+        .bind_vars((
+            "signal",
+            RecordId::new("copier_signals", followup.message_id.clone()),
+        ))
+        .await?
+        .check_cause()?;
+    let last = response
+        .before_commit()
+        .ok_or(CopierStoreError::InvalidData)?;
+    let rows: Vec<Followup> = response.take_serde(last)?;
+    rows.into_iter().next().ok_or(CopierStoreError::InvalidData)
+}
+
+/// The last step before a follow-up leaves. Also for a repeat, whatever became
+/// of the attempt before it: the broker carries out an id once. When this
+/// returns false nothing may be sent.
+pub async fn mark_followup_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bool> {
+    change_in(
+        db,
+        "copier_followups",
+        id,
+        "result = 'outcome_unknown', t_sent = <datetime>$at",
+        "result IN ['pending', 'outcome_unknown']",
+        json!({"at": rfc3339(at)?}),
+    )
+    .await
+}
+
+/// The attempt surely did nothing. As [`mark_unsent`] for an entry. Only for
+/// the first attempt: an earlier one may have been carried out.
+pub async fn mark_followup_unsent(db: &Database, id: &str, sent: OffsetDateTime) -> Result<bool> {
+    change_in(
+        db,
+        "copier_followups",
+        id,
+        "result = IF reason = NONE THEN 'pending' ELSE 'skipped' END",
+        "result = 'outcome_unknown' AND t_sent = <datetime>$sent",
+        json!({"sent": rfc3339(sent)?}),
+    )
+    .await
+}
+
+/// Give up what did not leave of a message, as after its deletion. One on its
+/// way may still be carried out.
+pub async fn skip_followups(db: &Database, message_id: &str, reason: &str) -> Result<()> {
+    rows::<Value>(
+        db,
+        "UPDATE copier_followups SET result = 'skipped', reason = $reason, \
+         updated_at = time::now() WHERE result = 'pending' AND message_id = $id RETURN NONE; \
+         UPDATE copier_followups SET reason = $reason, updated_at = time::now() \
+         WHERE result = 'outcome_unknown' AND message_id = $id RETURN NONE",
+        json!({"id": message_id, "reason": reason}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// What became of a follow-up, sent or not. The first outcome counts.
+pub async fn settle_followup(
+    db: &Database,
+    id: &str,
+    result: &str,
+    reason: Option<&str>,
+    left_out: &[Skipped],
+    at: OffsetDateTime,
+) -> Result<bool> {
+    let left_out = serde_json::to_string(left_out).map_err(|_| CopierStoreError::InvalidData)?;
+    change_in(
+        db,
+        "copier_followups",
+        id,
+        "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at",
+        "result IN ['pending', 'outcome_unknown']",
+        json!({"result": result, "reason": reason, "left_out": left_out, "at": rfc3339(at)?}),
+    )
+    .await
+}
+
+/// The follow-ups without an outcome, in the order they came in.
+pub async fn open_followups(db: &Database) -> Result<Vec<Followup>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {FOLLOWUP_FIELDS} FROM copier_followups \
+             WHERE result IN ['pending', 'outcome_unknown'] ORDER BY t_added, id"
+        ),
+        json!({}),
+    )
+    .await
+}
+
 pub async fn cursor(db: &Database) -> Result<Option<Cursor>> {
     row(
         db,
@@ -1047,7 +1286,8 @@ pub async fn save_gap(db: &Database, channel_id: &str, gap: &Gap) -> Result<()> 
 
 /// Delete chatter after [`CHATTER_RETENTION_DAYS`] and the rest after
 /// [`DISPATCH_RETENTION_DAYS`], in bounded batches. Nothing of a message goes
-/// while a dispatch of it has no known outcome or a trade that is not closed.
+/// while a dispatch of it has no known outcome or a trade that is not closed,
+/// and no follow-up while that holds for its entry.
 /// Channels, configs and approvals are never pruned.
 pub async fn prune(db: &Database) -> Result<usize> {
     let mut total = 0;
@@ -1070,6 +1310,13 @@ pub async fn prune(db: &Database) -> Result<usize> {
             "copier_dispatches",
             format!(
                 "t_sent < time::now() - {DISPATCH_RETENTION_DAYS}d AND message_id NOT IN $open"
+            ),
+        ),
+        (
+            "copier_followups",
+            format!(
+                "t_added < time::now() - {DISPATCH_RETENTION_DAYS}d \
+                 AND target_message_id NOT IN $open"
             ),
         ),
     ] {
@@ -1104,7 +1351,8 @@ mod tests {
     use time::Duration;
 
     use super::*;
-    use jarvis_copier_protocol::{TradeIssue, TradePhase, TradeStatus};
+    use jarvis_copier_protocol::{SkipReason as LeftOut, TradeIssue, TradePhase, TradeStatus};
+    use rust_decimal::Decimal;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -1202,12 +1450,38 @@ mod tests {
         .unwrap()
     }
 
+    fn intent() -> Intent {
+        match entry_outcome(2400) {
+            Outcome::Entry(intent) => intent,
+            _ => unreachable!(),
+        }
+    }
+
+    fn reply(id: &str, target: &str, now: OffsetDateTime) -> NewFollowup {
+        NewFollowup {
+            id: format!("simulation:{id}"),
+            message_id: id.split('-').next().unwrap_or(id).into(),
+            target_message_id: target.into(),
+            channel_id: "11".into(),
+            environment: Environment::Simulation,
+            link: Link::Reply,
+            actions: vec![
+                Action::ClosePartial(Decimal::from(50)),
+                Action::MoveSlToEntry,
+            ],
+            config_version: 3,
+            posted_at: now,
+            edited_at: None,
+        }
+    }
+
     /// A row in any state.
     async fn record_dispatch(db: &Database, dispatch: &Dispatch) -> Result<()> {
         db.query(
             "BEGIN TRANSACTION; \
              UPSERT $rid SET id = $d.id, message_id = $d.message_id, channel_id = $d.channel_id, \
                environment = $d.environment, result = $d.result, reason = $d.reason, \
+               config_version = $d.config_version, intent = $d.intent, \
                trade = $d.trade, t_sent = <datetime>$d.t_sent, \
                t_reply = IF $d.t_reply = NONE THEN NONE ELSE <datetime>$d.t_reply END, \
                updated_at = time::now() RETURN NONE; \
@@ -1236,6 +1510,8 @@ mod tests {
             environment: Environment::Simulation,
             result: "timeout".into(),
             reason: None,
+            config_version: 1,
+            intent: "{}".into(),
             trade: None,
             t_sent,
             t_reply: None,
@@ -1531,7 +1807,20 @@ mod tests {
             ..signal_row("2", ago(40))
         };
         record_signal(&db, &edited).await?;
-        assert_eq!(prune(&db).await?, 6);
+        // A follow-up goes with its entry, however old it is.
+        for (id, target) in [("31", "8"), ("32", "9"), ("33", "9")] {
+            add_followup(&db, &reply(id, target, now), None).await?;
+        }
+        db.query(
+            "UPDATE copier_followups SET t_added = time::now() - 400d \
+             WHERE message_id IN ['31', '32']",
+        )
+        .await?
+        .check()?;
+        assert_eq!(prune(&db).await?, 7);
+        let left = open_followups(&db).await?;
+        let left: Vec<_> = left.iter().map(|f| f.request.message_id.as_str()).collect();
+        assert_eq!(left, ["31", "33"]);
         for (id, kept) in [
             ("1", false),
             ("2", true),
@@ -1860,6 +2149,8 @@ mod tests {
             message_id: id.split('-').next().unwrap_or(id).into(),
             channel_id: "11".into(),
             environment: Environment::Simulation,
+            config_version: 3,
+            intent: intent(),
         };
         let state = |id: &str| {
             let (db, wanted) = (db.clone(), add(id));
@@ -1928,6 +2219,9 @@ mod tests {
         assert!(!mark_gone(&db, id, earlier).await?);
         let open_rows = open_dispatches(&db, Some("11")).await?;
         assert_eq!(open_rows.len(), 1);
+        assert_eq!(open_rows[0].config_version, 3);
+        let stored: Intent = serde_json::from_str(&open_rows[0].intent)?;
+        assert_eq!(stored, intent());
         assert_eq!(open_rows[0].trade.as_deref(), Some(open));
         assert!(open_dispatches(&db, Some("12")).await?.is_empty());
         assert!(mark_gone(&db, id, replied).await?);
@@ -1962,6 +2256,133 @@ mod tests {
             skip_waiting(&db, which, "gap").await?;
             assert_eq!(state(id).await, is("skipped", "gap"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_follow_up_is_kept_as_it_is_sent_and_ends_its_waiting_entry() -> TestResult {
+        let db = database().await?;
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+        let entry = |id: &str| NewDispatch {
+            id: format!("simulation:{id}"),
+            message_id: id.split('-').next().unwrap_or(id).into(),
+            channel_id: "11".into(),
+            environment: Environment::Simulation,
+            config_version: 3,
+            intent: intent(),
+        };
+        let entry_state = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                let rows = dispatches(&db, &[id.into()]).await.unwrap();
+                let row = rows.into_iter().next().unwrap();
+                (row.result, row.reason.unwrap_or_default())
+            }
+        };
+        let is = |result: &str, reason: &str| (result.to_owned(), reason.to_owned());
+        let state = |row: &Followup| (row.result.clone(), row.reason.clone().unwrap_or_default());
+
+        // Its entry still waits: that one is given up, and no edit brings it
+        // back. Read again, the follow-up stays as it was.
+        assert!(add_entry(&db, &entry("1")).await?);
+        let first = add_followup(&db, &reply("2", "1", now), None).await?;
+        assert_eq!(first.request, reply("2", "1", now));
+        assert_eq!(state(&first), is(PENDING, ""));
+        assert_eq!(entry_state("1").await, is("skipped", "followed_up"));
+        assert!(!add_entry(&db, &entry("1-e5")).await?);
+        let again = add_followup(&db, &reply("2", "1", now), Some("late")).await?;
+        assert_eq!(again, first);
+
+        // The same when the follow-up itself is not sent. An entry on its way
+        // is not sent again.
+        assert!(add_entry(&db, &entry("3")).await?);
+        assert!(mark_sent(&db, "simulation:3", now).await?);
+        let late = add_followup(&db, &reply("4", "3", now), Some("late")).await?;
+        assert_eq!(state(&late), is("skipped", "late"));
+        assert_eq!(late.request.actions, reply("4", "3", now).actions);
+        assert_eq!(entry_state("3").await, is(OUTCOME_UNKNOWN, "followed_up"));
+        assert!(mark_unsent(&db, "simulation:3", now).await?);
+        assert_eq!(entry_state("3").await, is("skipped", "followed_up"));
+        assert!(!mark_followup_sent(&db, "simulation:4", now).await?);
+
+        // An edit takes the place of what did not leave, and its actions are
+        // the ones that are sent, also when the first text is read again.
+        let edit = NewFollowup {
+            actions: vec![Action::CloseAll],
+            edited_at: Some(now),
+            ..reply("2-e5", "1", now)
+        };
+        let edited = add_followup(&db, &edit, None).await?;
+        assert_eq!(edited.request, edit);
+        add_followup(&db, &reply("2", "1", now), None).await?;
+        let open = open_followups(&db).await?;
+        assert_eq!(open, [edited]);
+
+        // Sent, and known to have done nothing: it waits again. Lost: it is
+        // sent again, and an edit comes too late.
+        let id = "simulation:2-e5";
+        assert!(mark_followup_sent(&db, id, now).await?);
+        let other = now - Duration::seconds(1);
+        assert!(!mark_followup_unsent(&db, id, other).await?);
+        assert!(mark_followup_unsent(&db, id, now).await?);
+        assert_eq!(state(&open_followups(&db).await?[0]), is(PENDING, ""));
+        assert!(mark_followup_sent(&db, id, now).await?);
+        let later = now + Duration::seconds(1);
+        assert!(mark_followup_sent(&db, id, later).await?);
+        let sent = open_followups(&db).await?;
+        assert_eq!(sent[0].t_sent, Some(later));
+        assert_eq!(sent[0].request, edit);
+        let too_late = add_followup(&db, &reply("2-e6", "1", now), None).await?;
+        assert_eq!(state(&too_late), is("skipped", "already_sent"));
+        // Such a message is no entry either.
+        assert!(!add_entry(&db, &entry("2-e7")).await?);
+
+        // The first outcome stays.
+        let left_out = [Skipped {
+            action: Action::CloseAll,
+            reason: LeftOut::NoPosition,
+        }];
+        assert!(settle_followup(&db, id, "applied", None, &left_out, later).await?);
+        assert!(!settle_followup(&db, id, "duplicate", None, &[], later).await?);
+        assert!(!mark_followup_sent(&db, id, later).await?);
+        assert!(open_followups(&db).await?.is_empty());
+        let stored: Vec<String> = db
+            .query("SELECT VALUE left_out FROM copier_followups WHERE result = 'applied'")
+            .await?
+            .check()?
+            .take_serde(0)?;
+        let stored: Vec<Skipped> = serde_json::from_str(&stored[0])?;
+        assert_eq!(stored, left_out);
+
+        // Deleted before it left.
+        add_followup(&db, &reply("5", "1", now), None).await?;
+        skip_followups(&db, "5", "deleted").await?;
+        assert!(!mark_followup_sent(&db, "simulation:5", now).await?);
+
+        // Changes of an entry each count, and leave its own row alone. Only an
+        // earlier edit that did not leave is replaced.
+        assert!(add_entry(&db, &entry("6")).await?);
+        assert!(mark_sent(&db, "simulation:6", now).await?);
+        let change = |id: &str, link| NewFollowup {
+            link,
+            ..reply(id, "6", now)
+        };
+        for (id, link) in [
+            ("6-e1", Link::Edit),
+            ("6-e2", Link::Edit),
+            ("6-d", Link::Delete),
+        ] {
+            let row = add_followup(&db, &change(id, link), None).await?;
+            assert_eq!(state(&row), is(PENDING, ""), "{id}");
+        }
+        assert_eq!(entry_state("6").await, is(OUTCOME_UNKNOWN, ""));
+        let open = open_followups(&db).await?;
+        let open: Vec<_> = open.iter().map(|f| f.request.id.as_str()).collect();
+        assert_eq!(open, ["simulation:6-e2", "simulation:6-d"]);
+        assert!(mark_followup_sent(&db, "simulation:6-e2", now).await?);
+        let next = add_followup(&db, &change("6-e3", Link::Edit), None).await?;
+        assert_eq!(state(&next), is(PENDING, ""));
         Ok(())
     }
 }
