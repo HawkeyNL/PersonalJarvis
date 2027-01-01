@@ -46,6 +46,7 @@ const ENTRY: &str = "buy gold sl 49000 tp 51000";
 const RESTING: &str = "buy gold 49800-49900 sl 49000 tp 51000";
 /// Too far from the price for the mandate.
 const REFUSED: &str = "buy gold sl 40000 tp 51000";
+const STOP_CHANGED: &str = "The stop-loss of an entry was changed before it was filled";
 
 /// What was asked of the broker, and what came of it. Never an approval or
 /// its signature.
@@ -647,7 +648,28 @@ async fn e2e_a_signal_opens_one_trade() -> Result<(), Box<dyn std::error::Error>
         both.is_closed(461).await;
         let orders = both.entry_orders();
         assert!(orders[6..].iter().all(|o| o["status"] == "CANCELED"));
-        both.owner_heard(&[]);
+
+        both.step("the stop-loss of a signal is edited while its orders wait");
+        both.say(471, RESTING, None).await;
+        rig.becomes("471", "accepted", "").await;
+        let count = both.entry_orders().len();
+        let edited = rig.edit(471, "buy gold 49800-49900 sl 49200 tp 51000", None);
+        rig.ends(&edited, "applied").await;
+        rig.is_told(STOP_CHANGED).await;
+        both.is_closed(471).await;
+        let again = rig.edit(471, "buy gold 49800-49900 sl 49300 tp 51000", None);
+        both.is_read(both.say(472, "sl 49400", Some(471))).await;
+        // By Core or by the broker.
+        eventually("472 has ended", || async {
+            let ended = rig.followup("472").await?;
+            ended.ends_with("no_open_trade").then_some(())
+        })
+        .await;
+        assert_eq!(rig.row(&again).await, None);
+        let orders = both.entry_orders();
+        assert_eq!(orders.len(), count);
+        assert!(orders[6..].iter().all(|o| o["status"] == "CANCELED"));
+        both.owner_heard(&[STOP_CHANGED]);
     })
     .await
 }

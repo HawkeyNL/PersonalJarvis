@@ -807,6 +807,9 @@ pub enum SkipReason {
     NotAllowedForLink,
     /// Nothing has filled yet, so there is nothing to protect or close.
     NoPosition,
+    /// `update_sl` asked for another stop before anything filled. The entry
+    /// orders that waited with the old one are cancelled instead.
+    EntryCancelled,
     /// The position also holds quantity that is not the copier's.
     ForeignQuantity,
     /// The trade has had too many follow-ups for another partial close.
