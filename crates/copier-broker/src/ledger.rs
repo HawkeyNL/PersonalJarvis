@@ -31,8 +31,8 @@ use crate::{
     exec::clock_ms,
     position_side,
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
-    AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
-    TradePhase, TradeStatus,
+    AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, ReleaseOrder, ReleaseProof,
+    ReleaseRequest, StrategyId, TradeIssue, TradePhase, TradeStatus,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -146,6 +146,8 @@ pub struct CopiedTrade {
     pub closed_at_ms: Option<u64>,
     pub realized_pnl: Option<Decimal>,
     pub issue: Option<TradeIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by_owner: Option<ReleaseProof>,
 }
 
 /// TP1 as seen on the exchange, for a strategy that then moves the stop.
@@ -218,6 +220,11 @@ pub fn signal_key(strategy_id: &StrategyId, message_id: &MessageId) -> String {
 impl CopiedTrade {
     pub fn key(&self) -> String {
         signal_key(&self.strategy_id, &self.message_id)
+    }
+
+    /// It is closed here, and WEEX has an order or a position of it after all.
+    pub fn has_appeared(&self) -> bool {
+        self.issue == Some(TradeIssue::AppearedAfterRelease)
     }
 
     pub fn is_open(&self) -> bool {
@@ -418,7 +425,114 @@ impl CopiedTrade {
             closed_at_ms: self.closed_at_ms,
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
             issue: self.issue,
+            ended_by_owner: self.ended_by_owner,
         }
+    }
+
+    /// The closed record of a trade this ledger never had, so its signal is
+    /// not opened later. It has no orders, prices or budget.
+    pub fn never_known(
+        request: &ReleaseRequest,
+        symbol: &str,
+        side: jarvis_copier_protocol::PositionSide,
+    ) -> Self {
+        let now = clock_ms();
+        Self {
+            strategy_id: request.strategy_id.clone(),
+            message_id: request.message_id.clone(),
+            posted_at_ms: now,
+            edited_at_ms: None,
+            opened_at_ms: now,
+            symbol: symbol.to_owned(),
+            side: match side {
+                jarvis_copier_protocol::PositionSide::Long => PositionSide::Long,
+                jarvis_copier_protocol::PositionSide::Short => PositionSide::Short,
+            },
+            strategy: Strategy::default(),
+            stop_loss: Decimal::ZERO,
+            new_stop: None,
+            old_stops: Vec::new(),
+            tp1: Tp1::Waiting,
+            tp1_moves: 0,
+            late_stop: false,
+            read_since_start: false,
+            tps: Vec::new(),
+            risk: Decimal::ZERO,
+            taker_fee: Decimal::ZERO,
+            phase: TradePhase::Open,
+            legs: Vec::new(),
+            leverage: None,
+            cancel_entries: false,
+            exits: Vec::new(),
+            followups: Vec::new(),
+            gone_qty: Decimal::ZERO,
+            position_id: None,
+            remaining: Decimal::ZERO,
+            own_qty: Decimal::ZERO,
+            fill_since_ms: None,
+            held_qty: Decimal::ZERO,
+            absent_since_ms: None,
+            excess_since_ms: None,
+            foreign: false,
+            protected_qty: Decimal::ZERO,
+            stop_attempts: 0,
+            close_attempts: 0,
+            tp_planned_qty: Decimal::ZERO,
+            take_profits: Vec::new(),
+            closed_at_ms: None,
+            realized_pnl: None,
+            issue: None,
+            ended_by_owner: None,
+        }
+    }
+
+    /// Since when the end of an order is overdue; of the longest one.
+    pub fn unresolved_since(&self) -> Option<u64> {
+        let legs = self.legs.iter().chain(&self.exits);
+        legs.filter_map(Leg::unresolved_since).min()
+    }
+
+    pub fn release_orders(&self) -> Vec<ReleaseOrder> {
+        let order = |leg: &Leg, reduces| ReleaseOrder {
+            order_id: leg.order_id,
+            client_order_id: leg.client_order_id.clone(),
+            reduces,
+            quantity: leg.quantity,
+            filled: leg.filled,
+            state: match leg.state {
+                LegState::Planned => "planned",
+                LegState::Sent => "sent",
+                LegState::Live => "live",
+                LegState::Done => "done",
+                LegState::NotPlaced => "not_placed",
+            }
+            .into(),
+            unresolved_since_ms: leg.unresolved_since(),
+        };
+        let entries = self.legs.iter().map(|leg| order(leg, false));
+        entries
+            .chain(self.exits.iter().map(|leg| order(leg, true)))
+            .collect()
+    }
+
+    /// Close it on the owner's word or what WEEX showed him. An order
+    /// without an end is written off. `known` is the result of the exits
+    /// that were found; a better one than the full loss is not believed.
+    pub fn end_by_owner(&mut self, known: Decimal, proof: ReleaseProof) {
+        for leg in self.legs.iter_mut().chain(&mut self.exits) {
+            if leg.state != LegState::Done {
+                leg.state = LegState::NotPlaced;
+            }
+        }
+        self.phase = TradePhase::Closed;
+        self.closed_at_ms = Some(clock_ms());
+        self.realized_pnl = Some(known.min(-self.risk));
+        self.remaining = Decimal::ZERO;
+        self.own_qty = Decimal::ZERO;
+        self.held_qty = Decimal::ZERO;
+        self.new_stop = None;
+        self.issue = Some(TradeIssue::OrderUnresolved);
+        self.ended_by_owner = Some(proof);
     }
 
     /// The trade as the risk checks see it. The whole entry budget counts as
@@ -446,8 +560,9 @@ impl CopiedTrade {
 
     fn is_valid(&self) -> bool {
         Symbol::new(&self.symbol).is_ok()
-            && !self.legs.is_empty()
-            && self.stop_loss > Decimal::ZERO
+            // One that the owner ended may have been unknown until then.
+            && (self.ended_by_owner.is_some()
+                || (!self.legs.is_empty() && self.stop_loss > Decimal::ZERO))
             && self.risk >= Decimal::ZERO
             && self.remaining >= Decimal::ZERO
             && self.is_open() == self.closed_at_ms.is_none()
@@ -468,6 +583,12 @@ impl CopiedTrade {
 }
 
 impl Leg {
+    fn unresolved_since(&self) -> Option<u64> {
+        let waits = matches!(self.state, LegState::Sent | LegState::Live);
+        let since = [self.unread_since_ms, self.cancel_answered_ms];
+        since.into_iter().flatten().min().filter(|_| waits)
+    }
+
     /// Take over what WEEX reports. False when the report lacks the filled
     /// quantity: the leg then stays as it was. `ended`: the order is only in
     /// the history, so a status we do not know is final. One that still works
@@ -621,11 +742,15 @@ impl Ledger {
         })
     }
 
-    /// Every open trade, then the latest closed ones.
+    /// Every open trade, those that appeared after their release, and then the
+    /// latest closed ones.
     pub fn status(&self) -> Vec<TradeStatus> {
         let open = self.trades.iter().filter(|trade| trade.is_open());
-        let closed = self.trades.iter().rev().filter(|trade| !trade.is_open());
-        open.chain(closed.take(STATUS_CLOSED))
+        let appeared = self.trades.iter().filter(|trade| trade.has_appeared());
+        let closed = self.trades.iter().rev();
+        let closed = closed.filter(|trade| !trade.is_open() && !trade.has_appeared());
+        open.chain(appeared)
+            .chain(closed.take(STATUS_CLOSED))
             .map(CopiedTrade::status)
             .collect()
     }
@@ -706,12 +831,13 @@ impl LedgerStore {
         })
     }
 
-    /// Move trades closed long ago to `archive-<environment>.jsonl`.
+    /// Move trades closed long ago to `archive-<environment>.jsonl`. One that
+    /// appeared after its release stays until nothing of it is left on WEEX.
     pub fn archive(&mut self, now_ms: u64) {
         let old = |trade: &CopiedTrade| {
-            trade
-                .closed_at_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+            let closed = trade.closed_at_ms;
+            closed.is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+                && !trade.has_appeared()
         };
         if !self.ledger.trades.iter().any(old) {
             return;

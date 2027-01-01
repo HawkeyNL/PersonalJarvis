@@ -4,7 +4,8 @@
 
 use jarvis_copier_broker::{
     AutoDisable, BrokerError, BrokerRequest, FollowupReply, HaltReply, Issue, Link, MandateReply,
-    OpenReply, Reply, SkipReason, StatusReply, SymbolsReply, TradeIssue, TradePhase, TradeReply,
+    OpenReply, ReleaseRefusal, ReleaseReply, Reply, SkipReason, StatusReply, SymbolsReply,
+    TradeIssue, TradePhase, TradeReply,
 };
 use jarvis_copier_risk::{EntryMode, Environment, Reject, TrimSome};
 use jarvis_signal_template::{Action, EntryPrice};
@@ -119,6 +120,10 @@ fn requests() {
             "symbols",
             r#"{"kind":"symbols","environment":"simulation"}"#.into(),
         ),
+        (
+            "release",
+            r#"{"kind":"release","request":{"environment":"simulation","strategy_id":"alpha","message_id":"1200","symbol":"BTCUSDT","side":"LONG","stated":false,"confirm":"0a1b2c3d"}}"#.into(),
+        ),
     ];
     for (kind, json) in &samples {
         let request: BrokerRequest = same(json);
@@ -145,6 +150,7 @@ fn requests() {
             | BrokerRequest::Disable { .. }
             | BrokerRequest::Mandate { .. }
             | BrokerRequest::Trade { .. }
+            | BrokerRequest::Release { .. }
             | BrokerRequest::Symbols { .. } => {}
             BrokerRequest::Open { request } => match request.intent.entry {
                 EntryPrice::Market
@@ -230,6 +236,13 @@ fn replies() {
     }
     same::<MandateReply>(&format!(r#"{{"mandate":{MANDATE},"mandate_sha256":"06"}}"#));
     same::<MandateReply>(r#"{"mandate":null,"mandate_sha256":"06"}"#);
+    let ended = CLOSED_TRADE.replace(
+        r#""issue":"pnl_estimated""#,
+        r#""issue":"order_unresolved","ended_by_owner":"owner_stated""#,
+    );
+    same::<ReleaseReply>(&format!(
+        r#"{{"trade":{ended},"symbol":"BTCUSDT","orders":[{{"order_id":null,"client_order_id":"jc1","reduces":false,"quantity":"1","filled":"0","state":"sent","unresolved_since_ms":5}}],"seen":{{"positions":[["SHORT","1"]],"orders":[7],"conditional_orders":1}},"proof":"seen_on_weex","assumed_loss":"10","refusals":["position_open"],"code":"0a1b2c3d","released":false}}"#
+    ));
     same::<TradeReply>(&format!(
         r#"{{"trade":{OPEN_TRADE},"running":false,"ledger_since_ms":1,"followup_handled":true}}"#
     ));
@@ -259,6 +272,7 @@ fn error_codes() {
         InvalidMandate = "invalid_mandate",
         NotTighter = "not_tighter",
         UnknownStrategy = "unknown_strategy",
+        UnknownTrade = "unknown_trade",
         TooManyStrategies = "too_many_strategies",
         StateUnavailable = "state_unavailable",
         FlattenPending = "flatten_pending",
@@ -354,6 +368,22 @@ fn other_codes() {
         PartialCloseFailed = "partial_close_failed",
         CloseFailed = "close_failed",
         PnlEstimated = "pnl_estimated",
+        AppearedAfterRelease = "appeared_after_release",
+    });
+    codes!(ReleaseRefusal, text, {
+        SimulationOnly = "simulation_only",
+        NotHalted = "not_halted",
+        RequestRunning = "request_running",
+        OtherSymbol = "other_symbol",
+        AlreadyClosed = "already_closed",
+        Unreadable = "unreadable",
+        PositionOpen = "position_open",
+        OrderOpen = "order_open",
+        NotStuck = "not_stuck",
+        KeyConfigured = "key_configured",
+        NotStated = "not_stated",
+        CodeNotValid = "code_not_valid",
+        TooSoon = "too_soon",
     });
     codes!(TradePhase, text, {
         Open = "open",

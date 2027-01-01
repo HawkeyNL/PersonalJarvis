@@ -21,7 +21,8 @@ use jarvis_copier_broker::{
     PerEnvironment,
 };
 use jarvis_copier_protocol::{
-    BrokerError, Environment, Mandate, OpenRequest, TradePhase, TradeStatus,
+    BrokerError, BrokerRequest, Environment, Mandate, OpenRequest, ReleaseProof, TradePhase,
+    TradeStatus,
 };
 use jarvis_weex::{Client, Credentials};
 use rust_decimal::Decimal;
@@ -152,7 +153,9 @@ fn start_broker(dir: &Path, port: u16, keys: &str) -> Running {
     let now = OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let mut store = Store::open(&state, uid, now).unwrap();
     let mut desk = |environment| Desk::open(&state, uid, environment, &mut store, now).unwrap();
-    let simulation = desk(Environment::Simulation);
+    let mut simulation = desk(Environment::Simulation);
+    // Half a minute in real life, between two requests of a person.
+    simulation.timing.release_gap = Duration::from_secs(1);
     let production = desk(Environment::Production);
     let credentials = Credentials::new("k".into(), "s".into(), "p".into()).unwrap();
     let environment = jarvis_weex::Environment::Simulation;
@@ -333,6 +336,11 @@ impl Both {
     }
 
     async fn restart_broker(&self) {
+        self.restart_broker_after(|_| {}).await;
+    }
+
+    /// `change` gets the broker's state directory while it is stopped.
+    async fn restart_broker_after(&self, change: impl FnOnce(&Path)) {
         let Running {
             broker,
             stop,
@@ -341,6 +349,7 @@ impl Both {
         stop.send(()).unwrap();
         served.await.unwrap().unwrap();
         drop(broker);
+        change(&self.rig._dir.path().join("state"));
         let running = start_broker(self.rig._dir.path(), self.port, &self.keys);
         *self.running.lock().unwrap() = Some(running);
     }
@@ -350,6 +359,28 @@ impl Both {
         let (status, all) = self.rig.call(("GET", "/status"), None).await;
         assert_eq!(status, StatusCode::OK, "{all}");
         all["simulation"].clone()
+    }
+
+    /// As root asks it on the Home Node; a test cannot connect as root.
+    async fn release(&self, id: u64, confirm: Value) -> Value {
+        let request = json!({"kind": "release", "request": {
+            "environment": "simulation", "strategy_id": "dc-11", "message_id": id.to_string(),
+            "symbol": "BTCUSDT", "side": "LONG", "stated": false, "confirm": confirm,
+        }});
+        let request: BrokerRequest = serde_json::from_value(request).unwrap();
+        let broker = self
+            .running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .broker
+            .clone();
+        let task = tokio::task::spawn_blocking(move || {
+            server::execute(&broker, request, OffsetDateTime::now_utc())
+        });
+        let reply: Value = serde_json::from_slice(&task.await.unwrap().unwrap()).unwrap();
+        reply["ok"].clone()
     }
 
     /// The trade of a message, from the broker's ledger.
@@ -758,6 +789,45 @@ async fn e2e_a_stopped_channel_leaves_no_entry() -> Result<(), Box<dyn std::erro
         assert_eq!(both.entry_orders().len(), orders);
         assert_eq!(rig.approve().await.0, StatusCode::OK);
         both.owner_heard(&[STOP]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_the_owner_ends_a_trade_the_broker_lost() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(SOON, async |both: &Both| {
+        const LOST: &str = "It is not known whether one or more entries were opened.";
+        let rig = &both.rig;
+        both.step("the broker loses its ledger after its answer was lost");
+        both.wire().lose = Some("open");
+        both.say(901, ENTRY, None).await;
+        both.is_lost().await;
+        both.restart_broker_after(|state| {
+            std::fs::remove_file(state.join("ledger-simulation.json")).unwrap();
+        })
+        .await;
+        both.wire().down = false;
+        rig.is_told(LOST).await;
+        assert_eq!(rig.row("901").await.unwrap().0, "outcome_unknown");
+
+        both.step("its position is still there");
+        let refused = both.release(901, Value::Null).await;
+        assert_eq!(refused["refusals"], json!(["position_open", "order_open"]));
+
+        both.step("the owner closed it on the exchange, and ends the trade");
+        both.fake().positions.clear();
+        both.fake().algos.clear();
+        let offer = both.release(901, Value::Null).await;
+        assert_eq!(offer["refusals"], json!([]), "{offer}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let done = both.release(901, offer["code"].clone()).await;
+        assert_eq!(done["released"], true, "{done}");
+        rig.becomes("901", "accepted", "").await;
+        let trade = both.trade(901).unwrap();
+        assert_eq!(trade.ended_by_owner, Some(ReleaseProof::SeenOnWeex));
+        assert_eq!(both.entry_orders().len(), 1);
+        both.owner_heard(&[LOST]);
     })
     .await
 }
