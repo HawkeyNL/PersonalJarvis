@@ -767,6 +767,11 @@ impl Keeper {
                 *since = None;
                 for alert in [CopierAlert::HaltUnconfirmed, CopierAlert::HaltUnanswered] {
                     self.told.remove(&(alert, about.clone()));
+                    // Unless it is also about the other account.
+                    if !self.told.iter().any(|(told, _)| *told == alert) {
+                        self.due.remove(&alert);
+                        self.without_phones.remove(&alert);
+                    }
                 }
             }
             None => {}
@@ -911,6 +916,14 @@ mod tests {
         keeper.desk.copier.halt_asked(true);
         assert!(keeper.compare().await.is_ok());
         assert_eq!(keeper.due, [HALT].into());
+
+        // Finished for one account, and then for the other.
+        keeper.without_phones = [HALT].into();
+        let done = account(true, false, false);
+        keeper.check_halt(0, Environment::Simulation, Some(&done));
+        assert_eq!(keeper.due, [HALT].into());
+        keeper.check_halt(1, Environment::Production, Some(&done));
+        assert!(keeper.due.is_empty() && keeper.without_phones.is_empty());
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

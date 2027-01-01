@@ -252,6 +252,9 @@ pub struct StoredSignal {
     /// The newest edit's result, when it did not replace `signal.outcome`.
     #[serde(default)]
     pub edit_outcome: Option<Json>,
+    /// Its fixed code, as [`Signal::reason`].
+    #[serde(default)]
+    pub edit_reason: Option<String>,
     #[serde(flatten)]
     pub signal: Signal<Json>,
 }
@@ -457,7 +460,7 @@ const CHANNEL_FIELDS: &str =
     "record::id(id) AS id, guild_id, name, active_version, changed_at, changed_by";
 const SIGNAL_FIELDS: &str = "record::id(id) AS id, channel_id, author_id, seq, instance_id, \
      posted_at, edited_at, received_at, backfilled, kind, signal_like, outcome, \
-     edit_outcome, reason, target_message_id, config_version";
+     edit_outcome, edit_reason, reason, target_message_id, config_version";
 /// A dispatch that has not ended. `trade` is the broker's status as serde_json
 /// writes it, without spaces. Anything else counts as open: that keeps more,
 /// and a stop then waits for more.
@@ -711,7 +714,7 @@ pub async fn approvals(
 /// - keeps `seq` and `instance_id`, so it cannot pass the gap rule;
 /// - never clears `signal_like`, so later follow-ups still see the message;
 /// - replaces `outcome` only when that was no entry and the edit is one;
-///   otherwise its result goes to `edit_outcome`.
+///   otherwise its result goes to `edit_outcome` and `edit_reason`.
 ///
 /// So `outcome` is the first entry the message gave, not always the one that
 /// was traded: take the details of a trade from its dispatch.
@@ -743,10 +746,11 @@ pub async fn record_signal(db: &Database, signal: &Signal<Outcome>) -> Result<()
          } ELSE IF $edited != NONE AND ($old.edited_at = NONE OR $edited > $old.edited_at) { \
            IF $kind = 'entry' AND $old.kind != 'entry' { \
              UPDATE $rid SET edited_at = $edited, kind = $kind, signal_like = true, \
-               outcome = $outcome, edit_outcome = NONE, reason = $s.reason, \
+               outcome = $outcome, edit_outcome = NONE, edit_reason = NONE, reason = $s.reason, \
                target_message_id = NONE, config_version = $s.config_version RETURN NONE; \
            } ELSE { \
              UPDATE $rid SET edited_at = $edited, edit_outcome = $outcome, \
+               edit_reason = $s.reason, \
                signal_like = signal_like OR $s.signal_like RETURN NONE; \
            }; \
          } ELSE IF $edited = $old.edited_at AND $old.backfilled AND !$s.backfilled { \
@@ -1087,7 +1091,9 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 }
 
 /// Add a follow-up and return its row; one that is known already stays as it
-/// is. With a `reason` it is stored as skipped and never sent. Record the
+/// is. Only one that was `late` waits after all when it is added again without
+/// a reason, and no newer text of the message is known: then its live copy came
+/// after the one that was fetched. With a `reason` it is stored as skipped and never sent. Record the
 /// signal first, and call it again after a [`CopierStoreError::Conflict`].
 ///
 /// For a message of its own (a reply, or about the last signal)
@@ -1109,6 +1115,7 @@ pub async fn add_followup(
         .query(format!(
             "BEGIN TRANSACTION; \
              LET $known = (SELECT result FROM $rid)[0].result; \
+             LET $edited = IF $f.edited_at = NONE THEN NONE ELSE <datetime>$f.edited_at END; \
              LET $own = $f.link IN ['reply', 'last_signal']; \
              LET $sent = $own AND array::len((SELECT VALUE result FROM copier_followups \
                WHERE message_id = $f.message_id AND environment = $f.environment \
@@ -1135,10 +1142,12 @@ pub async fn add_followup(
                  environment = $f.environment, link = $f.link, actions = $f.actions, \
                  config_version = $f.config_version, \
                  result = IF $why = NONE THEN 'pending' ELSE 'skipped' END, reason = $why, \
-                 posted_at = <datetime>$f.posted_at, \
-                 edited_at = IF $f.edited_at = NONE THEN NONE ELSE <datetime>$f.edited_at END, \
+                 posted_at = <datetime>$f.posted_at, edited_at = $edited, \
                  t_added = time::now(), updated_at = time::now() RETURN NONE; \
                UPDATE $signal SET dispatched = true RETURN NONE; \
+             }} ELSE IF $why = NONE AND (SELECT edited_at FROM $signal)[0].edited_at = $edited {{ \
+               UPDATE $rid SET result = 'pending', reason = NONE, notified_at = NONE, updated_at = time::now() \
+                 WHERE result = 'skipped' AND reason = 'late' AND t_sent = NONE RETURN NONE; \
              }}; \
              SELECT {FOLLOWUP_FIELDS} FROM $rid; \
              COMMIT TRANSACTION;"
@@ -1159,6 +1168,19 @@ pub async fn add_followup(
         .ok_or(CopierStoreError::InvalidData)?;
     let rows: Vec<Followup> = response.take_serde(last)?;
     rows.into_iter().next().ok_or(CopierStoreError::InvalidData)
+}
+
+/// The entry that the message, as a follow-up of its own, was last kept for.
+pub async fn followup_target(db: &Database, message_id: &str) -> Result<Option<String>> {
+    let found: Vec<String> = rows(
+        db,
+        "SELECT VALUE target_message_id FROM (SELECT target_message_id, t_added \
+         FROM copier_followups WHERE message_id = $id AND link IN ['reply', 'last_signal'] \
+         ORDER BY t_added DESC LIMIT 1)",
+        json!({"id": message_id}),
+    )
+    .await?;
+    Ok(found.into_iter().next())
 }
 
 /// The last step before a follow-up leaves. Also for a repeat, whatever became
@@ -2313,6 +2335,19 @@ mod tests {
         assert!(mark_unsent(&db, "simulation:3", now).await?);
         assert_eq!(entry_state("3").await, is("skipped", "followed_up"));
         assert!(!mark_followup_sent(&db, "simulation:4", now).await?);
+
+        // Fetched first, and its live copy after that. Not when it left, was
+        // given up for another reason, or is late itself.
+        let again = add_followup(&db, &reply("4", "3", now), Some("late")).await?;
+        assert_eq!(state(&again), is("skipped", "late"));
+        let live = add_followup(&db, &reply("4", "3", now), None).await?;
+        assert_eq!(state(&live), is(PENDING, ""));
+        assert_eq!(live.t_added, late.t_added);
+        assert_eq!(followup_target(&db, "4").await?.as_deref(), Some("3"));
+        assert_eq!(followup_target(&db, "3").await?, None);
+        skip_followups(&db, "4", "deleted").await?;
+        let again = add_followup(&db, &reply("4", "3", now), None).await?;
+        assert_eq!(state(&again), is("skipped", "deleted"));
 
         // An edit takes the place of what did not leave, and its actions are
         // the ones that are sent, also when the first text is read again.

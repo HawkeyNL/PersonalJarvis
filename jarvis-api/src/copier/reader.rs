@@ -310,13 +310,22 @@ impl Reader {
             EventKind::Delete => "deleted",
             _ => "superseded",
         };
-        let Read { entry, followup } = self.read(cursor, event).await?;
+        let Read {
+            entry,
+            followup,
+            unread,
+        } = self.read(cursor, event).await?;
         match followup {
             Some((followup, reason)) => {
                 store::add_followup(&self.db, &followup, reason).await?;
             }
             None if first => {}
-            None => store::skip_followups(&self.db, &message_id, reason).await?,
+            // Fetched again, and nothing says that the text changed.
+            None if unread && kind == EventKind::Create => {}
+            None => {
+                let reason = if unread { "unreadable_edit" } else { reason };
+                store::skip_followups(&self.db, &message_id, reason).await?;
+            }
         }
         match entry {
             // Fetched later, so an edit or a deletion before it may be missing.
@@ -341,7 +350,10 @@ impl Reader {
         let channel_id = message.channel_id.clone();
         let unread = || async {
             let saved = self.channel_gap(cursor, &channel_id, event.seq);
-            saved.await.map(|()| Read::default())
+            saved.await.map(|()| Read {
+                unread: true,
+                ..Read::default()
+            })
         };
         // ponytail: verified and compiled again for every message, a few
         // milliseconds for each version. A cache may only ever hold the
@@ -404,15 +416,23 @@ impl Reader {
             return unread().await;
         };
 
+        let disagree = readings.disagree();
         let mut target = None;
         let mut no_target = None;
         if readings.all().any(is_followup) {
             let known = store::signal(&self.db, &message.message_id).await?;
             let reply_to = message.reply_to.as_deref();
             let covered = active.as_ref().is_none_or(|a| a.covers(posted_at));
-            if known.is_some_and(|known| known.kind == SignalKind::Entry) {
+            let was_entry = known.is_some_and(|known| known.kind == SignalKind::Entry);
+            // When they disagree it is kept as an entry, also before a retry.
+            if was_entry && !disagree {
                 // An edited entry is about itself, not about the one before it.
                 no_target = Some("edited_entry");
+            } else if let Some(kept) = store::followup_target(&self.db, &message.message_id).await?
+            {
+                // Found when nothing was missing yet. A gap since then says
+                // nothing about it.
+                target = Some(kept);
             } else {
                 let author = &message.author_id;
                 let candidate = if reply_to.is_none() && !covered {
@@ -435,7 +455,6 @@ impl Reader {
         let Some((version, outcome)) = readings.outcome(trade_version) else {
             return unread().await;
         };
-        let disagree = readings.disagree();
         let edited_at = message.edited_at_ms.and_then(from_ms);
         let now = OffsetDateTime::now_utc();
 
@@ -513,7 +532,11 @@ impl Reader {
             config_version: version,
         };
         store::record_signal(&self.db, &signal).await?;
-        Ok(Read { entry, followup })
+        Ok(Read {
+            entry,
+            followup,
+            unread: false,
+        })
     }
 }
 
@@ -526,6 +549,8 @@ struct Read {
     entry: Option<Entry>,
     /// With the reason why it is not sent, if any.
     followup: Option<(NewFollowup, Option<&'static str>)>,
+    /// What it says is not known.
+    unread: bool,
 }
 
 /// An error that is not about the config itself has to be tried again.
