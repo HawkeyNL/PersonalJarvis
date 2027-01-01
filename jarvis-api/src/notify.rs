@@ -93,7 +93,7 @@ pub enum CopierAlert {
     ApprovalRevoked,
     /// The same, and the approval itself does not verify.
     ApprovalInvalid,
-    /// The broker could not close a position.
+    /// A position that the broker has to close is still there.
     CloseFailed,
     /// An instruction about a trade was not carried out, or not surely.
     Followup(FollowupAlert),
@@ -328,7 +328,7 @@ impl NotifyEvent {
                         "A copied channel has an open trade, but its approval does not verify. Its messages are not followed. Check the open trades and the settings of your channels."
                     }
                     CopierAlert::CloseFailed => {
-                        "The broker could not close a copied trade. Close it on the exchange."
+                        "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."
                     }
                     CopierAlert::Followup(alert) => match alert {
                         FollowupAlert::Late => {

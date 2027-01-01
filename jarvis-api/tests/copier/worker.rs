@@ -2008,7 +2008,7 @@ async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error:
 
     // A close that fails only after the broker answered.
     rig.ledger().trades.get_mut("701").ok_or("trade")?["issue"] = "close_failed".into();
-    rig.is_told("could not close a copied trade").await;
+    rig.is_told(NOT_CLOSED).await;
     assert_eq!(rig.told(REVOKED), 1);
     const INVALID: &str = "its approval does not verify";
     assert_eq!(rig.told(INVALID), 0);
@@ -2028,6 +2028,54 @@ async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error:
     rig.is_told(INVALID).await;
     assert_eq!(rig.followup("711").await, None);
     assert_eq!(rig.told(REVOKED), 1);
+    Ok(())
+}
+
+const NOT_CLOSED: &str = "has not been able to close a copied trade";
+
+/// The broker can fail to close a position without saying so.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_position_that_does_not_close_is_told_once() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(worker::Limits {
+        unconfirmed: std::time::Duration::from_secs(2),
+        ..LATER
+    });
+    rig.post(720);
+    rig.becomes("720", "accepted", "").await;
+    let becomes = |remaining: &str, issue: Value| {
+        let mut ledger = rig.ledger();
+        let trade = ledger.trades.get_mut("720").unwrap();
+        trade["phase"] = "closing".into();
+        trade["remaining"] = remaining.into();
+        trade["issue"] = issue;
+    };
+    let rounds = |seconds| {
+        let rig = &rig;
+        async move {
+            for _ in 0..seconds {
+                rig.copier.channels_changed();
+                pause(1).await;
+            }
+        }
+    };
+    // Closed on the exchange, only not tidied up yet.
+    becomes("0", Value::Null);
+    rounds(6).await;
+    assert_eq!(rig.told(NOT_CLOSED), 0);
+
+    becomes("3", Value::Null);
+    rounds(6).await;
+    rig.is_told(NOT_CLOSED).await;
+    // The notifier itself lets one through each minute.
+    for _ in 0..8 {
+        becomes("3", "close_failed".into());
+        rounds(4).await;
+        becomes("3", "order_unresolved".into());
+        rounds(4).await;
+    }
+    assert_eq!(rig.told(NOT_CLOSED), 1);
     Ok(())
 }
 

@@ -883,7 +883,7 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                  WHERE message_id = $d.message_id AND environment = $d.environment \
                  AND result != 'skipped' LIMIT 1)) = 0 \
                  AND array::len((SELECT VALUE result FROM copier_followups \
-                 WHERE link IN ['reply', 'last_signal'] \
+                 WHERE link != 'edit' \
                  AND (target_message_id = $d.message_id \
                    OR (message_id = $d.message_id AND result != 'skipped')) \
                  AND environment = $d.environment LIMIT 1)) = 0 { \
@@ -1123,6 +1123,7 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 /// For a message of its own (a reply, or about the last signal)
 /// - its entry is given up when it did not leave, also when this follow-up is
 ///   not sent. One that is on its way is not sent again;
+/// - it takes the place of a change of the entry that it was before;
 /// - an edit takes the place of a text without a known outcome, which is not
 ///   sent again. If the broker did handle that text, it answers `duplicate` to
 ///   the edit. After a known outcome the edit is skipped as `already_sent`.
@@ -1153,12 +1154,12 @@ pub async fn add_followup(
                UPDATE copier_followups SET result = 'skipped', reason = 'superseded', \
                  updated_at = time::now() WHERE message_id = $f.message_id \
                  AND environment = $f.environment AND result = 'pending' \
-                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal'])) \
+                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal', 'edit'])) \
                  RETURN NONE; \
                UPDATE copier_followups SET reason = 'superseded', updated_at = time::now() \
                  WHERE message_id = $f.message_id AND environment = $f.environment \
                  AND result = 'outcome_unknown' \
-                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal'])) \
+                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal', 'edit'])) \
                  RETURN NONE; \
              }}; \
              IF $revived {{ \
@@ -2703,6 +2704,16 @@ mod tests {
         assert!(mark_followup_sent(&db, "simulation:6-e2", now).await?);
         let next = add_followup(&db, &change("6-e3", Link::Edit), None).await?;
         assert_eq!(state(&next), is(PENDING, ""));
+        // Edited into an instruction: no change of it is left to send.
+        let instruction = NewFollowup {
+            target_message_id: None,
+            ..reply("6-e4", "6", now)
+        };
+        add_followup(&db, &instruction, Some("edited_entry")).await?;
+        let open = open_followups(&db).await?;
+        let open: Vec<_> = open.iter().map(|f| f.request.id.as_str()).collect();
+        assert_eq!(open, ["simulation:6-e2", "simulation:6-d"]);
+        assert!(!mark_followup_sent(&db, "simulation:6-e2", now).await?);
         Ok(())
     }
 }
