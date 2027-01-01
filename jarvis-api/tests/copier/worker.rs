@@ -180,6 +180,9 @@ impl Rig {
         // The approved config has a contract in production too.
         let mut document = config("SXAUTUSDT");
         document["symbols"]["production"] = json!({"XAUUSD": "XAUTUSDT"});
+        // A follow-up is the whole message, so this one allows for an entry in
+        // the words of another version.
+        document["template"]["followups"][0]["pattern"] = "(?:long gold .+, )?sl to entry".into();
         let document = Config::parse(&document.to_string())?.canonical()?;
         let draft = store::Draft {
             channel_id: "11".into(),
