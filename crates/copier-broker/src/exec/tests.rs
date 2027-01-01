@@ -3010,7 +3010,8 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     trade.message_id = "m".repeat(64).try_into().unwrap();
     trade.symbol = "S".repeat(32);
     trade.tps = vec![Decimal::MIN; jarvis_copier_risk::MAX_TP_LEVELS];
-    trade.issue = Some(TradeIssue::PartialCloseFailed);
+    trade.issue = Some(TradeIssue::AppearedAfterRelease);
+    trade.ended_by_owner = Some(ReleaseProof::OwnerStated);
     let mut status = trade.status();
     let number = d("-0.1234567890123456789012345678");
     status.moving_stop_to = Some(number);
