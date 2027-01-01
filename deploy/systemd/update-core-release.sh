@@ -918,6 +918,45 @@ core_socket_ready() {
         --unix-socket /run/jarvis-core/api.sock http://core/readyz >/dev/null
 }
 
+# The signal copier is optional and owner-enabled: an update restarts only what
+# runs, and never enables or starts it. `try-restart` does nothing for a service
+# that stopped in the meantime, so remember what ran and report it at the end.
+readonly -a copier_units=(jarvis-copier-broker.service jarvis-signal-ingest.service)
+copier_was_active=()
+capture_copier_runtime_state() {
+    local unit
+    copier_was_active=()
+    for unit in "${copier_units[@]}"; do
+        if systemctl is-active --quiet "$unit"; then copier_was_active+=("$unit"); fi
+    done
+}
+
+restart_copier_services() {
+    local unit
+    for unit in "${copier_units[@]}"; do
+        systemctl try-restart "$unit" >/dev/null 2>&1 || true
+    done
+}
+
+warn_stopped_copier_services() {
+    local unit effect
+    for unit in "${copier_was_active[@]}"; do
+        if systemctl is-active --quiet "$unit"; then continue; fi
+        effect='no new signals are read'
+        [[ $unit != jarvis-copier-broker.service ]] || effect='open copied trades are not watched'
+        printf 'jarvis updater: WARNING %s ran before and does not run now: %s. Look at `systemctl status %s`, then run `sudo systemctl reset-failed %s` and `sudo systemctl start %s`\n' \
+            "$unit" "$effect" "$unit" "$unit" "$unit" >&2
+    done
+}
+
+copier_in_use() {
+    local unit
+    for unit in "${copier_units[@]}"; do
+        if systemctl is-active --quiet "$unit" || unit_enabled "$unit"; then return 0; fi
+    done
+    return 1
+}
+
 restart_managed_services() {
     systemctl daemon-reload || return 1
     # Quiesce Core before manipulating the private socket, so no chat request
@@ -932,6 +971,8 @@ restart_managed_services() {
     systemctl try-restart jarvis-ibkr-broker.service >/dev/null 2>&1 || true
     # Optional and owner-enabled: only an already running reader is restarted.
     systemctl try-restart jarvis-page-reader.service >/dev/null 2>&1 || true
+    # Core and the copier broker change version together, while Core is stopped.
+    restart_copier_services
     restore_laya_runtime_state || return 1
     restore_claude_runtime_state || return 1
     restart_codex_chat_worker
@@ -941,6 +982,7 @@ restart_managed_services() {
     systemctl try-restart jarvis-updater.timer >/dev/null 2>&1 || true
     systemctl try-restart jarvis-private-agent-updater.timer >/dev/null 2>&1 || true
     systemctl try-restart jarvis-backup.timer >/dev/null 2>&1 || true
+    warn_stopped_copier_services
 }
 
 # Engine switch (contract version 2): the database clients stop with Core and
@@ -992,11 +1034,14 @@ restore_release_transaction() {
     systemctl try-restart jarvis-ibkr-broker.service >/dev/null 2>&1 || true
     # Optional and owner-enabled: only an already running reader is restarted.
     systemctl try-restart jarvis-page-reader.service >/dev/null 2>&1 || true
+    # Core and the copier broker change version together, while Core is stopped.
+    restart_copier_services
     restore_laya_runtime_state || return 1
     restore_claude_runtime_state || return 1
     restart_codex_chat_worker
     systemctl start jarvis-core.service >/dev/null 2>&1 || return 1
     wait_core_ready || return 1
+    warn_stopped_copier_services
 }
 
 # Adds the settings the candidate knows and core.env lacks, as commented, off
@@ -1094,6 +1139,15 @@ activate_managed_release() {
         fi
         unit_manager="$previous/manage-systemd-units"
     fi
+    if jq -e '.tooling.signal_copier == 1' "$previous/release.json" >/dev/null && \
+        ! jq -e '.tooling.signal_copier == 1' "$release/release.json" >/dev/null; then
+        # Without the broker nothing watches an open copied trade.
+        if copier_in_use; then
+            echo 'jarvis updater: close the copied trades with `sudo jarvis copier halt --flatten` and wait until none is open; then run `systemctl disable --now jarvis-copier-broker.service jarvis-signal-ingest.service` before rolling back to a release without the signal copier' >&2
+            return 1
+        fi
+        unit_manager="$previous/manage-systemd-units"
+    fi
     if jq -e '.tooling.codex_runtime == 1' "$previous/release.json" >/dev/null && \
         ! jq -e '.tooling.codex_runtime == 1' "$release/release.json" >/dev/null; then
         # A release without the fixed, verified sandbox runtime must not be
@@ -1116,6 +1170,7 @@ activate_managed_release() {
     fi
     capture_laya_runtime_state
     capture_claude_runtime_state
+    capture_copier_runtime_state
     backup=$(mktemp -d /run/jarvis-systemd-rollback.XXXXXXXX)
     chmod 0700 "$backup"
     if ! "$unit_manager" validate-release "$release" || \
@@ -1171,6 +1226,7 @@ repair_active_managed_units() {
     echo "jarvis updater: repairing managed systemd units for active release $tag"
     capture_laya_runtime_state
     capture_claude_runtime_state
+    capture_copier_runtime_state
     backup=$(mktemp -d /run/jarvis-systemd-rollback.XXXXXXXX)
     chmod 0700 "$backup"
     if "$unit_manager" install "$release" "$backup" && restart_managed_services && \

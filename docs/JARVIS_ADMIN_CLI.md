@@ -965,6 +965,54 @@ Check the result in the app or on WEEX.
 Nothing on the Home Node lifts a halt: an owner device must sign the resume in
 the app.
 
+### Update or roll back with the signal copier
+
+The copier is part of the release but off: an install or update never enables or
+starts it. An update restarts a service of the copier only when it already runs,
+together with Core, so that Core and the broker always have the same version.
+
+**Update only when no copied trade is open.** During the restart nothing watches
+an open trade, and if the update fails you can end up with a broker that does not
+know it. The updater does not check this for you:
+
+1. `sudo jarvis copier halt`, or with `--flatten` to close what is open. A halt
+   also cancels the entry orders that still wait.
+2. Wait until the app or WEEX shows no copied trade and no waiting order of one.
+3. Update.
+4. `sudo /opt/jarvis/current/verify-home-node` warns about a copier service that
+   is enabled but does not run.
+5. Sign the resume in the app.
+
+The updater prints `WARNING jarvis-copier-broker.service ran before and does not
+run now` when a service did not come back. The update itself then stays in place:
+Core works, but nothing is copied or watched. Follow the commands in the message.
+
+**When an update fails**, the updater prints `activation failed; restoring previous
+release and unit policy` and puts the previous release back, and the broker that
+ran restarts in its old version. Nothing in the broker's own files is put back.
+Check the status in the app, or the broker's log with
+`sudo journalctl -u jarvis-copier-broker.service`:
+
+- No issue about the ledger: the old broker goes on with the same trades.
+- `ledger_too_new`: the new broker already wrote something that the old one does
+  not understand. The old one is halted and **does not watch open trades until the
+  newer version is back**. See below.
+
+**Going back to an older release that also has the copier** can give the same
+`ledger_too_new`. Halting with `--flatten` first, and waiting until no trade is
+open, is the safe way.
+
+**Going back to a release without the copier** is refused while one of its services
+is enabled or runs. After the halt with `--flatten`, and when no trade is open:
+
+```bash
+sudo systemctl disable --now jarvis-copier-broker.service jarvis-signal-ingest.service
+sudo jarvis update --rollback
+```
+
+The files in `/var/lib/jarvis-copier-broker` stay. After a later update to a
+release with the copier, enable the services again yourself.
+
 ### The status says `ledger_too_new`
 
 An older broker was installed while the ledger of copied trades has something

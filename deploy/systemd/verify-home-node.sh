@@ -37,6 +37,31 @@ unit_in_use() {
     esac
     return 1
 }
+copier_identity_valid() {
+    [[ $(systemctl show -p User --value "$1") == "$2" && $(systemctl show -p Group --value "$1") == "$2" ]]
+}
+copier_groups_valid() { [[ $(id -nG "$1") == "$1" ]]; }
+copier_socket_valid() {
+    local socket=$1 user=$2
+    [[ -d ${socket%/*} && ! -L ${socket%/*} && -S $socket && ! -L $socket ]] &&
+        expect_mode "${socket%/*}" "$user:jarvis:2750" && expect_mode "$socket" "$user:jarvis:660"
+}
+# Optional and owner-enabled. Not enabled is fine; a running service must keep
+# its identity and socket boundary; enabled without running is a warning,
+# because the rest of the Home Node is not affected.
+check_copier_service() {
+    local label=$1 name=$2 user=$3 socket=/run/$2/$4 stopped=$5
+    if systemctl is-active --quiet "$name.service"; then
+        check "$label uses its own identity and group" copier_identity_valid "$name.service" "$user"
+        check "$label identity has no extra group access" copier_groups_valid "$user"
+        check "$label socket is private to Core's group" copier_socket_valid "$socket" "$user"
+        ui_detail "$label: active (optional; simulation only)"
+    elif unit_in_use "$name.service"; then
+        ui_warning "$label is enabled but does not run: $stopped. See: systemctl status $name.service"
+    else
+        ui_detail "$label: inactive (optional)"
+    fi
+}
 codex_chat_and_coding_apart() {
     local chat=false unit
     for unit in jarvis-codex-chat.socket jarvis-codex-chat.service; do
@@ -302,6 +327,10 @@ if systemctl is-active --quiet jarvis-page-reader.service; then
 else
     ui_detail "Page reader: inactive (optional)"
 fi
+check_copier_service 'Signal copier broker' jarvis-copier-broker jarvis-copier broker.sock \
+    'open copied trades are not watched'
+check_copier_service 'Signal ingest' jarvis-signal-ingest jarvis-ingest ingest.sock \
+    'no new signals are read'
 # Never removed automatically: the owner deletes the retired chat login.
 if getent passwd jarvis-codex-chat >/dev/null || [[ -e /var/lib/jarvis-codex-chat || -L /var/lib/jarvis-codex-chat ]]; then
     ui_warning "legacy jarvis-codex-chat identity or /var/lib/jarvis-codex-chat is no longer used and can be removed (docs/SUBSCRIPTION_WORKERS.md)"
