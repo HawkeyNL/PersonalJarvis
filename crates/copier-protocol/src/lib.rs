@@ -498,6 +498,18 @@ pub struct TradeStatus {
     /// for a trade the ledger never had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_by_owner: Option<ReleaseProof>,
+    /// When the broker last read both the position and its stop-loss orders
+    /// and found all of it covered at the current stop-loss. Unlike
+    /// `protected` it stands still while WEEX cannot be read, and also while
+    /// the trade is being closed. `None` while it was not confirmed since the
+    /// broker started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_confirmed_at_ms: Option<u64>,
+    /// When the broker last read the position and every entry order that can
+    /// still change. `None` while that did not happen since the broker
+    /// started. It stands still once the trade is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at_ms: Option<u64>,
 }
 
 /// How it was known that nothing of the trade is left on WEEX.

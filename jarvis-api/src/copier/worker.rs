@@ -251,8 +251,15 @@ pub(super) fn code(answer: impl Serialize) -> String {
     }
 }
 
+/// Without the times of the last reads: those change with every look, and
+/// then every look would write the row.
 fn to_json(trade: &TradeStatus) -> Result<String, ReadError> {
-    serde_json::to_string(trade).map_err(|_| ReadError::Database("trade".into()))
+    let trade = TradeStatus {
+        stop_confirmed_at_ms: None,
+        read_at_ms: None,
+        ..trade.clone()
+    };
+    serde_json::to_string(&trade).map_err(|_| ReadError::Database("trade".into()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -939,6 +946,24 @@ pub(super) mod tests {
             broker: Arc::new(BrokerClient::new("/nowhere", 0)),
             notifier: Notifier::default(),
         }
+    }
+
+    #[test]
+    fn a_later_read_of_a_trade_is_no_change_of_its_row() {
+        let trade = |times: Value| {
+            let mut trade = json!({
+                "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT", "side": "LONG",
+                "phase": "open", "reconciling": false, "entries_resting": false,
+                "protected": true, "filled": "1", "remaining": "1", "entry": "2450",
+                "stop_loss": "2400", "moving_stop_to": null, "take_profits": [], "leverage": 5,
+                "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,
+            });
+            trade["read_at_ms"] = times.clone();
+            trade["stop_confirmed_at_ms"] = times;
+            to_json(&serde_json::from_value(trade).unwrap()).unwrap()
+        };
+        assert_eq!(trade(json!(5)), trade(json!(6)));
+        assert_eq!(trade(json!(5)), trade(Value::Null));
     }
 
     #[tokio::test]
