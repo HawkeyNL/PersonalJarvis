@@ -489,6 +489,14 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     jarvis_identity::revoke_device(&db, device_id).await?;
     let listed = call(&app, &other_token, ("GET", "/channels"), None).await.1;
     assert_eq!(listed["channels"][0]["approval_valid"], false);
+    assert!(matches!(exit(1).await, Err(ApprovalError::Revoked)));
+    // A bad signature stays one, also in the name of a revoked device.
+    let mut forged = again.clone();
+    forged["signature_hex"] = "00".repeat(64).into();
+    db.query("UPDATE copier_approvals SET signed = $signed")
+        .bind_vars(json!({"signed": forged.to_string()}))
+        .await?
+        .check()?;
     assert!(matches!(exit(1).await, Err(ApprovalError::Denied)));
 
     // No message text anywhere in the database.

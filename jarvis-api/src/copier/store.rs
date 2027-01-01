@@ -1380,6 +1380,18 @@ pub async fn cursor(db: &Database) -> Result<Option<Cursor>> {
     .await
 }
 
+/// The last gap of all channels together. An approval counts as one too.
+pub async fn last_gap_at(db: &Database) -> Result<Option<OffsetDateTime>> {
+    let gaps: Vec<Gap> = rows(
+        db,
+        "SELECT instance_id, seq, at FROM copier_gaps ORDER BY at DESC LIMIT 1",
+        json!({}),
+    )
+    .await?;
+    let all = cursor(db).await?.map(|cursor| cursor.last_gap_at);
+    Ok(all.max(gaps.first().map(|gap| gap.at)))
+}
+
 /// Expects one reader of the ingest stream: the last write wins, and nothing
 /// stops an older position from replacing a newer one.
 pub async fn save_cursor(db: &Database, cursor: &Cursor) -> Result<()> {

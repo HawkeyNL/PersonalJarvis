@@ -883,8 +883,17 @@ async fn a_stop_and_a_revocation_confirm_only_what_is_true(
         )
         .await?
         .check()?;
+    let unconfirmed = || async {
+        let get = |path| call(&rig.app, &rig.token, ("GET", path), None);
+        let (list, detail) = (get("/channels").await.1, get("/channels/11").await.1);
+        let listed = list["channels"][0]["stop_unconfirmed"].clone();
+        assert_eq!(listed, detail["channel"]["stop_unconfirmed"]);
+        listed
+    };
+    assert_eq!(unconfirmed().await, false);
     assert_eq!(rig.stop().await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(active().await, Some(1));
+    assert_eq!(unconfirmed().await, true);
     rig.post(81);
     rig.becomes("81", "skipped", "stopped").await;
     assert_eq!(rig.opened(), Vec::<String>::new());
@@ -1753,6 +1762,8 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
     store::skip_followups(db, "408", "deleted").await?;
 
     rig.start(LATER);
+    // The channel was approved just before, which counts as a gap.
+    rig.is_told("may have been missed").await;
     rig.ends("403", "skipped late").await;
     rig.is_told("came in too late").await;
     pause(3).await;
@@ -1936,7 +1947,10 @@ async fn what_the_exchange_refused_is_told_once() -> Result<(), Box<dyn std::err
 async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn std::error::Error>>
 {
     let rig = Rig::new().await?;
-    rig.start(LATER);
+    rig.start(worker::Limits {
+        compare: std::time::Duration::ZERO,
+        ..LATER
+    });
     after_the_first_gap().await;
     for id in [701, 702] {
         rig.post(id);
@@ -1985,6 +1999,14 @@ async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn
     }
     rig.is_told("approval its trade was opened with no longer counts")
         .await;
+    const REVOKED: &str = "the device that approved it was revoked";
+    rig.is_told(REVOKED).await;
+
+    // A close that fails only after the broker answered.
+    rig.ledger().trades.get_mut("701").ok_or("trade")?["issue"] = "close_failed".into();
+    rig.is_told("could not close a copied trade").await;
+    assert_eq!(rig.told(REVOKED), 1);
+    assert_eq!(rig.told("its approval does not verify"), 0);
     Ok(())
 }
 

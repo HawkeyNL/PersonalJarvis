@@ -8,13 +8,14 @@
 //! resting, also while the sender waits. A lost answer is never guessed: the
 //! broker is asked before anything is sent again.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jarvis_copier_protocol::{
     BrokerError, EnvironmentStatus, FollowupReply, MessageId, OpenReply, OpenRequest, StrategyId,
-    TradePhase, TradeReply, TradeStatus,
+    TradeIssue, TradePhase, TradeReply, TradeStatus,
 };
 use jarvis_signal_template::Intent;
 use jarvis_store::Database;
@@ -27,7 +28,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use uuid::Uuid;
 
 use super::broker::{BrokerClient, BrokerFailure};
-use super::config::ApprovedConfig;
+use super::config::{ApprovalError, ApprovedConfig, ExitConfig};
 use super::followups;
 use super::reader::{bounded, caught, is_news, ReadError};
 use super::store::{self, CopierStoreError, Dispatch, Environment, NewDispatch, Settled, Waiting};
@@ -59,7 +60,8 @@ pub struct Limits {
     pub unconfirmed: Duration,
     /// After this long the owner hears that the broker does not answer.
     pub silence: Duration,
-    /// Between two looks at the broker's own list of trades.
+    /// Between two looks at the broker's own list of trades, and at the
+    /// approvals of the channels with an open trade.
     pub compare: Duration,
 }
 
@@ -487,6 +489,7 @@ struct Keeper {
     halted: [bool; 2],
     silent_since: Option<Instant>,
     compared: Option<Instant>,
+    approvals_checked: Option<Instant>,
 }
 
 impl Keeper {
@@ -502,6 +505,7 @@ impl Keeper {
             halted: [false; 2],
             silent_since: None,
             compared: None,
+            approvals_checked: None,
         }
     }
 
@@ -511,7 +515,8 @@ impl Keeper {
             let followed = caught(self.round()).await;
             // Also while the database is down.
             let compared = caught(self.compare()).await;
-            match followed.and(compared) {
+            let approved = caught(self.check_approvals()).await;
+            match followed.and(compared).and(approved) {
                 Ok(()) => logged = None,
                 Err(error) if is_news(&mut logged, &error) => {
                     tracing::warn!(?error, "the copier cannot follow its trades; trying again");
@@ -645,6 +650,12 @@ impl Keeper {
             Look::Running => {}
             Look::Found(trade) => {
                 desk.found(row, &trade, asked).await?;
+                if close_failed(&trade) {
+                    self.tell(CopierAlert::CloseFailed, &row.id);
+                } else {
+                    self.told
+                        .remove(&(CopierAlert::CloseFailed, row.id.clone()));
+                }
                 if stopped && trade.phase != TradePhase::Closed && trade.entries_resting {
                     self.cancel(row).await?;
                 }
@@ -698,6 +709,45 @@ impl Keeper {
                 }
                 if !is_passing(failure) {
                     self.tell(CopierAlert::StopUnconfirmed, &row.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the approvals of the channels with an open trade still count.
+    /// Without them the messages about those trades are not followed.
+    async fn check_approvals(&mut self) -> Result<(), ReadError> {
+        let fresh = |at: Instant| at.elapsed() <= self.limits.compare;
+        if self.approvals_checked.is_some_and(fresh) {
+            return Ok(());
+        }
+        self.approvals_checked = Some(Instant::now());
+        let db = self.desk.db.clone();
+        let mut channels: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for row in bounded(store::open_dispatches(&db, None)).await? {
+            if row.is_followed() {
+                let versions = channels.entry(row.channel_id).or_default();
+                versions.insert(row.config_version);
+            }
+        }
+        const ALERTS: [CopierAlert; 2] =
+            [CopierAlert::ApprovalRevoked, CopierAlert::ApprovalInvalid];
+        self.told
+            .retain(|(alert, about)| !ALERTS.contains(alert) || channels.contains_key(about));
+        for (channel, versions) in channels {
+            let active = async { ApprovedConfig::load(&db, &channel).await.map(drop) };
+            let mut checks = vec![bounded_check(active).await];
+            for version in versions {
+                let exit = async { ExitConfig::load(&db, &channel, version).await.map(drop) };
+                checks.push(bounded_check(exit).await);
+            }
+            for alert in ALERTS {
+                if checks.contains(&Err(Some(alert))) {
+                    self.tell(alert, &channel);
+                } else if !checks.contains(&Err(None)) {
+                    // Later it is news again.
+                    self.told.remove(&(alert, channel.clone()));
                 }
             }
         }
@@ -812,6 +862,29 @@ impl Keeper {
             }
         }
         Ok(())
+    }
+}
+
+/// The alert that the refusal of an approval needs. `Err(None)`: the database
+/// did not answer, which says nothing about it.
+async fn bounded_check(
+    load: impl Future<Output = Result<(), ApprovalError>>,
+) -> Result<(), Option<CopierAlert>> {
+    match timeout(LOAD_LIMIT, load).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(ApprovalError::Revoked)) => Err(Some(CopierAlert::ApprovalRevoked)),
+        Ok(Err(error)) if !error.is_unavailable() => Err(Some(CopierAlert::ApprovalInvalid)),
+        Ok(Err(_)) | Err(_) => Err(None),
+    }
+}
+
+/// Whether the broker gave up closing a position, or may not close it because
+/// it holds someone else's quantity.
+fn close_failed(trade: &TradeStatus) -> bool {
+    match trade.issue {
+        Some(TradeIssue::CloseFailed) => trade.phase != TradePhase::Closed,
+        Some(TradeIssue::ForeignQuantity) => trade.phase == TradePhase::Closing,
+        _ => false,
     }
 }
 

@@ -89,6 +89,12 @@ pub enum CopierAlert {
     UnknownTrade,
     /// The broker does not answer while trades are open.
     BrokerSilent,
+    /// A channel has an open trade, and the device that approved it was revoked.
+    ApprovalRevoked,
+    /// The same, and the approval itself does not verify.
+    ApprovalInvalid,
+    /// The broker could not close a position.
+    CloseFailed,
     /// An instruction about a trade was not carried out, or not surely.
     Followup(FollowupAlert),
 }
@@ -176,6 +182,9 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
             Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
             Self::Copier(CopierAlert::BrokerSilent) => "copier_silent",
+            Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
+            Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
+            Self::Copier(CopierAlert::CloseFailed) => "copier_close",
             Self::Copier(CopierAlert::Followup(alert)) => match alert {
                 FollowupAlert::Late => "copier_followup_late",
                 FollowupAlert::NoTrade => "copier_followup_no_trade",
@@ -311,6 +320,15 @@ impl NotifyEvent {
                     }
                     CopierAlert::BrokerSilent => {
                         "The copier broker has not answered for 5 minutes while copied trades may be open."
+                    }
+                    CopierAlert::ApprovalRevoked => {
+                        "A copied channel has an open trade, but the device that approved it was revoked. Its messages are not followed any more. Check the open trades, and approve the channel again."
+                    }
+                    CopierAlert::ApprovalInvalid => {
+                        "A copied channel has an open trade, but its approval does not verify. Its messages are not followed. Check the open trades and the settings of your channels."
+                    }
+                    CopierAlert::CloseFailed => {
+                        "The broker could not close a copied trade. Close it on the exchange."
                     }
                     CopierAlert::Followup(alert) => match alert {
                         FollowupAlert::Late => {
