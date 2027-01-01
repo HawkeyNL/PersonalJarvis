@@ -35,6 +35,9 @@ mod account;
 #[path = "photos/mod.rs"]
 mod photos;
 
+#[path = "unstored/mod.rs"]
+mod unstored;
+
 async fn json_body(response: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await

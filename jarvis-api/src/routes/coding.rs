@@ -44,7 +44,8 @@ pub(crate) async fn create(
         return Err(bad());
     }
     s.db.query("CREATE coding_sessions SET id=$id,user_id=$user_id,repository=$repository,base_revision=$base_revision,objective=$objective,owner_constraints=$owner_constraints,state='active',checkpoint=NONE,created_at=time::now(),updated_at=time::now() RETURN NONE")
- .bind_vars(json!({"id":session.id.to_string(),"user_id":a.user.id.to_string(),"repository":session.repository,"base_revision":session.base_revision,"objective":session.objective,"owner_constraints":r.owner_constraints})).await.map_err(|_|err())?;
+ .bind_vars(json!({"id":session.id.to_string(),"user_id":a.user.id.to_string(),"repository":session.repository,"base_revision":session.base_revision,"objective":session.objective,"owner_constraints":r.owner_constraints})).await.and_then(|response|response.check())
+ .map_err(|error|{tracing::warn!(kind=error.kind_str(),"failed to create coding session");err()})?;
     Ok(Json(
         json!({"session_id":session.id,"state":"active","execution":"requires signed approval and OpenSandbox"}),
     ))
