@@ -2888,6 +2888,70 @@ async fn a_key_that_weex_refuses_opens_nothing() {
     assert!(rig.desk.ledger().ledger().trades.is_empty());
 }
 
+const SIGNED_READS: [&str; 7] = [
+    "account/balance",
+    "account/position/allPosition",
+    "account/symbolConfig",
+    "openOrders",
+    "openAlgoOrders",
+    "order",
+    "order/history",
+];
+
+#[tokio::test]
+async fn a_refused_key_is_only_shown_and_ends_with_the_same_read() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().fail = SIGNED_READS.to_vec();
+    rig.fake().fail_status = 401;
+    rig.passes(1).await;
+    assert!(rig.trader().equity().await.is_err());
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    assert!(
+        rig.client.is_key_refused(),
+        "the balance was not read again"
+    );
+    // The trade is managed as ever.
+    let stop = reply("2", Action::UpdateSl(d("49500")));
+    assert_eq!(rig.applied(&stop).await, []);
+    let trade = rig.trade();
+    assert!(trade.status().protected && trade.stop_loss == d("49500"));
+    assert!(rig.client.is_key_refused());
+    rig.trader().equity().await.unwrap();
+    assert!(!rig.client.is_key_refused());
+}
+
+#[tokio::test]
+async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
+    use crate::Issue::{CredentialsRefused, TradeNeedsAttention};
+    let served = Served::new(TIMING.tick).await;
+    for (fail, shown) in [
+        // The balance still works.
+        (&SIGNED_READS[1..], true),
+        (&[], false),
+        (&SIGNED_READS[..], true),
+    ] {
+        {
+            let mut fake = served.fake.lock().unwrap();
+            (fake.fail, fake.fail_status) = (fail.to_vec(), 403);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = served.broker.status();
+                let has = |issue| status.issues.contains(&issue);
+                if has(CredentialsRefused) == shown && has(TradeNeedsAttention) == shown {
+                    break;
+                }
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{fail:?}: {:?}", served.broker.status().issues));
+    }
+    served.stop.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn a_failing_balance_read_is_not_repeated_at_once() {
     let mut rig = Rig::new(|_| {}).await;
@@ -2968,7 +3032,16 @@ async fn the_service_reads_the_balance_until_it_stops() {
     assert_eq!(broker.production.balance(), None);
 
     // WEEX refuses the key, and takes it again.
-    for (status, refused) in [(401, true), (503, false), (403, true), (200, false)] {
+    for (status, refused) in [
+        (401, true),
+        // These say nothing about the key.
+        (503, true),
+        (429, true),
+        (200, false),
+        (503, false),
+        (403, true),
+        (200, false),
+    ] {
         {
             let mut fake = fake.lock().unwrap();
             fake.fail = vec!["account/balance"];
@@ -2977,19 +3050,18 @@ async fn the_service_reads_the_balance_until_it_stops() {
                 fake.fail.clear();
             }
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let shown = || {
-                broker
-                    .status()
-                    .issues
-                    .contains(&crate::Issue::CredentialsRefused)
-            };
-            while shown() != refused {
+        // The second one is surely from after the change, and its end too.
+        let before = reads();
+        let read = async {
+            while reads() < before + 3 {
                 tokio::time::sleep(TIMING.poll).await;
             }
-        })
-        .await
-        .expect("Status does not follow the key");
+        };
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        read.expect("no balance task");
+        let issues = broker.status().issues;
+        let shown = issues.contains(&crate::Issue::CredentialsRefused);
+        assert_eq!(shown, refused, "{status}");
     }
 
     // A read in flight does not hold up the stop.
@@ -4313,6 +4385,94 @@ async fn what_appears_after_a_release_needs_the_owner() {
             assert_eq!(rig.trade().issue, Some(TradeIssue::OrderUnresolved));
         }
     }
+}
+
+#[tokio::test]
+async fn a_request_that_is_read_does_not_void_the_code() {
+    let rig = Rig::stuck().await;
+    let code = rig.release(&release_request(None)).await.code;
+    tokio::time::sleep(TIMING.release_gap).await;
+    let confirm = release_request(code);
+    let busy = release::Asked {
+        running: true,
+        ..rig.asked()
+    };
+    assert!(!busy.release(&confirm).await.unwrap().released);
+    assert!(rig.release(&confirm).await.released);
+}
+
+#[tokio::test]
+async fn a_position_after_a_release_is_seen_without_the_order_history() {
+    for status in [503, 429] {
+        let rig = Rig::stuck().await;
+        assert!(rig.released().await.released);
+        // A second one behind it, on another symbol.
+        let mut request = release_request(None);
+        request.message_id = "9".to_string().try_into().unwrap();
+        request.symbol = Some("XYZUSDT".into());
+        request.side = Some(jarvis_copier_protocol::PositionSide::Long);
+        request.confirm = rig.release(&request).await.code;
+        tokio::time::sleep(TIMING.release_gap).await;
+        assert!(rig.release(&request).await.released);
+
+        let after = async |fail: &[&'static str], held: &[&str]| {
+            {
+                let mut fake = rig.fake();
+                (fake.fail, fake.fail_status) = (fail.to_vec(), status);
+                let held = held.iter().enumerate();
+                fake.positions = held
+                    .map(|(i, symbol)| (90 + i as u64, "LONG".into(), d("0.01"), (*symbol).into()))
+                    .collect();
+            }
+            tokio::time::sleep(TIMING.balance).await;
+            rig.passes(1).await;
+            let ledger = rig.desk.ledger();
+            let trades = ledger.ledger().trades.iter();
+            trades.map(CopiedTrade::has_appeared).collect::<Vec<_>>()
+        };
+        let history = ["order/history"];
+        assert_eq!(after(&history, &["XYZUSDT"]).await, [false, true]);
+        assert_eq!(after(&history, &["BTCUSDT"]).await, [true, true]);
+        // Nothing can be decided, so what is known stays.
+        assert_eq!(after(&history, &[]).await, [true, true]);
+        assert_eq!(after(&[], &[]).await, [false, false]);
+    }
+}
+
+#[tokio::test]
+async fn a_trade_that_appeared_stays_listed_and_in_the_ledger() {
+    let rig = Rig::new(|_| {}).await;
+    let mut ledger = rig.desk.ledger();
+    let closed = |id: u64, issue| {
+        let mut trade = trade_of();
+        trade.message_id = id.to_string().try_into().unwrap();
+        trade.phase = TradePhase::Closed;
+        (trade.closed_at_ms, trade.issue) = (Some(clock_ms()), issue);
+        trade
+    };
+    ledger
+        .update(|l| {
+            l.trades
+                .push(closed(1, Some(TradeIssue::AppearedAfterRelease)));
+            l.trades.extend((2..20).map(|id| closed(id, None)));
+        })
+        .unwrap();
+    let listed = ledger.ledger().status();
+    assert_eq!(listed.len(), 11);
+    assert_eq!(listed[0].message_id.as_str(), "1");
+
+    let later = clock_ms() + 9 * 86_400_000;
+    ledger.archive(later);
+    let left = |ledger: &LedgerStore| -> Vec<String> {
+        let trades = ledger.ledger().trades.iter();
+        trades.map(CopiedTrade::key).collect()
+    };
+    assert_eq!(left(&ledger), ["alpha:1"]);
+    ledger
+        .update(|l| l.trades[0].issue = Some(TradeIssue::OrderUnresolved))
+        .unwrap();
+    ledger.archive(later);
+    assert!(left(&ledger).is_empty());
 }
 
 #[tokio::test]

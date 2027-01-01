@@ -235,6 +235,11 @@ impl CopiedTrade {
         signal_key(&self.strategy_id, &self.message_id)
     }
 
+    /// It is closed here, and WEEX has an order or a position of it after all.
+    pub fn has_appeared(&self) -> bool {
+        self.issue == Some(TradeIssue::AppearedAfterRelease)
+    }
+
     pub fn is_open(&self) -> bool {
         self.phase != TradePhase::Closed
     }
@@ -764,11 +769,15 @@ impl Ledger {
         })
     }
 
-    /// Every open trade, then the latest closed ones.
+    /// Every open trade, those that appeared after their release, and then the
+    /// latest closed ones.
     pub fn status(&self) -> Vec<TradeStatus> {
         let open = self.trades.iter().filter(|trade| trade.is_open());
-        let closed = self.trades.iter().rev().filter(|trade| !trade.is_open());
-        open.chain(closed.take(STATUS_CLOSED))
+        let appeared = self.trades.iter().filter(|trade| trade.has_appeared());
+        let closed = self.trades.iter().rev();
+        let closed = closed.filter(|trade| !trade.is_open() && !trade.has_appeared());
+        open.chain(appeared)
+            .chain(closed.take(STATUS_CLOSED))
             .map(CopiedTrade::status)
             .collect()
     }
@@ -966,12 +975,13 @@ impl LedgerStore {
         })
     }
 
-    /// Move trades closed long ago to `archive-<environment>.jsonl`.
+    /// Move trades closed long ago to `archive-<environment>.jsonl`. One that
+    /// appeared after its release stays until nothing of it is left on WEEX.
     pub fn archive(&mut self, now_ms: u64) {
         let old = |trade: &CopiedTrade| {
-            trade
-                .closed_at_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+            let closed = trade.closed_at_ms;
+            closed.is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+                && !trade.has_appeared()
         };
         if !self.ledger.trades.iter().any(old) {
             return;

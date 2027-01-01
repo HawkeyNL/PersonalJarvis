@@ -989,7 +989,8 @@ running broker**, which keeps trading with the key it has. Do it in this order:
 
 1. Halt with `sudo jarvis copier halt --flatten`, and wait until the app or WEEX
    shows no copied trade. Without a key the broker no longer watches or closes
-   an open trade; only the stop-loss on WEEX stays.
+   an open trade. Its orders on WEEX stay: the stop-loss, the take-profits and
+   entry orders that still wait. **Such an entry can still fill.**
 2. Remove the files in `/etc/jarvis/secrets/weex-sim` (or `weex-live`), but keep
    the directory: without it the broker does not start.
 3. `sudo systemctl restart jarvis-copier-broker.service`
@@ -997,8 +998,13 @@ running broker**, which keeps trading with the key it has. Do it in this order:
 
 If you withdraw the key on WEEX instead, new trades stop without a restart:
 they are refused with `credentials_refused`, and the status shows that within
-about a minute. The broker then also loses its access to open trades, so do
-step 1 first.
+about a minute. The broker then also loses its access to open trades
+(`trade_needs_attention`), so do step 1 first.
+
+An instruction to close the whole trade that arrives without a working key is
+not lost. Core waits, alerts you once, and sends it when the broker has a key
+again. Until then, close the position on WEEX yourself if it cannot wait. Other
+instructions end as failed.
 
 ### A copied trade that does not end
 

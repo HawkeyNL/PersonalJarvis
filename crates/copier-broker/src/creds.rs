@@ -45,6 +45,15 @@ impl Clients {
             production: self.production.is_some(),
         }
     }
+
+    /// See [`Client::is_key_refused`].
+    pub fn key_refused(&self) -> PerEnvironment {
+        let refused = |client: &Option<Client>| client.as_ref().is_some_and(Client::is_key_refused);
+        PerEnvironment {
+            simulation: refused(&self.simulation),
+            production: refused(&self.production),
+        }
+    }
 }
 
 /// Only the exact value `true` enables live trading.

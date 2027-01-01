@@ -358,8 +358,9 @@ pub enum Issue {
     /// always is, production only with the host setting. That environment is
     /// not `available` and refuses every order.
     CredentialsMissing,
-    /// WEEX refused the API key at the last balance read, which is once a
-    /// minute: no entry passes until it works again.
+    /// WEEX refused the API key at the last answer to some kind of read: the
+    /// balance, which is read once a minute, or positions or orders. It only
+    /// informs, and goes away when that kind of read works again.
     CredentialsRefused,
     /// No readable or no pinned device keys: signed requests are refused.
     TrustedKeysMissing,
@@ -392,8 +393,8 @@ pub enum Issue {
     /// The broker disabled a strategy itself: see
     /// [`StrategyStatus::disabled_reason`].
     StrategyAutoDisabled,
-    /// An open trade carries a [`TradeIssue`], or is not watched because
-    /// its environment has no exchange client.
+    /// An open trade carries a [`TradeIssue`], or is not watched because its
+    /// environment has no exchange client or WEEX refuses the key.
     TradeNeedsAttention,
 }
 

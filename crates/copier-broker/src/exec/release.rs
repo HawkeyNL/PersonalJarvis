@@ -178,12 +178,17 @@ impl Asked<'_> {
     }
 
     /// Gives a code, or checks the one in the request against what is shown
-    /// now. A refusal makes an earlier code void.
+    /// now. A refusal makes an earlier code void, except for a request that
+    /// may be running.
     fn decide(&self, request: &ReleaseRequest, shown: Vec<u8>, now: u64, reply: &mut ReleaseReply) {
         let timing = self.desk.timing;
         let mut offer = self.desk.offer.lock().unwrap_or_else(|e| e.into_inner());
         if !reply.refusals.is_empty() {
-            *offer = None;
+            // A request that just happens to be read changes nothing yet, and
+            // what it does change, the code no longer fits.
+            if reply.refusals != [ReleaseRefusal::RequestRunning] {
+                *offer = None;
+            }
             return;
         }
         let Some(code) = &request.confirm else {
@@ -241,7 +246,9 @@ impl Trader<'_> {
     /// Look now and then whether a trade the owner ended shows up after all:
     /// one of its orders, or a position no open trade explains. Then the
     /// strategy stops and the trade needs the owner again. New entries on
-    /// the symbol are refused anyway while WEEX shows something there.
+    /// the symbol are refused anyway while WEEX shows something there. When
+    /// the orders cannot be read, a position still counts, and without one
+    /// the trade keeps the issue it has.
     pub(super) async fn watch_released(&self) -> Result<(), WeexError> {
         let now = clock_ms();
         let last = self.desk.released_read_ms.load(Ordering::SeqCst);
@@ -256,20 +263,23 @@ impl Trader<'_> {
         }
         self.desk.released_read_ms.store(now, Ordering::SeqCst);
         let positions = self.client.positions().await?;
+        let mut failed = None;
         for trade in released {
-            let symbol = Symbol::new(&trade.symbol)?;
             let used = trades
                 .iter()
                 .any(|t| t.is_open() && t.symbol == trade.symbol);
             let held = !used && OnSymbol::find(trade, &positions).count > 0;
-            let listed = self.list_orders(trade, &symbol).await?;
-            let works = |leg: &Leg| {
-                let filled = |order: &Order| order.executed_qty > Some(leg.filled);
-                listed.open.iter().any(|order| Listed::is(leg, order))
-                    || listed.find(leg).is_some_and(filled)
+            let known = trade.has_appeared();
+            let appeared = if held {
+                true
+            } else if matches!(failed, Some(WeexError::RateLimited { .. })) {
+                known
+            } else {
+                self.order_appeared(trade).await.unwrap_or_else(|error| {
+                    failed = Some(error);
+                    known
+                })
             };
-            let appeared = held || trade.legs.iter().any(works);
-            let known = trade.issue == Some(TradeIssue::AppearedAfterRelease);
             if appeared == known {
                 continue;
             }
@@ -285,6 +295,18 @@ impl Trader<'_> {
                 self.auto_disable(&trade.strategy_id, AutoDisable::OrderUnresolved);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// An order of the trade works, or filled more than is known.
+    async fn order_appeared(&self, trade: &CopiedTrade) -> Result<bool, WeexError> {
+        let listed = self
+            .list_orders(trade, &Symbol::new(&trade.symbol)?)
+            .await?;
+        Ok(trade.legs.iter().any(|leg| {
+            let filled = |order: &Order| order.executed_qty > Some(leg.filled);
+            listed.open.iter().any(|order| Listed::is(leg, order))
+                || listed.find(leg).is_some_and(filled)
+        }))
     }
 }
