@@ -1,6 +1,6 @@
 //! Read-only crypto wallets of the owner (schema 0023): the list with EUR
 //! values, add, remove and refresh. Owner session like every `/v1` route;
-//! write bodies are capped by the router at [`BODY_LIMIT`]. Every error text
+//! write bodies are capped at [`BODY_LIMIT`]. Every error text
 //! is fixed and never carries the request: a refused body may hold a private
 //! key or recovery phrase. The wallet routes answer 503 while the feature is
 //! off. Until a wallet's first good refresh it is `pending` and counts for
@@ -17,10 +17,11 @@ use std::time::Duration;
 use axum::{
     extract::{
         rejection::{JsonRejection, PathRejection},
-        Path, State,
+        DefaultBodyLimit, Path, State,
     },
     http::StatusCode,
-    Json,
+    routing::{self, get, post},
+    Json, Router,
 };
 use jarvis_client_core::realtime::Event;
 use rust_decimal::Decimal;
@@ -41,8 +42,26 @@ use crate::time_text::ts;
 use crate::{AppState, Authed};
 
 /// Request bodies of the wallet routes.
-pub(crate) const BODY_LIMIT: usize = 4 * 1024;
+const BODY_LIMIT: usize = 4 * 1024;
 const DB_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The crypto routes. `build_router` adds them to the rest, under the layers
+/// every route shares.
+pub(crate) fn router() -> Router<AppState> {
+    let body_limit = DefaultBodyLimit::max(BODY_LIMIT);
+    Router::new()
+        .route("/v1/trading/total", get(portfolio_total))
+        .route("/v1/trading/crypto", get(overview))
+        .route("/v1/trading/crypto/wallets", post(create).layer(body_limit))
+        .route(
+            "/v1/trading/crypto/wallets/{id}",
+            routing::delete(delete).layer(body_limit),
+        )
+        .route(
+            "/v1/trading/crypto/refresh",
+            post(refresh).layer(body_limit),
+        )
+}
 
 /// The answer for each way the store can refuse.
 fn store_failure(refused: CryptoStoreError) -> ApiError {
@@ -153,7 +172,7 @@ fn wallet_body(wallet: &Wallet, lines: &[Line], now: OffsetDateTime) -> Result<V
 
 /// `GET /v1/trading/crypto`. `as_of` is the oldest good refresh, or now
 /// while no wallet has one.
-pub(crate) fn overview_body(
+fn overview_body(
     wallets: &[Wallet],
     balances: &[StoredBalance],
     prices: &[StoredPrice],
@@ -203,7 +222,7 @@ pub(crate) fn overview_body(
 
 /// `GET /v1/trading/total`. `as_of` is the oldest part's, or now without
 /// one; `partial` when a part that is set up has no value now.
-pub(crate) fn total_body(total: &Total, now: OffsetDateTime) -> Value {
+fn total_body(total: &Total, now: OffsetDateTime) -> Value {
     let as_of = total
         .parts
         .iter()
@@ -245,7 +264,7 @@ fn notify_apps(state: &AppState) {
 /// The body of `POST /v1/trading/crypto/wallets`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CreateWallet {
+struct CreateWallet {
     kind: WalletKind,
     address: String,
     #[serde(default)]
@@ -290,7 +309,7 @@ fn parse_new_wallet(
 }
 
 /// `GET /v1/trading/crypto`: every wallet and asset with its EUR value.
-pub(crate) async fn overview(_authed: Authed, State(state): State<AppState>) -> ApiResult {
+async fn overview(_authed: Authed, State(state): State<AppState>) -> ApiResult {
     require_enabled(&state)?;
     let wallets = bounded(store::list(&state.db)).await?;
     let balances = bounded(store::balances(&state.db)).await?;
@@ -309,7 +328,7 @@ pub(crate) async fn overview(_authed: Authed, State(state): State<AppState>) -> 
 /// `GET /v1/trading/total`: the IBKR net liquidation plus the crypto
 /// wallets, in EUR. Answers while either is off; a part that cannot be read
 /// is left out and marks the total partial.
-pub(crate) async fn portfolio_total(_authed: Authed, State(state): State<AppState>) -> ApiResult {
+async fn portfolio_total(_authed: Authed, State(state): State<AppState>) -> ApiResult {
     let now = OffsetDateTime::now_utc();
     let (ibkr, wallets) = tokio::join!(
         crypto::ibkr_part(&state.db, state.ibkr.is_some()),
@@ -324,7 +343,7 @@ pub(crate) async fn portfolio_total(_authed: Authed, State(state): State<AppStat
 }
 
 /// `POST /v1/trading/crypto/refresh`: 202, or 429 within the cooldown.
-pub(crate) async fn refresh(
+async fn refresh(
     _authed: Authed,
     State(state): State<AppState>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -342,7 +361,7 @@ pub(crate) async fn refresh(
 }
 
 /// `POST /v1/trading/crypto/wallets`: 201 with the new wallet.
-pub(crate) async fn create(
+async fn create(
     authed: Authed,
     State(state): State<AppState>,
     body: Result<Json<Value>, JsonRejection>,
@@ -361,7 +380,7 @@ pub(crate) async fn create(
 
 /// `DELETE /v1/trading/crypto/wallets/{id}`: remove the wallet and its
 /// balances.
-pub(crate) async fn delete(
+async fn delete(
     authed: Authed,
     State(state): State<AppState>,
     id: Result<Path<Uuid>, PathRejection>,
