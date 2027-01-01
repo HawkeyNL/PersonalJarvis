@@ -52,7 +52,8 @@ use tokio::sync::Notify;
 
 use crate::{
     ledger::{signal_key, CopiedTrade, LedgerStore, Leg, LegState, TakeProfit, Tp1},
-    state::{now_ms, HaltSwitch, Store},
+    signed::PinnedKeys,
+    state::{now_ms, EnvStore, HaltSwitch, Store},
     symbol_limits, AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link,
     MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
     TradePhase,
@@ -204,6 +205,35 @@ impl Desk {
 
     pub fn ledger(&self) -> MutexGuard<'_, LedgerStore> {
         self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// At start, before anything is served: what rests on a device that is no
+    /// longer trusted allows no new entry. The list of devices is read once,
+    /// and revoking one restarts the broker.
+    pub fn check_signers(
+        &self,
+        store: &mut EnvStore,
+        keys: Option<&PinnedKeys>,
+        now: OffsetDateTime,
+    ) {
+        let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
+            return store.set_signers_unknown();
+        };
+        let ids = store.untrusted(keys);
+        // The reason first: a crash in between is made good by the next start.
+        if !ids.is_empty() && !self.ledger_too_new {
+            tracing::error!(count = ids.len(), "mandates of untrusted signers disabled");
+            let reason = AutoDisable::SignerNotTrusted;
+            let noted = self.ledger().update(|ledger| {
+                ledger
+                    .disabled
+                    .extend(ids.into_iter().map(|id| (id, reason)));
+            });
+            if noted.is_err() {
+                store.halt(false, now);
+            }
+        }
+        store.drop_untrusted(keys, now);
     }
 
     /// The balance as last read.
@@ -392,9 +422,8 @@ impl Trader<'_> {
     /// The strategy's mandate while the strategy is enabled.
     fn mandate(&self, strategy_id: &StrategyId) -> Option<Mandate> {
         let mut store = lock(self.store);
-        let state = store.env_mut(self.desk.environment).state();
-        let record = state.strategies.get(strategy_id)?;
-        record.enabled.then(|| record.mandate.clone())
+        let record = store.env_mut(self.desk.environment).enabled(strategy_id)?;
+        Some(record.mandate.clone())
     }
 
     /// Resting entry orders stay only while a new entry would be allowed: a
@@ -407,10 +436,9 @@ impl Trader<'_> {
     }
 
     fn mandate_allows(&self, store: &mut Store, trade: &CopiedTrade) -> bool {
-        let strategies = &store.env_mut(self.desk.environment).state().strategies;
-        strategies.get(&trade.strategy_id).is_some_and(|record| {
-            record.enabled
-                && clock_ms() < record.mandate.expires_at_ms
+        let store = store.env_mut(self.desk.environment);
+        store.enabled(&trade.strategy_id).is_some_and(|record| {
+            clock_ms() < record.mandate.expires_at_ms
                 && record.mandate.instruments.contains(&trade.symbol)
         })
     }
@@ -443,7 +471,13 @@ impl Trader<'_> {
     /// Disable a strategy until the owner signs a new mandate. When that
     /// cannot be written, halt the whole environment.
     fn auto_disable(&self, strategy_id: &StrategyId, reason: AutoDisable) {
-        if self.mandate(strategy_id).is_none() {
+        // Also while the signers are not known: see `EnvStore::enabled`.
+        let is_enabled = {
+            let mut store = lock(self.store);
+            let strategies = &store.env_mut(self.desk.environment).state().strategies;
+            strategies.get(strategy_id).is_some_and(|r| r.enabled)
+        };
+        if !is_enabled {
             return;
         }
         tracing::error!(?reason, "copier strategy disabled by the broker");

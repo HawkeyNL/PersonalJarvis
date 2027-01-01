@@ -362,7 +362,9 @@ pub enum Issue {
     /// balance, which is read once a minute, or positions or orders. It only
     /// informs, and goes away when that kind of read works again.
     CredentialsRefused,
-    /// No readable or no pinned device keys: signed requests are refused.
+    /// No readable or no pinned device keys: signed requests are refused, and
+    /// so is every new entry, because it is not known whether the signers of
+    /// the mandates still count. Nothing is disabled or closed for it.
     TrustedKeysMissing,
     /// An environment's state was missing, unreadable or corrupt at start;
     /// it was set aside and that environment started halted with no
@@ -393,6 +395,12 @@ pub enum Issue {
     /// The broker disabled a strategy itself: see
     /// [`StrategyStatus::disabled_reason`].
     StrategyAutoDisabled,
+    /// A mandate or the last resume was signed by a device that is no longer
+    /// trusted, or with another key. Found at start: that strategy is
+    /// disabled ([`AutoDisable::SignerNotTrusted`]) or that environment is
+    /// halted. Open trades keep their stop-loss and are followed. Gone when
+    /// the owner signs again, and for a halt also when halted again.
+    SignerNotTrusted,
     /// An open trade carries a [`TradeIssue`], or is not watched because its
     /// environment has no exchange client or WEEX refuses the key for
     /// positions or orders.
@@ -411,6 +419,9 @@ pub enum AutoDisable {
     OrderUnresolved,
     /// A copied position could not be closed.
     CloseFailed,
+    /// The device that signed its mandate is no longer trusted, or has another
+    /// key now.
+    SignerNotTrusted,
 }
 
 /// Something about one trade the owner should look at.

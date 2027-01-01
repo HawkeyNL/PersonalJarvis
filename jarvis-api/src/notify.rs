@@ -94,6 +94,9 @@ pub enum CopierAlert {
     ApprovalRevoked,
     /// The same, and the approval itself does not verify.
     ApprovalInvalid,
+    /// The limits of a channel or the last resume were signed by a device that
+    /// the broker no longer trusts.
+    SignerNotTrusted,
     /// A position that the broker has to close is still there.
     CloseFailed,
     /// The broker has not confirmed the stop-loss of open trades, or not read
@@ -200,6 +203,7 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::BrokerSilent) => "copier_silent",
             Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
             Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
+            Self::Copier(CopierAlert::SignerNotTrusted) => "copier_signer",
             Self::Copier(CopierAlert::CloseFailed) => "copier_close",
             Self::Copier(CopierAlert::Unconfirmed(_)) => "copier_unconfirmed",
             Self::Copier(CopierAlert::ConfirmedAgain) => "copier_confirmed",
@@ -364,6 +368,9 @@ impl NotifyEvent {
                     }
                     CopierAlert::ApprovalInvalid => {
                         "A copied channel has an open trade, but its approval does not verify. Its messages are not followed. Check the open trades and the settings of your channels."
+                    }
+                    CopierAlert::SignerNotTrusted => {
+                        "A device that signed trading limits or a resume is no longer trusted. The copier opens nothing new on its signature. Open trades keep their stop-loss and are still followed. To go on, sign the limits again and resume."
                     }
                     CopierAlert::CloseFailed => {
                         "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."

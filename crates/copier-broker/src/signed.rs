@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 pub use jarvis_copier_protocol::{MandateGrant, ResumeGrant, SignedRequest};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -124,6 +124,14 @@ fn hex32(value: &str) -> Result<[u8; 32], BrokerError> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PinnedKeys(BTreeMap<Uuid, [u8; 32]>);
 
+/// The device whose signature something rests on, with its key at that time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signer {
+    pub device_id: Uuid,
+    pub key: [u8; 32],
+}
+
 impl PinnedKeys {
     pub fn parse(raw: &[u8]) -> Option<Self> {
         if raw.len() as u64 > MAX_PINNED_KEYS_BYTES {
@@ -154,6 +162,17 @@ impl PinnedKeys {
 
     pub fn get(&self, device_id: Uuid) -> Option<&[u8; 32]> {
         self.0.get(&device_id)
+    }
+
+    pub fn signer(&self, device_id: Uuid) -> Option<Signer> {
+        let key = *self.get(device_id)?;
+        Some(Signer { device_id, key })
+    }
+
+    /// Whether the device still has the key it signed with. Nothing is known
+    /// of the signer of a state from before it was stored: not trusted.
+    pub fn trusts(&self, signer: Option<&Signer>) -> bool {
+        signer.is_some_and(|signer| self.get(signer.device_id) == Some(&signer.key))
     }
 
     pub fn is_empty(&self) -> bool {

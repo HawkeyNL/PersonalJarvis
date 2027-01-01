@@ -14,6 +14,7 @@ use crate::{
     server::{self, Broker},
     signed::tests::{device, mandate_grant, sign, NO_STATE},
     signed::ResumeGrant,
+    state::record_sha256,
     BrokerRequest, ReleaseProof, ReleaseRefusal, ReleaseReply, ReleaseRequest, TradeReply,
 };
 
@@ -3573,11 +3574,14 @@ async fn a_ledger_that_is_too_new_is_kept_for_the_newer_broker() {
 }
 
 impl Rig {
-    /// The state file with a setting of a newer broker in the mandate.
+    /// The state file with what only a newer broker knows, in the mandate and
+    /// around the signers.
     fn with_newer_mandate(&self) {
         let path = self.dir.path().join("state-simulation.json");
         let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         state["strategies"]["alpha"]["mandate"]["trailing_stop_pct"] = json!("1");
+        state["strategies"]["alpha"]["countersigner"] = json!({});
+        state["halt"]["countersigner"] = json!({});
         fs::write(&path, state.to_string()).unwrap();
     }
 }
@@ -4340,6 +4344,157 @@ fn release_request(confirm: Option<String>) -> ReleaseRequest {
         side: None,
         stated: false,
         confirm,
+    }
+}
+
+// ---- signers ----
+
+fn pinned(device_id: uuid::Uuid, key: &[u8; 32]) -> PinnedKeys {
+    PinnedKeys::parse(format!("{device_id} {}\n", hex::encode(key)).as_bytes()).unwrap()
+}
+
+impl Rig {
+    /// A start of the broker with this list of devices.
+    fn starts_with(&mut self, keys: Option<&PinnedKeys>) {
+        (self.store, self.desk) = load(self.dir.path());
+        let mut store = lock(&self.store);
+        self.desk
+            .check_signers(&mut store.simulation, keys, whole_now());
+    }
+
+    fn state(&self) -> crate::state::State {
+        lock(&self.store).simulation.state().clone()
+    }
+
+    /// A position with a stop-loss, and an entry order that still waits.
+    async fn half_filled() -> Self {
+        let rig = Self::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let first = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, first);
+        rig.passes(2).await;
+        assert!(rig.trade().has_pending());
+        rig
+    }
+
+    /// Nothing is closed, the entry order is gone, and a follow-up works.
+    async fn is_only_followed(&self) {
+        self.passes(3).await;
+        self.trader().cancel_unwanted_entries().await;
+        self.passes(1).await;
+        assert_eq!(self.fake().orders[1]["status"], "CANCELED");
+        self.assert_covered();
+        let stop = d("49500");
+        let moved = reply("2", Action::UpdateSl(stop));
+        assert_eq!(self.applied(&moved).await, []);
+        let trade = self.trade();
+        assert!(trade.stop_loss == stop && trade.status().protected);
+        assert!(!self.fake().unprotected);
+        let refused = self.open(&market("9")).await;
+        assert_eq!(refused.err(), Some(BrokerError::StrategyDisabled));
+    }
+}
+
+#[tokio::test]
+async fn what_a_revoked_device_signed_allows_no_entry() {
+    let (key, device_id, keys) = device();
+    let own = *keys.get(device_id).unwrap();
+    let other = pinned(uuid::Uuid::from_bytes([5; 16]), &own);
+    let replaced = pinned(device_id, &[7; 32]);
+    for (list, signed_before) in [(&other, false), (&replaced, false), (&keys, true)] {
+        let mut rig = Rig::half_filled().await;
+        if signed_before {
+            // A state from before the signer was stored.
+            let path = rig.dir.path().join("state-simulation.json");
+            let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let halt = state["halt"].as_object_mut().unwrap();
+            assert!(halt.remove("resumed_by").is_some());
+            let record = state["strategies"]["alpha"].as_object_mut().unwrap();
+            assert!(record.remove("signer").is_some());
+            fs::write(&path, state.to_string()).unwrap();
+        }
+        rig.starts_with(Some(list));
+        assert!(!lock(&rig.store).simulation.was_reset());
+        assert!(rig.desk.halted.is_up() && !rig.enabled());
+        let halt = rig.state().halt;
+        assert!(halt.halted && !halt.flatten_pending);
+        assert_eq!(rig.disabled_reason(), Some(AutoDisable::SignerNotTrusted));
+        rig.is_only_followed().await;
+
+        // It is the same after the next start, also with the device back.
+        let before = rig.state();
+        rig.starts_with(Some(&keys));
+        assert_eq!(rig.state(), before);
+        assert!(!rig.enabled() && rig.desk.halted.is_up());
+
+        // Signed again by a device that is trusted.
+        let expected = hex::encode(record_sha256(before.strategies.get(&strategy())));
+        let expires = clock_ms() + 86_400_000;
+        let grant = mandate_grant("alpha", Environment::Simulation, expires, &expected);
+        let signed = sign(&key, device_id, grant, whole_now());
+        let now = whole_now();
+        let mandate = lock(&rig.store)
+            .simulation
+            .set_mandate(&signed, Some(&keys), false, now);
+        assert!(mandate.unwrap().enabled);
+        rig.resume().unwrap();
+        let before = rig.state();
+        rig.starts_with(Some(&keys));
+        assert_eq!(rig.state(), before);
+        assert!(rig.enabled() && !rig.desk.halted.is_up());
+    }
+}
+
+#[tokio::test]
+async fn without_a_device_list_nothing_opens_and_nothing_is_disabled() {
+    let (.., keys) = device();
+    for list in [None, Some(&PinnedKeys::default())] {
+        let mut rig = Rig::half_filled().await;
+        let before = rig.state();
+        rig.starts_with(list);
+        assert!(!rig.desk.halted.is_up());
+        rig.is_only_followed().await;
+        assert_eq!((rig.state(), rig.disabled_reason()), (before, None));
+        // The broker itself can still disable the strategy.
+        rig.starts_with(Some(&keys));
+        assert!(rig.enabled());
+        rig.starts_with(list);
+        rig.trader()
+            .auto_disable(&strategy(), AutoDisable::StopFailed);
+        rig.starts_with(Some(&keys));
+        assert!(!rig.enabled());
+        assert_eq!(rig.disabled_reason(), Some(AutoDisable::StopFailed));
+    }
+}
+
+#[tokio::test]
+async fn the_status_says_that_a_signer_is_not_trusted() {
+    use crate::Issue::SignerNotTrusted;
+    let (.., keys) = device();
+    for (list, shown) in [(keys, false), (pinned(uuid::Uuid::nil(), &[7; 32]), true)] {
+        let mut rig = Rig::new(|_| {}).await;
+        rig.starts_with(Some(&list));
+        let uid = unsafe { libc::geteuid() };
+        let mut store = rig.store.into_inner().unwrap();
+        let env = Environment::Production;
+        let production = Desk::open(rig.dir.path(), uid, env, &mut store, whole_now()).unwrap();
+        let broker = Broker {
+            store: Mutex::new(store),
+            keys: Some(list),
+            clients: creds::build_clients(None, false),
+            live_enabled: false,
+            core_uid: CORE,
+            simulation: rig.desk,
+            production,
+            requests: Default::default(),
+        };
+        let status = broker.status();
+        assert_eq!(status.issues.contains(&SignerNotTrusted), shown);
+        assert_eq!(status.simulation.halted, shown);
+        // The reason of a halt is gone once the owner halted himself.
+        lock(&broker.store).simulation.halt(false, whole_now());
+        assert!(!lock(&broker.store).simulation.is_halted_for_signer());
+        assert_eq!(broker.status().issues.contains(&SignerNotTrusted), shown);
     }
 }
 

@@ -31,9 +31,9 @@ use crate::{
     ledger::{signal_key, CopiedTrade, LedgerStore},
     signed::PinnedKeys,
     state::{record_sha256, EnvStore, Store},
-    BrokerError, BrokerRequest, EnvironmentStatus, HaltReply, HaltState, Issue, MandateReply,
-    MessageId, ReleaseReply, ReleaseRequest, Reply, StatusReply, TradeReply, MAX_REPLY_BYTES,
-    MAX_REQUEST_BYTES,
+    AutoDisable, BrokerError, BrokerRequest, EnvironmentStatus, HaltReply, HaltState, Issue,
+    MandateReply, MessageId, ReleaseReply, ReleaseRequest, Reply, StatusReply, TradeReply,
+    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -345,6 +345,13 @@ impl Broker {
             strategies
         };
         let [simulation, production] = [0, 1].map(|i| strategies(envs[i], &ledgers[i]));
+        let by_signer =
+            |s: &crate::StrategyStatus| s.disabled_reason == Some(AutoDisable::SignerNotTrusted);
+        if envs.iter().any(|env| env.is_halted_for_signer())
+            || simulation.iter().chain(&production).any(by_signer)
+        {
+            issues.push(Issue::SignerNotTrusted);
+        }
         if [&simulation, &production]
             .iter()
             .any(|list| list.iter().any(|s| s.disabled_reason.is_some()))

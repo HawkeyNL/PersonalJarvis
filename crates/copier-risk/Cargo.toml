@@ -12,4 +12,5 @@ jarvis-weex = { path = "../weex" }
 rust_decimal.workspace = true
 
 [dev-dependencies]
+jarvis-weex = { path = "../weex", features = ["test-util"] }
 serde_json.workspace = true
