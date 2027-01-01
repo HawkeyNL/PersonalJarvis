@@ -195,6 +195,7 @@ pub(super) async fn queue(
         environment: Environment::Simulation,
         config_version: entry.config_version,
         intent: entry.intent.clone(),
+        edited_at: entry.edited_at,
     };
     if store::add_entry(db, &row).await? && queue.try_send(entry).is_err() {
         tracing::warn!("a copied entry is not sent: too many are waiting");

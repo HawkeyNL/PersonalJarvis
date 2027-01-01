@@ -539,6 +539,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         intent: serde_json::from_value(json!({
             "instrument": "XAUUSD", "side": "buy", "entry": "market", "sl": "2400", "tps": ["2500"],
         }))?,
+        edited_at: None,
     };
     assert!(store::add_entry(db, &sent_before).await?);
     assert!(store::mark_sent(db, &sent_before.id, OffsetDateTime::now_utc()).await?);
@@ -1798,6 +1799,68 @@ async fn the_owner_hears_what_was_not_carried_out() -> Result<(), Box<dyn std::e
     rig.ends("511", "applied").await;
     for text in [MISSED, UNCLEAR, ENTRY] {
         assert_eq!(rig.told(text), 1, "{text}");
+    }
+    Ok(())
+}
+
+/// The first text of a message can come after its edit: when that was fetched
+/// first, or when both are live. It is never sent then.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_entry_is_sent_with_its_latest_text() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    let publish = |kind, backfilled, message| rig.ingest.hub.publish(kind, backfilled, message);
+    let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let edit = |id: u64, text: &str| Message {
+        content: Some(text.into()),
+        edited_at_ms: Some(at),
+        ..message(id)
+    };
+    const NEWER: &str = "buy gold sl 2410 tp 2500";
+    // The stop-losses that were sent for a message.
+    let stops = |id: &str| -> Vec<String> {
+        let ledger = rig.ledger();
+        let opens = ledger.sent.iter().filter(|r| r["kind"] == "open");
+        opens
+            .map(|r| &r["request"])
+            .filter(|r| r["message_id"] == id)
+            .map(|r| r["intent"]["sl"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    rig.post(200);
+    rig.becomes("200", "accepted", "").await;
+    // Fetched with its edit, and then all of it live.
+    publish(EventKind::Create, true, edit(201, NEWER));
+    rig.post(201);
+    publish(EventKind::Update, false, edit(201, NEWER));
+    // The same, edited into something that is no entry.
+    for (id, text) in [(202, "never mind"), (203, "cancelled")] {
+        publish(EventKind::Create, true, edit(id, text));
+        rig.post(id);
+        publish(EventKind::Update, false, edit(id, text));
+    }
+    // Live, in the wrong order, and in the right one.
+    publish(EventKind::Update, false, edit(204, NEWER));
+    rig.post(204);
+    rig.post(205);
+    rig.becomes("205", "accepted", "").await;
+    publish(EventKind::Update, false, edit(205, NEWER));
+    rig.post(206);
+    rig.becomes("206", "accepted", "").await;
+
+    for id in ["201", "204"] {
+        rig.becomes(&format!("{id}-e{at}"), "accepted", "").await;
+        assert_eq!(stops(id), ["2410"], "{id}");
+        assert_eq!(rig.row(id).await, None, "{id}");
+    }
+    for id in ["202", "203"] {
+        assert_eq!(stops(id), Vec::<String>::new(), "{id}");
+        assert_eq!(rig.row(id).await, None, "{id}");
+    }
+    for id in ["205", "206"] {
+        assert_eq!(stops(id), ["2400"], "{id}");
     }
     Ok(())
 }

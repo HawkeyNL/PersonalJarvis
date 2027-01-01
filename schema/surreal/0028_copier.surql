@@ -76,8 +76,9 @@ DEFINE INDEX IF NOT EXISTS copier_signals_posted ON copier_signals FIELDS posted
 
 -- One entry for the copier broker and its answer, keyed
 -- `<environment>:<message id>`, with `-e<ms>` for an edit. `intent` is the
--- typed entry as JSON and `config_version` the version that read it. `trade`
--- is the broker's typed trade status as JSON.
+-- typed entry as JSON, `config_version` the version that read it and
+-- `edited_at` the time of that text. `trade` is the broker's typed trade
+-- status as JSON.
 DEFINE TABLE IF NOT EXISTS copier_dispatches SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_dispatches TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16})?$/;
 DEFINE FIELD message_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
@@ -88,6 +89,7 @@ DEFINE FIELD reason ON copier_dispatches TYPE option<string> ASSERT $value = NON
 DEFINE FIELD config_version ON copier_dispatches TYPE int ASSERT $value >= 1;
 DEFINE FIELD intent ON copier_dispatches TYPE string ASSERT string::len($value) <= 4096;
 DEFINE FIELD trade ON copier_dispatches TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
+DEFINE FIELD edited_at ON copier_dispatches TYPE option<datetime>;
 DEFINE FIELD t_sent ON copier_dispatches TYPE datetime;
 DEFINE FIELD t_reply ON copier_dispatches TYPE option<datetime>;
 DEFINE FIELD updated_at ON copier_dispatches TYPE datetime;
