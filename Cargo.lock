@@ -1796,6 +1796,7 @@ dependencies = [
  "fs2",
  "hex",
  "jarvis-config",
+ "jarvis-copier-protocol",
  "jarvis-llm",
  "jarvis-onchain",
  "jarvis-privileged",

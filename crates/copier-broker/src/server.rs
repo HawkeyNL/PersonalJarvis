@@ -27,25 +27,30 @@ use jarvis_weex::Client;
 
 use crate::{
     creds::Clients,
-    exec::{clock_ms, lock, pass_without_client, Desk, Trader},
+    exec::{clock_ms, lock, pass_without_client, try_lock, Desk, Trader},
     ledger::{signal_key, CopiedTrade, LedgerStore},
     signed::PinnedKeys,
     state::{record_sha256, EnvStore, Store},
-    BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, MessageId, Reply,
-    StatusReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    BrokerError, BrokerRequest, EnvironmentStatus, HaltReply, HaltState, Issue, MandateReply,
+    MessageId, Reply, StatusReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
 /// request content.
 const AUDIT: &str = "jarvis_copier_broker::audit";
-const MAX_CONNECTIONS: usize = 8;
-/// Reserved for root, so Core holding every slot cannot block an
-/// emergency Halt from the root CLI.
-const ROOT_CONNECTIONS: usize = 1;
+/// Connections whose request is being read, at most [`READ_TIMEOUT`] each.
+/// Root has its own, so connections from Core never keep root out.
+const CORE_INTAKE: usize = 16;
+const ROOT_INTAKE: usize = 4;
+/// Requests being carried out. One that is stuck keeps its slot.
+const CORE_REQUESTS: usize = 8;
+const ROOT_REQUESTS: usize = 1;
+/// For a Halt that finds no slot among those.
+const HALT_REQUESTS: usize = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Order requests in flight or waiting for each other. Half of Core's
-/// connections, so slow orders never keep Core from sending a Halt.
+/// requests, so slow orders leave room for the others.
 const MAX_ORDERS: usize = 4;
 /// One state change: a verify and one fsynced write.
 const EXECUTE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,6 +167,45 @@ impl Broker {
         }
     }
 
+    fn asked(&self, environment: Option<Environment>) -> impl Iterator<Item = &Desk> {
+        [&self.simulation, &self.production]
+            .into_iter()
+            .filter(move |desk| environment.is_none_or(|asked| asked == desk.environment))
+    }
+
+    /// Without a lock or the disk: an order sequence in flight stops at its
+    /// next order, and the watchdogs cancel entries, save the halt and carry
+    /// out a flatten, whatever becomes of the request itself.
+    fn raise_halt(&self, environment: Option<Environment>, flatten: bool) {
+        for desk in self.asked(environment) {
+            desk.halted.raise(flatten);
+            desk.wake();
+        }
+    }
+
+    /// The answer to a halt that was raised but not carried out as a request
+    /// (yet). Never waits. While the state is in use, `persisted` is false
+    /// for both environments and a flatten from an earlier halt is not shown.
+    fn raised_halt(&self, environment: Option<Environment>, flatten: bool) -> HaltReply {
+        tracing::warn!("copier halt raised, but not carried out as a request in time");
+        if let Some(store) = try_lock(&self.store) {
+            return store.halt_reply();
+        }
+        let state = |desk: &Desk| {
+            let asked = environment.is_none_or(|asked| asked == desk.environment);
+            let raised = desk.halted.state();
+            HaltState {
+                flatten_pending: raised.flatten_pending || (asked && flatten),
+                persisted: false,
+                ..raised
+            }
+        };
+        HaltReply {
+            simulation: state(&self.simulation),
+            production: state(&self.production),
+        }
+    }
+
     fn trader(&self, environment: Environment) -> Result<Trader<'_>, BrokerError> {
         let (desk, client) = self.desk(environment);
         // Without the live gate there is no production client, so a stored
@@ -178,12 +222,19 @@ impl Broker {
     }
 
     /// See [`Trader::cancel_unwanted_entries`]; on a blocking thread because
-    /// it waits for locks that are held during file writes.
+    /// it waits for locks that are held during file writes. Then saves a
+    /// raised halt: a pass may be busy for long.
     async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) -> Option<Duration> {
         let broker = self.clone();
         let done = tokio::task::spawn_blocking(move || {
-            let trader = broker.trader(environment).ok()?;
-            tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries())
+            let limited = broker.trader(environment).ok().and_then(|trader| {
+                tokio::runtime::Handle::current().block_on(trader.cancel_unwanted_entries())
+            });
+            // Not while it is in use: the next round must not wait for that.
+            if let Some(mut store) = try_lock(&broker.store) {
+                store.settle(OffsetDateTime::now_utc());
+            }
+            limited
         });
         done.await.unwrap_or_else(|error| {
             tracing::error!(%error, "cancelling unwanted entries failed");
@@ -327,6 +378,19 @@ pub async fn serve(
     broker: Arc<Broker>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    // The kernel-reported peer uid is the only authority; nothing in the
+    // request can claim an identity.
+    let peer_uid = |stream: &UnixStream| stream.peer_cred().ok().map(|cred| cred.uid());
+    serve_peers(listener, broker, shutdown, peer_uid).await
+}
+
+/// `peer_uid` is a parameter for the tests only, which cannot connect as root.
+pub(crate) async fn serve_peers(
+    listener: UnixListener,
+    broker: Arc<Broker>,
+    shutdown: impl Future<Output = ()>,
+    peer_uid: impl Fn(&UnixStream) -> Option<u32>,
+) -> std::io::Result<()> {
     let slots = Slots::new();
     let mut watchdogs = tokio::task::JoinSet::new();
     for environment in [Environment::Simulation, Environment::Production] {
@@ -360,15 +424,13 @@ pub async fn serve(
                 Err(error) => break Err(error),
             },
         };
-        // The kernel-reported peer uid is the only authority; nothing in the
-        // request can claim an identity.
-        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+        let peer_uid = peer_uid(&stream);
         let Some(peer_uid) = peer_uid.filter(|uid| *uid == broker.core_uid || *uid == ROOT_UID)
         else {
             tracing::warn!(target: AUDIT, peer_uid, outcome = "peer_refused", "copier broker request");
             continue;
         };
-        let Some(permit) = slots.try_acquire(peer_uid) else {
+        let Some(intake) = slots.intake.try_acquire(peer_uid) else {
             // Best effort and non-blocking (the std socket keeps O_NONBLOCK).
             if let Ok(mut stream) = stream.into_std() {
                 let _ = stream.write(&error_line(BrokerError::Busy));
@@ -376,18 +438,26 @@ pub async fn serve(
             tracing::warn!(target: AUDIT, peer_uid, outcome = "busy", "copier broker request");
             continue;
         };
-        let (broker, exchange) = (broker.clone(), slots.exchange.clone());
+        let (broker, slots) = (broker.clone(), slots.clone());
         // Here and not in the task: connections are accepted in order, so a
         // later request sees every earlier one.
         let reading = Reading::new(&broker);
-        tokio::spawn(handle(stream, broker, peer_uid, permit, exchange, reading));
+        tokio::spawn(handle(stream, broker, peer_uid, slots, intake, reading));
     };
     // New clients are refused at once instead of waiting in the backlog.
     drop(listener);
     broker.simulation.stop();
     broker.production.stop();
     let drained = async {
-        slots.drain().await;
+        slots.intake.drain().await;
+        // No halt is raised after this.
+        let settling = broker.clone();
+        let settled = tokio::task::spawn_blocking(move || {
+            lock(&settling.store).settle(OffsetDateTime::now_utc());
+        });
+        slots.requests.drain().await;
+        let _ = slots.halts.acquire_many(HALT_REQUESTS as u32).await;
+        let _ = settled.await;
         while watchdogs.join_next().await.is_some() {}
     };
     if tokio::time::timeout(DRAIN_TIMEOUT, drained).await.is_err() {
@@ -396,11 +466,22 @@ pub async fn serve(
     result
 }
 
-/// Connection slots: one pool for Core and one reserved for root.
+/// A connection holds an intake slot until its request is read and has, or
+/// was refused, a slot to be carried out.
+#[derive(Clone)]
 struct Slots {
+    intake: Pool,
+    requests: Pool,
+    halts: Arc<Semaphore>,
+    exchange: ExchangeSlots,
+}
+
+/// One part for Core and one reserved for root.
+#[derive(Clone)]
+struct Pool {
     core: Arc<Semaphore>,
     root: Arc<Semaphore>,
-    exchange: ExchangeSlots,
+    size: (u32, u32),
 }
 
 /// Requests that wait for WEEX. Reading the contract list has one slot of
@@ -414,12 +495,23 @@ struct ExchangeSlots {
 impl Slots {
     fn new() -> Self {
         Self {
-            core: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            root: Arc::new(Semaphore::new(ROOT_CONNECTIONS)),
+            intake: Pool::new(CORE_INTAKE, ROOT_INTAKE),
+            requests: Pool::new(CORE_REQUESTS, ROOT_REQUESTS),
+            halts: Arc::new(Semaphore::new(HALT_REQUESTS)),
             exchange: ExchangeSlots {
                 orders: Arc::new(Semaphore::new(MAX_ORDERS)),
                 symbols: Arc::new(Semaphore::new(1)),
             },
+        }
+    }
+}
+
+impl Pool {
+    fn new(core: usize, root: usize) -> Self {
+        Self {
+            core: Arc::new(Semaphore::new(core)),
+            root: Arc::new(Semaphore::new(root)),
+            size: (core as u32, root as u32),
         }
     }
 
@@ -432,22 +524,20 @@ impl Slots {
         pool.clone().try_acquire_owned().ok()
     }
 
-    /// Resolves once every request in flight has finished.
+    /// Resolves once every slot is free.
     async fn drain(&self) {
-        let core = self.core.acquire_many(MAX_CONNECTIONS as u32);
-        let root = self.root.acquire_many(ROOT_CONNECTIONS as u32);
+        let core = self.core.acquire_many(self.size.0);
+        let root = self.root.acquire_many(self.size.1);
         let _ = tokio::join!(core, root);
     }
 }
 
-/// The permits move into the blocking task, so a state change stuck on the
-/// disk or a slow order sequence keeps its slot after the reply timed out.
 async fn handle(
     stream: UnixStream,
     broker: Arc<Broker>,
     peer_uid: u32,
-    permit: OwnedSemaphorePermit,
-    exchange: ExchangeSlots,
+    slots: Slots,
+    intake: OwnedSemaphorePermit,
     reading: Reading,
 ) {
     let started = Instant::now();
@@ -467,7 +557,7 @@ async fn handle(
     };
     let reply = match request {
         Ok(request) => match authorize(peer_uid, broker.core_uid, &request) {
-            Ok(()) => run(broker, request, permit, exchange, running).await,
+            Ok(()) => run(broker, request, peer_uid, slots, intake, running).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -491,14 +581,41 @@ async fn handle(
     );
 }
 
-/// State changes and order sequences do blocking file I/O.
+/// Carry out an authorised request. State changes and order sequences do
+/// blocking file I/O. The permits move into the blocking task, so a state
+/// change stuck on the disk or a slow order sequence keeps its slot after the
+/// reply timed out. A halt works before and without any of that.
 async fn run(
     broker: Arc<Broker>,
     request: BrokerRequest,
-    permit: OwnedSemaphorePermit,
-    exchange: ExchangeSlots,
+    peer_uid: u32,
+    slots: Slots,
+    intake: OwnedSemaphorePermit,
     running: Option<Running>,
 ) -> Result<Vec<u8>, BrokerError> {
+    let halt = match &request {
+        BrokerRequest::Halt {
+            flatten,
+            environment,
+        } => Some((*environment, *flatten)),
+        _ => None,
+    };
+    if let Some((environment, flatten)) = halt {
+        broker.raise_halt(environment, flatten);
+    }
+    let permit = slots.requests.try_acquire(peer_uid).or_else(|| {
+        let reserve = halt.map(|_| slots.halts.clone());
+        reserve?.try_acquire_owned().ok()
+    });
+    drop(intake);
+    let unfinished = |broker: &Broker, error| match halt {
+        Some((environment, flatten)) => encode(broker.raised_halt(environment, flatten)),
+        None => Err(error),
+    };
+    let Some(permit) = permit else {
+        return unfinished(&broker, BrokerError::Busy);
+    };
+    let exchange = slots.exchange;
     let (timeout, slot) = match request {
         BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
             (ORDER_TIMEOUT, Some(exchange.orders))
@@ -508,14 +625,15 @@ async fn run(
     };
     let slot = slot.map(Semaphore::try_acquire_owned).transpose();
     let slot = slot.map_err(|_| BrokerError::Busy)?;
+    let executing = broker.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _until_done = (permit, slot, running);
-        execute(&broker, request, OffsetDateTime::now_utc())
+        execute(&executing, request, OffsetDateTime::now_utc())
     });
-    tokio::time::timeout(timeout, task)
-        .await
-        .map_err(|_| BrokerError::Timeout)?
-        .unwrap_or(Err(BrokerError::StateUnavailable))
+    match tokio::time::timeout(timeout, task).await {
+        Ok(done) => done.unwrap_or(Err(BrokerError::StateUnavailable)),
+        Err(_) => unfinished(&broker, BrokerError::Timeout),
+    }
 }
 
 async fn read_request(read: impl AsyncRead + Unpin) -> Result<BrokerRequest, BrokerError> {
@@ -547,20 +665,8 @@ pub fn execute(
             flatten,
             environment,
         } => {
-            let desks: Vec<&Desk> = [Environment::Simulation, Environment::Production]
-                .into_iter()
-                .filter(|env| environment.is_none_or(|target| target == *env))
-                .map(|env| broker.desk(env).0)
-                .collect();
-            // Before waiting for the lock: an order sequence in flight stops
-            // at its next order.
-            for desk in &desks {
-                desk.halted.store(true, Ordering::SeqCst);
-            }
             let reply = store().halt(environment, flatten, now);
-            for desk in &desks {
-                desk.wake();
-            }
+            broker.asked(environment).for_each(Desk::wake);
             encode(reply)
         }
         BrokerRequest::Resume { signed } => {
@@ -720,8 +826,8 @@ mod tests {
 
     #[test]
     fn root_keeps_a_slot_when_core_holds_all_of_them() {
-        let slots = Slots::new();
-        let core: Vec<_> = (0..MAX_CONNECTIONS)
+        let slots = Slots::new().requests;
+        let core: Vec<_> = (0..CORE_REQUESTS)
             .map(|_| slots.try_acquire(CORE).unwrap())
             .collect();
         assert!(slots.try_acquire(CORE).is_none());
