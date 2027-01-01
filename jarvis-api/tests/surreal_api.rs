@@ -3681,6 +3681,213 @@ async fn crypto_refresh_values_cooldown_and_off_switch() -> Result<(), Box<dyn s
 
 #[tokio::test]
 #[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn crypto_answers_audit_rows_and_events_are_exact() -> Result<(), Box<dyn std::error::Error>>
+{
+    use jarvis_api::crypto::{store, CryptoHandle};
+    use jarvis_client_core::realtime::Event;
+    use jarvis_market_data::{balances::Price, wallet::AddressError};
+
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("jarvis_api_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let mut state = state(db.clone(), None).await;
+    state.crypto = Arc::new(CryptoHandle::new(vec![Chain::Bitcoin, Chain::Ethereum]));
+    let hub = state.realtime.clone();
+    let app = build_router(state);
+    let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
+    let call = |method: &'static str, path: String, body: Option<String>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(body.map_or_else(Body::empty, Body::from))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (response.status().as_u16(), json_body(response).await)
+        }
+    };
+    let wallets = || "/v1/trading/crypto/wallets".to_owned();
+    let refresh = || "/v1/trading/crypto/refresh".to_owned();
+    let error = |text: &str| json!({ "error": text });
+
+    assert_eq!(
+        call("POST", refresh(), None).await,
+        (202, json!({ "queued": true }))
+    );
+    let (status, busy) = call("POST", refresh(), None).await;
+    assert_eq!(
+        (status, &busy["error"]),
+        (
+            429,
+            &json!("a refresh was asked for less than a minute ago")
+        )
+    );
+
+    let evm = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let bitcoin = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let solana = "So11111111111111111111111111111111111111112";
+    let key = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+    let key_material = AddressError::KeyMaterial.to_string();
+    for (body, text) in [
+        ("{".to_owned(), "invalid request body"),
+        (json!({"kind": "evm"}).to_string(), "invalid request body"),
+        (
+            json!({"kind": "solana", "address": solana}).to_string(),
+            "a chosen chain is not available on this Core",
+        ),
+        (
+            json!({"kind": "evm", "address": evm, "chains": []}).to_string(),
+            "choose one or more EVM chains, each once",
+        ),
+        (
+            json!({"kind": "bitcoin", "address": bitcoin, "chains": ["bitcoin"]}).to_string(),
+            "chains are chosen only for EVM wallets",
+        ),
+        (
+            json!({"kind": "bitcoin", "address": bitcoin, "label": " "}).to_string(),
+            "label must be 1 to 40 visible characters",
+        ),
+        // Key material is reported before the unknown field and the chain.
+        (
+            json!({"kind": "solana", "address": solana, "seed": key}).to_string(),
+            key_material.as_str(),
+        ),
+    ] {
+        assert_eq!(
+            call("POST", wallets(), Some(body.clone())).await,
+            (400, error(text)),
+            "{body}"
+        );
+    }
+    // No content type.
+    assert_eq!(
+        call("POST", wallets(), None).await,
+        (400, error("invalid request body"))
+    );
+    assert_eq!(
+        call("POST", wallets(), Some(" ".repeat(4 * 1024 + 1))).await,
+        (413, error("request body too large"))
+    );
+
+    // Adding and removing each leave one audit row and one event.
+    let mut events = hub
+        .subscribe(uuid::Uuid::now_v7(), uuid::Uuid::now_v7())
+        .ok_or("no subscription")?;
+    events.receiver.try_recv()?;
+    let add = json!({"kind": "evm", "address": evm, "chains": ["ethereum"]}).to_string();
+    let (status, created) = call("POST", wallets(), Some(add.clone())).await;
+    let id = created["id"].as_str().ok_or("id")?.to_owned();
+    assert_eq!(
+        (status, &created),
+        (
+            201,
+            &json!({
+                "id": id,
+                "kind": "evm",
+                "chains": ["ethereum"],
+                "address": evm,
+                "status": "pending",
+                "value_eur": "0",
+                "balances": [],
+            })
+        )
+    );
+    assert!(matches!(
+        events.receiver.try_recv()?.event,
+        Event::CryptoUpdated { .. }
+    ));
+    assert_eq!(
+        call("POST", wallets(), Some(add)).await,
+        (409, error("this wallet was already added"))
+    );
+    assert!(events.receiver.try_recv().is_err());
+
+    // More than twenty digits before the decimal point.
+    store::write_prices(
+        &db,
+        &[Price {
+            asset: "eth",
+            eur: "2".parse()?,
+            as_of: time::OffsetDateTime::now_utc(),
+        }],
+    )
+    .await?;
+    db.query(format!("CREATE crypto_balances SET id = '{id}:ethereum:eth', wallet_id = '{id}', chain = 'ethereum', asset = 'eth', amount = '99999999999999999999', as_of = time::now();"))
+        .await?
+        .check()?;
+    for path in ["/v1/trading/crypto", "/v1/trading/total"] {
+        assert_eq!(
+            call("GET", path.to_owned(), None).await,
+            (500, error("crypto value out of range")),
+            "{path}"
+        );
+    }
+
+    let path = format!("{}/{id}", wallets());
+    assert_eq!(
+        call("DELETE", path.clone(), None).await,
+        (200, json!({ "deleted": true }))
+    );
+    assert!(matches!(
+        events.receiver.try_recv()?.event,
+        Event::CryptoUpdated { .. }
+    ));
+    assert_eq!(call("DELETE", path, None).await, (404, error("not found")));
+    assert_eq!(
+        call("DELETE", format!("{}/not-a-wallet", wallets()), None).await,
+        (400, error("invalid wallet id"))
+    );
+    assert!(events.receiver.try_recv().is_err());
+    let audited: Vec<Value> = db
+        .query("SELECT ts, event, outcome, detail FROM security_audit WHERE string::starts_with(event, 'crypto.') ORDER BY ts")
+        .await?
+        .check()?
+        .take_serde(0)?;
+    let audited: Vec<_> = audited
+        .iter()
+        .map(|row| (&row["event"], &row["outcome"], &row["detail"]))
+        .collect();
+    let (ok, detail) = (json!("ok"), json!(format!("{id} evm")));
+    assert_eq!(
+        audited,
+        [
+            (&json!("crypto.wallet_added"), &ok, &detail),
+            (&json!("crypto.wallet_removed"), &ok, &detail),
+        ]
+    );
+
+    // A failing database: a fixed text for the wallets, a partial total.
+    db.query("REMOVE TABLE crypto_wallets;").await?.check()?;
+    assert_eq!(
+        call("GET", "/v1/trading/crypto".to_owned(), None).await,
+        (500, error("internal error"))
+    );
+    let (status, total) = call("GET", "/v1/trading/total".to_owned(), None).await;
+    assert_eq!(
+        (status, &total["total"], &total["parts"], &total["partial"]),
+        (200, &json!("0"), &json!([]), &json!(true))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
 async fn portfolio_total_and_privacy_gate_cover_crypto_wallets(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use jarvis_api::crypto::store;
