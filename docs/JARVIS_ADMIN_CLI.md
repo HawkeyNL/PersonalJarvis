@@ -870,6 +870,14 @@ systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
 Adding a key (`trust`, `approve`) does not restart it; the key is used
 after the broker's next start.
 
+So after you lost your only device, in this order:
+
+1. `sudo jarvis devices revoke <old-device-uuid>`
+2. `sudo jarvis devices trust <new-device-uuid>`, once the new device is paired.
+3. `sudo systemctl restart jarvis-copier-broker.service`. Without this the broker
+   refuses what the new device signs.
+4. Sign the trading limits again in the app, and then the resume.
+
 A device paired through the app (approved from another signed-in device) or
 activated with a first-device activation code is not pinned automatically.
 Pin it once with `sudo jarvis devices trust <device-uuid>` before using it for

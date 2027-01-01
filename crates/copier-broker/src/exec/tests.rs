@@ -3009,6 +3009,31 @@ async fn a_refused_key_is_only_shown_and_ends_with_the_same_read() {
 }
 
 #[tokio::test]
+async fn a_refusal_halfway_through_a_pass_ends_with_the_read_by_id() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    rig.passes(1).await;
+    assert!(!rig.client.is_key_refused());
+    rig.fake().fail_status = 403;
+    // The positions were read just before it. So the pass asks for the order,
+    // and then for the lists.
+    rig.fake().fail = vec!["order", "openOrders", "order/history"];
+    rig.passes(1).await;
+    assert!(rig.client.is_key_refused());
+    // The order is readable again, so no pass needs a list.
+    rig.fake().fail = vec!["openOrders", "order/history"];
+    rig.passes(1).await;
+    assert!(!rig.client.is_key_refused());
+
+    // Only the history, which is read when the open orders lack one.
+    let symbol = Symbol::new("BTCUSDT").unwrap();
+    let history = rig.client.order_history(Some(&symbol), None, None, 0);
+    assert!(history.await.is_err() && rig.client.is_key_refused());
+    rig.passes(1).await;
+    assert!(!rig.client.is_key_refused());
+}
+
+#[tokio::test]
 async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
     use crate::Issue::{CredentialsRefused, TradeNeedsAttention};
     let served = Served::new(TIMING.tick).await;
