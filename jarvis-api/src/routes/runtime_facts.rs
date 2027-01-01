@@ -308,7 +308,7 @@ async fn crypto(state: &AppState) -> Crypto {
     if !state.crypto.enabled() {
         return Crypto::NotEnabled;
     }
-    match crate::crypto::valued(&state.db, DB_TIMEOUT, OffsetDateTime::now_utc()).await {
+    match crate::crypto::load_valuation(&state.db, DB_TIMEOUT, OffsetDateTime::now_utc()).await {
         Some(Ok((wallets, valuation))) => Crypto::Wallets(CryptoWallets::new(&wallets, &valuation)),
         _ => Crypto::Unreadable,
     }

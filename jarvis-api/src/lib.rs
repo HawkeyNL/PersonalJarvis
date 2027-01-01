@@ -59,6 +59,7 @@ mod roadmap_markers;
 pub mod roadmaps;
 mod routes;
 mod state;
+mod time_text;
 mod validation;
 
 pub use audit::{prune_security_audit, run_audit_maintenance};

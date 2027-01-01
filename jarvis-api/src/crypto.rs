@@ -8,6 +8,10 @@
 //! task reads EUR prices and every wallet's balances every
 //! [`REFRESH_INTERVAL`] (docs/CRYPTO_WALLETS.md); the owner may ask for a
 //! pass at most once per [`REFRESH_COOLDOWN`].
+//!
+//! This file holds the rules and the refresh task, `crypto/store.rs` every
+//! database query and `routes/crypto.rs` the HTTP side. Reading order: the
+//! handle and the refresh task, then how balances become EUR values.
 
 pub mod store;
 
@@ -82,6 +86,11 @@ impl CryptoHandle {
 
     pub fn chains(&self) -> &[Chain] {
         &self.chains
+    }
+
+    /// Whether every one of `chains` has a source.
+    pub fn offers(&self, chains: &[Chain]) -> bool {
+        chains.iter().all(|chain| self.chains.contains(chain))
     }
 
     /// Queue a pass, unless one was asked for less than [`REFRESH_COOLDOWN`]
@@ -270,7 +279,7 @@ async fn pass(db: &Database, sources: &Sources) -> bool {
     ok
 }
 
-fn kind_name(kind: WalletKind) -> &'static str {
+pub(crate) fn kind_name(kind: WalletKind) -> &'static str {
     match kind {
         WalletKind::Bitcoin => "bitcoin",
         WalletKind::Evm => "evm",
@@ -348,6 +357,7 @@ async fn read_wallet(sources: &Sources, wallet: &Wallet) -> WalletRead {
     read
 }
 
+/// How far the wallet's balances can be trusted, as the apps show it.
 pub(crate) fn status(wallet: &Wallet, now: OffsetDateTime) -> &'static str {
     match wallet.last_ok_at {
         _ if wallet.error.is_some() => "error",
@@ -361,7 +371,8 @@ pub(crate) fn status(wallet: &Wallet, now: OffsetDateTime) -> &'static str {
 #[derive(Debug)]
 pub(crate) struct OutOfRange;
 
-pub(crate) fn add(a: Decimal, b: Decimal) -> Result<Decimal, OutOfRange> {
+/// Add two amounts; more than 20 integer digits is an error, not a wrong sum.
+pub(crate) fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, OutOfRange> {
     a.checked_add(b)
         .filter(|sum| sum.abs() < MAX_EUR)
         .ok_or(OutOfRange)
@@ -374,6 +385,14 @@ pub(crate) struct Line {
     pub amount: Decimal,
     pub price: Option<Decimal>,
     pub value: Option<Decimal>,
+}
+
+/// The EUR value of `amount`, limited like [`checked_add`].
+fn checked_value(amount: Decimal, price: Decimal) -> Result<Decimal, OutOfRange> {
+    amount
+        .checked_mul(price)
+        .filter(|value| *value < MAX_EUR)
+        .ok_or(OutOfRange)
 }
 
 /// The price of `asset` if it is younger than [`PRICE_MAX_AGE`].
@@ -401,15 +420,10 @@ fn lines(
             continue;
         };
         let price = price_of(prices, asset.key, now);
-        let value = price
-            .map(|price| {
-                balance
-                    .amount
-                    .checked_mul(price)
-                    .filter(|value| *value < MAX_EUR)
-                    .ok_or(OutOfRange)
-            })
-            .transpose()?;
+        let value = match price {
+            Some(price) => Some(checked_value(balance.amount, price)?),
+            None => None,
+        };
         lines.push(Line {
             chain: balance.chain,
             asset,
@@ -452,15 +466,15 @@ pub(crate) fn valuation(
     for wallet in wallets {
         let lines = lines(&wallet.id, balances, prices, now)?;
         for line in &lines {
-            total = add(total, line.value.unwrap_or_default())?;
+            total = checked_add(total, line.value.unwrap_or_default())?;
             match assets
                 .iter_mut()
                 .find(|(asset, ..)| asset.key == line.asset.key)
             {
                 Some((_, amount, value)) => {
-                    *amount = add(*amount, line.amount)?;
+                    *amount = checked_add(*amount, line.amount)?;
                     *value = match (*value, line.value) {
-                        (Some(a), Some(b)) => Some(add(a, b)?),
+                        (Some(a), Some(b)) => Some(checked_add(a, b)?),
                         (a, b) => a.or(b),
                     };
                 }
@@ -485,7 +499,7 @@ pub(crate) fn valuation(
 
 /// The stored wallets and their valuation at `now`. `None` when a read
 /// fails or takes longer than `timeout`.
-pub(crate) async fn valued(
+pub(crate) async fn load_valuation(
     db: &Database,
     timeout: Duration,
     now: OffsetDateTime,
@@ -566,12 +580,50 @@ pub(crate) fn total(parts: [(&'static str, Part); 2]) -> Result<Total, OutOfRang
             Part::Off => {}
             Part::Unavailable => total.missing.push(source),
             Part::Valued { value, as_of } => {
-                total.value = add(total.value, value)?;
+                total.value = checked_add(total.value, value)?;
                 total.parts.push((source, value, as_of));
             }
         }
     }
     Ok(total)
+}
+
+/// The IBKR part of the portfolio total: its last stored net liquidation.
+pub(crate) async fn ibkr_part(db: &Database, linked: bool) -> Part {
+    if !linked {
+        return Part::Off;
+    }
+    match tokio::time::timeout(DB_TIMEOUT, crate::ibkr::store::load_portfolio(db)).await {
+        Ok(Ok(Some(portfolio))) => Part::Valued {
+            value: portfolio.net_liquidation,
+            as_of: portfolio.as_of,
+        },
+        Ok(Ok(None)) => Part::Unavailable,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "IBKR portfolio read failed");
+            Part::Unavailable
+        }
+        Err(_) => {
+            tracing::warn!("IBKR portfolio read timed out");
+            Part::Unavailable
+        }
+    }
+}
+
+/// The wallets' part of the portfolio total.
+pub(crate) async fn wallets_part(
+    db: &Database,
+    enabled: bool,
+    now: OffsetDateTime,
+) -> Result<Part, OutOfRange> {
+    if !enabled {
+        return Ok(Part::Off);
+    }
+    match load_valuation(db, DB_TIMEOUT, now).await {
+        Some(Ok((wallets, valuation))) => Ok(Part::crypto(&wallets, &valuation)),
+        Some(Err(out_of_range)) => Err(out_of_range),
+        None => Ok(Part::Unavailable),
+    }
 }
 
 /// Whether any key or string in the body looks like key material, or an
