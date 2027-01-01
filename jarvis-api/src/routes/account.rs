@@ -219,6 +219,11 @@ fn last_approver() -> (StatusCode, Json<Value>) {
     )
 }
 
+/// The revocation is done, but the copier does not confirm that no entry is
+/// on its way any more.
+pub(crate) const REVOKED_UNSETTLED: &str = "the device is revoked, but one copied trade that was \
+    being sent may still open. Check the copier, or halt it";
+
 pub(crate) async fn approve(
     auth: Authed,
     State(state): State<AppState>,
@@ -229,13 +234,11 @@ pub(crate) async fn approve(
         return Err(unauthorized());
     }
     let signature = hex::decode(req.signature).map_err(|_| unauthorized())?;
-    let approved = {
-        // It may revoke the device that approved a copier config.
-        let _gate = match &state.copier {
-            Some(copier) => copier.gate.enter().await,
-            None => None,
-        };
-        account::approve_action(&state.db, id, auth.user.id, auth.device.id, &signature).await
+    let action = account::approve_action(&state.db, id, auth.user.id, auth.device.id, &signature);
+    // It may revoke the device that approved a copier config.
+    let (approved, settled) = match &state.copier {
+        Some(copier) => copier.gate.revoking(action).await,
+        None => (action.await, true),
     };
     let approved = match approved {
         Ok(approved) => approved,
@@ -281,5 +284,12 @@ pub(crate) async fn approve(
         None,
     )
     .await;
+    // The device is revoked, but "completed" would also promise this.
+    if approved.action == AccountAction::DeviceRevoke && !settled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": REVOKED_UNSETTLED})),
+        ));
+    }
     Ok(Json(json!({"status":"completed"})))
 }

@@ -12,7 +12,8 @@ use std::time::Duration;
 use jarvis_copier_protocol::{
     BrokerError, Environment, FollowupReply, FollowupRequest, HaltReply, HaltState, Link,
     MandateGrant, MandateReply, MessageId, OpenReply, OpenRequest, Reply, ResumeGrant, StatusReply,
-    StrategyId, StrategyStatus, SymbolsReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    StrategyId, StrategyStatus, SymbolsReply, TradeReply, TradeStatus, MAX_REPLY_BYTES,
+    MAX_REQUEST_BYTES,
 };
 use jarvis_signal_template::Action;
 use serde::de::DeserializeOwned;
@@ -109,14 +110,31 @@ fn stop_cancel(
 }
 
 /// The answer to an order that was handed over.
-pub struct OpenAnswer(UnixStream);
+pub struct OpenAnswer {
+    stream: UnixStream,
+    strategy_id: StrategyId,
+    message_id: MessageId,
+}
 
 impl OpenAnswer {
     pub async fn wait(self) -> Result<OpenReply, BrokerFailure> {
-        timeout(ORDER_ANSWER_LIMIT, receive(self.0))
+        let reply = timeout(ORDER_ANSWER_LIMIT, receive(self.stream))
             .await
-            .unwrap_or(Err(BrokerFailure::TimedOut))
+            .unwrap_or(Err(BrokerFailure::TimedOut))?;
+        let ours = match &reply {
+            OpenReply::Accepted { trade } | OpenReply::Duplicate { trade } => {
+                is_of(trade, &self.strategy_id, &self.message_id)
+            }
+            OpenReply::Rejected { .. } => true,
+        };
+        confirm(ours, reply)
     }
+}
+
+/// Whether a trade is the one that was asked about. An answer about another
+/// one says nothing.
+fn is_of(trade: &TradeStatus, strategy_id: &StrategyId, message_id: &MessageId) -> bool {
+    (&trade.strategy_id, &trade.message_id) == (strategy_id, message_id)
 }
 
 type Listed = Option<(Instant, Vec<String>)>;
@@ -217,12 +235,17 @@ impl BrokerClient {
         environment: Environment,
         message_id: &MessageId,
     ) -> Result<TradeReply, BrokerFailure> {
-        self.call(&Request::Trade {
+        let request = Request::Trade {
             strategy_id,
             environment,
             message_id,
-        })
-        .await
+        };
+        let reply: TradeReply = self.call(&request).await?;
+        let trade = reply.trade.as_ref();
+        confirm(
+            trade.is_none_or(|trade| is_of(trade, strategy_id, message_id)),
+            reply,
+        )
     }
 
     /// Hand over an order. Short, because the caller holds the gate; the
@@ -237,7 +260,11 @@ impl BrokerClient {
         timeout(HAND_OVER_LIMIT, send(&self.socket, self.uid, &line))
             .await
             .unwrap_or(Err(BrokerFailure::Unknown))
-            .map(OpenAnswer)
+            .map(|stream| OpenAnswer {
+                stream,
+                strategy_id: request.strategy_id.clone(),
+                message_id: request.message_id.clone(),
+            })
     }
 
     /// Cancel the resting entries of one trade, after a stop. Safe to repeat
@@ -252,11 +279,18 @@ impl BrokerClient {
     ) -> Result<FollowupReply, BrokerFailure> {
         let request = stop_cancel(strategy_id, environment, target, id, posted_at_ms);
         let line = to_line(&Request::Followup { request: &request })?;
-        timeout(ORDER_ANSWER_LIMIT, async {
+        let reply = timeout(ORDER_ANSWER_LIMIT, async {
             receive(send(&self.socket, self.uid, &line).await?).await
         })
         .await
-        .unwrap_or(Err(BrokerFailure::TimedOut))
+        .unwrap_or(Err(BrokerFailure::TimedOut))?;
+        let ours = match &reply {
+            FollowupReply::Applied { trade, .. } => {
+                is_of(trade, &request.strategy_id, &request.target_message_id)
+            }
+            _ => true,
+        };
+        confirm(ours, reply)
     }
 
     async fn call<T>(&self, request: &Request<'_>) -> Result<T, BrokerFailure>

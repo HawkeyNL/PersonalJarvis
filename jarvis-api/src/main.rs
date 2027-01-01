@@ -827,6 +827,7 @@ async fn main() -> anyhow::Result<()> {
             copier.clone(),
             broker.clone(),
             state.notifier.clone(),
+            Default::default(),
         );
     }
     if let Some(copier) = &state.copier {

@@ -472,6 +472,7 @@ pub(crate) async fn approve(
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
+    let stops = copier.gate.stops_of(&id);
     let gate = copier.gate.enter().await.ok_or_else(unavailable)?;
     // Only with a broker: without one Core cannot send an entry.
     if state.copier_broker.is_some() && !stop_is_done(&state, &copier, &id).await? {
@@ -495,12 +496,20 @@ pub(crate) async fn approve(
     let approved = tokio::time::timeout(DB_TIMEOUT, approved).await;
     // After a timeout it may have been stored. A channel that was stopped then
     // stays so in memory, until an approval that is surely stored.
-    if matches!(approved, Ok(Ok(()))) {
-        copier.gate.allow(&id);
+    let overtaken = matches!(approved, Ok(Ok(()))) && !copier.gate.allow(&id, stops);
+    if overtaken {
+        // The stop may have given up waiting for the gate, so its write can be
+        // from before this approval. Memory refuses entries in any case.
+        let device = authed.device.id.to_string();
+        let stop = store::deactivate(&state.db, &id, &device);
+        if !matches!(tokio::time::timeout(DB_TIMEOUT, stop).await, Ok(Ok(()))) {
+            tracing::error!("a stopped copier channel is active in the database");
+        }
     }
     drop(gate);
     copier.channels_changed();
     let outcome = match &approved {
+        Ok(Ok(())) if overtaken => "stopped_meanwhile",
         Ok(Ok(())) => "approved",
         Ok(Err(ApprovalError::Denied)) => "denied",
         Ok(Err(ApprovalError::Unavailable | ApprovalError::Store(_))) => "not_stored",
@@ -520,6 +529,12 @@ pub(crate) async fn approve(
     approved
         .map_err(|_| unavailable())?
         .map_err(approval_failure)?;
+    if overtaken {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the channel was stopped while this approval was waiting, so it stays stopped",
+        ));
+    }
     Ok(Json(json!({
         "status": "active", "channel_id": id, "version": version,
     })))
@@ -572,7 +587,7 @@ pub(crate) async fn deactivate(
     let stopped = match tokio::time::timeout(DB_TIMEOUT, write).await {
         Ok(Ok(())) if gate.is_some() => Ok(()),
         Ok(Err(CopierStoreError::NotFound)) => {
-            copier.gate.allow(&id);
+            copier.gate.forget(&id);
             Err(store_failure(CopierStoreError::NotFound))
         }
         _ => Err(error(

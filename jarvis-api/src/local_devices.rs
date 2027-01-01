@@ -154,17 +154,20 @@ async fn execute(
             .await
             .map(|()| ("local.device.deny", json!({"status":"denied"}))),
         DeviceRequest::Revoke { device_id } => {
+            let revoke = local_devices::revoke(&state.db, peer, device_id);
             // It may have approved a copier config.
-            let _gate = match &state.copier {
-                Some(copier) => copier.gate.enter().await,
-                None => None,
+            let (revoked, settled) = match &state.copier {
+                Some(copier) => copier.gate.revoking(revoke).await,
+                None => (revoke.await, true),
             };
-            local_devices::revoke(&state.db, peer, device_id)
-                .await
-                .map(|owner| {
-                    state.realtime.disconnect_owner(owner.id, Some(device_id));
-                    ("local.device.revoke", json!({"status":"revoked"}))
-                })
+            revoked.map(|owner| {
+                state.realtime.disconnect_owner(owner.id, Some(device_id));
+                let mut answer = json!({"status":"revoked"});
+                if !settled {
+                    answer["warning"] = crate::routes::account::REVOKED_UNSETTLED.into();
+                }
+                ("local.device.revoke", answer)
+            })
         }
         DeviceRequest::RecoveryStatus {} => {
             return Ok(
