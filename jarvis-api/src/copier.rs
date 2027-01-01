@@ -17,7 +17,7 @@ pub mod worker;
 
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,8 @@ pub struct Copier {
     /// Wakes the worker that follows the trades.
     attention: Notify,
     /// The owner asked for a halt and that worker has not seen it yet.
-    halt_asked: AtomicBool,
+    /// 1: asked, 2: and the broker said that it halted.
+    halt_asked: AtomicU8,
 }
 
 /// Why a part stays off although its socket is configured.
@@ -116,7 +117,7 @@ impl Copier {
             entries: OnceLock::new(),
             caught_up: AtomicBool::new(false),
             attention: Notify::new(),
-            halt_asked: AtomicBool::new(false),
+            halt_asked: AtomicU8::new(0),
         }
     }
 
@@ -136,9 +137,10 @@ impl Copier {
     }
 
     /// The owner asked for a halt, whatever came of it. The worker then checks
-    /// that nothing of it is left.
-    pub fn halt_asked(&self) {
-        self.halt_asked.store(true, Ordering::Release);
+    /// that nothing of it is left. `confirmed`: the broker said it halted.
+    pub fn halt_asked(&self, confirmed: bool) {
+        self.halt_asked
+            .fetch_max(1 + u8::from(confirmed), Ordering::AcqRel);
         self.attention.notify_one();
     }
 

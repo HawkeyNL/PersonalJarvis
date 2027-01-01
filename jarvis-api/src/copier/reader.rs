@@ -1,27 +1,33 @@
 //! The one reader of the ingest stream. It keeps the ingest's channel list
-//! equal to the active channels, records what each message was read as, and
-//! queues its entry for the worker, if there is one.
+//! equal to the channels that are active or have an open trade, records what
+//! each message was read as, and queues its entry for the worker, if there is
+//! one. A follow-up gets a row that says what has to be sent, or why not.
+// ponytail: nothing sends those rows yet.
 //!
 //! The cursor moves only after an event is recorded. On any failure the reader
 //! reconnects from the saved cursor, so an event can come twice but is never
 //! lost without a gap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use jarvis_signal_template::{Outcome, SkipReason};
+use jarvis_copier_protocol::Link;
+use jarvis_signal_template::{Action, Outcome, SkipReason};
 use jarvis_store::Database;
 use time::OffsetDateTime;
 use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
 
-use super::config::{ApprovalError, ApprovedConfig};
+use super::config::{ApprovalError, ApprovedConfig, ExitConfig};
 use super::ingest::{Event, EventKind, Followed, IngestError, Streamed, WireGap};
-use super::store::{self, CopierStoreError, Cursor, Gap, Signal, Waiting};
+use super::link::Candidate;
+use super::store::{
+    self, CopierStoreError, Cursor, Environment, Gap, NewFollowup, Signal, SignalKind, Waiting,
+};
 use super::worker::{self, Entry};
 use super::{link, Copier};
 
@@ -30,7 +36,8 @@ const DB_TIMEOUT: Duration = Duration::from_secs(10);
 /// For the ingest to apply a channel list. Until then a new channel may still
 /// miss messages, so its gap ends this much later.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Between two tries to bring the channel list up to date.
+/// Between two checks of the channel list. It also changes without the owner,
+/// when the last trade of a stopped channel ends.
 const SYNC_RETRY: Duration = Duration::from_secs(30);
 const MIN_WAIT: Duration = Duration::from_secs(1);
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -109,11 +116,16 @@ pub(super) fn is_news(logged: &mut Option<ReadError>, error: &ReadError) -> bool
     news
 }
 
-/// The channels the ingest has to follow.
+/// The channels the ingest has to follow: the active ones, and stopped ones
+/// with an entry that left and may have an open trade.
 pub(crate) async fn wanted(db: &Database) -> Result<BTreeSet<Followed>, CopierStoreError> {
     let channels = store::channels(db).await?.into_iter();
+    let mut open = store::open_dispatches(db, None).await?;
+    open.retain(|row| row.result != store::PENDING);
     Ok(channels
-        .filter(|channel| channel.active_version.is_some())
+        .filter(|channel| {
+            channel.active_version.is_some() || open.iter().any(|r| r.channel_id == channel.id)
+        })
         .map(|channel| Followed {
             guild_id: channel.guild_id,
             channel_id: channel.id,
@@ -146,8 +158,8 @@ impl Reader {
     async fn follow(&mut self) -> Result<std::convert::Infallible, ReadError> {
         let copier = self.copier.clone();
         // A list that cannot be set does not stop the channels already in it.
-        let mut stale = !self.try_sync().await;
-        let mut retry_at = Instant::now() + SYNC_RETRY;
+        self.try_sync().await;
+        let mut sync_at = Instant::now() + SYNC_RETRY;
 
         let stored = bounded(store::cursor(&self.db)).await?;
         let position = stored.map(|cursor| (cursor.instance_id, cursor.seq));
@@ -173,39 +185,34 @@ impl Reader {
                 line = stream.next() => match line? {
                     Streamed::Event(event) => self.event(&mut cursor, event).await?,
                     Streamed::Gap(gap) => self.gap(&mut cursor, &gap).await?,
-                    // At least every 15 s, so a stale list is retried.
+                    // At least every 15 s, so the list is checked in time.
                     Streamed::Ping => {}
                 },
-                () = copier.changed.notified() => {
-                    stale = true;
-                    retry_at = Instant::now();
-                }
+                () = copier.changed.notified() => sync_at = Instant::now(),
             }
-            if stale && Instant::now() >= retry_at {
-                stale = !self.try_sync().await;
-                retry_at = Instant::now() + SYNC_RETRY;
+            if Instant::now() >= sync_at {
+                self.try_sync().await;
+                sync_at = Instant::now() + SYNC_RETRY;
             }
         }
     }
 
-    async fn try_sync(&mut self) -> bool {
+    async fn try_sync(&mut self) {
         match self.sync_channels().await {
             Ok(()) => {
                 if self.unapplied.take().is_some() {
                     tracing::info!("the copier's channel list is applied");
                 }
-                true
             }
             Err(error) => {
                 if is_news(&mut self.unapplied, &error) {
                     tracing::warn!(?error, "the copier's channel list is not applied yet");
                 }
-                false
             }
         }
     }
 
-    /// Make the ingest follow exactly the active channels. What was posted in
+    /// Make the ingest follow exactly the [`wanted`] channels. What was posted in
     /// a channel before it is followed is never fetched and no gap line says
     /// so. The gap is saved first and ends only when the call has, so a crash
     /// in between leaves no hole.
@@ -293,88 +300,188 @@ impl Reader {
         bounded(store::save_cursor(&self.db, cursor)).await
     }
 
-    /// Record what the message says, and queue its entry. A change of a
-    /// message takes the place of what was queued for it.
+    /// Record what the message says, queue its entry and keep its follow-up. A
+    /// change of a message takes the place of what did not leave of it.
     async fn record(&self, cursor: &Cursor, event: Event) -> Result<(), ReadError> {
         let message_id = event.message.message_id.clone();
         let (kind, backfilled) = (event.kind, event.backfilled);
-        let entry = self.read(cursor, event).await?;
+        let first = kind == EventKind::Create && !backfilled;
+        let reason = match kind {
+            EventKind::Delete => "deleted",
+            _ => "superseded",
+        };
+        let Read { entry, followup } = self.read(cursor, event).await?;
+        match followup {
+            Some((followup, reason)) => {
+                store::add_followup(&self.db, &followup, reason).await?;
+            }
+            None if first => {}
+            None => store::skip_followups(&self.db, &message_id, reason).await?,
+        }
         match entry {
             // Fetched later, so an edit or a deletion before it may be missing.
             Some(entry) if !backfilled => Ok(worker::queue(&self.db, &self.copier, entry).await?),
-            _ if kind == EventKind::Create && !backfilled => Ok(()),
+            _ if first => Ok(()),
             _ => {
-                let reason = match kind {
-                    EventKind::Delete => "deleted",
-                    _ => "superseded",
-                };
                 let waiting = Waiting::Message(&message_id);
                 self.drop_waiting(waiting, reason).await
             }
         }
     }
 
-    /// Store the signal in a message, and return it when it is an entry. One
+    /// Store the signal in a message, and return what may have to be sent. One
     /// that should have been read but was not leaves a gap in its channel.
-    async fn read(&self, cursor: &Cursor, event: Event) -> Result<Option<Entry>, ReadError> {
+    async fn read(&self, cursor: &Cursor, event: Event) -> Result<Read, ReadError> {
         // A signal stays the last one after it is deleted: a follow-up then
         // finds a trade that is gone, not an older one.
         if event.kind == EventKind::Delete {
-            return Ok(None);
+            return Ok(Read::default());
         }
         let mut message = event.message;
         let channel_id = message.channel_id.clone();
         let unread = || async {
             let saved = self.channel_gap(cursor, &channel_id, event.seq);
-            saved.await.map(|()| None)
+            saved.await.map(|()| Read::default())
         };
         // ponytail: verified and compiled again for every message, a few
-        // milliseconds. A cache may only ever hold the compiled template,
-        // never the check.
-        let config = match ApprovedConfig::load(&self.db, &channel_id).await {
-            Ok(Some(config)) => config,
-            Err(ApprovalError::Store(error)) if error.is_unavailable() => return Err(error.into()),
-            Err(ApprovalError::Unavailable) => {
-                return Err(ReadError::Database("device key unavailable".into()))
+        // milliseconds for each version. A cache may only ever hold the
+        // compiled template, never the check.
+        let active = match ApprovedConfig::load(&self.db, &channel_id).await {
+            Ok(active) => active,
+            Err(error) => {
+                refused(error)?;
+                // Whom it allows is not known, so nobody is.
+                return unread().await;
             }
-            Ok(None) | Err(_) => return unread().await,
         };
+        let mut open = store::open_dispatches(&self.db, Some(&channel_id)).await?;
+        open.retain(|row| row.environment == Environment::Simulation);
+        let mut trades = BTreeMap::new();
+        for row in &open {
+            let version = row.config_version;
+            let is_active = active.as_ref().is_some_and(|a| a.version() == version);
+            if is_active || trades.contains_key(&version) {
+                continue;
+            }
+            let config = match ExitConfig::load(&self.db, &channel_id, version).await {
+                Ok(config) => Some(config),
+                Err(error) => refused(error).map(|()| None)?,
+            };
+            trades.insert(version, config);
+        }
+        if active.is_none() && trades.values().all(Option::is_none) {
+            return unread().await;
+        }
+
         if message.author_id.is_none() {
             // A partial edit. An allowed author's message is stored already,
             // or it is from before a gap.
             let known = store::signal(&self.db, &message.message_id).await?;
-            let Some(known) = known else { return Ok(None) };
+            let Some(known) = known else {
+                return Ok(Read::default());
+            };
             message.author_id = Some(known.signal.author_id);
         }
         let Some(mut message) = message.checked() else {
             return unread().await;
         };
-        let outcome = link::read(config.config().template(), &mut message);
-        if outcome == Outcome::Skipped(SkipReason::AuthorNotAllowed) {
-            return Ok(None);
+        let readings = Readings {
+            active: active
+                .as_ref()
+                .map(|a| (a.version(), link::read(a.config().template(), &mut message))),
+            trades: trades
+                .iter()
+                .map(|(version, config)| {
+                    let read = |c: &ExitConfig| link::read(c.template(), &mut message);
+                    (*version, config.as_ref().map(read))
+                })
+                .collect(),
+        };
+        if !readings.author_is_allowed() {
+            return Ok(Read::default());
         }
         let Some(posted_at) = from_ms(message.created_at_ms) else {
             return unread().await;
         };
+
         let mut target = None;
-        let mut reason = None;
-        if let Outcome::Followup { reply_to, .. } = &outcome {
-            let author = &message.author_id;
-            let candidate = link::stored_candidate(
-                &self.db,
-                &channel_id,
-                author,
-                posted_at,
-                reply_to.as_deref(),
-            );
-            match link::target(candidate.await?) {
-                Ok(entry) => target = Some(entry),
-                Err(none) => reason = Some(none.code().to_owned()),
+        let mut no_target = None;
+        if readings.all().any(is_followup) {
+            let known = store::signal(&self.db, &message.message_id).await?;
+            let reply_to = message.reply_to.as_deref();
+            let covered = active.as_ref().is_none_or(|a| a.covers(posted_at));
+            if known.is_some_and(|known| known.kind == SignalKind::Entry) {
+                // An edited entry is about itself, not about the one before it.
+                no_target = Some("edited_entry");
+            } else {
+                let author = &message.author_id;
+                let candidate = if reply_to.is_none() && !covered {
+                    // An approval is a gap.
+                    Candidate::Gap
+                } else {
+                    link::stored_candidate(&self.db, &channel_id, author, posted_at, reply_to)
+                        .await?
+                };
+                match link::target(candidate) {
+                    Ok(entry) => target = Some(entry),
+                    Err(none) => no_target = Some(none.code()),
+                }
             }
         }
+        let trade = target
+            .as_ref()
+            .and_then(|target| open.iter().find(|row| row.message_id == *target));
+        let trade_version = trade.map(|row| row.config_version);
+        let Some((version, outcome)) = readings.outcome(trade_version) else {
+            return unread().await;
+        };
+        let disagree = readings.disagree();
         let edited_at = message.edited_at_ms.and_then(from_ms);
-        let entry = match &outcome {
-            Outcome::Entry(intent) => Some(Entry {
+        let now = OffsetDateTime::now_utc();
+
+        let mut followup = None;
+        if let (Some(target), Some((version, actions))) =
+            (&target, readings.followup(trade_version))
+        {
+            let reason = if disagree {
+                Some(DISAGREE)
+            } else if let Some(wanted) = trade_version {
+                if wanted != version {
+                    Some(readings.why_not(wanted))
+                } else if event.backfilled || now - posted_at > worker::MAX_AGE {
+                    Some("late")
+                } else {
+                    None
+                }
+            } else {
+                let rows = store::dispatches(&self.db, std::slice::from_ref(target)).await?;
+                let traded = rows.iter().any(|row| row.trade.is_some());
+                Some(if traded {
+                    "no_open_trade"
+                } else {
+                    "target_not_traded"
+                })
+            };
+            let request = NewFollowup {
+                id: worker::row_id(&message.message_id, edited_at),
+                message_id: message.message_id.clone(),
+                target_message_id: target.clone(),
+                channel_id: channel_id.clone(),
+                environment: Environment::Simulation,
+                link: match message.reply_to {
+                    Some(_) => Link::Reply,
+                    None => Link::LastSignal,
+                },
+                actions: actions.to_vec(),
+                config_version: version,
+                posted_at,
+                edited_at,
+            };
+            followup = Some((request, reason));
+        }
+        // Only ever from the active version.
+        let entry = match (&active, &readings.active) {
+            (Some(config), Some((_, Outcome::Entry(intent)))) if !disagree => Some(Entry {
                 message_id: message.message_id.clone(),
                 channel_id: channel_id.clone(),
                 posted_at,
@@ -384,6 +491,7 @@ impl Reader {
             }),
             _ => None,
         };
+        let about_another = is_followup(outcome);
         let signal = Signal {
             id: message.message_id,
             channel_id,
@@ -392,16 +500,118 @@ impl Reader {
             instance_id: cursor.instance_id,
             posted_at,
             edited_at,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: now,
             backfilled: event.backfilled,
-            signal_like: link::is_signal_like(&outcome),
-            outcome,
-            reason,
-            target_message_id: target,
-            config_version: config.version(),
+            signal_like: readings.all().any(link::is_signal_like),
+            outcome: outcome.clone(),
+            reason: if disagree {
+                Some(DISAGREE.to_owned())
+            } else {
+                no_target.filter(|_| about_another).map(str::to_owned)
+            },
+            target_message_id: target.filter(|_| about_another),
+            config_version: version,
         };
         store::record_signal(&self.db, &signal).await?;
-        Ok(entry)
+        Ok(Read { entry, followup })
+    }
+}
+
+/// The active version reads an entry and that of an open trade a follow-up.
+const DISAGREE: &str = "versions_disagree";
+
+/// What a message asks for.
+#[derive(Default)]
+struct Read {
+    entry: Option<Entry>,
+    /// With the reason why it is not sent, if any.
+    followup: Option<(NewFollowup, Option<&'static str>)>,
+}
+
+/// An error that is not about the config itself has to be tried again.
+fn refused(error: ApprovalError) -> Result<(), ReadError> {
+    match error {
+        ApprovalError::Store(error) if error.is_unavailable() => Err(error.into()),
+        ApprovalError::Unavailable => Err(ReadError::Database("device key unavailable".into())),
+        _ => Ok(()),
+    }
+}
+
+fn is_followup(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Followup { .. })
+}
+
+/// One message as the active version reads it and as the versions of the open
+/// trades do, without the active one among them.
+struct Readings {
+    active: Option<(u32, Outcome)>,
+    /// `None`: the version may not be used any more.
+    trades: BTreeMap<u32, Option<Outcome>>,
+}
+
+impl Readings {
+    /// Newest version first.
+    fn versions(&self) -> impl Iterator<Item = (u32, &Outcome)> {
+        let active = self.active.iter().map(|(version, read)| (*version, read));
+        let trades = self.trades.iter().rev();
+        active.chain(trades.filter_map(|(version, read)| Some((*version, read.as_ref()?))))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Outcome> {
+        self.versions().map(|(_, read)| read)
+    }
+
+    /// Each version has its own authors. One who was taken off the active
+    /// version's list has no say about older trades either.
+    fn author_is_allowed(&self) -> bool {
+        let allowed = |read: &Outcome| *read != Outcome::Skipped(SkipReason::AuthorNotAllowed);
+        match &self.active {
+            Some((_, read)) => allowed(read),
+            None => self.all().any(allowed),
+        }
+    }
+
+    fn disagree(&self) -> bool {
+        matches!(self.active, Some((_, Outcome::Entry(_)))) && self.all().any(is_followup)
+    }
+
+    /// The reading of `version`, if it is a follow-up. A follow-up counts only
+    /// as the version that opened its trade reads it.
+    fn followup_of(&self, version: Option<u32>) -> Option<(u32, &Outcome)> {
+        self.versions()
+            .find(|(read_by, read)| Some(*read_by) == version && is_followup(read))
+    }
+
+    /// What is stored: an entry of the active version, else the follow-up as
+    /// the version of its trade reads it, else what the active version reads,
+    /// or the newest one that allows the author.
+    fn outcome(&self, trade: Option<u32>) -> Option<(u32, &Outcome)> {
+        let active = self.active.as_ref().map(|(version, read)| (*version, read));
+        let not_allowed = Outcome::Skipped(SkipReason::AuthorNotAllowed);
+        active
+            .filter(|(_, read)| matches!(read, Outcome::Entry(_)))
+            .or_else(|| self.followup_of(trade))
+            .or(active)
+            .or_else(|| self.versions().find(|(_, read)| **read != not_allowed))
+    }
+
+    /// The follow-up to keep a row of, also when it is not sent.
+    fn followup(&self, trade: Option<u32>) -> Option<(u32, &[Action])> {
+        let read = self
+            .followup_of(trade)
+            .or_else(|| self.versions().find(|(_, read)| is_followup(read)))?;
+        match read {
+            (version, Outcome::Followup { actions, .. }) => Some((version, actions)),
+            _ => None,
+        }
+    }
+
+    /// Why the version of a trade does not count.
+    fn why_not(&self, version: u32) -> &'static str {
+        match self.trades.get(&version) {
+            Some(None) => "config_refused",
+            _ => "not_read_by_trade",
+        }
     }
 }
 
@@ -439,5 +649,53 @@ mod tests {
         assert!(!is_news(&mut logged, &error));
         assert!(is_news(&mut logged, &IngestError::Busy.into()));
         assert!(is_news(&mut logged, &error));
+    }
+
+    #[test]
+    fn a_follow_up_counts_as_the_version_of_its_trade_reads_it() {
+        let intent = serde_json::from_value(serde_json::json!({
+            "instrument": "XAUUSD", "side": "buy", "entry": "market", "sl": "2400", "tps": ["2500"],
+        }));
+        let entry = Outcome::Entry(intent.unwrap());
+        let says = |action| Outcome::Followup {
+            reply_to: None,
+            actions: vec![action],
+        };
+        let (close, cancel) = (says(Action::CloseAll), says(Action::Cancel));
+        let chatter = Outcome::Skipped(SkipReason::NoMatch);
+        let stranger = Outcome::Skipped(SkipReason::AuthorNotAllowed);
+        let of = |active: Option<&Outcome>, trades: &[(u32, Option<&Outcome>)]| Readings {
+            active: active.map(|read| (3, read.clone())),
+            trades: trades.iter().map(|(v, read)| (*v, read.cloned())).collect(),
+        };
+        let stored = |r: &Readings, trade| r.outcome(trade).map(|(v, read)| (v, read.clone()));
+        let row = |r: &Readings, trade| r.followup(trade).map(|(v, actions)| (v, actions[0]));
+
+        // The trade's own version comes before the active one.
+        let both = of(Some(&close), &[(1, Some(&cancel)), (2, Some(&chatter))]);
+        assert_eq!(stored(&both, Some(1)), Some((1, cancel.clone())));
+        assert_eq!(row(&both, Some(1)), Some((1, Action::Cancel)));
+        assert_eq!(row(&both, Some(3)), Some((3, Action::CloseAll)));
+        // That version does not read it so: kept as the active one reads it.
+        assert_eq!(stored(&both, Some(2)), Some((3, close.clone())));
+        assert_eq!(row(&both, Some(2)), Some((3, Action::CloseAll)));
+        assert_eq!(both.why_not(2), "not_read_by_trade");
+        let refused = of(Some(&close), &[(1, None)]);
+        assert_eq!(row(&refused, Some(1)), Some((3, Action::CloseAll)));
+        assert_eq!(refused.why_not(1), "config_refused");
+
+        // An entry for one and a follow-up for another.
+        let mixed = of(Some(&entry), &[(1, Some(&close))]);
+        assert!(mixed.disagree() && !both.disagree());
+        assert_eq!(stored(&mixed, Some(1)), Some((3, entry.clone())));
+        // An older version that cannot read it does not matter.
+        assert!(!of(Some(&entry), &[(1, Some(&chatter))]).disagree());
+
+        // Taken off the active list, or known to one older version only.
+        assert!(!of(Some(&stranger), &[(1, Some(&close))]).author_is_allowed());
+        let stopped = of(None, &[(1, Some(&close)), (2, Some(&stranger))]);
+        assert!(stopped.author_is_allowed());
+        assert_eq!(stored(&stopped, None), Some((1, close)));
+        assert!(!of(None, &[(1, Some(&stranger)), (2, None)]).author_is_allowed());
     }
 }

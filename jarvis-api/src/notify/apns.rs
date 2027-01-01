@@ -371,7 +371,7 @@ impl Apns {
 
 /// One alert push with the event's title and body, grouped per kind on the
 /// phone. `link` is the deep link the app opens when the notification is
-/// tapped; it names the approval kind only.
+/// tapped; it names the approval kind only, and is left out without a page.
 fn request(
     client: &reqwest::Client,
     base_url: &str,
@@ -382,14 +382,16 @@ fn request(
     now: u64,
 ) -> reqwest::RequestBuilder {
     let (title, body) = event.alert();
-    let body = json!({
+    let mut body = json!({
         "aps": {
             "alert": { "title": title, "body": body },
             "sound": "default",
             "thread-id": event.kind(),
         },
-        "link": event.click(),
     });
+    if let Some(link) = event.click() {
+        body["link"] = link.into();
+    }
     let expiration = match event {
         NotifyEvent::PairingRequested(_) | NotifyEvent::PairingAgain => PAIRING_EXPIRATION_SECS,
         NotifyEvent::JobResult(_) => JOB_EXPIRATION_SECS,
@@ -410,7 +412,7 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::DeviceInfo;
+    use crate::notify::{CopierAlert, DeviceInfo, JobResult};
     use ring::{
         rand::SystemRandom,
         signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
@@ -593,6 +595,14 @@ mod tests {
                 "link": "jarvis://approvals/unlock",
             })
         );
+    }
+
+    #[test]
+    fn only_an_alert_with_a_page_has_a_link() {
+        let job = build(&NotifyEvent::JobResult(JobResult::Prompt));
+        assert_eq!(payload(&job)["link"], "jarvis://jobs");
+        let copier = build(&NotifyEvent::Copier(CopierAlert::HaltUnconfirmed));
+        assert_eq!(payload(&copier).get("link"), None);
     }
 
     #[test]

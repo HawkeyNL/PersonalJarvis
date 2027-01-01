@@ -91,7 +91,7 @@ pub(crate) async fn halt(
     finish(async move {
         let halted = broker.halt(req.environment, req.flatten).await;
         if let Some(copier) = &state.copier {
-            copier.halt_asked();
+            copier.halt_asked(halted.is_ok());
         }
         let unsaved = |reply: &HaltReply| {
             let asked = broker::asked(reply, req.environment);
@@ -329,8 +329,8 @@ fn used_pct(used: Decimal, equity: Option<Decimal>) -> Option<Decimal> {
     Some(pct.round_dp(2))
 }
 
-/// What the ingest says of itself, and whether it follows exactly the active
-/// channels.
+/// What the ingest says of itself, and whether it follows exactly the channels
+/// it should.
 async fn reader_part(state: &AppState) -> (Option<Value>, Option<&'static str>) {
     let Some(copier) = &state.copier else {
         return (None, Some("ingest_off"));
