@@ -3602,3 +3602,112 @@ async fn a_long_chat_is_summarised_only_by_a_subscription_or_the_local_brain(
     }
     Ok(())
 }
+
+/// A chat pin or owner default that cannot be read ends the turn: it never
+/// counts as "no preference", which would let another brain answer.
+#[tokio::test]
+#[ignore = "requires disposable JARVIS_SURREAL_TEST_* server"]
+async fn an_unreadable_brain_preference_reaches_no_model() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("realtime_{}", Uuid::now_v7().simple()),
+        "fixture",
+    )
+    .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let owner = jarvis_identity::first_user_or_create(&db, "fixture").await?;
+    let (device, token) = device_token(&db, owner.id).await;
+    let (pinned, unpinned) = (Uuid::now_v7(), Uuid::now_v7());
+    for chat in [pinned, unpinned] {
+        db.query(
+            "CREATE conversations SET id = $id, user_id = $user, title = 'Chat', \
+             created_at = time::now(), updated_at = time::now()",
+        )
+        .bind_vars(json!({"id": chat.to_string(), "user": owner.id.to_string()}))
+        .await?
+        .check()?;
+    }
+    let (models, classifier) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut fixture = state(db.clone(), None).await;
+    fixture.auth_limits.llm_per_min = 100;
+    fixture.llm = Arc::new(Fake(models.clone(), Arc::default()));
+    fixture.fast_intent_router = Some(Arc::new(IntentRouterChain::new(
+        None,
+        Some(Arc::new(FakeJev(classifier.clone()))),
+        LayaMode::Off,
+        0.95,
+        0.75,
+    )));
+    let mut display = fixture.realtime.subscribe(owner.id, device).unwrap();
+    let app = build_router(fixture);
+    let turn = |chat: Uuid| {
+        json!({"request_id": Uuid::now_v7(), "conversation_id": chat,
+            "messages": [{"role": "user", "content": "Keep this on my own model"}]})
+    };
+    // Readable and empty: both are asked, so the counters count.
+    let (status, answer) = post(&app, &token, "/v1/assistant/chat", turn(unpinned)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let asked = (
+        models.load(Ordering::SeqCst),
+        classifier.load(Ordering::SeqCst),
+    );
+    assert_eq!(asked, (1, 1));
+
+    // First only one chat's pin is unreadable, then the owner default.
+    db.query(
+        "DEFINE FIELD OVERWRITE brain_provider ON conversations TYPE option<string | int>; \
+         UPDATE conversations SET brain_provider = 7, brain_model = 'llama-fixture' \
+         WHERE record::id(id) = $id;",
+    )
+    .bind_vars(json!({"id": pinned.to_string()}))
+    .await?
+    .check()?;
+    for chat in [pinned, unpinned] {
+        if chat == unpinned {
+            db.query("REMOVE TABLE owner_brain_preferences")
+                .await?
+                .check()?;
+        }
+        let (status, answer) = post(&app, &token, "/v1/assistant/chat", turn(chat)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+        assert_eq!(answer, json!({"error": "internal error"}));
+        // The runs API, which voice uses too, answers first and fails then.
+        while display.receiver.try_recv().is_ok() {}
+        let mut run = (StatusCode::CONFLICT, Value::Null);
+        for _ in 0..100 {
+            run = post(&app, &token, "/v1/assistant/runs", turn(chat)).await;
+            if run.0 != StatusCode::CONFLICT {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(run.0, StatusCode::OK, "{}", run.1);
+        let reason = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match &display.receiver.recv().await.unwrap().event {
+                    Event::AssistantFailed { reason, .. } => break reason.clone(),
+                    Event::AssistantCompleted { message, .. } => panic!("{message:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+        assert_eq!(
+            reason,
+            jarvis_client_core::realtime::RunFailure::PersistenceUnavailable
+        );
+    }
+    let asked = (
+        models.load(Ordering::SeqCst),
+        classifier.load(Ordering::SeqCst),
+    );
+    assert_eq!(asked, (1, 1), "no model and no classifier saw these turns");
+    Ok(())
+}
