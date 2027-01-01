@@ -33,7 +33,11 @@ readonly -a managed_units=(
     jarvis-housekeeping.timer
     jarvis-ibkr-broker.service
     jarvis-page-reader.service
+    jarvis-copier-broker.service
+    jarvis-signal-ingest.service
 )
+# One capability: Core needs both services, so a release ships both or neither.
+readonly -a copier_binaries=(jarvis-copier-broker jarvis-signal-ingest)
 
 subscription_capability() {
     local release=$1
@@ -76,6 +80,17 @@ page_reader_capability() {
     fi
     jq -e '.tooling.page_reader == 1 and (.tooling.page_reader | type) == "number" and .tooling.systemd_units == 1' "$release/release.json" >/dev/null ||
         fail "unsupported page reader capability"
+    echo 1
+}
+
+signal_copier_capability() {
+    local release=$1
+    if ! jq -e '.tooling | has("signal_copier")' "$release/release.json" >/dev/null; then
+        echo legacy
+        return
+    fi
+    jq -e '.tooling.signal_copier == 1 and (.tooling.signal_copier | type) == "number" and .tooling.systemd_units == 1' "$release/release.json" >/dev/null ||
+        fail "unsupported signal copier capability"
     echo 1
 }
 
@@ -141,6 +156,8 @@ unit_required() {
             [[ $(ibkr_broker_capability "$1") == 1 ]] ;;
         jarvis-page-reader.service)
             [[ $(page_reader_capability "$1") == 1 ]] ;;
+        jarvis-copier-broker.service|jarvis-signal-ingest.service)
+            [[ $(signal_copier_capability "$1") == 1 ]] ;;
         *) return 0 ;;
     esac
 }
@@ -292,7 +309,7 @@ validate_checksum_manifest() {
 }
 
 validate_artifacts() {
-    local release=$1 unit path mode matches packaged expected managed_version device_version policy_version laya_version subscription_version codex_chat_version ibkr_broker_version page_reader_version backup_version housekeeping_version
+    local release=$1 unit binary path mode matches packaged expected managed_version device_version policy_version laya_version subscription_version codex_chat_version ibkr_broker_version page_reader_version signal_copier_version backup_version housekeeping_version
     managed_version=$(capability "$release") || return 1
     device_version=$(device_capability "$release") || return 1
     policy_version=$(policy_capability "$release") || return 1
@@ -301,6 +318,7 @@ validate_artifacts() {
     codex_chat_version=$(codex_chat_capability "$release") || return 1
     ibkr_broker_version=$(ibkr_broker_capability "$release") || return 1
     page_reader_version=$(page_reader_capability "$release") || return 1
+    signal_copier_version=$(signal_copier_capability "$release") || return 1
     backup_version=$(backup_capability "$release") || return 1
     housekeeping_version=$(housekeeping_capability "$release") || return 1
     if jq -e '.tooling | has("codex_runtime")' "$release/release.json" >/dev/null; then
@@ -344,6 +362,16 @@ validate_artifacts() {
         matches=$(awk '$2 == "jarvis-page-reader" { count++ } END { print count + 0 }' "$release/artifact-binaries.sha256")
         [[ $matches == 1 ]] || fail "page reader is not uniquely checksum-bound"
     fi
+    if [[ $signal_copier_version == 1 ]]; then
+        for binary in "${copier_binaries[@]}"; do
+            [[ -f $release/$binary && ! -L $release/$binary && -x $release/$binary ]] ||
+                fail "signal copier binary is missing or unsafe: $binary"
+            mode=$(stat -c '%a' "$release/$binary")
+            (( (8#$mode & 0022) == 0 )) || fail "signal copier binary permissions are unsafe: $binary"
+            matches=$(awk -v name="$binary" '$2 == name { count++ } END { print count + 0 }' "$release/artifact-binaries.sha256")
+            [[ $matches == 1 ]] || fail "signal copier binary is not uniquely checksum-bound: $binary"
+        done
+    fi
     if [[ $laya_version == 1 ]]; then
         [[ -f $release/laya-offline.py && ! -L $release/laya-offline.py ]] || fail "Laya runtime wrapper is missing or unsafe"
         mode=$(stat -c '%a' "$release/laya-offline.py")
@@ -378,6 +406,7 @@ validate_artifacts() {
         [[ $codex_chat_version == legacy ]] || fail "Codex chat worker requires managed systemd policy"
         [[ $ibkr_broker_version == legacy ]] || fail "IBKR broker requires managed systemd policy"
         [[ $page_reader_version == legacy ]] || fail "page reader requires managed systemd policy"
+        [[ $signal_copier_version == legacy ]] || fail "signal copier requires managed systemd policy"
         return 0
     fi
     validate_checksum_manifest "$release"
@@ -462,7 +491,7 @@ validate_artifacts() {
 }
 
 validate_release() {
-    local release=$1 entry helper metadata
+    local release=$1 entry helper binary metadata
     validate_artifacts "$release"
     if [[ $(policy_capability "$release") == directory ]]; then
         [[ $(stat -c '%u:%g' "$release/jarvis-model-policy-storage") == 0:0 ]] || fail "policy migration helper is not root-owned"
@@ -483,6 +512,11 @@ validate_release() {
     fi
     if [[ $(page_reader_capability "$release") == 1 ]]; then
         [[ $(stat -c '%u:%g' "$release/jarvis-page-reader") == 0:0 ]] || fail "page reader is not root-owned"
+    fi
+    if [[ $(signal_copier_capability "$release") == 1 ]]; then
+        for binary in "${copier_binaries[@]}"; do
+            [[ $(stat -c '%u:%g' "$release/$binary") == 0:0 ]] || fail "signal copier binary is not root-owned: $binary"
+        done
     fi
     if [[ $(housekeeping_capability "$release") == 1 ]]; then
         [[ $(stat -c '%u:%g' "$release/jarvis-housekeeping") == 0:0 ]] || fail "housekeeping helper is not root-owned"

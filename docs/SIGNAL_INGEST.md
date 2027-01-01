@@ -3,8 +3,8 @@
 `jarvis-signal-ingest` reads messages from chosen Discord server channels
 with the owner's own account token and hands them to Core over a local Unix
 socket. It only reads: it never sends messages, reactions, typing or presence
-updates and never joins anything. It is not in the release bundle or
-installer, and no install or update enables it.
+updates and never joins anything. Each release ships it, but no
+install or update enables it.
 
 ## The risk: the account can be banned
 

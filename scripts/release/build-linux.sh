@@ -78,6 +78,11 @@ verify_systemd_unit_candidate() {
     echo "release candidate does not declare page reader capability 1" >&2
     exit 1
   }
+  jq -e '.tooling.signal_copier == 1 and (.tooling.signal_copier | type) == "number"' \
+    "$release/release.json" >/dev/null || {
+    echo "release candidate does not declare signal copier capability 1" >&2
+    exit 1
+  }
   jq -e '.tooling.model_policy_directory == 1 and (.tooling.model_policy_directory | type) == "number"' \
     "$release/release.json" >/dev/null || {
     echo "release candidate does not declare model-policy directory capability 1" >&2
@@ -211,6 +216,8 @@ cargo build --locked --release \
   -p jarvis-core --bin jarvis-agent-bundle \
   -p jarvis-ibkr --bin jarvis-ibkr-broker \
   -p jarvis-page-reader --bin jarvis-page-reader \
+  -p jarvis-copier-broker --bin jarvis-copier-broker \
+  -p jarvis-signal-ingest --bin jarvis-signal-ingest \
   -p jarvis-admin --bin jarvis
 
 # The Linux graphical administrator is a separate Tauri workspace. Its Vue
@@ -238,6 +245,8 @@ install -m 0755 "$release_target_dir/release/jarvis-codex-chat-worker" "$tempora
 install -m 0755 "$release_target_dir/release/jarvis-agent-bundle" "$temporary_release/jarvis-agent-bundle"
 install -m 0755 "$release_target_dir/release/jarvis-ibkr-broker" "$temporary_release/jarvis-ibkr-broker"
 install -m 0755 "$release_target_dir/release/jarvis-page-reader" "$temporary_release/jarvis-page-reader"
+install -m 0755 "$release_target_dir/release/jarvis-copier-broker" "$temporary_release/jarvis-copier-broker"
+install -m 0755 "$release_target_dir/release/jarvis-signal-ingest" "$temporary_release/jarvis-signal-ingest"
 install -m 0755 "$release_target_dir/release/jarvis" "$temporary_release/jarvis"
 install -m 0755 "$release_target_dir/release/jarvis-core-admin" "$temporary_release/jarvis-core-admin"
 # A production Core Admin App must serve its embedded Vue assets through
@@ -285,7 +294,8 @@ for unit in \
   jarvis-codex-chat.service jarvis-codex-chat.socket \
   jarvis-backup.service jarvis-backup.timer \
   jarvis-housekeeping.service jarvis-housekeeping.timer \
-  jarvis-ibkr-broker.service jarvis-page-reader.service; do
+  jarvis-ibkr-broker.service jarvis-page-reader.service \
+  jarvis-copier-broker.service jarvis-signal-ingest.service; do
   install -m 0644 "deploy/systemd/$unit" "$temporary_release/systemd-$unit"
 done
 install -m 0644 deploy/systemd/pricing-registry.json "$temporary_release/pricing-registry.json"
@@ -326,12 +336,12 @@ jq -n \
   --arg cli_version "$cli_version" \
   --arg core_admin_version "$core_admin_version" \
   --arg legacy_schema "$legacy_schema_sha256" --argjson schema_target "$schema_target" \
-  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$legacy_schema]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
+  '{tag: $tag, revision: $revision, schema_sha256: $schema_sha256, schema_migration: {version: 1, target: $schema_target, from_sha256: [$legacy_schema]}, components: {core: $core_version, cli: $cli_version, core_admin: $core_admin_version}, tooling: {private_agents: 1, admin_helpers: 1, systemd_units: 1, local_devices: 1, model_policy_directory: 1, model_catalog: 1, laya_runtime: 1, subscription_workers: 1, codex_chat_worker: 1, ibkr_broker: 1, page_reader: 1, signal_copier: 1, codex_runtime: 1, backup_timer: 1, housekeeping_timer: 1, persona_validate: 1, core_env_template: 1}}' \
   > "$temporary_release/release.json"
 
 (
   cd "$temporary_release"
-  sha256sum jarvis-api jarvis-config-broker jarvis-codex-broker jarvis-codex-runtime jarvis-claude-worker jarvis-codex-chat-worker jarvis-agent-bundle jarvis-ibkr-broker jarvis-page-reader \
+  sha256sum jarvis-api jarvis-config-broker jarvis-codex-broker jarvis-codex-runtime jarvis-claude-worker jarvis-codex-chat-worker jarvis-agent-bundle jarvis-ibkr-broker jarvis-page-reader jarvis-copier-broker jarvis-signal-ingest \
     jarvis jarvis-core-admin jarvis-core-admin.desktop jarvis-core-admin.png \
     jarvis-core-admin.version update-core-release jarvis-models jarvis-credentials jarvis-backup jarvis-housekeeping \
     com.hawkeynl.jarvis.devices.policy \
