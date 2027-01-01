@@ -2,8 +2,8 @@
 //! the limits. One connection per request over its peer-uid checked socket.
 //!
 //! [`Request`] is everything Core can send: reads, a halt, the two requests an
-//! owner device signs, an entry, which only the worker makes, and one
-//! follow-up: the cancel of resting entries after a stop.
+//! owner device signs, and the entries, follow-ups and cancels after a stop
+//! that only the workers make.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +33,8 @@ const HAND_OVER_LIMIT: Duration = Duration::from_secs(1);
 /// For a free slot; nothing is sent without one.
 const SLOT_WAIT: Duration = Duration::from_secs(5);
 /// Connections for reads and signed requests, of the 8 the broker gives Core.
-/// Halts take none of these, nor do orders and follow-ups: the worker has at
-/// most one of each at a time.
+/// Halts take none of these, nor do entries, follow-ups and cancels: each has
+/// its own worker with at most one at a time.
 const SLOTS: usize = 2;
 /// A request that timed out may still hold its connection slot in the broker,
 /// so ours stays taken too.
@@ -80,6 +80,7 @@ enum Request<'a> {
         strategy_id: &'a StrategyId,
         environment: Environment,
         message_id: &'a MessageId,
+        followup_id: Option<&'a MessageId>,
     },
     Open {
         request: &'a OpenRequest,
@@ -89,8 +90,9 @@ enum Request<'a> {
     },
 }
 
-/// The one follow-up Core sends. `Link::Delete` lets the broker carry out
-/// nothing but a cancel, which leaves the position and its exits alone.
+/// What Core sends for every trade of a stopped channel. `Link::Delete` lets
+/// the broker carry out nothing but a cancel, which leaves the position and
+/// its exits alone.
 fn stop_cancel(
     strategy_id: StrategyId,
     environment: Environment,
@@ -126,6 +128,26 @@ impl OpenAnswer {
                 is_of(trade, &self.strategy_id, &self.message_id)
             }
             OpenReply::Rejected { .. } => true,
+        };
+        confirm(ours, reply)
+    }
+}
+
+/// The answer to a follow-up that was handed over.
+pub struct FollowupAnswer {
+    stream: UnixStream,
+    strategy_id: StrategyId,
+    target: MessageId,
+}
+
+impl FollowupAnswer {
+    pub async fn wait(self) -> Result<FollowupReply, BrokerFailure> {
+        let reply = timeout(ORDER_ANSWER_LIMIT, receive(self.stream))
+            .await
+            .unwrap_or(Err(BrokerFailure::TimedOut))?;
+        let ours = match &reply {
+            FollowupReply::Applied { trade, .. } => is_of(trade, &self.strategy_id, &self.target),
+            _ => true,
         };
         confirm(ours, reply)
     }
@@ -228,17 +250,20 @@ impl BrokerClient {
         Ok(symbols)
     }
 
-    /// What became of an entry, from the broker's ledger.
+    /// What became of an entry, and whether `followup` on it was handled, from
+    /// the broker's ledger.
     pub async fn trade(
         &self,
         strategy_id: &StrategyId,
         environment: Environment,
         message_id: &MessageId,
+        followup: Option<&MessageId>,
     ) -> Result<TradeReply, BrokerFailure> {
         let request = Request::Trade {
             strategy_id,
             environment,
             message_id,
+            followup_id: followup,
         };
         let reply: TradeReply = self.call(&request).await?;
         let trade = reply.trade.as_ref();
@@ -267,6 +292,34 @@ impl BrokerClient {
             })
     }
 
+    /// Hand over a follow-up, as [`Self::open`] does an order. Safe to repeat
+    /// with the same id.
+    pub async fn followup(
+        &self,
+        request: &FollowupRequest,
+    ) -> Result<FollowupAnswer, BrokerFailure> {
+        // Simulation only, also if a caller forgets.
+        if request.environment != Environment::Simulation {
+            return Err(BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled));
+        }
+        self.hand_over_followup(request).await
+    }
+
+    async fn hand_over_followup(
+        &self,
+        request: &FollowupRequest,
+    ) -> Result<FollowupAnswer, BrokerFailure> {
+        let line = to_line(&Request::Followup { request })?;
+        timeout(HAND_OVER_LIMIT, send(&self.socket, self.uid, &line))
+            .await
+            .unwrap_or(Err(BrokerFailure::Unknown))
+            .map(|stream| FollowupAnswer {
+                stream,
+                strategy_id: request.strategy_id.clone(),
+                target: request.target_message_id.clone(),
+            })
+    }
+
     /// Cancel the resting entries of one trade, after a stop. Safe to repeat
     /// with the same `id`.
     pub async fn cancel_entries(
@@ -278,19 +331,7 @@ impl BrokerClient {
         posted_at_ms: u64,
     ) -> Result<FollowupReply, BrokerFailure> {
         let request = stop_cancel(strategy_id, environment, target, id, posted_at_ms);
-        let line = to_line(&Request::Followup { request: &request })?;
-        let reply = timeout(ORDER_ANSWER_LIMIT, async {
-            receive(send(&self.socket, self.uid, &line).await?).await
-        })
-        .await
-        .unwrap_or(Err(BrokerFailure::TimedOut))?;
-        let ours = match &reply {
-            FollowupReply::Applied { trade, .. } => {
-                is_of(trade, &request.strategy_id, &request.target_message_id)
-            }
-            _ => true,
-        };
-        confirm(ours, reply)
+        self.hand_over_followup(&request).await?.wait().await
     }
 
     async fn call<T>(&self, request: &Request<'_>) -> Result<T, BrokerFailure>
@@ -480,6 +521,7 @@ mod tests {
                 strategy_id,
                 environment,
                 message_id,
+                followup_id: Some(message_id),
             },
             Request::Open { request: &order },
             Request::Followup { request: &cancel },
@@ -591,6 +633,20 @@ mod tests {
         let off = BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled);
         assert_eq!(refused, Some(off));
         assert!(client.open(&order("simulation")).await.is_ok());
+        let followup = |environment| {
+            let id = |text: &str| MessageId::try_from(text.to_owned()).unwrap();
+            let strategy = StrategyId::try_from("dc-11".to_owned()).unwrap();
+            stop_cancel(strategy, environment, id("21"), id("22"), 1)
+        };
+        let refused = client.followup(&followup(Environment::Production)).await;
+        assert_eq!(
+            refused.err(),
+            Some(BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled))
+        );
+        assert!(client
+            .followup(&followup(Environment::Simulation))
+            .await
+            .is_ok());
         // The first thing that arrives is the second order.
         assert!(received.recv().await.unwrap().contains("simulation"));
     }

@@ -310,7 +310,9 @@ pub struct NewFollowup {
     pub id: String,
     /// The message that asks for it: of an edited or deleted entry the entry.
     pub message_id: String,
-    pub target_message_id: String,
+    /// The entry of its trade. Without one it has to be added with a reason.
+    #[serde(default)]
+    pub target_message_id: Option<String>,
     pub channel_id: String,
     pub environment: Environment,
     pub link: Link,
@@ -340,6 +342,8 @@ pub struct Followup {
     pub left_out: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub t_added: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub t_first_sent: Option<OffsetDateTime>,
     /// The last attempt.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub t_sent: Option<OffsetDateTime>,
@@ -471,7 +475,7 @@ const DISPATCH_FIELDS: &str = "record::id(id) AS id, message_id, channel_id, env
      result, reason, config_version, intent, trade, t_sent, t_reply";
 const FOLLOWUP_FIELDS: &str = "record::id(id) AS id, message_id, target_message_id, channel_id, \
      environment, link, actions, config_version, posted_at, edited_at, result, reason, left_out, \
-     t_added, t_sent";
+     t_added, t_first_sent, t_sent";
 
 /// Run `query` with the record `$rid` and `bindings`, and check every
 /// statement.
@@ -1176,6 +1180,7 @@ pub async fn followup_target(db: &Database, message_id: &str) -> Result<Option<S
         db,
         "SELECT VALUE target_message_id FROM (SELECT target_message_id, t_added \
          FROM copier_followups WHERE message_id = $id AND link IN ['reply', 'last_signal'] \
+         AND target_message_id != NONE \
          ORDER BY t_added DESC LIMIT 1)",
         json!({"id": message_id}),
     )
@@ -1191,8 +1196,9 @@ pub async fn mark_followup_sent(db: &Database, id: &str, at: OffsetDateTime) -> 
         db,
         "copier_followups",
         id,
-        "result = 'outcome_unknown', t_sent = <datetime>$at",
-        "result IN ['pending', 'outcome_unknown'] AND reason = NONE",
+        "result = 'outcome_unknown', t_sent = <datetime>$at, \
+         t_first_sent = t_first_sent ?? <datetime>$at",
+        "result IN ['pending', 'outcome_unknown'] AND reason = NONE AND target_message_id != NONE",
         json!({"at": rfc3339(at)?}),
     )
     .await
@@ -1227,6 +1233,23 @@ pub async fn skip_followups(db: &Database, message_id: &str, reason: &str) -> Re
     Ok(())
 }
 
+/// Give up one follow-up. One on its way is not sent again.
+pub async fn skip_followup(db: &Database, id: &str, reason: &str) -> Result<bool> {
+    change_in(
+        db,
+        "copier_followups",
+        id,
+        "result = IF result = 'pending' THEN 'skipped' ELSE result END, reason = $reason",
+        "result IN ['pending', 'outcome_unknown'] AND reason = NONE",
+        json!({"reason": reason}),
+    )
+    .await
+}
+
+/// A list of what was left out that does not fit its column.
+pub const LEFT_OUT_TOO_LONG: &str = "left_out_too_long";
+const MAX_LEFT_OUT: usize = 2048;
+
 /// What became of a follow-up that left. The first outcome counts. One that
 /// never left is skipped, with the reason.
 pub async fn settle_followup(
@@ -1238,11 +1261,17 @@ pub async fn settle_followup(
     at: OffsetDateTime,
 ) -> Result<bool> {
     let left_out = serde_json::to_string(left_out).map_err(|_| CopierStoreError::InvalidData)?;
+    // It must never keep the row open.
+    let (left_out, reason) = match left_out.len() {
+        0..=MAX_LEFT_OUT => (Some(left_out), reason),
+        _ => (None, Some(LEFT_OUT_TOO_LONG)),
+    };
     change_in(
         db,
         "copier_followups",
         id,
-        "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at",
+        "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at, \
+         notified_at = IF $result = 'handled' THEN notified_at ELSE NONE END",
         "result = 'outcome_unknown'",
         json!({"result": result, "reason": reason, "left_out": left_out, "at": rfc3339(at)?}),
     )
@@ -1260,6 +1289,51 @@ pub async fn open_followups(db: &Database) -> Result<Vec<Followup>> {
         json!({}),
     )
     .await
+}
+
+/// Every version of a message as a follow-up.
+pub async fn followups_of(db: &Database, message_id: &str) -> Result<Vec<Followup>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {FOLLOWUP_FIELDS} FROM copier_followups WHERE message_id = $id \
+             ORDER BY t_added, id"
+        ),
+        json!({"id": message_id}),
+    )
+    .await
+}
+
+/// The follow-ups of the last day the owner was not told about, at most
+/// [`MAX_LIST`].
+pub async fn untold_followups(db: &Database) -> Result<Vec<Followup>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {FOLLOWUP_FIELDS} FROM copier_followups \
+             WHERE t_added > time::now() - 1d AND notified_at = NONE \
+             ORDER BY t_added, id LIMIT {MAX_LIST}"
+        ),
+        json!({}),
+    )
+    .await
+}
+
+/// The owner was told of these follow-ups, or needs not to be. Only while each
+/// is still what it was then.
+pub async fn mark_told(db: &Database, followups: &[&Followup]) -> Result<()> {
+    for row in followups {
+        change_in(
+            db,
+            "copier_followups",
+            &row.request.id,
+            "notified_at = time::now()",
+            "result = $result AND reason = $reason",
+            json!({"result": row.result, "reason": row.reason}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn cursor(db: &Database) -> Result<Option<Cursor>> {
@@ -1491,7 +1565,7 @@ mod tests {
         NewFollowup {
             id: format!("simulation:{id}"),
             message_id: id.split('-').next().unwrap_or(id).into(),
-            target_message_id: target.into(),
+            target_message_id: Some(target.into()),
             channel_id: "11".into(),
             environment: Environment::Simulation,
             link: Link::Reply,
@@ -2421,6 +2495,49 @@ mod tests {
         skip_followups(&db, "7", "deleted").await?;
         assert!(!mark_followup_sent(&db, "simulation:7", now).await?);
         assert!(settle_followup(&db, "simulation:7", "duplicate", None, &[], now).await?);
+
+        // A list that is too long does not keep the row open.
+        let long = vec![left_out[0]; 40];
+        add_followup(&db, &reply("8", "1", now), None).await?;
+        assert!(mark_followup_sent(&db, "simulation:8", now).await?);
+        assert!(settle_followup(&db, "simulation:8", "applied", None, &long, now).await?);
+        let row = &followups_of(&db, "8").await?[0];
+        assert_eq!(state(row), is("applied", LEFT_OUT_TOO_LONG));
+        assert_eq!((&row.left_out, row.t_first_sent), (&None, Some(now)));
+
+        // Given up once, and told once; an outcome after that is told again.
+        add_followup(&db, &reply("9", "1", now), None).await?;
+        let id = "simulation:9";
+        assert!(mark_followup_sent(&db, id, now).await?);
+        assert!(mark_followup_sent(&db, id, later).await?);
+        assert!(skip_followup(&db, id, "gave_up").await?);
+        assert!(!skip_followup(&db, id, "late").await?);
+        let untold = || async {
+            let rows = untold_followups(&db).await.unwrap();
+            rows.into_iter().find(|row| row.request.id == id)
+        };
+        let row = untold().await.unwrap();
+        assert_eq!(state(&row), is(OUTCOME_UNKNOWN, "gave_up"));
+        assert_eq!((row.t_first_sent, row.t_sent), (Some(now), Some(later)));
+        let changed = Followup {
+            reason: None,
+            ..row.clone()
+        };
+        mark_told(&db, &[&changed]).await?;
+        assert!(untold().await.is_some());
+        mark_told(&db, &[&row]).await?;
+        assert!(untold().await.is_none());
+        assert!(settle_followup(&db, id, "applied", None, &left_out, later).await?);
+        assert!(untold().await.is_some());
+
+        // Without a target it is kept, and never sent.
+        let unclear = NewFollowup {
+            target_message_id: None,
+            ..reply("10", "1", now)
+        };
+        let row = add_followup(&db, &unclear, Some("gap")).await?;
+        assert_eq!(row.request, unclear);
+        assert_eq!(followup_target(&db, "10").await?, None);
 
         // Changes of an entry each count, and leave its own row alone. Only an
         // earlier edit that did not leave is replaced.

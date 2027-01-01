@@ -2,7 +2,6 @@
 //! equal to the channels that are active or have an open trade, records what
 //! each message was read as, and queues its entry for the worker, if there is
 //! one. A follow-up gets a row that says what has to be sent, or why not.
-// ponytail: nothing sends those rows yet.
 //!
 //! The cursor moves only after an event is recorded. On any failure the reader
 //! reconnects from the saved cursor, so an event can come twice but is never
@@ -175,6 +174,7 @@ impl Reader {
                 };
                 self.drop_waiting(Waiting::All, "gap").await?;
                 bounded(store::save_cursor(&self.db, &cursor)).await?;
+                copier.messages_missed();
                 cursor
             }
         };
@@ -249,6 +249,7 @@ impl Reader {
                 cursor.last_gap_at = later(Some(cursor));
             }
         }
+        self.copier.messages_missed();
         cursor.seq = gap.seq;
         bounded(store::save_cursor(&self.db, cursor)).await
     }
@@ -289,6 +290,7 @@ impl Reader {
             // Otherwise it gets its tries again.
             self.failed = (Uuid::nil(), 0, 0);
             self.channel_gap(cursor, &channel_id, seq).await?;
+            self.copier.messages_missed();
             tracing::error!(
                 seq,
                 "a copier message could not be stored; skipped with a gap"
@@ -318,6 +320,7 @@ impl Reader {
         match followup {
             Some((followup, reason)) => {
                 store::add_followup(&self.db, &followup, reason).await?;
+                self.copier.followups.notify_one();
             }
             None if first => {}
             // Fetched again, and nothing says that the text changed.
@@ -459,11 +462,11 @@ impl Reader {
         let now = OffsetDateTime::now_utc();
 
         let mut followup = None;
-        if let (Some(target), Some((version, actions))) =
-            (&target, readings.followup(trade_version))
-        {
+        if let Some((version, actions)) = readings.followup(trade_version) {
             let reason = if disagree {
                 Some(DISAGREE)
+            } else if no_target.is_some() {
+                no_target
             } else if let Some(wanted) = trade_version {
                 if wanted != version {
                     Some(readings.why_not(wanted))
@@ -473,7 +476,7 @@ impl Reader {
                     None
                 }
             } else {
-                let rows = store::dispatches(&self.db, std::slice::from_ref(target)).await?;
+                let rows = store::dispatches(&self.db, target.as_slice()).await?;
                 let traded = rows.iter().any(|row| row.trade.is_some());
                 Some(if traded {
                     "no_open_trade"
@@ -554,7 +557,7 @@ struct Read {
 }
 
 /// An error that is not about the config itself has to be tried again.
-fn refused(error: ApprovalError) -> Result<(), ReadError> {
+pub(super) fn refused(error: ApprovalError) -> Result<(), ReadError> {
     match error {
         ApprovalError::Store(error) if error.is_unavailable() => Err(error.into()),
         ApprovalError::Unavailable => Err(ReadError::Database("device key unavailable".into())),

@@ -2,11 +2,11 @@
 //! about them up to date. Simulation only: [`open_request`], the one place
 //! that makes an order, refuses production.
 //!
-//! Two tasks. The sender hands over one entry at a time and waits for its
-//! outcome. The keeper asks the broker about everything that has not ended and
-//! cancels what a stopped channel left resting, also while the sender waits.
-//! A lost answer is never guessed: the broker is asked before anything is sent
-//! again.
+//! Three tasks, of which [`followups`] is one. The sender hands over one entry
+//! at a time and waits for its outcome. The keeper asks the broker about
+//! everything that has not ended and cancels what a stopped channel left
+//! resting, also while the sender waits. A lost answer is never guessed: the
+//! broker is asked before anything is sent again.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use super::broker::{BrokerClient, BrokerFailure};
 use super::config::ApprovedConfig;
+use super::followups;
 use super::reader::{bounded, caught, is_news, ReadError};
 use super::store::{self, CopierStoreError, Dispatch, Environment, NewDispatch, Settled, Waiting};
 use super::{Copier, CLOCK_DIFFERENCE};
@@ -41,19 +42,20 @@ const ATTEMPT_OVER: time::Duration =
     time::Duration::seconds(MAX_AGE.whole_seconds() + 2 * CLOCK_DIFFERENCE.whole_seconds());
 const QUEUE: usize = 32;
 /// For loading the config with the gate held.
-const LOAD_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const LOAD_LIMIT: Duration = Duration::from_secs(2);
 /// For one write with the gate held.
-const WRITE_LIMIT: Duration = Duration::from_secs(1);
-/// Between two tries of one entry.
-const RETRY: Duration = Duration::from_secs(2);
+pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(1);
+/// Between two tries of one entry or follow-up.
+pub(super) const RETRY: Duration = Duration::from_secs(2);
 /// Between two rounds of the keeper, and right after a stop.
-const ROUND: Duration = Duration::from_secs(15);
+pub(super) const ROUND: Duration = Duration::from_secs(15);
 const STOP_ROUND: Duration = Duration::from_secs(3);
 
 /// How patient the keeper is. The tests have less time.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// After this long the owner hears that a stop or a halt is not confirmed.
+    /// After this long the owner hears that a stop, a halt or a follow-up is
+    /// not confirmed.
     pub unconfirmed: Duration,
     /// After this long the owner hears that the broker does not answer.
     pub silence: Duration,
@@ -97,11 +99,11 @@ pub(super) fn row_id(message_id: &str, edited_at: Option<OffsetDateTime>) -> Str
     }
 }
 
-fn ms(at: OffsetDateTime) -> u64 {
+pub(super) fn ms(at: OffsetDateTime) -> u64 {
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or_default()
 }
 
-fn strategy(channel_id: &str) -> Option<StrategyId> {
+pub(super) fn strategy(channel_id: &str) -> Option<StrategyId> {
     StrategyId::try_from(format!("dc-{channel_id}")).ok()
 }
 
@@ -172,6 +174,7 @@ pub fn start(
         notifier,
     };
     tokio::spawn(desk.clone().send(entries));
+    tokio::spawn(followups::Sender::new(desk.clone(), limits).run());
     tokio::spawn(Keeper::new(desk, limits).run());
 }
 
@@ -223,7 +226,7 @@ fn look(reply: TradeReply, sent_at: OffsetDateTime) -> Look {
 }
 
 /// Whether the broker may do the same request later.
-fn is_passing(failure: BrokerFailure) -> bool {
+pub(super) fn is_passing(failure: BrokerFailure) -> bool {
     match failure {
         BrokerFailure::Refused(error) => matches!(
             error,
@@ -237,7 +240,7 @@ fn is_passing(failure: BrokerFailure) -> bool {
 }
 
 /// The fixed code of a broker answer.
-fn code(answer: impl Serialize) -> String {
+pub(super) fn code(answer: impl Serialize) -> String {
     match serde_json::to_value(answer) {
         Ok(Value::String(code)) => code,
         Ok(answer) => answer["code"].as_str().unwrap_or("unknown").to_owned(),
@@ -256,11 +259,11 @@ enum Next {
 }
 
 #[derive(Clone)]
-struct Desk {
-    db: Database,
-    copier: Arc<Copier>,
-    broker: Arc<BrokerClient>,
-    notifier: Notifier,
+pub(super) struct Desk {
+    pub db: Database,
+    pub copier: Arc<Copier>,
+    pub broker: Arc<BrokerClient>,
+    pub notifier: Notifier,
 }
 
 impl Desk {
@@ -414,7 +417,8 @@ impl Desk {
         let strategy = strategy(&row.channel_id).ok_or(invalid)?;
         let message = MessageId::try_from(row.message_id.clone()).map_err(|_| invalid)?;
         let environment = wire(row.environment);
-        let reply = self.broker.trade(&strategy, environment, &message).await?;
+        let reply = self.broker.trade(&strategy, environment, &message, None);
+        let reply = reply.await?;
         Ok(look(reply, row.t_sent))
     }
 
@@ -442,7 +446,7 @@ impl Desk {
 
     /// Whether the alert is on its way, `None` while it is unknown whose
     /// phones it is for.
-    async fn alert(&self, alert: CopierAlert) -> Option<bool> {
+    pub async fn alert(&self, alert: CopierAlert) -> Option<bool> {
         let event = NotifyEvent::Copier(alert);
         match timeout(LOAD_LIMIT, jarvis_identity::first_user(&self.db)).await {
             Ok(Ok(Some(owner))) => Some(self.notifier.notify_user(event, owner.id)),
@@ -828,12 +832,12 @@ impl StopCancel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
 
-    fn desk() -> Desk {
+    pub(in crate::copier) fn desk() -> Desk {
         Desk {
             db: Database::init(),
             copier: Arc::new(Copier::new(crate::copier::ingest::IngestClient::new(

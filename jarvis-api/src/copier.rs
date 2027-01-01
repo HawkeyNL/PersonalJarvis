@@ -7,6 +7,7 @@
 
 pub mod broker;
 pub mod config;
+mod followups;
 pub mod gate;
 pub mod ingest;
 pub mod link;
@@ -59,6 +60,11 @@ pub struct Copier {
     caught_up: AtomicBool,
     /// Wakes the worker that follows the trades.
     attention: Notify,
+    /// Wakes the one that sends follow-ups.
+    followups: Notify,
+    /// Messages may be missing, and that one has not seen it yet.
+    // ponytail: in memory, so a crash right after a gap loses the notice.
+    missed: AtomicBool,
     /// The owner asked for a halt and that worker has not seen it yet.
     /// 1: asked, 2: and the broker said that it halted.
     halt_asked: AtomicU8,
@@ -117,6 +123,8 @@ impl Copier {
             entries: OnceLock::new(),
             caught_up: AtomicBool::new(false),
             attention: Notify::new(),
+            followups: Notify::new(),
+            missed: AtomicBool::new(false),
             halt_asked: AtomicU8::new(0),
         }
     }
@@ -127,6 +135,11 @@ impl Copier {
 
     fn set_caught_up(&self, caught_up: bool) {
         self.caught_up.store(caught_up, Ordering::Release);
+    }
+
+    fn messages_missed(&self) {
+        self.missed.store(true, Ordering::Release);
+        self.followups.notify_one();
     }
 
     /// The active channels may have changed. Never waits: the reader brings
