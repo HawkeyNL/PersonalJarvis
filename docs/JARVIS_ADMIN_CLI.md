@@ -1065,6 +1065,19 @@ The updater prints `WARNING jarvis-copier-broker.service ran before and does not
 run now` when a service did not come back. The update itself then stays in place:
 Core works, but nothing is copied or watched. Follow the commands in the message.
 
+**A drop-in of your own that is refused** stops an update before it replaces a
+unit or switches the release. You see
+`conflicting release-owned directive Environment in administrator drop-in <file>`
+and then `managed unit installation failed`. A drop-in that sets
+`JARVIS_COPIER_LIVE_ENABLED` is one of these: live trading is not supported yet.
+The check runs only at an install, repair or update and in `verify-home-node`, not
+when you make the file. Remove the file and run `sudo systemctl daemon-reload`.
+
+The refused release stays on disk. A retry of `sudo jarvis update` with the same
+version then says `release directory already exists` and names the directory: remove
+exactly that one first. After `sudo jarvis update --migrate` you do not remove it:
+run the same command again.
+
 **When an update fails**, the updater prints `activation failed; restoring previous
 release and unit policy` and puts the previous release back, and the broker that
 ran restarts in its old version. Nothing in the broker's own files is put back.

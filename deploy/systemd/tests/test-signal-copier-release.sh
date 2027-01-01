@@ -69,7 +69,9 @@ done
 absent '^[^#].*(weex-live|weex-prod|JARVIS_COPIER_LIVE_ENABLED)' "$broker" "$ingest"
 
 # Install and update create the identities but never enable or start a copier
-# service; `try-restart` of a running one is allowed.
+# service; `try-restart` of a running one is allowed. This sees only a literal
+# unit name on the same line as systemctl; the updater, which uses a variable,
+# is also checked by what it runs in test-update-core-release.sh.
 grep -Fq 'for copier_user in jarvis-copier jarvis-ingest; do' "$units/install-home-node-core.sh"
 starts='systemctl (.* )?(enable|reenable|start|restart) .*jarvis-(copier-broker|signal-ingest)'
 for command in 'enable --now' start restart '--no-block start'; do
@@ -89,13 +91,19 @@ chmod 0755 "$stub"
 for name in jarvis-copier-broker jarvis-signal-ingest; do
     sed "s#^ExecStart=/opt/jarvis/current/$name\$#ExecStart=$stub#" \
         "$units/$name.service" > "$fixture/$name.service"
-    if ! verification=$(systemd-analyze verify "$fixture/$name.service" 2>&1); then
-        residual=$(printf '%s\n' "$verification" | sed \
-            -e '/^Failed to turn off SO_PASSRIGHTS on user lookup socket, ignoring: Operation not permitted$/d' \
-            -e '/^Failed to enable SO_PASSCRED on handoff timestamp socket: Operation not permitted$/d')
-        [[ -z $residual ]] || { printf '%s\n' "$verification" >&2; exit 1; }
+    verified=true
+    verification=$(systemd-analyze verify "$fixture/$name.service" 2>&1) || verified=false
+    # An ignored directive is only a warning with exit code 0, so any output
+    # fails, except two lines of a local sandbox.
+    residual=$(sed \
+        -e '/^Failed to turn off SO_PASSRIGHTS on user lookup socket, ignoring: Operation not permitted$/d' \
+        -e '/^Failed to enable SO_PASSCRED on handoff timestamp socket: Operation not permitted$/d' <<< "$verification")
+    [[ -z $residual && ( $verified == true || -n $verification ) ]] || {
+        printf 'systemd-analyze verify failed for %s:\n%s\n' "$name" "$verification" >&2
+        exit 1
+    }
+    [[ $verified == true ]] ||
         echo 'systemd-analyze verify restricted by local sandbox; static unit checks completed'
-    fi
 done
 
 release=$fixture/release
@@ -147,7 +155,7 @@ done
 printf '%s\n' "$declared" > "$release/release.json"
 for name in jarvis-copier-broker jarvis-signal-ingest; do
     printf '# tamper\n' >> "$release/$name"
-    rejected "a tampered $name" 'checksum'
+    rejected "a tampered $name" 'release artifact checksum verification failed'
     install -m 0755 "$stub" "$release/$name"
     chmod 0777 "$release/$name"
     checksums
@@ -160,8 +168,8 @@ for name in jarvis-copier-broker jarvis-signal-ingest; do
     checksums
     rejected "a missing $name unit" "managed unit is missing or unsafe: $name.service"
     mv -- "$fixture/saved-service" "$release/systemd-$name.service"
+    checksums
 done
-checksums
 "$release/manage-systemd-units" validate-artifacts "$release"
 
 # A release from before the copier stays valid without it.
