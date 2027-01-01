@@ -28,7 +28,7 @@ use std::{
     future::Future,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant},
@@ -57,6 +57,8 @@ use crate::{
     MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
     TradePhase,
 };
+
+pub mod release;
 
 /// Largest accepted difference between the local and the WEEX clock.
 const MAX_SKEW_MS: u64 = 2_000;
@@ -102,8 +104,14 @@ pub struct Timing {
     /// Watchdog interval, doubled per failed pass up to `max_tick`.
     pub tick: Duration,
     pub max_tick: Duration,
-    /// Between two reads of the balance for Status.
+    /// Between two reads of the balance for Status, and between two looks
+    /// for trades the owner ended.
     pub balance: Duration,
+    /// How long an order must be overdue before the owner may end its trade.
+    pub release_stuck: Duration,
+    /// Shortest and longest time between the two requests that end it.
+    pub release_gap: Duration,
+    pub release_valid: Duration,
 }
 
 impl Default for Timing {
@@ -117,6 +125,9 @@ impl Default for Timing {
             tick: Duration::from_secs(5),
             max_tick: Duration::from_secs(30),
             balance: Duration::from_secs(60),
+            release_stuck: Duration::from_secs(600),
+            release_gap: Duration::from_secs(30),
+            release_valid: Duration::from_secs(600),
         }
     }
 }
@@ -138,6 +149,11 @@ pub struct Desk {
     /// The last one with a USDT row. For Status only: every order is sized
     /// on a balance read for it.
     balance: Mutex<Option<AccountBalance>>,
+    /// WEEX refused the key at the last balance read.
+    key_refused: AtomicBool,
+    offer: Mutex<Option<release::Offer>>,
+    /// When trades the owner ended were last looked for.
+    released_read_ms: AtomicU64,
     pub timing: Timing,
 }
 
@@ -172,6 +188,9 @@ impl Desk {
             wake: Notify::new(),
             wake_entries: Notify::new(),
             balance: Mutex::new(None),
+            key_refused: AtomicBool::new(false),
+            offer: Mutex::new(None),
+            released_read_ms: AtomicU64::new(0),
             timing: Timing::default(),
         })
     }
@@ -183,6 +202,10 @@ impl Desk {
     /// The balance as last read.
     pub fn balance(&self) -> Option<AccountBalance> {
         *self.balance.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_key_refused(&self) -> bool {
+        self.key_refused.load(Ordering::SeqCst)
     }
 
     pub fn is_reconciled(&self) -> bool {
@@ -272,7 +295,10 @@ impl From<WeexError> for Refused {
     fn from(error: WeexError) -> Self {
         // WEEX errors never carry credentials, headers or bodies.
         tracing::warn!(%error, "WEEX call failed before an entry");
-        Self::Broker(BrokerError::ExchangeUnavailable)
+        Self::Broker(match error {
+            WeexError::KeyRefused(_) => BrokerError::CredentialsRefused,
+            _ => BrokerError::ExchangeUnavailable,
+        })
     }
 }
 
@@ -524,6 +550,8 @@ impl Trader<'_> {
             tp1_moves: 0,
             late_stop: false,
             read_since_start: true,
+            read_at_ms: None,
+            stop_confirmed_at_ms: None,
             tps: request.intent.tps.clone(),
             risk: plan.risk,
             taker_fee,
@@ -568,6 +596,7 @@ impl Trader<'_> {
             closed_at_ms: None,
             realized_pnl: None,
             issue: None,
+            ended_by_owner: None,
         };
         self.place_legs(&mut trade, &plan, &mandate).await;
 
@@ -632,7 +661,10 @@ impl Trader<'_> {
 
     /// Equity (an unrealised loss counts, a gain does not) and free balance.
     async fn equity(&self) -> Result<(Decimal, Decimal), WeexError> {
-        let balances = self.client.balances().await?;
+        let balances = self.client.balances().await;
+        let refused = matches!(balances, Err(WeexError::KeyRefused(_)));
+        self.desk.key_refused.store(refused, Ordering::SeqCst);
+        let balances = balances?;
         let usdt = balances.iter().find(|b| b.asset == "USDT").and_then(|b| {
             let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
             Some((b.balance.checked_add(unrealized)?, b.available_balance))
@@ -1110,6 +1142,9 @@ impl Trader<'_> {
         if let Err(error) = self.cancel_late_stops().await {
             tracing::warn!(%error, "late stop-loss orders not checked");
         }
+        if let Err(error) = self.watch_released().await {
+            tracing::warn!(%error, "trades ended by the owner not looked for");
+        }
         self.desk.ledger().archive(clock_ms());
         ok
     }
@@ -1183,7 +1218,11 @@ impl Trader<'_> {
         let result = self.sync_steps(trade).await;
         // Compared with what is written, not with the state before: the steps
         // write in between.
-        let written = self.desk.ledger().ledger().find(&trade.key()) == Some(&*trade);
+        let written = {
+            let mut ledger = self.desk.ledger();
+            ledger.note_reads(trade);
+            ledger.ledger().find(&trade.key()) == Some(&*trade)
+        };
         if !written {
             self.save(trade);
         }
@@ -1195,6 +1234,8 @@ impl Trader<'_> {
             return Ok(true);
         }
         let symbol = Symbol::new(&trade.symbol)?;
+        // Not later than the reads below.
+        let started = clock_ms();
         let mut fresh = self.observe(trade, &symbol).await?;
 
         // A position that is gone ends the trade: what fills later is closed.
@@ -1289,6 +1330,7 @@ impl Trader<'_> {
                 }
                 return Ok(false);
             };
+            trade.stop_confirmed_at_ms = Some(started);
             let tidy = self.cancel_old_stops(trade, &listed).await;
             if fresh && !trade.is_mixed() {
                 self.follow_tp1(trade, &listed).await?;
@@ -1324,6 +1366,7 @@ impl Trader<'_> {
     /// when an entry order could not be read: the position is then still
     /// taken over and protected, up to what that order may have filled.
     async fn observe(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let started = clock_ms();
         let positions = self.client.positions().await?;
         let position = OnSymbol::find(trade, &positions);
         let held = position.count > 0;
@@ -1341,7 +1384,10 @@ impl Trader<'_> {
         let confirm = millis(self.desk.timing.confirm);
         let most = most(trade, fresh);
         observe_position(trade, &position, most, clock_ms(), confirm);
-        trade.read_since_start |= fresh;
+        if fresh {
+            trade.read_since_start = true;
+            trade.read_at_ms = Some(started);
+        }
         Ok(fresh)
     }
 
@@ -2198,5 +2244,7 @@ fn covered(trade: &CopiedTrade, orders: &[AlgoOrder], trigger: Decimal) -> Decim
     placed.saturating_add((attached - unfilled).max(Decimal::ZERO))
 }
 
+#[cfg(test)]
+mod fake;
 #[cfg(test)]
 mod tests;

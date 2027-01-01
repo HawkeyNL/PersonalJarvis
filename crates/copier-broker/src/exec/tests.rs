@@ -1,553 +1,21 @@
 //! Order execution against a fake WEEX on loopback, through the real client.
 
-use std::{collections::VecDeque, fs, os::unix::fs::PermissionsExt, str::FromStr};
+use std::{fs, os::unix::fs::PermissionsExt};
 
 use jarvis_signal_template::{EntryPrice, Intent, Side as SignalSide};
 use jarvis_weex::Credentials;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::*;
+use super::{fake::*, *};
 use crate::{
     creds::{self, Clients},
     ledger::ledger_file,
     server::{self, Broker},
     signed::tests::{device, mandate_grant, sign, NO_STATE},
     signed::ResumeGrant,
-    BrokerRequest, TradeReply,
+    BrokerRequest, ReleaseProof, ReleaseRefusal, ReleaseReply, ReleaseRequest, TradeReply,
 };
-
-fn d(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
-
-// ---- fake WEEX ----
-
-/// What the fake does with the next order.
-#[derive(Clone, Copy, PartialEq)]
-enum Place {
-    Normal,
-    /// Executes it and answers 500.
-    LoseReply,
-    /// The same, and the order is later listed without its client id.
-    LoseReplyAndName,
-    /// Answers 500 without executing it.
-    LoseOrder,
-    Reject,
-}
-
-#[derive(Default)]
-struct Fake {
-    clock_offset_ms: i64,
-    price: Decimal,
-    /// `[id, side, size, symbol]`
-    positions: Vec<(u64, String, Decimal, String)>,
-    orders: Vec<Value>,
-    algos: Vec<Value>,
-    leverage: u32,
-    margin: String,
-    separated: String,
-    /// A filled entry gets its own stop order.
-    bracket: bool,
-    reject_stops: bool,
-    ignore_close: bool,
-    place: VecDeque<Place>,
-    /// Part of an IOC order that fills.
-    fill: Decimal,
-    /// Raised as soon as an entry order arrives.
-    halt_on_entry: Option<Arc<HaltSwitch>>,
-    /// Reads that answer 503.
-    fail: Vec<&'static str>,
-    /// The stop of an entry is listed before the entry fills.
-    early_stops: bool,
-    /// The open orders are behind and show none; the history lists them with
-    /// this status.
-    open_in_history: Option<&'static str>,
-    /// Status that a read by order id gives an open order.
-    status_by_id: Option<&'static str>,
-    /// The position list is behind and shows none.
-    hide_positions: bool,
-    /// Stops at another trigger than the signal's are not listed yet.
-    hide_moved_stops: bool,
-    /// The stop triggers just before the conditional orders are next read,
-    /// and WEEX then refuses another one.
-    stop_out: bool,
-    /// With `stop_out`: only half the position is sold, and WEEX refuses one
-    /// stop.
-    half_out: bool,
-    /// The conditional orders cannot be read once a stop was sent.
-    blind_after_stop: bool,
-    /// Balance rows instead of 10000 USDT, and how often they were read.
-    balance: Option<Value>,
-    balance_reads: u32,
-    /// Contracts instead of the usual ones.
-    contracts: Option<Value>,
-    /// Endpoint that answers after 1.5 s.
-    slow: Option<&'static str>,
-    /// Next stop-loss orders answered with a rate limit.
-    rate_limits: u32,
-    /// Next entry cancels answered with a rate limit.
-    cancel_limits: u32,
-    /// Entry cancels answered with a server error.
-    broken_cancels: bool,
-    /// Stop-loss orders cancelled while their side had a position.
-    stops_lost: u32,
-    /// A stop was cancelled while the others did not cover the position.
-    unprotected: bool,
-    /// State-changing calls, in order.
-    log: Vec<String>,
-    /// Bodies of the conditional orders sent.
-    conditionals: Vec<Value>,
-    next_id: u64,
-}
-
-const REJECTED: &str = r#"{"code":-2010,"msg":"refused"}"#;
-
-impl Fake {
-    fn id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
-
-    fn position(&mut self, symbol: &str, side: &str, size: Decimal) -> u64 {
-        if let Some(p) = self
-            .positions
-            .iter_mut()
-            .find(|p| p.1 == side && p.3 == symbol)
-        {
-            p.2 += size;
-            return p.0;
-        }
-        let id = self.id();
-        self.positions
-            .push((id, side.into(), size, symbol.to_owned()));
-        id
-    }
-
-    /// Fill `quantity` of entry order `i`.
-    fn fill_order(&mut self, i: usize, quantity: Decimal) {
-        let order = self.orders[i].clone();
-        let executed = d(order["executedQty"].as_str().unwrap()) + quantity;
-        self.orders[i]["executedQty"] = json!(executed.to_string());
-        self.orders[i]["avgPrice"] = json!(self.price.to_string());
-        if executed == d(order["origQty"].as_str().unwrap()) {
-            self.orders[i]["status"] = json!("FILLED");
-        }
-        let (symbol, side) = (
-            order["symbol"].as_str().unwrap().to_owned(),
-            order["positionSide"].as_str().unwrap().to_owned(),
-        );
-        self.position(&symbol, &side, quantity);
-        if self.bracket {
-            let stop = order["sl"].clone();
-            self.algo(&symbol, &side, "weex-made", &stop, quantity);
-        }
-    }
-
-    fn algo(&mut self, symbol: &str, side: &str, client: &str, trigger: &Value, qty: Decimal) {
-        let id = self.id();
-        let above = d(trigger.as_str().unwrap()) > self.price;
-        let stop = above == (side == "SHORT");
-        self.algos.push(json!({
-            "algoId": id, "clientAlgoId": client, "symbol": symbol, "positionSide": side,
-            "side": if side == "LONG" { "SELL" } else { "BUY" }, "algoStatus": "UNTRIGGERED",
-            "orderType": if stop { "STOP_MARKET" } else { "TAKE_PROFIT_MARKET" },
-            "triggerPrice": trigger, "quantity": qty.to_string(),
-        }));
-    }
-
-    /// The position closes at `price`, as by a triggered stop or a close.
-    fn exit(&mut self, position_id: u64, price: Decimal) {
-        let i = self
-            .positions
-            .iter()
-            .position(|p| p.0 == position_id)
-            .unwrap();
-        let (_, side, size, symbol) = self.positions.remove(i);
-        let id = self.id();
-        self.orders.push(json!({
-            "orderId": id, "clientOrderId": "", "symbol": symbol, "positionSide": side,
-            "side": if side == "LONG" { "SELL" } else { "BUY" }, "status": "FILLED",
-            "origQty": size.to_string(), "executedQty": size.to_string(),
-            "avgPrice": price.to_string(), "reduceOnly": true, "time": clock_ms(),
-        }));
-    }
-
-    /// The take-profit nearest to the entry triggers.
-    fn hit_take_profit(&mut self) {
-        let of = |o: &Value| d(o["triggerPrice"].as_str().unwrap());
-        let targets = self.algos.iter().enumerate();
-        let (i, price) = targets
-            .map(|(i, o)| (i, of(o)))
-            .filter(|(_, trigger)| *trigger > self.price)
-            .min_by_key(|(_, trigger)| *trigger)
-            .unwrap();
-        let order = self.algos.remove(i);
-        self.price = price;
-        self.reduce(d(order["quantity"].as_str().unwrap()), "");
-    }
-
-    /// `quantity` of the only position is sold.
-    fn reduce(&mut self, quantity: Decimal, client: &str) -> u64 {
-        let id = self.id();
-        let side = self.positions[0].1.clone();
-        let part = quantity.min(self.positions[0].2);
-        self.positions[0].2 -= part;
-        self.positions.retain(|p| !p.2.is_zero());
-        self.orders.push(json!({
-            "orderId": id, "clientOrderId": client, "symbol": "BTCUSDT", "positionSide": side,
-            "side": if side == "LONG" { "SELL" } else { "BUY" },
-            "status": "FILLED", "origQty": quantity.to_string(),
-            "executedQty": part.to_string(), "avgPrice": self.price.to_string(),
-            "reduceOnly": true, "time": clock_ms(),
-        }));
-        id
-    }
-
-    /// Triggers and quantities of the stops below the price.
-    fn stops(&self) -> Vec<(Decimal, Decimal)> {
-        self.algos
-            .iter()
-            .map(|o| (&o["triggerPrice"], &o["quantity"]))
-            .map(|(t, q)| (d(t.as_str().unwrap()), d(q.as_str().unwrap())))
-            .filter(|(trigger, _)| *trigger < self.price)
-            .collect()
-    }
-
-    fn is_open(order: &Value) -> bool {
-        order["status"] == "NEW"
-    }
-
-    fn place(&mut self, body: &Value) -> (u16, String) {
-        if let Some(switch) = &self.halt_on_entry {
-            switch.raise(false);
-        }
-        let mode = self.place.pop_front().unwrap_or(Place::Normal);
-        match mode {
-            Place::Reject => return (400, REJECTED.into()),
-            Place::LoseOrder => return (500, String::new()),
-            _ => {}
-        }
-        if body["type"] == "MARKET" {
-            assert_eq!(body["reduceOnly"], true);
-            let side = self.positions[0].1.as_str();
-            let closing = if side == "LONG" { "SELL" } else { "BUY" };
-            assert_eq!(
-                (&body["side"], &body["positionSide"]),
-                (&json!(closing), &json!(side))
-            );
-            let quantity = d(body["quantity"].as_str().unwrap());
-            let id = self.reduce(quantity, body["newClientOrderId"].as_str().unwrap());
-            return match mode {
-                Place::Normal => (200, format!(r#"{{"success":true,"orderId":"{id}"}}"#)),
-                _ => (500, String::new()),
-            };
-        }
-        let id = self.id();
-        self.orders.push(json!({
-            "orderId": id, "clientOrderId": body["newClientOrderId"], "symbol": body["symbol"],
-            "side": body["side"], "positionSide": body["positionSide"], "status": "NEW",
-            "price": body["price"], "origQty": body["quantity"], "executedQty": "0",
-            "avgPrice": "0", "sl": body["slTriggerPrice"], "time": clock_ms(),
-        }));
-        if self.early_stops {
-            let quantity = d(body["quantity"].as_str().unwrap());
-            let stop = body["slTriggerPrice"].clone();
-            self.algo("BTCUSDT", "LONG", "weex-made", &stop, quantity);
-        }
-        if mode == Place::LoseReplyAndName {
-            self.orders.last_mut().unwrap()["clientOrderId"] = json!("");
-        }
-        if body["timeInForce"] == "IOC" {
-            let i = self.orders.len() - 1;
-            let quantity = (d(body["quantity"].as_str().unwrap()) * self.fill).round_dp(4);
-            if quantity > Decimal::ZERO {
-                self.fill_order(i, quantity);
-            }
-            if Self::is_open(&self.orders[i]) {
-                self.orders[i]["status"] = json!("CANCELED");
-            }
-        }
-        match mode {
-            Place::LoseReply | Place::LoseReplyAndName => (500, String::new()),
-            _ => (200, format!(r#"{{"success":true,"orderId":"{id}"}}"#)),
-        }
-    }
-
-    fn handle(&mut self, method: &str, path: &str, query: &str, body: &Value) -> (u16, String) {
-        let param = |name: &str| {
-            query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let order_id = param("orderId").parse::<u64>().ok();
-        let of_symbol = |list: &[Value], open_only: bool| {
-            let found: Vec<&Value> = list
-                .iter()
-                .filter(|o| o["symbol"] == param("symbol").as_str())
-                .filter(|o| !open_only || Self::is_open(o))
-                .collect();
-            (200, json!(found).to_string())
-        };
-        let endpoint = path.strip_prefix("/capi/v3/").unwrap();
-        self.balance_reads += u32::from(endpoint == "account/balance");
-        if method == "GET" && self.fail.contains(&endpoint) {
-            return (503, String::new());
-        }
-        if method != "GET" {
-            self.log.push(match endpoint {
-                "placeTpSlOrder" => body["planType"].as_str().unwrap().to_owned(),
-                _ => format!("{method} {endpoint}"),
-            });
-        }
-        let ok = |id: u64| (200, format!(r#"{{"success":true,"orderId":"{id}"}}"#));
-        let config = json!({
-            "symbol": "BTCUSDT", "marginType": self.margin, "separatedType": self.separated,
-            "isolatedLongLeverage": self.leverage, "isolatedShortLeverage": self.leverage,
-        });
-        match (method, endpoint) {
-            ("GET", "market/time") => {
-                let now = clock_ms().saturating_add_signed(self.clock_offset_ms);
-                (200, json!({ "serverTime": now }).to_string())
-            }
-            ("GET", "market/exchangeInfo") if self.contracts.is_some() => {
-                (200, json!({"symbols": self.contracts}).to_string())
-            }
-            ("GET", "market/exchangeInfo") => (
-                200,
-                json!({"symbols": [{
-                    "symbol": "BTCUSDT", "marginAsset": "USDT", "contractType": "PERPETUAL",
-                    "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
-                    "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
-                }, {
-                    "symbol": "XYZUSDT", "marginAsset": "USDT", "contractType": "OTHER",
-                    "pricePrecision": 1, "quantityPrecision": 4, "maxLeverage": 100,
-                    "takerFeeRate": "0.0006", "minOrderSize": "0.0001", "maxOrderSize": "100",
-                }]})
-                .to_string(),
-            ),
-            ("GET", "market/ticker/bookTicker") => (
-                200,
-                json!([{"symbol": "BTCUSDT", "bidPrice": self.price, "bidQty": "1",
-                    "askPrice": self.price, "askQty": "1"}])
-                .to_string(),
-            ),
-            ("GET", "account/balance") if self.balance.is_some() => {
-                (200, json!(self.balance).to_string())
-            }
-            ("GET", "account/balance") => (
-                200,
-                json!([{"asset": "USDT", "balance": "10000", "availableBalance": "10000"}])
-                    .to_string(),
-            ),
-            ("GET", "account/position/allPosition") => {
-                let list: Vec<Value> = self
-                    .positions
-                    .iter()
-                    .filter(|_| !self.hide_positions)
-                    .map(|p| json!({"id": p.0, "side": p.1, "size": p.2, "symbol": p.3}))
-                    .collect();
-                (200, json!(list).to_string())
-            }
-            ("GET", "account/symbolConfig") => (200, config.to_string()),
-            ("GET", "openOrders") if self.open_in_history.is_some() => (200, "[]".into()),
-            ("GET", "openOrders") => of_symbol(&self.orders, true),
-            ("GET", "order/history") => {
-                let closed: Vec<Value> = self
-                    .orders
-                    .iter()
-                    .filter(|o| !Self::is_open(o) || self.open_in_history.is_some())
-                    .cloned()
-                    .map(|mut o| {
-                        if Self::is_open(&o) {
-                            o["status"] = json!(self.open_in_history);
-                        }
-                        o
-                    })
-                    .collect();
-                of_symbol(&closed, false)
-            }
-            ("GET", "openAlgoOrders") => {
-                if std::mem::take(&mut self.stop_out) {
-                    self.algos.retain(|o| o["orderType"] != "STOP_MARKET");
-                    if self.half_out {
-                        self.reduce(self.positions[0].2 / d("2"), "");
-                    } else {
-                        self.exit(self.positions[0].0, d("49000"));
-                    }
-                    self.reject_stops = true;
-                }
-                let shown = |o: &&Value| {
-                    !self.hide_moved_stops
-                        || o["orderType"] != "STOP_MARKET"
-                        || o["triggerPrice"] == "49000"
-                };
-                let shown: Vec<Value> = self.algos.iter().filter(shown).cloned().collect();
-                of_symbol(&shown, false)
-            }
-            ("GET", "order") => match self
-                .orders
-                .iter()
-                .find(|o| o["orderId"].as_u64() == order_id)
-            {
-                Some(order) => {
-                    let mut order = order.clone();
-                    if let Some(status) = self.status_by_id.filter(|_| Self::is_open(&order)) {
-                        order["status"] = json!(status);
-                    }
-                    (200, order.to_string())
-                }
-                _ => (400, REJECTED.into()),
-            },
-            ("POST", "account/marginType") => {
-                self.margin = "ISOLATED".into();
-                (200, r#"{"code":"200","msg":"success"}"#.into())
-            }
-            ("POST", "account/leverage") => {
-                let text = body["isolatedLongLeverage"].as_str().unwrap();
-                self.leverage = text.parse().unwrap();
-                let mut config = config;
-                config["isolatedLongLeverage"] = json!(text);
-                config["isolatedShortLeverage"] = json!(text);
-                (200, config.to_string())
-            }
-            ("POST", "order") => self.place(body),
-            ("POST", "placeTpSlOrder") => {
-                if self.reject_stops && body["planType"] == "STOP_LOSS" {
-                    self.reject_stops = !self.half_out;
-                    return (400, REJECTED.into());
-                }
-                if self.rate_limits > 0 && body["planType"] == "STOP_LOSS" {
-                    self.rate_limits -= 1;
-                    return (429, String::new());
-                }
-                if self.blind_after_stop && body["planType"] == "STOP_LOSS" {
-                    self.fail.push("openAlgoOrders");
-                }
-                self.conditionals.push(body.clone());
-                let quantity = d(body["quantity"].as_str().unwrap());
-                let (symbol, side) = (
-                    body["symbol"].as_str().unwrap(),
-                    body["positionSide"].as_str().unwrap(),
-                );
-                let client = body["clientAlgoId"].as_str().unwrap();
-                self.algo(symbol, side, client, &body["triggerPrice"], quantity);
-                (
-                    200,
-                    json!([{"success": true, "orderId": self.next_id}]).to_string(),
-                )
-            }
-            ("DELETE", "order") if self.cancel_limits > 0 => {
-                self.cancel_limits -= 1;
-                (429, String::new())
-            }
-            ("DELETE", "order") if self.broken_cancels => (503, String::new()),
-            ("DELETE", "order") => {
-                let by_client = param("origClientOrderId");
-                let found = self
-                    .orders
-                    .iter_mut()
-                    .find(|o| o["orderId"].as_u64() == order_id || o["clientOrderId"] == by_client);
-                match found {
-                    Some(order) if Self::is_open(order) => {
-                        order["status"] = json!("CANCELED");
-                        ok(1)
-                    }
-                    _ => (400, r#"{"code":-1054,"msg":"?"}"#.into()),
-                }
-            }
-            ("DELETE", "algoOrder") => {
-                let algo = self
-                    .algos
-                    .iter()
-                    .position(|o| o["algoId"].as_u64() == order_id);
-                let algo = self.algos.remove(algo.unwrap());
-                let covered: Decimal = self.stops().iter().map(|(_, quantity)| quantity).sum();
-                self.unprotected |= self.positions.iter().any(|p| p.2 > covered);
-                if algo["orderType"] == "STOP_MARKET"
-                    && self
-                        .positions
-                        .iter()
-                        .any(|p| json!(p.1) == algo["positionSide"] && json!(p.3) == algo["symbol"])
-                {
-                    self.stops_lost += 1;
-                }
-                ok(1)
-            }
-            ("POST", "closePositions") => {
-                assert!(body["symbol"].is_string(), "close without a symbol");
-                let id = body["positionId"].as_u64().unwrap();
-                if self.ignore_close {
-                    return (500, String::new());
-                }
-                self.exit(id, self.price);
-                (
-                    200,
-                    json!([{"success": true, "positionId": id}]).to_string(),
-                )
-            }
-            _ => panic!("unexpected call {method} {path}"),
-        }
-    }
-}
-
-async fn serve(fake: Arc<Mutex<Fake>>) -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let fake = fake.clone();
-            tokio::spawn(async move {
-                let mut request = Vec::new();
-                let mut buf = [0; 4096];
-                let (head, body) = loop {
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                        continue;
-                    };
-                    let length = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .map(|v| v.parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if body.len() >= length {
-                        break (head.to_owned(), body.to_owned());
-                    }
-                };
-                let mut words = head.split_whitespace();
-                let (method, target) = (words.next().unwrap(), words.next().unwrap());
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let body = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let slow = fake.lock().unwrap().slow;
-                if slow.is_some_and(|name| path.ends_with(name)) {
-                    tokio::time::sleep(Duration::from_millis(1_500)).await;
-                }
-                let (status, reply) = fake.lock().unwrap().handle(method, path, query, &body);
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-            });
-        }
-    });
-    port
-}
 
 // ---- rig ----
 
@@ -568,6 +36,9 @@ const TIMING: Timing = Timing {
     tick: Duration::from_millis(10),
     max_tick: Duration::from_millis(20),
     balance: Duration::from_millis(50),
+    release_stuck: Duration::from_millis(450),
+    release_gap: Duration::from_millis(50),
+    release_valid: Duration::from_millis(1_000),
 };
 
 fn whole_now() -> OffsetDateTime {
@@ -589,15 +60,7 @@ impl Rig {
     async fn new(change: impl FnOnce(&mut Mandate)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let fake = Arc::new(Mutex::new(Fake {
-            price: d("50000"),
-            margin: "CROSSED".into(),
-            separated: "COMBINED".into(),
-            leverage: 20,
-            bracket: true,
-            fill: Decimal::ONE,
-            ..Fake::default()
-        }));
+        let fake = Arc::new(Mutex::new(Fake::usual()));
         let port = serve(fake.clone()).await;
         let credentials = Credentials::new("k".into(), "s".into(), "p".into()).unwrap();
         let client = Client::loopback(
@@ -1046,6 +509,68 @@ async fn an_unreadable_entry_order_does_not_stop_the_protection() {
     rig.fake().fill_order(0, d("0.01"));
     assert!(!rig.trader().pass().await);
     assert_eq!(rig.trade().protected_qty, d("0.01"));
+}
+
+/// `protected` keeps what was seen last; the two times say how old that is.
+#[tokio::test]
+async fn a_status_says_when_the_stop_was_last_confirmed() {
+    let mut rig = Rig::new(|_| {}).await;
+    let opened = rig.accepted(&range("1")).await;
+    assert!(opened.read_at_ms.is_some() && opened.stop_confirmed_at_ms.is_none());
+    rig.fake().fill_order(0, d("0.01"));
+    rig.passes(2).await;
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let written = || fs::metadata(&path).unwrap().modified().unwrap();
+    // Whether a pass moved the time of the read, and that of the stop.
+    let moves = async |rig: &Rig| {
+        let before = rig.trade().status();
+        rig.passes(1).await;
+        let after = rig.trade().status();
+        assert!(after.protected && after.phase == TradePhase::Open);
+        (
+            after.read_at_ms > before.read_at_ms,
+            after.stop_confirmed_at_ms > before.stop_confirmed_at_ms,
+        )
+    };
+    let unchanged = written();
+    assert_eq!(moves(&rig).await, (true, true));
+    assert_eq!(written(), unchanged);
+
+    for (unreadable, moved) in [
+        (vec!["account/position/allPosition"], (false, false)),
+        (vec!["openAlgoOrders"], (true, false)),
+        (vec!["order", "openOrders", "order/history"], (false, true)),
+    ] {
+        rig.fake().fail = unreadable.clone();
+        for _ in 0..2 {
+            assert_eq!(moves(&rig).await, moved, "{unreadable:?}");
+        }
+        rig.fake().fail.clear();
+        assert_eq!(moves(&rig).await, (true, true), "after {unreadable:?}");
+    }
+
+    // Nothing is known after a restart until WEEX was read.
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let times = |trade: crate::TradeStatus| (trade.read_at_ms, trade.stop_confirmed_at_ms);
+    assert_eq!(times(rig.trade().status()), (None, None));
+    rig.fake().fail = vec!["account/position/allPosition"];
+    rig.passes(1).await;
+    assert_eq!(times(rig.trade().status()), (None, None));
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    let (read, confirmed) = times(rig.trade().status());
+    assert!(read.is_some() && confirmed.is_some());
+
+    // Half covered, and WEEX takes no other stop.
+    for stop in &mut rig.fake().algos {
+        stop["quantity"] = json!("0.005");
+    }
+    rig.fake().reject_stops = true;
+    rig.fake().ignore_close = true;
+    rig.passes(2).await;
+    let trade = rig.trade().status();
+    assert!(!trade.protected && trade.read_at_ms > read);
+    assert_eq!(trade.stop_confirmed_at_ms, confirmed);
 }
 
 #[tokio::test]
@@ -3255,6 +2780,29 @@ async fn the_account_counts_losses_and_open_risk() {
 }
 
 #[tokio::test]
+async fn a_key_that_weex_refuses_opens_nothing() {
+    let rig = Rig::new(|_| {}).await;
+    for (read, status, expected) in [
+        (
+            "account/position/allPosition",
+            401,
+            BrokerError::CredentialsRefused,
+        ),
+        ("account/balance", 403, BrokerError::CredentialsRefused),
+        ("account/balance", 503, BrokerError::ExchangeUnavailable),
+        // Needs no key, so this says nothing about it.
+        ("market/time", 403, BrokerError::ExchangeUnavailable),
+    ] {
+        rig.fake().fail = vec![read];
+        rig.fake().fail_status = status;
+        let reply = rig.open(&market("1")).await;
+        assert_eq!(reply, Err(expected), "{read} {status}");
+    }
+    assert!(rig.fake().log.is_empty(), "nothing was sent");
+    assert!(rig.desk.ledger().ledger().trades.is_empty());
+}
+
+#[tokio::test]
 async fn a_failing_balance_read_is_not_repeated_at_once() {
     let mut rig = Rig::new(|_| {}).await;
     (rig.store, rig.desk) = load(rig.dir.path());
@@ -3332,6 +2880,31 @@ async fn the_service_reads_the_balance_until_it_stops() {
     assert_eq!(broker.simulation.balance().unwrap().equity, d("10000"));
     // No client, so nothing to read.
     assert_eq!(broker.production.balance(), None);
+
+    // WEEX refuses the key, and takes it again.
+    for (status, refused) in [(401, true), (503, false), (403, true), (200, false)] {
+        {
+            let mut fake = fake.lock().unwrap();
+            fake.fail = vec!["account/balance"];
+            fake.fail_status = status;
+            if status == 200 {
+                fake.fail.clear();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let shown = || {
+                broker
+                    .status()
+                    .issues
+                    .contains(&crate::Issue::CredentialsRefused)
+            };
+            while shown() != refused {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .expect("Status does not follow the key");
+    }
 
     // A read in flight does not hold up the stop.
     fake.lock().unwrap().slow = Some("account/balance");
@@ -3499,7 +3072,8 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     trade.message_id = "m".repeat(64).try_into().unwrap();
     trade.symbol = "S".repeat(32);
     trade.tps = vec![Decimal::MIN; jarvis_copier_risk::MAX_TP_LEVELS];
-    trade.issue = Some(TradeIssue::PartialCloseFailed);
+    trade.issue = Some(TradeIssue::AppearedAfterRelease);
+    trade.ended_by_owner = Some(ReleaseProof::OwnerStated);
     let mut status = trade.status();
     let number = d("-0.1234567890123456789012345678");
     status.moving_stop_to = Some(number);
@@ -3507,6 +3081,7 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     (status.filled, status.remaining) = (number, number);
     (status.entry, status.stop_loss) = (number, number);
     (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    (status.stop_confirmed_at_ms, status.read_at_ms) = (Some(u64::MAX), Some(u64::MAX));
     let size = serde_json::to_vec(&status).unwrap().len() + 1;
     assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
 }
@@ -3540,6 +3115,8 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     let loaded = CopiedTrade {
         leverage: before.leverage,
         read_since_start: true,
+        read_at_ms: before.read_at_ms,
+        stop_confirmed_at_ms: before.stop_confirmed_at_ms,
         ..rig.trade()
     };
     assert_eq!(loaded, before);
@@ -4136,4 +3713,333 @@ async fn a_peer_that_may_not_halt_raises_nothing() {
     let served = Served::new(TIMING.tick).await;
     served.connect(CORE + 1, &halt_line(None, true)).await;
     assert!(!served.broker.simulation.halted.is_up() && served.resting());
+}
+
+// ---- release ----
+
+fn release_request(confirm: Option<String>) -> ReleaseRequest {
+    ReleaseRequest {
+        environment: Environment::Simulation,
+        strategy_id: strategy(),
+        message_id: "1".to_string().try_into().unwrap(),
+        symbol: None,
+        side: None,
+        stated: false,
+        confirm,
+    }
+}
+
+impl Rig {
+    fn asked(&self) -> release::Asked<'_> {
+        release::Asked {
+            store: &self.store,
+            desk: &self.desk,
+            client: Some(&self.client),
+            has_key_files: true,
+            running: false,
+        }
+    }
+
+    /// A flatten that waits for an entry order that WEEX never ends. The
+    /// position is gone already.
+    async fn stuck() -> Self {
+        let rig = Self::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let first = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, first);
+        rig.passes(2).await;
+        rig.fake().orders[1]["status"] = json!("CANCELING");
+        rig.halt(true);
+        rig.passes(3).await;
+        tokio::time::sleep(TIMING.release_stuck).await;
+        rig.passes(1).await;
+        assert!(rig.trade().is_open() && rig.fake().positions.is_empty());
+        // The broker tidies these up when a trade ends, so not here. The
+        // owner has to cancel them on WEEX.
+        let left = rig.release(&release_request(None)).await;
+        assert_eq!(left.refusals, [ReleaseRefusal::OrderOpen]);
+        assert!(left.seen.unwrap().conditional_orders > 0);
+        rig.fake().algos.clear();
+        rig
+    }
+
+    async fn release(&self, request: &ReleaseRequest) -> ReleaseReply {
+        self.asked().release(request).await.unwrap()
+    }
+
+    /// Both requests, with the wait between them.
+    async fn released(&self) -> ReleaseReply {
+        let offer = self.release(&release_request(None)).await;
+        assert_eq!(offer.refusals, []);
+        tokio::time::sleep(TIMING.release_gap).await;
+        self.release(&release_request(offer.code)).await
+    }
+}
+
+#[tokio::test]
+async fn the_owner_ends_a_stuck_trade() {
+    let mut rig = Rig::stuck().await;
+    let before = rig.trade();
+    let sent = rig.fake().log.len();
+    let offer = rig.release(&release_request(None)).await;
+    assert!(!offer.released && offer.refusals.is_empty());
+    assert_eq!(offer.proof, ReleaseProof::SeenOnWeex);
+    assert_eq!(offer.assumed_loss, Some(before.risk));
+    assert!(offer.orders[1].unresolved_since_ms.is_some());
+    assert_eq!(rig.trade(), before, "the first request changes nothing");
+    let confirm = release_request(offer.code);
+    let soon = rig.release(&confirm).await;
+    assert_eq!(soon.refusals, [ReleaseRefusal::TooSoon]);
+    tokio::time::sleep(TIMING.release_gap).await;
+    // As a pass in between does.
+    let mut read = rig.trade();
+    read.read_at_ms = Some(clock_ms());
+    rig.desk.ledger().note_reads(&read);
+    let done = rig.release(&confirm).await;
+    assert!(done.released && done.refusals.is_empty(), "{done:?}");
+    assert_eq!(rig.fake().log.len(), sent, "only reads");
+
+    // Also after a restart.
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let trade = rig.trade();
+    assert_eq!(done.trade.as_deref(), Some(&trade.status()));
+    assert_eq!(trade.phase, TradePhase::Closed);
+    assert_eq!(trade.ended_by_owner, Some(ReleaseProof::SeenOnWeex));
+    assert_eq!(trade.realized_pnl, Some(-trade.risk));
+    assert!(!trade.status().entries_resting && !trade.status().reconciling);
+    assert!(rig.trader().pass().await);
+    assert_eq!(rig.fake().log.len(), sent, "its order is left alone");
+    // The flatten ends, and only a device lifts the halt.
+    assert!(rig.desk.halted.is_up());
+    assert!(!rig.enabled());
+    rig.resume().unwrap();
+    let again = rig.open(&market("1")).await.unwrap();
+    assert!(matches!(again, OpenReply::Duplicate { .. }));
+    let again = rig.release(&release_request(None)).await;
+    assert!(again.refusals.contains(&ReleaseRefusal::AlreadyClosed));
+}
+
+#[tokio::test]
+async fn a_release_is_refused_while_anything_is_left() {
+    let rig = Rig::stuck().await;
+    let order = rig.fake().orders[0].clone();
+    let position = (77, "SHORT".to_string(), d("1"), "BTCUSDT".to_string());
+    for (expected, change) in [
+        (
+            ReleaseRefusal::PositionOpen,
+            (|fake, position, _| fake.positions.push(position)) as fn(&mut Fake, _, Value),
+        ),
+        (ReleaseRefusal::OrderOpen, |fake, _, mut order| {
+            order["status"] = json!("NEW");
+            order["orderId"] = json!(900);
+            order["clientOrderId"] = json!("owner");
+            fake.orders.push(order);
+        }),
+        (ReleaseRefusal::OrderOpen, |fake, _, _| {
+            fake.algos.push(json!({"algoId": 901, "symbol": "BTCUSDT"}));
+        }),
+        (ReleaseRefusal::Unreadable, |fake, _, _| {
+            fake.fail = vec!["openOrders"];
+        }),
+    ] {
+        // A code from before does not help.
+        let code = rig.release(&release_request(None)).await.code;
+        assert!(code.is_some());
+        tokio::time::sleep(TIMING.release_gap).await;
+        change(&mut rig.fake(), position.clone(), order.clone());
+        let reply = rig.release(&release_request(code)).await;
+        let is_unreadable = reply.refusals == [ReleaseRefusal::Unreadable];
+        assert!(reply.refusals == [expected] || is_unreadable, "{reply:?}");
+        assert!(rig.trade().is_open(), "{expected:?}");
+        let mut fake = rig.fake();
+        fake.positions.clear();
+        fake.algos.clear();
+        fake.orders.truncate(3);
+        fake.fail.clear();
+    }
+
+    let asked = |change: fn(&mut ReleaseRequest)| {
+        let mut request = release_request(None);
+        change(&mut request);
+        request
+    };
+    let other = asked(|r| r.symbol = Some("ETHUSDT".into()));
+    let reply = rig.release(&other).await;
+    assert_eq!(reply.refusals, [ReleaseRefusal::OtherSymbol]);
+    let production = asked(|r| r.environment = Environment::Production);
+    let reply = rig.release(&production).await;
+    assert_eq!(reply.refusals, [ReleaseRefusal::SimulationOnly]);
+    let busy = release::Asked {
+        running: true,
+        ..rig.asked()
+    };
+    let reply = busy.release(&release_request(None)).await.unwrap();
+    assert_eq!(reply.refusals, [ReleaseRefusal::RequestRunning]);
+
+    // A wrong code, one that is too old, and one from before a change.
+    for case in 0..3 {
+        let mut code = rig.release(&release_request(None)).await.code;
+        tokio::time::sleep(TIMING.release_gap).await;
+        match case {
+            0 => code = Some("00000000".into()),
+            1 => tokio::time::sleep(TIMING.release_valid).await,
+            _ => {
+                let mut trade = rig.trade();
+                trade.close_attempts += 1;
+                assert!(rig.trader().save(&trade));
+            }
+        }
+        let reply = rig.release(&release_request(code)).await;
+        assert_eq!(reply.refusals, [ReleaseRefusal::CodeNotValid], "{case}");
+    }
+    assert!(rig.trade().is_open());
+}
+
+#[tokio::test]
+async fn a_trade_that_can_still_end_by_itself_is_not_released() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let reply = rig.release(&release_request(None)).await;
+    for refusal in [
+        ReleaseRefusal::NotHalted,
+        ReleaseRefusal::PositionOpen,
+        ReleaseRefusal::OrderOpen,
+        ReleaseRefusal::NotStuck,
+    ] {
+        assert!(reply.refusals.contains(&refusal), "{reply:?}");
+    }
+    assert!(reply.code.is_none());
+}
+
+#[tokio::test]
+async fn without_a_key_the_owners_word_ends_a_trade() {
+    let rig = Rig::stuck().await;
+    let without = |has_key_files| release::Asked {
+        client: None,
+        has_key_files,
+        ..rig.asked()
+    };
+    let mut request = release_request(None);
+    let reply = without(false).release(&request).await.unwrap();
+    assert_eq!(reply.refusals, [ReleaseRefusal::NotStated]);
+    request.stated = true;
+    // A key that does not work is repaired or taken away first.
+    let reply = without(true).release(&request).await.unwrap();
+    assert_eq!(reply.refusals, [ReleaseRefusal::KeyConfigured]);
+    let reply = without(false).release(&request).await.unwrap();
+    assert_eq!((reply.seen, reply.proof), (None, ReleaseProof::OwnerStated));
+    tokio::time::sleep(TIMING.release_gap).await;
+    request.confirm = reply.code;
+    assert!(without(false).release(&request).await.unwrap().released);
+    let trade = rig.trade();
+    assert_eq!(trade.ended_by_owner, Some(ReleaseProof::OwnerStated));
+    assert_eq!(trade.realized_pnl, Some(-trade.risk));
+    // And a flatten that waited for it ends, also without a key.
+    assert!(pass_without_client(&rig.store, &rig.desk));
+    assert!(rig.resume().is_ok());
+}
+
+#[tokio::test]
+async fn a_trade_the_ledger_never_had_gets_a_closed_record() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.halt(false);
+    let mut request = release_request(None);
+    let unknown = rig.asked().release(&request).await;
+    assert_eq!(unknown, Err(BrokerError::UnknownTrade));
+    request.symbol = Some("BTCUSDT".into());
+    request.side = Some(jarvis_copier_protocol::PositionSide::Short);
+    let offer = rig.release(&request).await;
+    assert_eq!(offer.refusals, []);
+    assert!(offer.trade.is_none() && offer.assumed_loss.is_none());
+    assert!(rig.desk.ledger().ledger().trades.is_empty());
+    tokio::time::sleep(TIMING.release_gap).await;
+    request.confirm = offer.code;
+    assert!(rig.release(&request).await.released);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!rig.desk.ledger().was_reset(), "a valid ledger");
+    let trade = rig.trade().status();
+    assert_eq!(trade.phase, TradePhase::Closed);
+    assert_eq!(trade.realized_pnl, Some(Decimal::ZERO));
+    assert!(trade.ended_by_owner.is_some() && !trade.entries_resting);
+    rig.passes(1).await;
+    rig.resume().unwrap();
+    let late = rig.open(&market("1")).await.unwrap();
+    assert!(matches!(late, OpenReply::Duplicate { .. }));
+    // Another signal on the symbol is free to open.
+    rig.accepted(&market("2")).await;
+    rig.passes(2).await;
+    tokio::time::sleep(TIMING.balance).await;
+    rig.passes(1).await;
+    let first = rig.desk.ledger().ledger().trades[0].clone();
+    assert_eq!(first.issue, Some(TradeIssue::OrderUnresolved));
+}
+
+#[tokio::test]
+async fn what_appears_after_a_release_needs_the_owner() {
+    for filled in [false, true] {
+        let rig = Rig::stuck().await;
+        assert!(rig.released().await.released);
+        let sign_again = || {
+            let (key, device_id, keys) = device();
+            let hash = hex::encode(crate::state::record_sha256(
+                lock(&rig.store)
+                    .simulation
+                    .state()
+                    .strategies
+                    .get(&strategy()),
+            ));
+            let expires = clock_ms() + 86_400_000;
+            let grant = mandate_grant("alpha", Environment::Simulation, expires, &hash);
+            let signed = sign(&key, device_id, grant, whole_now());
+            let mut store = lock(&rig.store);
+            let set = store
+                .simulation
+                .set_mandate(&signed, Some(&keys), false, whole_now());
+            set.unwrap();
+        };
+        sign_again();
+        rig.passes(2).await;
+        rig.resume().unwrap();
+        assert!(rig.enabled());
+        if filled {
+            rig.fake().orders[1]["status"] = json!("FILLED");
+            rig.fake().orders[1]["executedQty"] = json!("0.01");
+        } else {
+            let position = (88, "LONG".to_string(), d("0.01"), "BTCUSDT".to_string());
+            rig.fake().positions.push(position);
+        }
+        let sent = rig.fake().log.len();
+        tokio::time::sleep(TIMING.balance).await;
+        rig.passes(1).await;
+        assert_eq!(rig.trade().issue, Some(TradeIssue::AppearedAfterRelease));
+        assert_eq!(rig.disabled_reason(), Some(AutoDisable::OrderUnresolved));
+        assert!(!rig.trade().is_open());
+        assert_eq!(rig.fake().log.len(), sent, "the broker leaves it alone");
+        if !filled {
+            sign_again();
+            let refused = rig.open(&market("2")).await;
+            assert_eq!(refused, Err(BrokerError::SymbolInUse));
+            rig.fake().positions.clear();
+            tokio::time::sleep(TIMING.balance).await;
+            rig.passes(1).await;
+            assert_eq!(rig.trade().issue, Some(TradeIssue::OrderUnresolved));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_root_ends_a_trade_over_the_socket() {
+    let served = Served::new(TIMING.tick).await;
+    let request = BrokerRequest::Release {
+        request: Box::new(release_request(None)),
+    };
+    let line = serde_json::to_string(&request).unwrap() + "\n";
+    assert_eq!(
+        served.ask(CORE, &line).await,
+        json!({"error": {"code": "peer_not_allowed"}})
+    );
+    let reply = served.ask(ROOT, &line).await;
+    let refusals = reply["ok"]["refusals"].as_array().unwrap();
+    assert!(refusals.contains(&json!("not_halted")), "{reply}");
+    assert!(refusals.contains(&json!("position_open")), "{reply}");
 }

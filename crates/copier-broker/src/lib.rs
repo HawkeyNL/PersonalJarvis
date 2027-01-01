@@ -32,7 +32,8 @@ use jarvis_weex::math::SymbolRules;
 pub use jarvis_copier_protocol::{
     AccountBalance, AccountStatus, AutoDisable, BrokerError, BrokerRequest, EnvironmentStatus,
     FollowupReply, FollowupRequest, HaltReply, HaltState, Issue, Link, MandateReply, MessageId,
-    OpenReply, OpenRequest, PerEnvironment, Reply, SkipReason, Skipped, StatusReply, StrategyId,
+    OpenReply, OpenRequest, PerEnvironment, ReleaseOrder, ReleaseProof, ReleaseRefusal,
+    ReleaseReply, ReleaseRequest, ReleaseSeen, Reply, SkipReason, Skipped, StatusReply, StrategyId,
     StrategyStatus, SymbolLimits, SymbolsReply, TradeIssue, TradePhase, TradeReply, TradeStatus,
     DEFAULT_SOCKET, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
