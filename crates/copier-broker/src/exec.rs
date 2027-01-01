@@ -504,6 +504,7 @@ impl Trader<'_> {
             tp1: Tp1::Waiting,
             tp1_moves: 0,
             late_stop: false,
+            read_since_start: true,
             tps: request.intent.tps.clone(),
             risk: plan.risk,
             taker_fee,
@@ -1285,6 +1286,7 @@ impl Trader<'_> {
         let confirm = millis(self.desk.timing.confirm);
         let most = most(trade, fresh);
         observe_position(trade, &position, most, clock_ms(), confirm);
+        trade.read_since_start |= fresh;
         Ok(fresh)
     }
 

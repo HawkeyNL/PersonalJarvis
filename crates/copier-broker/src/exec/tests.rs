@@ -3163,6 +3163,101 @@ async fn an_unreadable_contract_does_not_hide_the_others() {
 }
 
 #[test]
+fn only_final_entries_are_not_resting() {
+    let mut trade = trade_of();
+    trade.read_since_start = true;
+    trade.legs.push(trade.legs[0].clone());
+    trade.legs[0].state = LegState::Done;
+    for (state, resting) in [
+        (LegState::Planned, true),
+        (LegState::Sent, true),
+        (LegState::Live, true),
+        (LegState::Done, false),
+        (LegState::NotPlaced, false),
+    ] {
+        trade.legs[1].state = state;
+        assert_eq!(trade.status().entries_resting, resting, "{state:?}");
+    }
+    // After a restart an open trade must be read first, a closed one not.
+    trade.read_since_start = false;
+    assert!(trade.status().entries_resting);
+    trade.phase = TradePhase::Closed;
+    assert!(!trade.status().entries_resting);
+}
+
+#[tokio::test]
+async fn a_cancel_removes_the_resting_entry_and_keeps_the_position() {
+    let rig = Rig::new(|_| {}).await;
+    let resting = || rig.trade().status().entries_resting;
+    assert!(rig.accepted(&range("1")).await.entries_resting);
+    let first = d(rig.fake().orders[0]["origQty"].as_str().unwrap());
+    rig.fake().fill_order(0, first);
+    rig.passes(2).await;
+    let before = rig.trade();
+    assert!(before.status().protected && resting());
+    let stops = rig.fake().stops();
+    let log = rig.fake().log.len();
+
+    // WEEX refuses the cancel at first.
+    rig.fake().cancel_limits = 1_000;
+    let _ = rig.follow(&reply("2", Action::Cancel)).await;
+    assert!(rig.trade().cancel_entries && resting());
+    assert!(Fake::is_open(&rig.fake().orders[1]));
+    // Then it takes one, but the order cannot be read after it.
+    rig.fake().cancel_limits = 0;
+    rig.fake().fail = vec!["order", "openOrders"];
+    rig.passes(2).await;
+    assert!(!Fake::is_open(&rig.fake().orders[1]));
+    assert!(resting());
+    rig.fake().fail.clear();
+    rig.passes(2).await;
+    assert!(!resting());
+
+    // Nothing else changed, now and later.
+    rig.passes(3).await;
+    let after = rig.trade();
+    assert_eq!((after.phase, after.issue), (TradePhase::Open, None));
+    assert_eq!(after.remaining, first);
+    assert_eq!(after.stop_loss, before.stop_loss);
+    assert!(after.status().protected && rig.enabled());
+    assert_eq!(rig.fake().stops(), stops);
+    assert_eq!(rig.fake().positions[0].2, first);
+    assert!(rig.fake().log[log..]
+        .iter()
+        .all(|call| call == "DELETE order"));
+}
+
+#[tokio::test]
+async fn entries_count_as_resting_until_they_are_read_after_a_restart() {
+    let mut rig = Rig::new(|_| {}).await;
+    assert!(!rig.accepted(&market("1")).await.entries_resting);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let resting = |rig: &Rig| rig.trade().status().entries_resting;
+    assert!(resting(&rig));
+    rig.fake().fail = vec!["account/position/allPosition"];
+    rig.passes(2).await;
+    assert!(resting(&rig));
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    assert!(!resting(&rig));
+}
+
+#[tokio::test]
+async fn a_lost_entry_counts_as_resting_until_it_is_written_off() {
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().place.push_back(Place::LoseOrder);
+    assert!(rig.accepted(&market("1")).await.entries_resting);
+    let closed = rig.until_closed().await;
+    assert_eq!(closed.legs[0].state, LegState::NotPlaced);
+    assert!(!closed.status().entries_resting);
+
+    // A refused one never rests.
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().place.push_back(Place::Reject);
+    assert!(!rig.accepted(&market("1")).await.entries_resting);
+}
+
+#[test]
 fn a_status_with_full_ledgers_fits_in_a_reply() {
     let mut trade = trade_of();
     trade.strategy_id = "s".repeat(64).try_into().unwrap();
@@ -3209,6 +3304,7 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     assert!(!rig.desk.halted.load(Ordering::SeqCst) && !rig.desk.ledger().was_reset());
     let loaded = CopiedTrade {
         leverage: before.leverage,
+        read_since_start: true,
         ..rig.trade()
     };
     assert_eq!(loaded, before);
