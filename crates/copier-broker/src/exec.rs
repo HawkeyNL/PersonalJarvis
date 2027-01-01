@@ -41,7 +41,7 @@ use jarvis_copier_risk::{
 };
 use jarvis_signal_template::Action;
 use jarvis_weex::{
-    math::{client_order_id, SymbolRules},
+    math::{client_order_id, round_stop, SymbolRules},
     AlgoOrder, CancelTarget, Client, ClientOrderId, Order, OrderRequest, OrderStatus, OrderType,
     PlanType, Position, PositionSide, Symbol, SymbolConfig, TimeInForce, TpSlRequest, WeexError,
     WorkingType,
@@ -971,7 +971,20 @@ impl Trader<'_> {
                     .await
                     .map_err(|_| BrokerError::ExchangeUnavailable)?;
             }
-            let reason = if trade.remaining.is_zero() && action != Action::Cancel {
+            let other_stop = match action {
+                Action::UpdateSl(stop) if trade.remaining.is_zero() && trade.has_pending() => {
+                    self.changes_stop(trade, stop).await?
+                }
+                _ => None,
+            };
+            let reason = if let Some(stop) = other_stop {
+                trade.cancel_entries = true;
+                // For what fills before the cancel, when that lowers its risk.
+                if is_tighter(trade, stop) {
+                    move_stop_to(trade, stop);
+                }
+                SkipReason::EntryCancelled
+            } else if trade.remaining.is_zero() && action != Action::Cancel {
                 SkipReason::NoPosition
             } else if partial && trade.is_mixed() {
                 SkipReason::ForeignQuantity
@@ -1024,6 +1037,19 @@ impl Trader<'_> {
             }
         }
         Ok(partial)
+    }
+
+    /// `stop` as WEEX takes it, when that is not the stop the trade has.
+    async fn changes_stop(
+        &self,
+        trade: &CopiedTrade,
+        stop: Decimal,
+    ) -> Result<Option<Decimal>, BrokerError> {
+        let symbol = Symbol::new(&trade.symbol).map_err(|_| BrokerError::InvalidRequest)?;
+        let rules = self.rules(&symbol).await;
+        let rules = rules.map_err(|_| BrokerError::ExchangeUnavailable)?;
+        let stop = round_stop(trade.side, stop, rules.price_precision);
+        Ok((stop != trade.stop_loss).then_some(stop))
     }
 
     /// Before a partial close is sized, right after a pass that could read
@@ -2004,6 +2030,7 @@ impl Trader<'_> {
             });
             pnl.min(-trade.risk)
         });
+        trade.new_stop = None;
         trade.phase = TradePhase::Closed;
         trade.closed_at_ms = Some(clock_ms());
         Ok(true)
@@ -2025,6 +2052,13 @@ fn move_stop_to(trade: &mut CopiedTrade, stop: Decimal) {
         (Some(other), PositionSide::Long) => other.max(stop),
         (Some(other), PositionSide::Short) => other.min(stop),
     });
+}
+
+fn is_tighter(trade: &CopiedTrade, stop: Decimal) -> bool {
+    match trade.side {
+        PositionSide::Long => stop > trade.stop_loss,
+        PositionSide::Short => stop < trade.stop_loss,
+    }
 }
 
 fn drop_planned(trade: &mut CopiedTrade) {
