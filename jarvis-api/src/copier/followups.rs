@@ -3,16 +3,18 @@
 //! one, refuses production.
 //!
 //! The rows are the queue, so a restart changes nothing. One follow-up at a
-//! time: none leaves while it is not known what became of another, because a
-//! request that got no answer keeps one of the broker's few order slots. With
-//! one entry and one cancel at a time, a stop always finds a slot.
+//! time: none leaves while it is not known what became of another, also not for
+//! another channel. The broker does one order sequence at a time for an account,
+//! so the next one would only wait behind it, and it would keep one of the few
+//! order slots. With one entry and one cancel at a time, a stop always finds a
+//! slot.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
 use jarvis_copier_protocol::{
-    BrokerError, FollowupReply, FollowupRequest, MessageId, SkipReason, Skipped, TradePhase,
-    TradeStatus,
+    BrokerError, FollowupReply, FollowupRequest, MessageId, SkipReason, Skipped, TradeIssue,
+    TradePhase, TradeStatus,
 };
 use jarvis_signal_template::Action;
 use time::OffsetDateTime;
@@ -93,6 +95,23 @@ fn is_urgent(row: &Followup) -> bool {
 fn matters(left_out: &Skipped, trade: &TradeStatus) -> bool {
     left_out.reason != SkipReason::ClosingAll
         && left_out.action != Action::UpdateSl(trade.stop_loss)
+}
+
+/// What the trade says went wrong with an action. WEEX can refuse one that the
+/// broker took, which is not in the list of what it left out.
+// ponytail: an issue from before this follow-up counts too, which is at worst
+// one alert too many.
+fn issue(trade: &TradeStatus) -> Option<String> {
+    let issue = trade.issue?;
+    matches!(
+        issue,
+        TradeIssue::PartialCloseFailed
+            | TradeIssue::StopMoveFailed
+            | TradeIssue::CloseFailed
+            | TradeIssue::ForeignQuantity
+            | TradeIssue::StopMissing
+    )
+    .then(|| code(issue))
 }
 
 impl Sender {
@@ -202,37 +221,19 @@ impl Sender {
             });
             tried || now - row.request.posted_at > MAX_AGE
         };
-        // One that is over itself takes no other's place.
         let (expired, open): (Vec<_>, Vec<_>) = open
             .iter()
             .filter(|row| row.reason.is_none())
             .partition(|row| is_over(row));
-        let mut ended = BTreeMap::new();
-        let mut end = |row: &'a Followup, reason| {
-            ended.entry(&row.request.id).or_insert((row, reason));
-        };
-        for row in expired {
-            end(row, over(row));
-        }
-        // Closing takes the place of what still waits for the same trade.
-        let waiting = || open.iter().filter(|row| row.result == PENDING);
-        let closes = |row: &Followup| row.request.actions.contains(&Action::CloseAll);
-        for (at, close) in waiting().enumerate().filter(|(_, row)| closes(row)) {
-            let target = &close.request.target_message_id;
-            for row in waiting().take(at) {
-                if !closes(row) && row.request.target_message_id == *target {
-                    end(row, "replaced_by_close");
-                }
-            }
-        }
-        let small = waiting().filter(|row| !is_urgent(row));
-        for row in small
-            .rev()
-            .take(waiting().count().saturating_sub(MAX_WAITING))
-        {
-            end(row, "queue_full");
-        }
-        ended.into_values().collect()
+        let mut ended: Vec<_> = expired.into_iter().map(|row| (row, over(row))).collect();
+        let waiting: Vec<_> = open
+            .into_iter()
+            .filter(|row| row.result == PENDING)
+            .collect();
+        let too_many = waiting.len().saturating_sub(MAX_WAITING);
+        let small = waiting.into_iter().rev().filter(|row| !is_urgent(row));
+        ended.extend(small.take(too_many).map(|row| (row, "queue_full")));
+        ended
     }
 
     /// Find out what became of a follow-up that left. False while that can
@@ -260,7 +261,9 @@ impl Sender {
         }
         if reply.followup_handled {
             // What was left out of it is lost with the answer.
-            bounded(store::settle_followup(db, id, "handled", None, &[], now)).await?;
+            let issue = reply.trade.as_ref().and_then(issue);
+            let reason = issue.as_deref();
+            bounded(store::settle_followup(db, id, "handled", reason, &[], now)).await?;
         } else if let (Some(_), Some(sent)) = (reply.trade, row.t_sent) {
             bounded(store::mark_followup_unsent(db, id, sent)).await?;
             self.retry_at.insert(id.clone(), Instant::now() + RETRY);
@@ -331,8 +334,12 @@ impl Sender {
         };
         match timeout(WRITE_LIMIT, store::mark_followup_sent(db, id, now)).await {
             Ok(Ok(true)) => {}
-            // An edit or a deletion took its place, or is about to.
-            Ok(Ok(false)) => return Ok(false),
+            // An edit or a deletion took its place, or is about to. What is
+            // for another trade goes on.
+            Ok(Ok(false)) => {
+                self.retry_at.insert(id.clone(), Instant::now() + RETRY);
+                return Ok(true);
+            }
             // It may be written. Nothing was sent, which the broker confirms.
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Err(ReadError::Database("timeout".into())),
@@ -349,7 +356,7 @@ impl Sender {
             Ok(FollowupReply::Applied { trade, skipped }) => {
                 left_out = skipped;
                 left_out.retain(|action| matters(action, &trade));
-                ("applied", None)
+                ("applied", issue(&trade))
             }
             Ok(FollowupReply::Duplicate) => ("duplicate", None),
             Ok(FollowupReply::NoOpenTrade) => ("no_open_trade", None),
@@ -442,11 +449,11 @@ impl Sender {
         let reason = row.reason.as_deref().unwrap_or_default();
         Ok(match (row.result.as_str(), reason) {
             // The message itself took it back.
-            (PENDING | OUTCOME_UNKNOWN | "skipped", "superseded" | "deleted")
-            | ("skipped", "replaced_by_close") => None,
+            (PENDING | OUTCOME_UNKNOWN | "skipped", "superseded" | "deleted") => None,
             (PENDING | OUTCOME_UNKNOWN, _) | ("outcome_lost", _) | ("skipped", "gave_up") => {
                 Some(Alert::Unconfirmed)
             }
+            ("applied" | "handled", issue) if !issue.is_empty() => Some(Alert::LeftOut),
             ("handled", _) => {
                 // These are never left out.
                 let sure = |action: &Action| matches!(action, Action::CloseAll | Action::Cancel);
@@ -540,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn what_waits_ends_in_time_and_makes_room_for_a_close() {
+    fn what_waits_ends_in_time_and_never_makes_a_close_wait() {
         let sender = Sender::new(super::super::worker::tests::desk(), Limits::default());
         let ended = |rows: &[Followup]| -> Vec<(String, &'static str)> {
             let ended = sender.to_end(rows).into_iter();
@@ -569,18 +576,6 @@ mod tests {
         // One that is given up already is not given up again.
         tried[0].reason = Some("deleted".into());
         assert_eq!(ended(&tried), [is("3", "gave_up")]);
-
-        // A close replaces what came before it for its own trade.
-        let rows = [
-            row("1", "9", &[mv], now),
-            row("2", "8", &[mv], now),
-            row("3", "9", &[close], now),
-            row("4", "9", &[mv], now),
-        ];
-        assert_eq!(ended(&rows), [is("1", "replaced_by_close")]);
-        // Not one that is too late itself.
-        let rows = [row("1", "9", &[mv], now), row("2", "9", &[close], ago(601))];
-        assert_eq!(ended(&rows), [is("2", "late")]);
 
         let mut rows: Vec<_> = (100..132)
             .map(|id| row(&id.to_string(), &id.to_string(), &[mv], now))

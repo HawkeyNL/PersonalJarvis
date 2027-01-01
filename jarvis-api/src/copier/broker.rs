@@ -483,10 +483,10 @@ mod tests {
         (Arc::new(BrokerClient::new(socket, own_uid())), received)
     }
 
-    /// Every request Core can make is one the broker knows, and the only
-    /// follow-up is a cancel. A new one has to be added here.
+    /// Every request Core can make is one the broker knows. A new one has to be
+    /// added here.
     #[test]
-    fn every_request_is_known_and_the_only_followup_cancels() {
+    fn every_request_is_known_to_the_broker() {
         let signed = |operation: Value| {
             serde_json::value::to_raw_value(&json!({
                 "request_id": uuid::Uuid::nil(), "nonce_hex": "ab",

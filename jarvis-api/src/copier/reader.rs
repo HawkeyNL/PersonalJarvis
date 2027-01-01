@@ -388,6 +388,11 @@ impl Reader {
             return unread().await;
         }
 
+        // From here on it may be a message that matters.
+        let unread = || {
+            self.copier.messages_missed();
+            unread()
+        };
         if message.author_id.is_none() {
             // A partial edit. An allowed author's message is stored already,
             // or it is from before a gap.

@@ -107,7 +107,7 @@ async fn answer(ledger: Shared, request: Value) -> Value {
                 return json!({"ok": {"result": "not_unique"}});
             }
             trade["entries_resting"] = false.into();
-            if request["actions"] == json!(["close_all"]) {
+            if request["actions"] == json!(["close_all"]) && trade["issue"].is_null() {
                 trade["phase"] = "closed".into();
             }
             let trade = trade.clone();
@@ -1486,6 +1486,7 @@ async fn a_follow_up_is_carried_out_once() -> Result<(), Box<dyn std::error::Err
         environment: store::Environment::Production,
         config_version: 1,
         intent: intent(),
+        edited_at: None,
     };
     let now = OffsetDateTime::now_utc();
     assert!(store::add_entry(&rig.db, &entry).await?);
@@ -1612,12 +1613,33 @@ async fn a_follow_up_waits_for_its_entry_and_can_be_taken_back(
     .await;
     rig.say(323, "sl 2440", Some(322));
     rig.say(324, "close all", Some(322));
-    rig.ends("323", "skipped replaced_by_close").await;
     pause(3).await;
     assert_eq!(rig.times("324"), 0);
     rig.ledger().running.clear();
+    rig.ends("323", "skipped target_not_traded").await;
     rig.ends("324", "skipped target_not_traded").await;
     assert_eq!(rig.opened().iter().filter(|id| *id == "322").count(), 1);
+
+    // A close goes before what came earlier for the same trade.
+    rig.ledger().held.insert("325".into());
+    rig.post(325);
+    eventually("325 is at the broker", || async {
+        rig.opened().iter().any(|id| id == "325").then_some(())
+    })
+    .await;
+    rig.say(326, "sl 2441", Some(325));
+    rig.say(327, "close all", Some(325));
+    eventually("327 is kept", || rig.followup("327")).await;
+    rig.ledger().held.remove("325");
+    rig.ends("327", "applied").await;
+    eventually("326 has ended", || async {
+        let ended = rig.followup("326").await?;
+        ended.ends_with("no_open_trade").then_some(())
+    })
+    .await;
+    let asked = rig.asked();
+    let at = |id: &str| asked.iter().position(|a| a.starts_with(id));
+    assert!(at("326").is_none_or(|small| at("327") < Some(small)));
 
     // Stopped: the cancels find a slot while a follow-up gets no answer, and
     // the open trade can still be closed.
@@ -1680,6 +1702,7 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
         environment: store::Environment::Simulation,
         config_version: 1,
         intent: intent(),
+        edited_at: None,
     };
     assert!(store::add_entry(db, &entry).await?);
     assert!(store::mark_sent(db, &entry.id, now).await?);
@@ -1862,5 +1885,100 @@ async fn an_entry_is_sent_with_its_latest_text() -> Result<(), Box<dyn std::erro
     for id in ["205", "206"] {
         assert_eq!(stops(id), ["2400"], "{id}");
     }
+    Ok(())
+}
+
+/// The broker took it, and WEEX refused it: nothing was left out, and only the
+/// trade says so.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn what_the_exchange_refused_is_told_once() -> Result<(), Box<dyn std::error::Error>> {
+    for (text, issue, lost) in [
+        ("close 50%", "partial_close_failed", false),
+        ("close all", "foreign_quantity", false),
+        ("close all", "close_failed", true),
+    ] {
+        let rig = Rig::new().await?;
+        rig.start(LATER);
+        after_the_first_gap().await;
+        rig.post(601);
+        rig.becomes("601", "accepted", "").await;
+        {
+            let mut ledger = rig.ledger();
+            ledger.trades.get_mut("601").ok_or("trade")?["issue"] = issue.into();
+            if lost {
+                ledger.lost.insert("602".into());
+            }
+        }
+        rig.say(602, text, Some(601));
+        let result = if lost { "handled" } else { "applied" };
+        rig.ends("602", &format!("{result} {issue}")).await;
+        const PART: &str = "only in part, or not at all";
+        rig.is_told(PART).await;
+        eventually("it is not told again", || async {
+            let untold = store::untold_followups(&rig.db).await.unwrap();
+            untold.is_empty().then_some(())
+        })
+        .await;
+        assert_eq!(rig.told(PART), 1, "{issue}");
+        assert_eq!(rig.times("602"), 1, "{issue}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn std::error::Error>>
+{
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    after_the_first_gap().await;
+    for id in [701, 702] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+
+    // A newer text of the first one is known, and nothing was done with it
+    // yet. What is for the other trade does not wait for that.
+    rig.ledger().no_cancel = Some("busy");
+    rig.say(703, "sl 2403", Some(701));
+    rig.arrives("703").await;
+    rig.db
+        .query("UPDATE copier_signals SET edited_at = time::now() WHERE record::id(id) = $id")
+        .bind_vars(json!({"id": "703"}))
+        .await?
+        .check()?;
+    pause(1).await;
+    let times = rig.times("703");
+    rig.ledger().no_cancel = None;
+    rig.say(704, "sl 2404", Some(702));
+    rig.ends("704", "applied").await;
+    pause(3).await;
+    assert_eq!(rig.times("703"), times);
+    rig.ends("703", "pending").await;
+    rig.delete(703);
+    rig.ends("703", "skipped deleted").await;
+
+    // One whose answer was lost, and one that waits for that.
+    {
+        let mut ledger = rig.ledger();
+        ledger.failing.insert("705".into(), "timeout");
+        ledger.running.insert("701".into());
+    }
+    rig.say(705, "sl 2405", Some(701));
+    rig.arrives("705").await;
+    rig.say(706, "sl 2406", Some(702));
+    rig.ends("706", "pending").await;
+    let (_, key, token) = rig.device().await;
+    let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
+    let revoked = rig.revoke(approver, &key, &token).await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    rig.ledger().running.clear();
+    for (id, times) in [("705", 1), ("706", 0)] {
+        rig.ends(id, "skipped config_refused").await;
+        assert_eq!(rig.times(id), times, "{id}");
+    }
+    rig.is_told("approval its trade was opened with no longer counts")
+        .await;
     Ok(())
 }

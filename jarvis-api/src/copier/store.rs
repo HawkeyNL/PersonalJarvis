@@ -1301,7 +1301,7 @@ pub async fn settle_followup(
         "copier_followups",
         id,
         "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at, \
-         notified_at = IF $result = 'handled' THEN notified_at ELSE NONE END",
+         notified_at = IF $result = 'handled' AND $reason = NONE THEN notified_at ELSE NONE END",
         "result = 'outcome_unknown'",
         json!({"result": result, "reason": reason, "left_out": left_out, "at": rfc3339(at)?}),
     )
