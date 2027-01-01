@@ -16,6 +16,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Said before the owner confirms the end of a trade.
+const BOOKS_ONLY: &str = "This changes the broker's books only. It closes no position, cancels \
+     no order and does not lift the halt.";
+
 /// Above the 10 s the broker gives a halt, so it answers first.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 /// Above the 45 s the broker gives a request that reads WEEX.
@@ -107,6 +111,7 @@ pub fn run(command: CopierCommand, json: bool) -> Result<()> {
             request.stated = no_key;
             request.confirm = confirm;
             if request.confirm.is_some() {
+                println!("{BOOKS_ONLY}");
                 ask_again(&mut request, typed)?;
             }
             return report_release(&release(socket, uid, request)?, &trade);
@@ -219,10 +224,15 @@ fn typed(prompt: &str) -> Result<String> {
 }
 
 fn release(socket: &Path, uid: u32, request: ReleaseRequest) -> Result<ReleaseReply> {
+    let confirmed = request.confirm.is_some();
     let request = BrokerRequest::Release {
         request: Box::new(request),
     };
-    ask(socket, uid, &request, RELEASE_LIMIT).context(
+    let reply = ask(socket, uid, &request, RELEASE_LIMIT);
+    if !confirmed {
+        return reply.context("nothing changed");
+    }
+    reply.context(
         "the broker did not confirm that the trade ended; repeat the command without --confirm \
          to see how it stands",
     )
@@ -278,7 +288,11 @@ fn describe_release(reply: &ReleaseReply, name: &str) -> String {
         }
         None => lines.push("On WEEX now: NOT checked".into()),
     }
-    if !reply.released {
+    let trade = reply.trade.as_ref();
+    let ended = trade.is_some_and(|trade| trade.ended_by_owner.is_some());
+    if ended && !reply.released {
+        lines.push("Your release has ended this trade already".into());
+    } else if !reply.released && !reply.refusals.contains(&ReleaseRefusal::AlreadyClosed) {
         lines.push(match reply.assumed_loss {
             Some(loss) => {
                 format!("Ending it books a loss of at least {loss} USDT. That is assumed, not read")
@@ -290,6 +304,7 @@ fn describe_release(reply: &ReleaseReply, name: &str) -> String {
         lines.push(format!("Refused: {}", reason(*refusal)));
     }
     if let Some(code) = &reply.code {
+        lines.push(BOOKS_ONLY.into());
         lines.push(format!(
             "Nothing changed yet. To end it, repeat this command with --confirm {code}, after 30 \
              seconds and within 10 minutes"
@@ -302,7 +317,11 @@ fn describe_release(reply: &ReleaseReply, name: &str) -> String {
                 .into(),
         );
         if reply.proof == ReleaseProof::OwnerStated {
-            lines.push("This rests on your word only: WEEX was not checked".into());
+            lines.push(
+                "This rests on your word only: WEEX was not checked, and while the broker has no \
+                 key it does not look whether the trade shows up after all"
+                    .into(),
+            );
         }
     }
     lines.join("\n") + "\n"
@@ -619,6 +638,7 @@ mod tests {
             "NOT checked",
             "at least 10 USDT",
             "--confirm 0a1b2c3d",
+            BOOKS_ONLY,
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
@@ -636,8 +656,38 @@ mod tests {
 
         let done = describe_release(&reply(serde_json::json!({"released": true})), "alpha:1");
         assert!(
-            done.contains("Ended.") && done.contains("your word only"),
+            done.contains("Ended.")
+                && done.contains("your word only")
+                && done.contains("does not look"),
             "{done}"
         );
+
+        // After a lost answer the owner asks again.
+        let again = reply(serde_json::json!({
+            "refusals": ["already_closed"],
+            "trade": {"strategy_id": "alpha", "message_id": "1", "symbol": "BTCUSDT",
+                "side": "LONG", "phase": "closed", "reconciling": false,
+                "entries_resting": false, "protected": false, "filled": "1", "remaining": "0",
+                "entry": "50000", "stop_loss": "49000", "moving_stop_to": null,
+                "take_profits": [], "leverage": 5, "opened_at_ms": 1, "closed_at_ms": 2,
+                "realized_pnl": "-10", "issue": null, "ended_by_owner": "seen_on_weex"}}));
+        let text = describe_release(&again, "alpha:1");
+        assert!(
+            text.contains("Your release has ended") && !text.contains("books"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_a_confirmed_release_can_be_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        for (confirm, doubt) in [(None, false), (Some("0a1b2c3d"), true)] {
+            let mut request = release_request(Account::Simulation, "alpha:1", None, None).unwrap();
+            request.confirm = confirm.map(Into::into);
+            let error = release(&dir.path().join("none"), own_uid(), request).unwrap_err();
+            let text = format!("{error:#}");
+            assert_eq!(text.contains("did not confirm"), doubt, "{text}");
+            assert_eq!(text.starts_with("nothing changed"), !doubt, "{text}");
+        }
     }
 }

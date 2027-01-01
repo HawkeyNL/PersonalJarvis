@@ -35,6 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
+    ledger::ledger_file,
     signed::{Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest, Signer},
     BrokerError, HaltReply, HaltState, StrategyId, StrategyStatus, MAX_STRATEGIES,
 };
@@ -301,12 +302,15 @@ impl EnvStore {
         now: OffsetDateTime,
     ) -> io::Result<Self> {
         let state_name = state_file(environment);
+        // A first start has nothing to lose, so it is no reset.
+        let exists = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok();
+        let is_first = !exists(&state_name) && !exists(&ledger_file(environment));
         let raw = load::<serde_json::Value>(dir, &state_name, owner_uid);
         let loaded = raw
             .as_ref()
             .and_then(|raw| State::deserialize(raw).ok())
             .filter(|state| state.is_valid(environment));
-        let reset = loaded.is_none();
+        let reset = loaded.is_none() && !is_first;
         let state = match loaded {
             Some(state) => state,
             None => {
@@ -392,6 +396,10 @@ impl EnvStore {
         }
     }
 
+    pub fn are_signers_unknown(&self) -> bool {
+        self.signers_unknown
+    }
+
     /// See [`Self::signers_unknown`].
     pub fn set_signers_unknown(&mut self) {
         self.signers_unknown = true;
@@ -402,7 +410,7 @@ impl EnvStore {
         self.state.halt.halted && self.state.halt.resumed_by.is_some()
     }
 
-    /// The state was reset at start.
+    /// The state was reset at start, and the owner did not resume since.
     pub fn was_reset(&self) -> bool {
         self.reset
     }
@@ -464,6 +472,8 @@ impl EnvStore {
             self.settle(now);
             return Err(BrokerError::StateChanged);
         }
+        // The owner has started again after it.
+        self.reset = false;
         Ok(self.halt_state())
     }
 
@@ -891,13 +901,25 @@ mod tests {
         let dir = dir();
         let store = open(dir.path());
         assert!(store.state().halt.halted);
-        assert!(store.was_reset());
+        assert!(!store.was_reset());
         assert!(store.state().strategies.is_empty());
         let meta = fs::metadata(dir.path().join(STATE_FILE)).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
         let again = open(dir.path());
         assert!(!again.was_reset());
         assert_eq!(again.state(), store.state());
+        // A state that is gone while there is a ledger was lost.
+        fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
+        fs::write(dir.path().join("ledger-simulation.json"), b"{}").unwrap();
+        let mut store = open(dir.path());
+        assert!(store.was_reset());
+        // Until the owner resumes; a later halt does not bring it back.
+        let (key, device_id, keys) = device();
+        let resume = sign(&key, device_id, resume_grant(&store), now());
+        assert!(store.resume(&resume, None, now()).is_err() && store.was_reset());
+        store.resume(&resume, Some(&keys), now()).unwrap();
+        store.halt(false, now());
+        assert!(store.state().halt.halted && !store.was_reset());
     }
 
     #[test]

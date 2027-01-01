@@ -864,7 +864,7 @@ trades keep their stop-loss and are still followed. The status shows
 `signer_not_trusted` and you get one alert. Sign the limits again and resume
 with a trusted device to go on. When the list of keys is empty or cannot be read
 (`trusted_keys_missing`), the broker opens nothing and cancels waiting entries,
-but disables nothing. If only the restart
+but disables nothing. You get one alert when there are signed limits. If only the restart
 fails, the CLI says that the key change itself succeeded and prints
 systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
 Adding a key (`trust`, `approve`) does not restart it; the key is used
@@ -876,7 +876,9 @@ So after you lost your only device, in this order:
 2. `sudo jarvis devices trust <new-device-uuid>`, once the new device is paired.
 3. `sudo systemctl restart jarvis-copier-broker.service`. Without this the broker
    refuses what the new device signs.
-4. Sign the trading limits again in the app, and then the resume.
+4. In the app, approve every copied channel again: revoking the old device ended
+   those approvals, so no new signal is copied without this. Then sign the
+   trading limits again, and then the resume.
 
 A device paired through the app (approved from another signed-in device) or
 activated with a first-device activation code is not pinned automatically.
@@ -1148,8 +1150,9 @@ trades are open: **open positions have only the orders that are on WEEX.**
 - Install the newer version again. It goes on with the same trades, still
   halted, and carries out a flatten that was asked before or in the meantime.
   The older version may have set the trading limits aside. Follow-ups on open
-  trades still work then, but for new trades you sign the limits of every
-  channel again, and then the resume.
+  trades still work then, except a partial close, because the copier is halted.
+  For new trades you sign the limits of every channel again, and then the
+  resume.
 - Or close the positions and cancel the orders on WEEX yourself.
 - Is there no newer version, or does it not help either? Then the file is
   damaged in a way that looks like a newer one. Close the positions and cancel
@@ -1255,7 +1258,8 @@ overdue for 10 minutes.
 
 - **The broker has no WEEX key any more:** look on WEEX yourself and add
   `--no-key` to both calls. The second then asks you to type that you did. The
-  broker cannot check it. Better: put the key back.
+  broker cannot check it, and as long as it has no key it does not look afterwards
+  whether the trade shows up after all. Better: put the key back.
 - **The broker does not know the trade**, and the app says it is not known whether
   an entry was opened: add `--symbol <contract> --side long|short` to both calls.
 
@@ -1270,9 +1274,10 @@ Afterwards:
   for the order or a position on that symbol and side. If one shows up, it
   disables the strategy and the trade needs attention with
   `appeared_after_release`. A position of your own there does the same. The
-  broker leaves it alone: close it on WEEX. You get no message, so check the
-  status. Such a trade stays listed there longer than 8 days: when one of its
-  orders filled, up to 89 days, also after you closed the position.
+  broker leaves it alone: close it on WEEX. You get one alert, and
+  again after each restart of Core while the trade needs attention. Such a trade
+  stays listed in the status longer than 8 days: when one of its orders filled, up
+  to 89 days, also after you closed the position.
 - One exception: a stop-loss order that the broker placed itself and that WEEX
   shows late is cancelled by the broker, 2 minutes or more after the trade closed.
 

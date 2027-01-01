@@ -2267,7 +2267,8 @@ async fn an_entry_cancelled_by_another_stop_is_never_opened_again() {
 
 #[tokio::test]
 async fn what_fills_before_that_cancel_gets_the_tighter_stop() {
-    for (stop, expected) in [("49500", "49500"), ("48500", "49000")] {
+    // The last one is past the entries.
+    for (stop, expected) in [("49500", "49500"), ("48500", "49000"), ("50500", "49000")] {
         let rig = Rig::new(|_| {}).await;
         rig.accepted(&range("1")).await;
         // WEEX takes no cancel, and the first entry fills meanwhile.
@@ -3061,6 +3062,39 @@ async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
         .await
         .unwrap_or_else(|_| panic!("{fail:?}: {:?}", served.broker.status().issues));
     }
+    served.stop.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_order_read_hides_no_trade_that_waits_for_none() {
+    use crate::Issue::{CredentialsRefused, TradeNeedsAttention};
+    let served = Served::new(TIMING.tick).await;
+    let trade = || {
+        let ledger = served.broker.simulation.ledger();
+        let trade = ledger.ledger().trades[0].clone();
+        trade
+    };
+    let client = served.broker.clients.simulation.as_ref().unwrap();
+    let symbol = Symbol::new("BTCUSDT").unwrap();
+    let second = trade().legs[1].quantity;
+    assert!(trade().needs_orders());
+    served.fake.lock().unwrap().fill_order(1, second);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while trade().needs_orders() {
+            tokio::time::sleep(TIMING.poll).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut fake = served.fake.lock().unwrap();
+        (fake.fail, fake.fail_status) = (vec!["openOrders"], 403);
+    }
+    // As the check before an entry on another symbol.
+    assert!(client.open_orders(Some(&symbol), 0).await.is_err());
+    let issues = served.broker.status().issues;
+    assert!(issues.contains(&CredentialsRefused), "{issues:?}");
+    assert!(!issues.contains(&TradeNeedsAttention), "{issues:?}");
     served.stop.send(()).unwrap();
 }
 
@@ -4390,8 +4424,11 @@ impl Rig {
         let trade = self.trade();
         assert!(trade.stop_loss == stop && trade.status().protected);
         assert!(!self.fake().unprotected);
-        let refused = self.open(&market("9")).await;
-        assert_eq!(refused.err(), Some(BrokerError::StrategyDisabled));
+        let reason = match lock(&self.store).simulation.are_signers_unknown() {
+            true => BrokerError::TrustedKeysMissing,
+            false => BrokerError::StrategyDisabled,
+        };
+        assert_eq!(self.open(&market("9")).await.err(), Some(reason));
     }
 }
 
@@ -4452,6 +4489,7 @@ async fn without_a_device_list_nothing_opens_and_nothing_is_disabled() {
         let mut rig = Rig::half_filled().await;
         let before = rig.state();
         rig.starts_with(list);
+        assert!(lock(&rig.store).simulation.are_signers_unknown());
         assert!(!rig.desk.halted.is_up());
         rig.is_only_followed().await;
         assert_eq!((rig.state(), rig.disabled_reason()), (before, None));
