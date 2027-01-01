@@ -16,13 +16,13 @@
 
 use std::collections::BTreeMap;
 
-use jarvis_copier_risk::{Environment, Mandate};
-use serde::{Deserialize, Serialize};
+pub use jarvis_copier_protocol::{MandateGrant, ResumeGrant, SignedRequest};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{BrokerError, StrategyId};
+use crate::BrokerError;
 
 pub const ACTION_SET_MANDATE: &str = "copier.set_mandate";
 pub const ACTION_RESUME: &str = "copier.resume";
@@ -36,31 +36,11 @@ pub trait Grant: Serialize {
     fn expected_state_sha256(&self) -> &str;
 }
 
-/// Enable a strategy or replace its mandate (which may loosen limits).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MandateGrant {
-    pub strategy_id: StrategyId,
-    pub mandate: Mandate,
-    /// The strategy's `mandate_sha256` from Status, or SHA-256 of nothing
-    /// for a new strategy.
-    pub expected_state_sha256: String,
-}
-
 impl Grant for MandateGrant {
     const ACTION: &'static str = ACTION_SET_MANDATE;
     fn expected_state_sha256(&self) -> &str {
         &self.expected_state_sha256
     }
-}
-
-/// Lift the halt of one environment that the owner saw, and no later one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResumeGrant {
-    pub environment: Environment,
-    /// That environment's `halt_sha256` from Status.
-    pub expected_state_sha256: String,
 }
 
 impl Grant for ResumeGrant {
@@ -70,26 +50,18 @@ impl Grant for ResumeGrant {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SignedRequest<G> {
-    pub request_id: Uuid,
-    pub nonce_hex: String,
-    pub user_id: Uuid,
-    pub device_id: Uuid,
-    /// RFC 3339 in whole seconds, like `expires_at`: the signature covers
-    /// seconds only, so a fraction is refused.
-    #[serde(with = "time::serde::rfc3339")]
-    pub issued_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-    pub operation: G,
-    pub signature_hex: String,
+/// How the broker checks a [`SignedRequest`].
+pub trait Approval {
+    /// The exact bytes the owner device signs.
+    fn message(&self) -> Result<Vec<u8>, BrokerError>;
+    fn expected_state(&self) -> Result<[u8; 32], BrokerError>;
+    /// Time window, format and signature against the pinned key of the
+    /// signing device. Replay and state checks follow in the state store.
+    fn verify(&self, keys: &PinnedKeys, now: OffsetDateTime) -> Result<(), BrokerError>;
 }
 
-impl<G: Grant> SignedRequest<G> {
-    /// The exact bytes the owner device signs.
-    pub fn message(&self) -> Result<Vec<u8>, BrokerError> {
+impl<G: Grant> Approval for SignedRequest<G> {
+    fn message(&self) -> Result<Vec<u8>, BrokerError> {
         let nonce = hex32(&self.nonce_hex)?;
         let state = self.expected_state()?;
         let payload =
@@ -109,13 +81,11 @@ impl<G: Grant> SignedRequest<G> {
         .map_err(|_| BrokerError::InvalidApproval)
     }
 
-    pub fn expected_state(&self) -> Result<[u8; 32], BrokerError> {
+    fn expected_state(&self) -> Result<[u8; 32], BrokerError> {
         hex32(self.operation.expected_state_sha256())
     }
 
-    /// Time window, format and signature against the pinned key of the
-    /// signing device. Replay and state checks follow in the state store.
-    pub fn verify(&self, keys: &PinnedKeys, now: OffsetDateTime) -> Result<(), BrokerError> {
+    fn verify(&self, keys: &PinnedKeys, now: OffsetDateTime) -> Result<(), BrokerError> {
         // The signature covers whole seconds only; a fraction would be an
         // unsigned part of the window and of the replay cut-off.
         if self.issued_at.nanosecond() != 0 || self.expires_at.nanosecond() != 0 {
@@ -194,7 +164,9 @@ impl PinnedKeys {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::StrategyId;
     use ed25519_dalek::{Signer, SigningKey};
+    use jarvis_copier_protocol::{Environment, Mandate};
 
     pub(crate) const NO_STATE: &str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

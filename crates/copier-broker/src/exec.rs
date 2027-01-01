@@ -53,8 +53,9 @@ use tokio::sync::Notify;
 use crate::{
     ledger::{signal_key, CopiedTrade, LedgerStore, Leg, LegState, TakeProfit, Tp1},
     state::{now_ms, Store},
-    AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link, MessageId,
-    OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue, TradePhase,
+    symbol_limits, AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link,
+    MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
+    TradePhase,
 };
 
 /// Largest accepted difference between the local and the WEEX clock.
@@ -638,7 +639,7 @@ impl Trader<'_> {
         let (mut symbols, mut unsupported) = (Vec::new(), Vec::new());
         for info in &info.symbols {
             match SymbolRules::try_from(info) {
-                Ok(rules) => symbols.push(rules.into()),
+                Ok(rules) => symbols.push(symbol_limits(rules)),
                 Err(_) => unsupported.push(info.symbol.chars().take(32).collect()),
             }
         }

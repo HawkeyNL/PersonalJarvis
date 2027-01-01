@@ -34,7 +34,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    signed::{Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest},
+    signed::{Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest},
     BrokerError, HaltReply, HaltState, StrategyId, StrategyStatus, MAX_STRATEGIES,
 };
 

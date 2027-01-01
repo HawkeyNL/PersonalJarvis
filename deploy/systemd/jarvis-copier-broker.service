@@ -20,6 +20,9 @@ Wants=network-online.target
 # LoadCredential=weex-live:/etc/jarvis/secrets/weex-live.
 # Stopping it is not a halt: open positions keep their stop-loss, but resting
 # entry orders stay on the exchange and may fill unwatched. Halt first.
+# Before going back to an older release, halt with flatten and wait until no
+# trade is open: an older broker can refuse the newer ledger, and then starts
+# halted without watching the open trades.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

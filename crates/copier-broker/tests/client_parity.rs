@@ -3,7 +3,9 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use jarvis_client_core::copier as client;
-use jarvis_copier_broker::signed::{Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest};
+use jarvis_copier_broker::signed::{
+    Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest,
+};
 use jarvis_copier_risk::{EntryMode, Environment, Mandate, Strategy, TrimSome};
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Serialize};
