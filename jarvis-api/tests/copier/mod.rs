@@ -9,10 +9,12 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
+mod broker;
+
 const BASE: &str = "/v1/trading/copier";
 const SECRET_TEXT: &str = "buy gold sl 2400 tp 2500";
 
-const ROUTES: [(&str, &str); 9] = [
+const ROUTES: [(&str, &str); 15] = [
     ("GET", "/guilds"),
     ("GET", "/guilds/1/channels"),
     ("GET", "/channels"),
@@ -22,6 +24,12 @@ const ROUTES: [(&str, &str); 9] = [
     ("POST", "/channels/11/versions"),
     ("POST", "/channels/11/approve"),
     ("DELETE", "/channels/11"),
+    ("GET", "/status"),
+    ("GET", "/symbols?environment=simulation"),
+    ("GET", "/mandates/dc-11/simulation"),
+    ("POST", "/halt"),
+    ("POST", "/resume"),
+    ("POST", "/mandates"),
 ];
 
 fn fake_ingest(dir: &std::path::Path) -> Copier {
@@ -267,6 +275,9 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         ),
         ("/channels/11/versions", draft("XAUTUSDT")),
         ("/channels/11/approve", good.clone()),
+        ("/halt", json!({"flatten": true})),
+        ("/resume", good.clone()),
+        ("/mandates", good.clone()),
     ] {
         let (status, _) = call(&off, &token, ("POST", path), Some(body)).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");

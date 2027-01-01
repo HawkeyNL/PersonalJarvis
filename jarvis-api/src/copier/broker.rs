@@ -1,0 +1,403 @@
+//! Client for the local `jarvis-copier-broker`, which holds the WEEX keys and
+//! the limits. One connection per request over its peer-uid checked socket.
+//!
+//! [`Request`] is everything Core can send: reads, a halt, and the two
+//! requests an owner device signs. There is no order and no follow-up in it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jarvis_copier_protocol::{
+    BrokerError, Environment, HaltReply, MandateReply, Reply, StatusReply, StrategyId,
+    StrategyStatus, SymbolsReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::time::{sleep, timeout, Instant};
+
+/// Above the 10 s the broker gives each request here, so it answers first.
+const ANSWER_LIMIT: Duration = Duration::from_secs(12);
+/// For a free slot; nothing is sent without one.
+const SLOT_WAIT: Duration = Duration::from_secs(5);
+/// Connections for everything but a halt, of the 8 the broker gives Core.
+const SLOTS: usize = 2;
+/// A request that timed out may still hold its connection slot in the broker,
+/// so ours stays taken too.
+// ponytail: a guess, as the broker does not tell when such a request ends. A
+// slot for Halt in the broker itself would make this unnecessary.
+const STUCK: Duration = Duration::from_secs(120);
+/// The contract list comes from WEEX and rarely changes.
+const SYMBOLS_FRESH: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerFailure {
+    /// Nothing was sent: no socket, or not served by the broker's account.
+    Unreachable,
+    /// Sent, but without a usable answer: it may have been carried out.
+    Unknown,
+    TimedOut,
+    Refused(BrokerError),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Request<'a> {
+    Status {},
+    Halt {
+        flatten: bool,
+        environment: Option<Environment>,
+    },
+    Resume {
+        signed: &'a RawValue,
+    },
+    SetMandate {
+        signed: &'a RawValue,
+    },
+    Mandate {
+        strategy_id: &'a StrategyId,
+        environment: Environment,
+    },
+    Symbols {
+        environment: Environment,
+    },
+}
+
+type Listed = Option<(Instant, Vec<String>)>;
+
+pub struct BrokerClient {
+    socket: PathBuf,
+    uid: u32,
+    slots: Arc<Semaphore>,
+    /// Per environment. Locked during a read, so only one runs at a time.
+    symbols: Mutex<[Listed; 2]>,
+}
+
+impl BrokerClient {
+    /// `uid` is the broker's service uid: a socket served by any other
+    /// process is refused before anything is sent.
+    pub fn new(socket: impl Into<PathBuf>, uid: u32) -> Self {
+        Self {
+            socket: socket.into(),
+            uid,
+            slots: Arc::new(Semaphore::new(SLOTS)),
+            symbols: Mutex::default(),
+        }
+    }
+
+    pub async fn status(&self) -> Result<StatusReply, BrokerFailure> {
+        self.call(&Request::Status {}).await
+    }
+
+    /// Never waits for another request. Safe to repeat.
+    pub async fn halt(
+        &self,
+        environment: Option<Environment>,
+        flatten: bool,
+    ) -> Result<HaltReply, BrokerFailure> {
+        self.call(&Request::Halt {
+            flatten,
+            environment,
+        })
+        .await
+    }
+
+    /// `signed` goes to the broker as it is; the broker checks it.
+    pub async fn resume(&self, signed: &RawValue) -> Result<HaltReply, BrokerFailure> {
+        self.call(&Request::Resume { signed }).await
+    }
+
+    /// `signed` goes to the broker as it is; the broker checks it.
+    pub async fn set_mandate(&self, signed: &RawValue) -> Result<StrategyStatus, BrokerFailure> {
+        self.call(&Request::SetMandate { signed }).await
+    }
+
+    pub async fn mandate(
+        &self,
+        strategy_id: &StrategyId,
+        environment: Environment,
+    ) -> Result<MandateReply, BrokerFailure> {
+        self.call(&Request::Mandate {
+            strategy_id,
+            environment,
+        })
+        .await
+    }
+
+    /// The contracts that can be copied; at most an hour old.
+    pub async fn symbols(&self, environment: Environment) -> Result<Vec<String>, BrokerFailure> {
+        let mut listed = self.symbols.lock().await;
+        let listed = &mut listed[environment as usize];
+        if let Some((at, symbols)) = listed {
+            if at.elapsed() < SYMBOLS_FRESH {
+                return Ok(symbols.clone());
+            }
+        }
+        let reply: SymbolsReply = self.call(&Request::Symbols { environment }).await?;
+        let symbols: Vec<String> = reply.symbols.into_iter().map(|s| s.symbol).collect();
+        *listed = Some((Instant::now(), symbols.clone()));
+        Ok(symbols)
+    }
+
+    async fn call<T>(&self, request: &Request<'_>) -> Result<T, BrokerFailure>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let invalid = BrokerFailure::Refused(BrokerError::InvalidRequest);
+        let mut line = serde_json::to_vec(request).map_err(|_| invalid)?;
+        // A relayed request could hold a line break between its fields.
+        if line.contains(&b'\n') || line.len() >= MAX_REQUEST_BYTES {
+            return Err(invalid);
+        }
+        line.push(b'\n');
+        let slot = match request {
+            Request::Halt { .. } => None,
+            _ => match timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await {
+                Ok(Ok(slot)) => Some(slot),
+                _ => return Err(BrokerFailure::Refused(BrokerError::Busy)),
+            },
+        };
+        let (socket, uid) = (self.socket.clone(), self.uid);
+        let (answer, answered) = oneshot::channel();
+        // Goes on when the caller is gone: a halt must arrive, and the slot is
+        // in use until the broker is done.
+        tokio::spawn(async move {
+            let result = timeout(ANSWER_LIMIT, exchange(socket, uid, line))
+                .await
+                .unwrap_or(Err(BrokerFailure::TimedOut));
+            let stuck = result.as_ref().err() == Some(&BrokerFailure::TimedOut);
+            let _ = answer.send(result);
+            if stuck && slot.is_some() {
+                sleep(STUCK).await;
+            }
+            drop(slot);
+        });
+        answered.await.unwrap_or(Err(BrokerFailure::Unknown))
+    }
+}
+
+async fn exchange<T: DeserializeOwned>(
+    socket: PathBuf,
+    uid: u32,
+    line: Vec<u8>,
+) -> Result<T, BrokerFailure> {
+    let unreachable = |_| BrokerFailure::Unreachable;
+    let mut stream = UnixStream::connect(socket).await.map_err(unreachable)?;
+    if stream.peer_cred().map_err(unreachable)?.uid() != uid {
+        return Err(BrokerFailure::Unreachable);
+    }
+    // A busy broker may answer and close before it reads the request.
+    let _ = stream.write_all(&line).await;
+    let mut reply = Vec::new();
+    BufReader::new(stream.take(MAX_REPLY_BYTES as u64))
+        .read_until(b'\n', &mut reply)
+        .await
+        .map_err(|_| BrokerFailure::Unknown)?;
+    if reply.last() != Some(&b'\n') {
+        return Err(BrokerFailure::Unknown);
+    }
+    match serde_json::from_slice(&reply).map_err(|_| BrokerFailure::Unknown)? {
+        Reply::Ok(data) => Ok(data),
+        Reply::Error(BrokerError::Timeout) => Err(BrokerFailure::TimedOut),
+        Reply::Error(error) => Err(BrokerFailure::Refused(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+    use jarvis_copier_protocol::{BrokerRequest, HaltState};
+    use serde_json::{json, Value};
+    use tokio::net::UnixListener;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    fn own_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn halted() -> Value {
+        let state = HaltState {
+            halted: true,
+            flatten_pending: false,
+            persisted: true,
+        };
+        json!({"ok": HaltReply { simulation: state, production: state }})
+    }
+
+    /// A broker that reports every line it gets, answers a halt and the
+    /// contract list, and never answers anything else.
+    fn broker(dir: &std::path::Path) -> (Arc<BrokerClient>, mpsc::UnboundedReceiver<String>) {
+        let socket = dir.join("broker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (sent, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    let _ = BufReader::new(read).read_line(&mut line).await;
+                    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let _ = sent.send(line);
+                    let answer = match request["kind"].as_str() {
+                        Some("halt") => halted(),
+                        Some("symbols") => json!({"ok": {"symbols": [{
+                            "symbol": "XAUTUSDT", "price_precision": 1,
+                            "quantity_precision": 3, "min_order_size": "0.001",
+                            "max_order_size": "10", "max_position_size": null,
+                            "max_leverage": 20, "taker_fee": "0.0008",
+                        }]}}),
+                        _ => return std::future::pending().await,
+                    };
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                });
+            }
+        });
+        (Arc::new(BrokerClient::new(socket, own_uid())), received)
+    }
+
+    /// Every request Core can make is one the broker knows, and none of them
+    /// places or manages an order. A new one has to be added here.
+    #[test]
+    fn no_request_opens_or_follows_up() {
+        let signed = |operation: Value| {
+            serde_json::value::to_raw_value(&json!({
+                "request_id": uuid::Uuid::nil(), "nonce_hex": "ab",
+                "user_id": uuid::Uuid::nil(), "device_id": uuid::Uuid::nil(),
+                "issued_at": "2027-01-01T00:00:00Z", "expires_at": "2027-01-01T00:01:00Z",
+                "operation": operation, "signature_hex": "cd",
+            }))
+            .unwrap()
+        };
+        let environment = Environment::Simulation;
+        let resume = signed(json!({"environment": environment, "expected_state_sha256": "ef"}));
+        let mandate = signed(json!({
+            "strategy_id": "dc-11", "expected_state_sha256": "ef",
+            "mandate": jarvis_copier_protocol::Mandate::with_defaults(
+                environment, 1, vec!["XAUTUSDT".into()],
+            ),
+        }));
+        let strategy_id = &StrategyId::try_from("dc-11".to_string()).unwrap();
+        let requests = [
+            Request::Status {},
+            Request::Halt {
+                flatten: true,
+                environment: None,
+            },
+            Request::Resume { signed: &resume },
+            Request::SetMandate { signed: &mandate },
+            Request::Mandate {
+                strategy_id,
+                environment,
+            },
+            Request::Symbols { environment },
+        ];
+        for request in &requests {
+            let kind = match request {
+                Request::Status {} => "status",
+                Request::Halt { .. } => "halt",
+                Request::Resume { .. } => "resume",
+                Request::SetMandate { .. } => "set_mandate",
+                Request::Mandate { .. } => "mandate",
+                Request::Symbols { .. } => "symbols",
+            };
+            let line = serde_json::to_string(request).unwrap();
+            let read: BrokerRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(read.kind(), kind);
+            assert!(!matches!(
+                read,
+                BrokerRequest::Open { .. } | BrokerRequest::Followup { .. }
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_passes_reads_that_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut received) = broker(dir.path());
+        let reads: Vec<_> = (0..4)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.status().await })
+            })
+            .collect();
+        for _ in 0..SLOTS {
+            assert!(received.recv().await.unwrap().contains("status"));
+        }
+        assert!(client.halt(None, false).await.unwrap().production.halted);
+        assert!(received.recv().await.unwrap().contains("halt"));
+
+        let mut failures = Vec::new();
+        for read in reads {
+            failures.push(read.await.unwrap().unwrap_err());
+        }
+        let busy = BrokerFailure::Refused(BrokerError::Busy);
+        let count = |failure| failures.iter().filter(|f| **f == failure).count();
+        assert_eq!((count(BrokerFailure::TimedOut), count(busy)), (SLOTS, 2));
+        // The broker may still be at them, so no more are sent yet.
+        assert_eq!(client.status().await, Err(busy));
+        assert!(received.try_recv().is_err());
+        sleep(STUCK).await;
+        assert_eq!(client.status().await, Err(BrokerFailure::TimedOut));
+        assert!(received.try_recv().unwrap().contains("status"));
+    }
+
+    #[tokio::test]
+    async fn a_halt_arrives_after_its_caller_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut received) = broker(dir.path());
+        // Polled once, then dropped.
+        let halt = client.halt(Some(Environment::Production), true);
+        assert!(halt.now_or_never().is_none());
+        let sent: Value = serde_json::from_str(&received.recv().await.unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"kind": "halt", "flatten": true, "environment": "production"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_of_another_account_gets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut received) = broker(dir.path());
+        let other = BrokerClient::new(dir.path().join("broker.sock"), own_uid() + 1);
+        let failure = other.halt(None, true).await.unwrap_err();
+        assert_eq!(failure, BrokerFailure::Unreachable);
+        assert_eq!(received.recv().await.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_end_is_unknown() {
+        for answer in [vec![b' '; MAX_REPLY_BYTES + 1], b"{\"ok\":".to_vec()] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("broker.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.write_all(&answer).await;
+            });
+            let client = BrokerClient::new(socket, own_uid());
+            assert_eq!(client.status().await, Err(BrokerFailure::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_contract_list_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut received) = broker(dir.path());
+        for environment in [Environment::Simulation, Environment::Production] {
+            for _ in 0..2 {
+                assert_eq!(client.symbols(environment).await.unwrap(), ["XAUTUSDT"]);
+            }
+            assert!(received.try_recv().unwrap().contains("symbols"));
+            assert!(received.try_recv().is_err());
+        }
+    }
+}

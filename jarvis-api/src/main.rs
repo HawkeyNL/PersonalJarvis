@@ -634,6 +634,13 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let copier_broker = match jarvis_api::copier::configured_broker(&config.copier_broker_socket) {
+        Ok(broker) => broker.map(Arc::new),
+        Err(refused) => {
+            tracing::error!(%refused, "the copier broker stays off");
+            None
+        }
+    };
     let (ibkr_broker, ibkr_mode) = if config.ibkr_portfolio_sync_enabled {
         match jarvis_api::ibkr::client(&config.ibkr_broker_socket) {
             Ok(client) => (Some(Arc::new(client)), jarvis_api::ibkr::SyncMode::On),
@@ -758,6 +765,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         auto_research: Default::default(),
         copier,
+        copier_broker,
         page_reader,
         // One cross-chat search at a time, 20 an hour, 100 a day.
         chat_search: config
