@@ -79,6 +79,18 @@ pub enum NoTarget {
     Gap,
 }
 
+impl NoTarget {
+    /// The fixed code stored with the follow-up.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReplyNotASignal => "reply_not_a_signal",
+            Self::NoEarlierSignal => "no_earlier_signal",
+            Self::PreviousUnreadable => "previous_unreadable",
+            Self::Gap => "gap",
+        }
+    }
+}
+
 /// The linking rule: the message id of the entry a follow-up is for. A reply
 /// is for the entry it answers, or for that of the follow-up it answers. It
 /// never falls back to another message, and nothing is guessed.

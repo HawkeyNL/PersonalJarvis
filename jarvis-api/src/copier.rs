@@ -9,6 +9,7 @@ pub mod config;
 pub mod ingest;
 pub mod link;
 pub mod preview;
+pub mod reader;
 pub mod store;
 
 use std::ffi::CStr;
@@ -16,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use config::Config;
 use ingest::{History, IngestClient, IngestError};
@@ -41,6 +42,8 @@ pub struct Copier {
     /// One history scan at a time: each may hold several megabytes and uses
     /// the owner's Discord rate limit.
     scans: Arc<Semaphore>,
+    /// Wakes the reader when a channel may have started or stopped.
+    changed: Notify,
 }
 
 /// Why the copier stays off although a socket is configured.
@@ -66,7 +69,14 @@ impl Copier {
         Self {
             ingest,
             scans: Arc::new(Semaphore::new(1)),
+            changed: Notify::new(),
         }
+    }
+
+    /// The active channels may have changed. Never waits: the reader brings
+    /// the ingest's list up to date.
+    pub fn channels_changed(&self) {
+        self.changed.notify_one();
     }
 
     /// `None` when no socket is configured. Refuses an ingest account that is

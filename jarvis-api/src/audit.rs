@@ -242,6 +242,17 @@ pub async fn run_audit_maintenance(state: &AppState) {
         Ok(Err(error)) => tracing::warn!(%error, "job run retention failed"),
         Err(_) => tracing::warn!("job run retention timed out"),
     }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        crate::copier::store::prune(&state.db),
+    )
+    .await
+    {
+        Ok(Ok(deleted)) if deleted > 0 => tracing::info!(deleted, "copier signal retention"),
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "copier signal retention failed"),
+        Err(_) => tracing::warn!("copier signal retention timed out"),
+    }
     if state.photos.is_available() {
         match tokio::time::timeout(
             std::time::Duration::from_secs(120),
