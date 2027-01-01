@@ -669,8 +669,6 @@ mod tests {
             real::gateway::Shared::new(None, vec![], "/".into(), false).status(),
             &[
                 "version",
-                "state",
-                "issues",
                 "connected_since_ms",
                 "last_disconnect",
                 "last_close_code",

@@ -209,6 +209,7 @@ async fn exchange<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use jarvis_copier_protocol::{BrokerRequest, HaltState};
     use serde_json::{json, Value};
     use tokio::net::UnixListener;
@@ -352,12 +353,9 @@ mod tests {
     async fn a_halt_arrives_after_its_caller_left() {
         let dir = tempfile::tempdir().unwrap();
         let (client, mut received) = broker(dir.path());
-        {
-            let halt = client.halt(Some(Environment::Production), true);
-            tokio::pin!(halt);
-            // Polled once, then dropped.
-            assert!(timeout(Duration::ZERO, &mut halt).await.is_err());
-        }
+        // Polled once, then dropped.
+        let halt = client.halt(Some(Environment::Production), true);
+        assert!(halt.now_or_never().is_none());
         let sent: Value = serde_json::from_str(&received.recv().await.unwrap()).unwrap();
         assert_eq!(
             sent,
