@@ -2435,6 +2435,116 @@ mod tests {
         Ok(())
     }
 
+    /// The fields of every event logged on this thread.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!(" {}={value:?}", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A run status the database refuses is logged; the worker still cleans
+    /// up, settles the reservation and ends.
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_refused_run_status_is_logged_and_the_worker_ends() -> anyhow::Result<()> {
+        let recorder = Recorder::default();
+        let _logging = tracing::subscriber::set_default(recorder.clone());
+        // A parallel test may have cached these callsites as never enabled.
+        tracing::callsite::rebuild_interest_cache();
+
+        let cancelled = lifecycle("codex_refused_cancel", true).await?;
+        cancelled
+            .db
+            .query(
+                "DEFINE FIELD OVERWRITE status ON coding_runs TYPE string \
+                 ASSERT $value != 'cancelled'; \
+                 DEFINE FIELD OVERWRITE reservation_status ON coding_runs TYPE string \
+                 ASSERT $value = 'active';",
+            )
+            .await?
+            .check()?;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let state = broker(
+            cancelled.db.clone(),
+            Some(Arc::new(WorkspaceManager::new(
+                cancelled.workspace.path().join("sandbox"),
+            ))),
+            Arc::new(FixtureAdapter::Blocks(entered.clone())),
+            cancelled.workspace.path().join("artifacts"),
+        );
+        let request =
+            signed_start_with_timeout(cancelled.user, cancelled.session, cancelled.reservation, 5);
+        let (run, worker) = admit(&state, &request).await?;
+        entered.notified().await;
+        cancel_run(&state, run, cancelled.user).await?;
+        worker.await?;
+        assert!(state.active.lock().unwrap().is_empty());
+        assert_eq!(
+            reservation_status(&cancelled.db, cancelled.reservation).await?,
+            "released"
+        );
+
+        let stuck = lifecycle("codex_refused_cleanup", true).await?;
+        stuck
+            .db
+            .query(
+                "DEFINE FIELD OVERWRITE failure_category ON coding_runs TYPE option<string> \
+                 ASSERT $value != 'cleanup_required'",
+            )
+            .await?
+            .check()?;
+        let manager = Arc::new(WorkspaceManager::new(
+            stuck.workspace.path().join("sandbox"),
+        ));
+        manager.terminate_fails.store(true, Ordering::SeqCst);
+        let state = broker(
+            stuck.db.clone(),
+            Some(manager),
+            Arc::new(FixtureAdapter::Outcome(
+                jarvis_codex::runtime::TaskOutcome::Completed,
+            )),
+            stuck.workspace.path().join("artifacts"),
+        );
+        let request = signed_start_with_timeout(stuck.user, stuck.session, stuck.reservation, 5);
+        let (_, worker) = admit(&state, &request).await?;
+        worker.await?;
+        assert!(!state.cleanup_healthy.load(Ordering::SeqCst));
+
+        let logged = recorder.0.lock().unwrap().clone();
+        for status in ["cancelled", "reservation released", "cleanup required"] {
+            assert!(
+                logged.iter().any(|line| line.starts_with("WARN")
+                    && line.contains("coding run status not stored")
+                    && line.contains(&format!("status=\"{status}\""))),
+                "{status}: {logged:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
     async fn aborted_worker_mid_upload_is_recovered_by_reconciliation() -> anyhow::Result<()> {
