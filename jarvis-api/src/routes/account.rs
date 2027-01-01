@@ -2,7 +2,8 @@
 //! authorize management operations on their own.
 use crate::{
     audit::record_security_event,
-    error::{bad_request, internal, unauthorized},
+    error::{bad_request, finish, internal, unauthorized},
+    notify::{CopierAlert, Notifier, NotifyEvent},
     rate_limit::{
         device_password_key, note_password_failure, note_password_verified, password_backoff,
         DEVICE_PASSWORD_BACKOFF,
@@ -219,23 +220,45 @@ fn last_approver() -> (StatusCode, Json<Value>) {
     )
 }
 
+/// The device is revoked, but it is not sure that no entry is on its way any
+/// more. An app that does not show the warning gets the notification.
+pub(crate) fn revoked_unsettled(notifier: &Notifier, owner: Uuid, answer: &mut Value) {
+    answer["warning"] = "the device is revoked, but one copied trade that was being sent may \
+        still open. Check the copier, or halt it"
+        .into();
+    notifier.notify_user(NotifyEvent::Copier(CopierAlert::RevokedUnsettled), owner);
+}
+
 pub(crate) async fn approve(
     auth: Authed,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<Approval>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // With the copier it can wait longer than an app does, and then it has to
+    // go on.
+    if state.copier.is_some() {
+        finish(approve_to_the_end(auth, state, id, req)).await
+    } else {
+        approve_to_the_end(auth, state, id, req).await
+    }
+}
+
+async fn approve_to_the_end(
+    auth: Authed,
+    state: AppState,
+    id: Uuid,
+    req: Approval,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if req.signature.len() != 128 {
         return Err(unauthorized());
     }
     let signature = hex::decode(req.signature).map_err(|_| unauthorized())?;
-    let approved = {
-        // It may revoke the device that approved a copier config.
-        let _gate = match &state.copier {
-            Some(copier) => copier.gate.enter().await,
-            None => None,
-        };
-        account::approve_action(&state.db, id, auth.user.id, auth.device.id, &signature).await
+    let action = account::approve_action(&state.db, id, auth.user.id, auth.device.id, &signature);
+    // It may revoke the device that approved a copier config.
+    let (approved, settled) = match &state.copier {
+        Some(copier) => copier.gate.revoking(action).await,
+        None => (action.await, true),
     };
     let approved = match approved {
         Ok(approved) => approved,
@@ -281,5 +304,9 @@ pub(crate) async fn approve(
         None,
     )
     .await;
-    Ok(Json(json!({"status":"completed"})))
+    let mut answer = json!({"status":"completed"});
+    if approved.action == AccountAction::DeviceRevoke && !settled {
+        revoked_unsettled(&state.notifier, auth.user.id, &mut answer);
+    }
+    Ok(Json(answer))
 }

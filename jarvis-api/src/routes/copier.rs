@@ -23,7 +23,7 @@ use crate::copier::ingest::{is_id, History, HistoryMessage, IngestError, Named};
 use crate::copier::preview::PreviewRow;
 use crate::copier::store::{self, Author, CopierStoreError, StopState};
 use crate::copier::Copier;
-use crate::error::bad_request;
+use crate::error::{bad_request, finish};
 use crate::rate_limit::allow_authenticated_device;
 use crate::{AppState, Authed};
 
@@ -469,20 +469,33 @@ pub(crate) async fn approve(
     Path(id): Path<String>,
     Json(req): Json<SignedApproval>,
 ) -> ApiResult {
+    finish(approve_to_the_end(authed, state, id, req)).await
+}
+
+async fn approve_to_the_end(
+    authed: Authed,
+    state: AppState,
+    id: String,
+    req: SignedApproval,
+) -> ApiResult {
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
+    let stops = copier.gate.stops_of(&id);
     let gate = copier.gate.enter().await.ok_or_else(unavailable)?;
     // Only with a broker: without one Core cannot send an entry.
     if state.copier_broker.is_some() && !stop_is_done(&state, &copier, &id).await? {
         drop(gate);
         let (event, version) = ("copier.config.approve", req.version());
         audit(&state, &authed, event, "stop_pending", &id, version).await;
-        return Err(error(
+        let (status, Json(mut body)) = error(
             StatusCode::CONFLICT,
             "the last stop is not finished: the broker has not confirmed that every entry order \
              of this channel is gone. Try again when the status no longer lists the stop",
-        ));
+        );
+        // The app tells it from the other refusals by this.
+        body["code"] = "stop_pending".into();
+        return Err((status, Json(body)));
     }
     let approved = config::approve(
         &state.db,
@@ -495,12 +508,20 @@ pub(crate) async fn approve(
     let approved = tokio::time::timeout(DB_TIMEOUT, approved).await;
     // After a timeout it may have been stored. A channel that was stopped then
     // stays so in memory, until an approval that is surely stored.
-    if matches!(approved, Ok(Ok(()))) {
-        copier.gate.allow(&id);
+    let overtaken = matches!(approved, Ok(Ok(()))) && !copier.gate.allow(&id, stops);
+    if overtaken {
+        // The stop may have given up waiting for the gate, so its write can be
+        // from before this approval. Memory refuses entries in any case.
+        let device = authed.device.id.to_string();
+        let stop = store::deactivate(&state.db, &id, &device);
+        if !matches!(tokio::time::timeout(DB_TIMEOUT, stop).await, Ok(Ok(()))) {
+            tracing::error!("a stopped copier channel is active in the database");
+        }
     }
     drop(gate);
     copier.channels_changed();
     let outcome = match &approved {
+        Ok(Ok(())) if overtaken => "stopped_meanwhile",
         Ok(Ok(())) => "approved",
         Ok(Err(ApprovalError::Denied)) => "denied",
         Ok(Err(ApprovalError::Unavailable | ApprovalError::Store(_))) => "not_stored",
@@ -520,6 +541,12 @@ pub(crate) async fn approve(
     approved
         .map_err(|_| unavailable())?
         .map_err(approval_failure)?;
+    if overtaken {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the channel was stopped while this approval was waiting, so it stays stopped",
+        ));
+    }
     Ok(Json(json!({
         "status": "active", "channel_id": id, "version": version,
     })))
@@ -563,6 +590,10 @@ pub(crate) async fn deactivate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult {
+    finish(deactivate_to_the_end(authed, state, id)).await
+}
+
+async fn deactivate_to_the_end(authed: Authed, state: AppState, id: String) -> ApiResult {
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
@@ -572,7 +603,7 @@ pub(crate) async fn deactivate(
     let stopped = match tokio::time::timeout(DB_TIMEOUT, write).await {
         Ok(Ok(())) if gate.is_some() => Ok(()),
         Ok(Err(CopierStoreError::NotFound)) => {
-            copier.gate.allow(&id);
+            copier.gate.forget(&id);
             Err(store_failure(CopierStoreError::NotFound))
         }
         _ => Err(error(

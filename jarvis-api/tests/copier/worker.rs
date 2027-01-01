@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use jarvis_api::copier::{broker::BrokerClient, config::Config, reader, worker};
+use jarvis_identity::surreal::account;
 use jarvis_signal_ingest::{EventKind, Message, Snowflake};
 use time::Duration;
 
@@ -22,6 +23,14 @@ struct Ledger {
     failing: BTreeMap<String, &'static str>,
     /// Opens that go on after their error.
     running: BTreeSet<String>,
+    /// Opens that are answered with this error, every time.
+    refusing: BTreeMap<String, &'static str>,
+    /// The error that every cancel gets, if any.
+    no_cancel: Option<&'static str>,
+    /// Answer `trade` with the trade of another message.
+    mixed_up: bool,
+    /// What `status` answers; busy without one.
+    status: Option<Value>,
     /// From when on the ledger is complete.
     since_ms: u64,
 }
@@ -46,7 +55,8 @@ async fn answer(ledger: Shared, request: Value) -> Value {
             let failure = {
                 let mut ledger = ledger.lock().unwrap();
                 ledger.sent.push(request.clone());
-                ledger.failing.remove(&id)
+                let once = ledger.failing.remove(&id);
+                once.or_else(|| ledger.refusing.get(&id).copied())
             };
             if let Some(code) = failure {
                 return json!({"error": {"code": code}});
@@ -61,6 +71,9 @@ async fn answer(ledger: Shared, request: Value) -> Value {
         "followup" => {
             let mut ledger = ledger.lock().unwrap();
             ledger.sent.push(request.clone());
+            if let Some(code) = ledger.no_cancel {
+                return json!({"error": {"code": code}});
+            }
             let target = request["request"]["target_message_id"]
                 .as_str()
                 .unwrap_or_default();
@@ -74,8 +87,9 @@ async fn answer(ledger: Shared, request: Value) -> Value {
         }
         "trade" => {
             let (ledger, id) = (ledger.lock().unwrap(), id(&request));
+            let other = ledger.mixed_up.then(|| trade("99"));
             json!({"ok": {
-                "trade": ledger.trades.get(&id), "ledger_since_ms": ledger.since_ms, "followup_handled": false,
+                "trade": other.as_ref().or(ledger.trades.get(&id)), "ledger_since_ms": ledger.since_ms, "followup_handled": false,
                 "running": ledger.held.contains(&id) || ledger.running.contains(&id),
             }})
         }
@@ -83,6 +97,10 @@ async fn answer(ledger: Shared, request: Value) -> Value {
             let state = json!({"halted": true, "flatten_pending": false, "persisted": true});
             json!({"ok": {"simulation": state, "production": state}})
         }
+        "status" => match &ledger.lock().unwrap().status {
+            Some(status) => json!({"ok": status}),
+            None => json!({"error": {"code": "busy"}}),
+        },
         _ => json!({"error": {"code": "busy"}}),
     }
 }
@@ -110,59 +128,97 @@ fn ledger_broker(dir: &std::path::Path) -> (BrokerClient, Shared) {
     (client, ledger)
 }
 
-#[tokio::test]
-#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
-async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
-    db.signin(Root {
-        username: env::var("JARVIS_SURREAL_TEST_USER")?,
-        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
-    })
-    .await?;
-    let ns = format!("copier_worker_{}", Uuid::now_v7().simple());
-    jarvis_store::testing::use_scratch(&db, ns, "core").await?;
-    jarvis_store::apply_baseline_schema(&db).await?;
-    let dir = tempfile::tempdir()?;
-    let (ingest, copier) = real_ingest(dir.path());
-    let (broker, ledger) = ledger_broker(dir.path());
-    let (copier, broker) = (Arc::new(copier), Arc::new(broker));
-    let mut on = state(db.clone(), None).await;
-    on.copier = Some(copier.clone());
-    on.copier_broker = Some(broker.clone());
-    let (notifier, mut publishes) = crate::account::ntfy_mock().await?;
-    let pushes = Arc::new(Mutex::new(Vec::<String>::new()));
-    let keep = pushes.clone();
-    tokio::spawn(async move {
-        while let Some(push) = publishes.recv().await {
-            keep.lock().unwrap().push(push);
-        }
-    });
-    let app = build_router(on);
-    let signing = SigningKey::from_bytes(&rand::random());
-    let (token, _) = enroll_login(&app, &signing).await;
+/// Core with an approved channel 11, and everything around it.
+struct Rig {
+    _dir: tempfile::TempDir,
+    db: jarvis_store::Database,
+    app: axum::Router,
+    token: String,
+    signing: SigningKey,
+    me: Value,
+    /// The approved document.
+    document: String,
+    copier: Arc<Copier>,
+    broker: Arc<BrokerClient>,
+    ledger: Shared,
+    ingest: Arc<jarvis_signal_ingest::gateway::Shared>,
+    notifier: jarvis_api::notify::Notifier,
+    pushes: Arc<Mutex<Vec<String>>>,
+}
 
-    // The approved config has a contract in production too.
-    let mut document = config("SXAUTUSDT");
-    document["symbols"]["production"] = json!({"XAUUSD": "XAUTUSDT"});
-    let document = Config::parse(&document.to_string())?.canonical()?;
-    let draft = store::Draft {
-        channel_id: "11".into(),
-        guild_id: "1".into(),
-        name: "signals".into(),
-        parent_version: None,
-        author: store::Author::Owner,
-        config: document.clone(),
-        changed_by: "test".into(),
-    };
-    store::insert_version(&db, &draft).await?;
-    let me = Request::builder()
-        .uri("/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())?;
-    let me = json_body(app.clone().oneshot(me).await?).await;
-    let approve = || {
-        let id = |key: &str| -> Uuid { me[key].as_str().unwrap().parse().unwrap() };
+impl Rig {
+    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+        db.signin(Root {
+            username: env::var("JARVIS_SURREAL_TEST_USER")?,
+            password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+        })
+        .await?;
+        let ns = format!("copier_worker_{}", Uuid::now_v7().simple());
+        jarvis_store::testing::use_scratch(&db, ns, "core").await?;
+        jarvis_store::apply_baseline_schema(&db).await?;
+        let dir = tempfile::tempdir()?;
+        let (ingest, copier) = real_ingest(dir.path());
+        let (broker, ledger) = ledger_broker(dir.path());
+        let (copier, broker) = (Arc::new(copier), Arc::new(broker));
+        let mut on = state(db.clone(), None).await;
+        on.copier = Some(copier.clone());
+        on.copier_broker = Some(broker.clone());
+        let (notifier, mut publishes) = crate::account::ntfy_mock().await?;
+        let pushes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let keep = pushes.clone();
+        tokio::spawn(async move {
+            while let Some(push) = publishes.recv().await {
+                keep.lock().unwrap().push(push);
+            }
+        });
+        on.notifier = notifier.clone();
+        let app = build_router(on);
+        let signing = SigningKey::from_bytes(&rand::random());
+        let (token, _) = enroll_login(&app, &signing).await;
+
+        // The approved config has a contract in production too.
+        let mut document = config("SXAUTUSDT");
+        document["symbols"]["production"] = json!({"XAUUSD": "XAUTUSDT"});
+        let document = Config::parse(&document.to_string())?.canonical()?;
+        let draft = store::Draft {
+            channel_id: "11".into(),
+            guild_id: "1".into(),
+            name: "signals".into(),
+            parent_version: None,
+            author: store::Author::Owner,
+            config: document.clone(),
+            changed_by: "test".into(),
+        };
+        store::insert_version(&db, &draft).await?;
+        let me = Request::builder()
+            .uri("/v1/auth/me")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let me = json_body(app.clone().oneshot(me).await?).await;
+        let rig = Self {
+            _dir: dir,
+            db,
+            app,
+            token,
+            signing,
+            me,
+            document,
+            copier,
+            broker,
+            ledger,
+            ingest,
+            notifier,
+            pushes,
+        };
+        assert_eq!(rig.approve().await.0, StatusCode::OK);
+        // A message counts only when it was surely posted after the approval.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        Ok(rig)
+    }
+
+    async fn approve(&self) -> (StatusCode, Value) {
+        let id = |key: &str| -> Uuid { self.me[key].as_str().unwrap().parse().unwrap() };
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let approval = CopierConfigApproval {
             request_id: Uuid::now_v7(),
@@ -174,22 +230,159 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
             operation: ConfigOperation::new(
                 "11".into(),
                 1,
-                document.as_bytes(),
+                self.document.as_bytes(),
                 hex::encode(sha2::Sha256::digest(b"")),
             ),
         };
-        let signature = signing.sign(&approval.message().unwrap());
+        let signature = self.signing.sign(&approval.message().unwrap());
         let signed = approval
             .signed_request(&hex::encode(signature.to_bytes()))
             .unwrap();
-        call(&app, &token, ("POST", "/channels/11/approve"), Some(signed))
-    };
-    assert_eq!(approve().await.0, StatusCode::OK);
-    // A message counts only when it was surely posted after the approval.
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        self.call(("POST", "/channels/11/approve"), Some(signed))
+            .await
+    }
 
-    let snowflake = |id: u64| Snowflake::try_from(id.to_string()).unwrap();
-    let message = |id: u64| Message {
+    async fn stop(&self) -> (StatusCode, Value) {
+        self.call(("DELETE", "/channels/11"), None).await
+    }
+
+    async fn call(&self, route: (&str, &str), body: Option<Value>) -> (StatusCode, Value) {
+        call(&self.app, &self.token, route, body).await
+    }
+
+    /// A paired device with its key and session.
+    async fn device(&self) -> (Uuid, SigningKey, String) {
+        let key = SigningKey::from_bytes(&rand::random());
+        let owner = self.me["user_id"].as_str().unwrap().parse().unwrap();
+        let (device, _) = jarvis_identity::register_device(
+            &self.db,
+            owner,
+            "phone",
+            jarvis_identity::Platform::Ios,
+            "ed25519",
+            &key.verifying_key().to_bytes(),
+        )
+        .await
+        .unwrap();
+        let challenge = jarvis_identity::create_challenge(&self.db, device.id)
+            .await
+            .unwrap();
+        let proof = jarvis_client_core::login_message(challenge.id, device.id, &challenge.nonce);
+        let proof = key.sign(&proof.unwrap()).to_bytes();
+        let login = jarvis_identity::login(&self.db, device.id, challenge.id, &proof).await;
+        (device.id, key, login.unwrap().token)
+    }
+
+    /// The signed request with which a session's device revokes another one.
+    async fn revoke(
+        &self,
+        target: Uuid,
+        key: &SigningKey,
+        token: &str,
+    ) -> axum::response::Response {
+        let caller = jarvis_identity::authenticate(&self.db, token)
+            .await
+            .unwrap();
+        let revoke = jarvis_client_core::account::AccountAction::DeviceRevoke;
+        let (user, device) = (caller.user.id, caller.device.id);
+        let action = account::request_action(&self.db, user, device, revoke, target, None)
+            .await
+            .unwrap();
+        let message = jarvis_client_core::account::account_approval_message(&action).unwrap();
+        let path = format!("/v1/auth/account/requests/{}/approve", action.request_id);
+        let body = json!({"signature": hex::encode(key.sign(&message).to_bytes())});
+        crate::account::request(&self.app, &path, token, body).await
+    }
+
+    async fn is_active(&self, device: Uuid) -> bool {
+        let owner = self.me["user_id"].as_str().unwrap().parse().unwrap();
+        let active = jarvis_identity::list_active_devices(&self.db, owner).await;
+        active.unwrap().iter().any(|known| known.id == device)
+    }
+
+    async fn active_version(&self) -> Option<u32> {
+        store::channels(&self.db).await.unwrap()[0].active_version
+    }
+
+    async fn is_audited(&self, line: &str) {
+        eventually(line, || async {
+            let lines: Vec<String> = self
+                .db
+                .query("SELECT VALUE event + ' ' + outcome FROM security_audit")
+                .await
+                .unwrap()
+                .check()
+                .unwrap()
+                .take_serde(0)
+                .unwrap();
+            lines.iter().any(|known| known == line).then_some(())
+        })
+        .await
+    }
+
+    fn start(&self, limits: worker::Limits) {
+        let (copier, broker) = (self.copier.clone(), self.broker.clone());
+        worker::start(
+            self.db.clone(),
+            copier,
+            broker,
+            self.notifier.clone(),
+            limits,
+        );
+        reader::start(self.db.clone(), self.copier.clone());
+    }
+
+    fn post(&self, id: u64) {
+        let (kind, message) = (EventKind::Create, message(id));
+        self.ingest.hub.publish(kind, false, message);
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap()
+    }
+
+    async fn row(&self, id: &str) -> Option<(String, String)> {
+        let message = id.split('-').next().unwrap_or(id).to_owned();
+        let rows = store::dispatches(&self.db, &[message]).await.unwrap();
+        let row = rows
+            .into_iter()
+            .find(|r| r.id == format!("simulation:{id}"));
+        row.map(|row| (row.result, row.reason.unwrap_or_default()))
+    }
+
+    async fn becomes(&self, id: &str, result: &str, reason: &str) {
+        eventually(&format!("{id} is {result} {reason}"), || async {
+            (self.row(id).await? == (result.to_owned(), reason.to_owned())).then_some(())
+        })
+        .await
+    }
+
+    /// The message ids of the orders, in order of arrival.
+    fn opened(&self) -> Vec<String> {
+        let ledger = self.ledger();
+        let sent = ledger.sent.iter().filter(|r| r["kind"] == "open");
+        sent.map(|r| r["request"]["message_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// How many pushes had this text.
+    fn told(&self, text: &str) -> usize {
+        let pushes = self.pushes.lock().unwrap();
+        pushes.iter().filter(|push| push.contains(text)).count()
+    }
+
+    async fn is_told(&self, text: &str) {
+        eventually(text, || async { (self.told(text) > 0).then_some(()) }).await
+    }
+}
+
+fn snowflake(id: u64) -> Snowflake {
+    Snowflake::try_from(id.to_string()).unwrap()
+}
+
+/// An entry posted now.
+fn message(id: u64) -> Message {
+    Message {
         message_id: snowflake(id),
         channel_id: snowflake(11),
         guild_id: snowflake(1),
@@ -201,32 +394,30 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         created_at_ms: OffsetDateTime::now_utc().unix_timestamp() * 1000,
         edited_at_ms: None,
         has_attachments: Some(false),
-    };
-    let post = |id: u64| ingest.hub.publish(EventKind::Create, false, message(id));
+    }
+}
+
+const LATER: worker::Limits = worker::Limits {
+    unconfirmed: std::time::Duration::from_secs(120),
+    silence: std::time::Duration::from_secs(300),
+    compare: std::time::Duration::from_secs(60),
+};
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    let (db, app, token) = (&rig.db, &rig.app, &rig.token);
+    let (ingest, copier, ledger) = (&rig.ingest, &rig.copier, &rig.ledger);
+    let approve = || rig.approve();
+    let post = |id: u64| rig.post(id);
     let delete = |id: u64| ingest.hub.publish(EventKind::Delete, false, message(id));
-    let row = |id: &'static str| {
-        let db = &db;
-        async move {
-            let (message, _) = id.split_once('-').unwrap_or((id, ""));
-            let rows = store::dispatches(db, &[message.to_owned()]).await.unwrap();
-            let row = rows
-                .into_iter()
-                .find(|r| r.id == format!("simulation:{id}"));
-            row.map(|row| (row.result, row.reason.unwrap_or_default()))
-        }
+    let row = |id: &'static str| rig.row(id);
+    let becomes = |id: &'static str, result: &'static str, reason: &'static str| {
+        rig.becomes(id, result, reason)
     };
-    let becomes = |id: &'static str, result: &'static str, reason: &'static str| async move {
-        eventually(&format!("{id} is {result} {reason}"), || async {
-            (row(id).await? == (result.to_owned(), reason.to_owned())).then_some(())
-        })
-        .await
-    };
-    let opened = || -> Vec<String> {
-        let ledger = ledger.lock().unwrap();
-        let sent = ledger.sent.iter().filter(|r| r["kind"] == "open");
-        sent.map(|r| r["request"]["message_id"].as_str().unwrap().to_owned())
-            .collect()
-    };
+    let opened = || rig.opened();
     let hold = |id: &str| ledger.lock().unwrap().held.insert(id.into());
     let release = |id: &str| ledger.lock().unwrap().held.remove(id);
     let arrives = |id: &'static str| async move {
@@ -257,12 +448,11 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         channel_id: "11".into(),
         environment: store::Environment::Simulation,
     };
-    assert!(store::add_entry(&db, &sent_before).await?);
-    assert!(store::mark_sent(&db, &sent_before.id, OffsetDateTime::now_utc()).await?);
+    assert!(store::add_entry(db, &sent_before).await?);
+    assert!(store::mark_sent(db, &sent_before.id, OffsetDateTime::now_utc()).await?);
     let resting = trade("36");
     ledger.lock().unwrap().trades.insert("36".into(), resting);
-    worker::start(db.clone(), copier.clone(), broker, notifier);
-    reader::start(db.clone(), copier.clone());
+    rig.start(LATER);
     post(41);
     becomes("41", "accepted", "").await;
     assert_eq!(opened(), ["41"]);
@@ -347,14 +537,14 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     // Stopped with an entry on its way and another waiting. The answer and a
     // halt do not wait for the broker.
     let started = std::time::Instant::now();
-    let (status, stopped) = call(&app, &token, ("DELETE", "/channels/11"), None).await;
+    let (status, stopped) = call(app, token, ("DELETE", "/channels/11"), None).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["simulation"]["entries_in_flight"], 1);
     assert_eq!(stopped["simulation"]["resting_entries_cancelled"], false);
     assert_eq!(stopped["production"]["resting_entries_cancelled"], true);
     let halt = Some(json!({"flatten": false}));
     assert_eq!(
-        call(&app, &token, ("POST", "/halt"), halt).await.0,
+        call(app, token, ("POST", "/halt"), halt).await.0,
         StatusCode::OK
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -392,7 +582,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         assert_eq!(cancel["link"], "delete");
         assert_eq!(cancel["actions"], json!(["cancel"]));
     }
-    let stops = || async { call(&app, &token, ("GET", "/status"), None).await.1["stops"].clone() };
+    let stops = || async { call(app, token, ("GET", "/status"), None).await.1["stops"].clone() };
     eventually("the stop is confirmed", || async {
         (stops().await == json!([])).then_some(())
     })
@@ -414,11 +604,8 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         .insert("53".into(), "timeout");
     ledger.lock().unwrap().since_ms = u64::MAX;
     post(53);
-    const LOST: &str = "It is not known whether an entry was opened";
-    let told = || {
-        let pushes = pushes.lock().unwrap();
-        pushes.iter().filter(|text| text.contains(LOST)).count()
-    };
+    const LOST: &str = "It is not known whether one or more entries were opened";
+    let told = || rig.told(LOST);
     eventually("the owner hears of the lost entry", || async {
         (told() == 1).then_some(())
     })
@@ -430,7 +617,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     assert_eq!(told(), 1);
     assert_eq!(opened().iter().filter(|id| *id == "53").count(), 1);
     becomes("53", "outcome_unknown", "").await;
-    let (_, stopped) = call(&app, &token, ("DELETE", "/channels/11"), None).await;
+    let (_, stopped) = call(app, token, ("DELETE", "/channels/11"), None).await;
     assert_eq!(stopped["simulation"]["entries_in_flight"], 1);
     assert_eq!(approve().await.0, StatusCode::CONFLICT);
 
@@ -440,5 +627,302 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
         .iter()
         .all(|r| r["request"]["environment"] == "simulation"));
     assert!(!opened().iter().any(|id| id == "48"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn the_owner_hears_what_is_not_confirmed() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    let seconds = std::time::Duration::from_secs;
+    // A mandate and a trade in production, which Core never sends to.
+    let account = |halted: bool, trades: Value| {
+        let mut account = super::broker::environment(true);
+        account["strategies"][0]["environment"] = "production".into();
+        account["halted"] = halted.into();
+        account["trades"] = trades;
+        account
+    };
+    let status = |halted: bool| {
+        json!({
+            "version": "1", "live_enabled": true, "issues": [],
+            "simulation": account(false, json!([])),
+            "production": account(halted, json!([trade("71")])),
+        })
+    };
+    rig.ledger().status = Some(status(false));
+    rig.start(worker::Limits {
+        unconfirmed: seconds(2),
+        silence: seconds(4),
+        compare: std::time::Duration::ZERO,
+    });
+    const UNKNOWN: &str = "trades that Jarvis does not know";
+    const HALT: &str = "The copier was halted, but it is not confirmed";
+    const STOP: &str = "A channel was stopped, but it is not confirmed";
+    const SILENT: &str = "The copier broker has not answered";
+    rig.is_told(UNKNOWN).await;
+
+    // One that stays busy does not hold up the next.
+    rig.ledger()
+        .refusing
+        .insert("61".into(), "exchange_unavailable");
+    rig.post(61);
+    rig.post(62);
+    rig.becomes("62", "accepted", "").await;
+    assert_ne!(rig.row("61").await.ok_or("no row")?.0, "accepted");
+    rig.ledger().refusing.clear();
+    rig.becomes("61", "accepted", "").await;
+
+    // Halted, and an entry order still waits.
+    assert_eq!(rig.told(HALT), 0);
+    rig.ledger().status = Some(status(true));
+    let round = || rig.copier.channels_changed();
+    for _ in 0..4 {
+        round();
+        tokio::time::sleep(seconds(1)).await;
+    }
+    round();
+    rig.is_told(HALT).await;
+
+    // An answer about another trade is no answer, and nothing is stored.
+    rig.ledger().mixed_up = true;
+    for _ in 0..6 {
+        round();
+        tokio::time::sleep(seconds(1)).await;
+    }
+    rig.is_told(SILENT).await;
+    let rows = store::dispatches(&rig.db, &["61".into(), "62".into()]).await?;
+    for row in &rows {
+        let stored: Value = serde_json::from_str(row.trade.as_deref().ok_or("no trade")?)?;
+        assert_eq!(stored["message_id"], row.message_id.as_str());
+    }
+    rig.ledger().mixed_up = false;
+
+    // The broker refuses the cancels. Each is tried with the same id, the
+    // owner hears it once, and the channel cannot be approved again.
+    rig.ledger().no_cancel = Some("busy");
+    assert_eq!(rig.stop().await.0, StatusCode::OK);
+    rig.is_told(STOP).await;
+    assert_eq!(rig.approve().await.0, StatusCode::CONFLICT);
+    let ids = |rig: &Rig| {
+        let ledger = rig.ledger();
+        let sent = ledger.sent.iter().filter(|r| r["kind"] == "followup");
+        sent.map(|r| r["request"]["message_id"].to_string())
+            .collect::<Vec<_>>()
+    };
+    round();
+    eventually("a cancel is tried again", || async {
+        (ids(&rig).len() > 2).then_some(())
+    })
+    .await;
+    assert_eq!(ids(&rig).into_iter().collect::<BTreeSet<_>>().len(), 2);
+    rig.ledger().no_cancel = None;
+    round();
+    eventually("the stop is confirmed", || async {
+        round();
+        (rig.call(("GET", "/status"), None).await.1["stops"] == json!([])).then_some(())
+    })
+    .await;
+    for text in [UNKNOWN, HALT, STOP, SILENT] {
+        assert_eq!(rig.told(text), 1, "{text}");
+    }
+    assert!(rig
+        .ledger()
+        .sent
+        .iter()
+        .all(|r| r["request"]["environment"] == "simulation"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_stop_and_a_revocation_confirm_only_what_is_true(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    let gate = &rig.copier.gate;
+    let seconds = std::time::Duration::from_secs;
+    let active = || rig.active_version();
+
+    // Stopped behind an approval that takes too long: not confirmed, and what
+    // the approval does afterwards does not undo it.
+    let stops = gate.stops_of("11");
+    let approving = gate.enter().await;
+    assert_eq!(rig.stop().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!gate.allow("11", stops));
+    drop(approving);
+    assert_eq!(active().await, None);
+    rig.start(LATER);
+    assert!(gate.is_stopped("11"));
+    assert_eq!(rig.approve().await.0, StatusCode::OK);
+    assert!(!gate.is_stopped("11"));
+
+    // An approval that waited while the channel was stopped.
+    let held = gate.enter().await;
+    let (approved, stopped, ()) = tokio::join!(
+        rig.approve(),
+        async {
+            tokio::time::sleep(seconds(2)).await;
+            rig.stop().await
+        },
+        async {
+            tokio::time::sleep(seconds(4)).await;
+            drop(held);
+        }
+    );
+    assert_eq!(approved.0, StatusCode::CONFLICT, "{}", approved.1);
+    assert_eq!(approved.1["code"], Value::Null);
+    assert_eq!(stopped.0, StatusCode::OK);
+    assert_eq!(active().await, None);
+
+    // The stop cannot be written: the channel is active in the database, but
+    // its entries do not leave.
+    assert_eq!(rig.approve().await.0, StatusCode::OK);
+    tokio::time::sleep(seconds(6)).await;
+    rig.db
+        .query(
+            "DEFINE EVENT refuse ON copier_channels WHEN $after.active_version = NONE \
+             THEN { THROW 'refused' }",
+        )
+        .await?
+        .check()?;
+    assert_eq!(rig.stop().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(active().await, Some(1));
+    rig.post(81);
+    rig.becomes("81", "skipped", "stopped").await;
+    assert_eq!(rig.opened(), Vec::<String>::new());
+
+    // A device is revoked while an entry is leaving. It is done either way,
+    // and confirmed only when that entry is gone.
+    for settles in [true, false] {
+        let (device, _, _) = rig.device().await;
+        let leaving = gate.enter().await;
+        let (answer, ()) = tokio::join!(rig.revoke(device, &rig.signing, &rig.token), async {
+            // Done after 10 s, while the entry is still leaving.
+            tokio::time::sleep(seconds(13)).await;
+            assert!(!rig.is_active(device).await);
+            if !settles {
+                tokio::time::sleep(seconds(10)).await;
+            }
+            drop(leaving);
+        });
+        // The apps take anything else for "not revoked".
+        assert_eq!(answer.status(), StatusCode::OK);
+        let answer = json_body(answer).await;
+        assert_eq!(answer["status"], "completed");
+        let warning = answer["warning"].as_str();
+        assert_eq!(warning.is_none(), settles, "{warning:?}");
+        const REVOKED: &str = "A device was revoked, but one copied trade";
+        if settles {
+            assert_eq!(rig.told(REVOKED), 0);
+        } else {
+            rig.is_told(REVOKED).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_revocation_waits_for_the_entry_that_is_leaving() -> Result<(), Box<dyn std::error::Error>>
+{
+    use futures_util::FutureExt;
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(90);
+    rig.becomes("90", "accepted", "").await;
+
+    // The last write before an entry leaves is slow, so the revocation of the
+    // device that approved the config arrives in the middle of it.
+    rig.db
+        .query(
+            "DEFINE EVENT slow ON copier_dispatches WHEN $before.result = 'pending' \
+             AND $after.result = 'outcome_unknown' THEN { sleep(600ms) }",
+        )
+        .await?
+        .check()?;
+    let (_, key, token) = rig.device().await;
+    let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
+    rig.post(91);
+    eventually("the entry is leaving", || async {
+        let free = rig.copier.gate.enter().now_or_never();
+        free.is_none().then_some(())
+    })
+    .await;
+    let answer = rig.revoke(approver, &key, &token).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(json_body(answer).await, json!({"status": "completed"}));
+    assert!(!rig.is_active(approver).await);
+
+    // It left before the confirmation, and nothing does after it.
+    eventually("the entry has left", || async {
+        (rig.opened().len() > 1).then_some(())
+    })
+    .await;
+    rig.post(92);
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(rig.opened(), ["90", "91"]);
+    Ok(())
+}
+
+/// The apps give up after 15 s, and a closed connection drops the request.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn what_the_owner_asked_goes_on_without_the_app() -> Result<(), Box<dyn std::error::Error>> {
+    async fn hang_up<T>(asked: impl std::future::Future<Output = T>) {
+        let second = std::time::Duration::from_secs(1);
+        assert!(tokio::time::timeout(second, asked).await.is_err());
+    }
+    let rig = Rig::new().await?;
+    let gate = &rig.copier.gate;
+
+    let (device, _, _) = rig.device().await;
+    let held = gate.enter().await;
+    hang_up(rig.revoke(device, &rig.signing, &rig.token)).await;
+    assert!(rig.is_active(device).await);
+    drop(held);
+    let revoked = jarvis_client_core::account::AccountAction::DeviceRevoke.as_str();
+    rig.is_audited(&format!("{revoked} ok")).await;
+    assert!(!rig.is_active(device).await);
+
+    let held = gate.enter().await;
+    hang_up(rig.stop()).await;
+    drop(held);
+    rig.is_audited("copier.channel.deactivate inactive").await;
+    assert_eq!(rig.active_version().await, None);
+
+    let held = gate.enter().await;
+    hang_up(rig.approve()).await;
+    drop(held);
+    eventually("the approval is stored", || async {
+        rig.active_version().await
+    })
+    .await;
+    assert!(!gate.is_stopped("11"));
+
+    // Both, and the stop was later: it holds, also in the database.
+    assert_eq!(rig.stop().await.0, StatusCode::OK);
+    let held = gate.enter().await;
+    hang_up(rig.approve()).await;
+    hang_up(rig.stop()).await;
+    drop(held);
+    rig.is_audited("copier.config.approve stopped_meanwhile")
+        .await;
+    eventually("the stop is stored", || async {
+        rig.active_version().await.is_none().then_some(())
+    })
+    .await;
+    assert!(gate.is_stopped("11"));
+
+    // A halt is followed at once, also when the broker says nothing more and
+    // Core has no trade.
+    rig.start(worker::Limits {
+        unconfirmed: std::time::Duration::from_secs(2),
+        ..LATER
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let halt = Some(json!({"flatten": false}));
+    assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
+    rig.is_told("The copier was halted, but it is not confirmed")
+        .await;
     Ok(())
 }

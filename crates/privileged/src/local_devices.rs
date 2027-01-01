@@ -2,11 +2,19 @@
 //! These requests have no authority on their own: the server must establish a
 //! root Unix peer using kernel credentials before reading or executing them.
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const SOCKET_PATH: &str = "/run/jarvis-core-admin/devices.sock";
 pub const REQUEST_LIMIT: usize = 2048;
 pub const RESPONSE_LIMIT: usize = 256 * 1024;
+/// Core reads a request within this time.
+pub const READ_TIME: Duration = Duration::from_secs(10);
+/// Core carries it out within this time. A revocation can wait twice for a
+/// copied trade that is being sent, 10 s each, and may not be cut off.
+pub const WORK_TIME: Duration = Duration::from_secs(45);
+/// The CLI waits longer than both, so that it hears what happened.
+pub const ANSWER_TIME: Duration = Duration::from_secs(65);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]

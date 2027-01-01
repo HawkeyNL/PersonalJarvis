@@ -59,6 +59,8 @@ pub struct Copier {
     caught_up: AtomicBool,
     /// Wakes the worker that follows the trades.
     attention: Notify,
+    /// The owner asked for a halt and that worker has not seen it yet.
+    halt_asked: AtomicBool,
 }
 
 /// Why a part stays off although its socket is configured.
@@ -114,6 +116,7 @@ impl Copier {
             entries: OnceLock::new(),
             caught_up: AtomicBool::new(false),
             attention: Notify::new(),
+            halt_asked: AtomicBool::new(false),
         }
     }
 
@@ -129,6 +132,13 @@ impl Copier {
     /// the ingest's list up to date.
     pub fn channels_changed(&self) {
         self.changed.notify_one();
+        self.attention.notify_one();
+    }
+
+    /// The owner asked for a halt, whatever came of it. The worker then checks
+    /// that nothing of it is left.
+    pub fn halt_asked(&self) {
+        self.halt_asked.store(true, Ordering::Release);
         self.attention.notify_one();
     }
 

@@ -8,21 +8,22 @@
 //! A lost answer is never guessed: the broker is asked before anything is sent
 //! again.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use jarvis_copier_protocol::{
-    BrokerError, FollowupReply, MessageId, OpenReply, OpenRequest, StrategyId, TradePhase,
-    TradeReply, TradeStatus,
+    BrokerError, EnvironmentStatus, FollowupReply, MessageId, OpenReply, OpenRequest, StrategyId,
+    TradePhase, TradeReply, TradeStatus,
 };
 use jarvis_signal_template::Intent;
 use jarvis_store::Database;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 use uuid::Uuid;
 
 use super::broker::{BrokerClient, BrokerFailure};
@@ -45,15 +46,30 @@ const LOAD_LIMIT: Duration = Duration::from_secs(2);
 const WRITE_LIMIT: Duration = Duration::from_secs(1);
 /// Between two tries of one entry.
 const RETRY: Duration = Duration::from_secs(2);
-/// Between two rounds of the keeper, and while a stop is not finished.
+/// Between two rounds of the keeper, and right after a stop.
 const ROUND: Duration = Duration::from_secs(15);
 const STOP_ROUND: Duration = Duration::from_secs(3);
-/// After this long the owner hears that a stop is not confirmed.
-const STOP_LIMIT: Duration = Duration::from_secs(120);
-/// After this long the owner hears that the broker does not answer.
-const SILENCE_LIMIT: Duration = Duration::from_secs(300);
-/// Between two looks for trades that Core does not know.
-const COMPARE: Duration = Duration::from_secs(60);
+
+/// How patient the keeper is. The tests have less time.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// After this long the owner hears that a stop or a halt is not confirmed.
+    pub unconfirmed: Duration,
+    /// After this long the owner hears that the broker does not answer.
+    pub silence: Duration,
+    /// Between two looks at the broker's own list of trades.
+    pub compare: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            unconfirmed: Duration::from_secs(120),
+            silence: Duration::from_secs(300),
+            compare: Duration::from_secs(60),
+        }
+    }
+}
 
 /// An entry from a message that was just read. It is only ever made from the
 /// stream, never from the database.
@@ -134,8 +150,14 @@ fn open_request(
 }
 
 /// Start sending; once per process, before the reader.
-pub fn start(db: Database, copier: Arc<Copier>, broker: Arc<BrokerClient>, notifier: Notifier) {
-    let (queue, mut entries) = mpsc::channel(QUEUE);
+pub fn start(
+    db: Database,
+    copier: Arc<Copier>,
+    broker: Arc<BrokerClient>,
+    notifier: Notifier,
+    limits: Limits,
+) {
+    let (queue, entries) = mpsc::channel(QUEUE);
     if copier.entries.set(queue).is_err() {
         return;
     }
@@ -145,19 +167,8 @@ pub fn start(db: Database, copier: Arc<Copier>, broker: Arc<BrokerClient>, notif
         broker,
         notifier,
     };
-    let sender = desk.clone();
-    tokio::spawn(async move {
-        while let Some(entry) = entries.recv().await {
-            let work = async {
-                sender.deliver(&entry).await;
-                Ok(())
-            };
-            if caught(work).await.is_err() {
-                tracing::error!("sending a copied entry failed; the broker is asked about it");
-            }
-        }
-    });
-    tokio::spawn(Keeper::new(desk).run());
+    tokio::spawn(desk.clone().send(entries));
+    tokio::spawn(Keeper::new(desk, limits).run());
 }
 
 /// Queue an entry, unless it is known already. Without a worker nothing
@@ -247,20 +258,47 @@ struct Desk {
 }
 
 impl Desk {
-    /// Keep trying until the entry has an outcome or is too old.
-    async fn deliver(&self, entry: &Entry) {
-        while OffsetDateTime::now_utc() - entry.posted_at <= MAX_AGE {
-            let next = match self.nothing_runs(&entry.row_id()).await {
-                Ok(true) => self.attempt(entry).await,
-                Ok(false) | Err(_) => Next::Again,
-            };
-            if next == Next::Done {
-                return;
+    /// The sender. An entry that has to be tried again goes behind the others.
+    async fn send(self, mut entries: mpsc::Receiver<Entry>) {
+        let mut waiting: VecDeque<(Instant, Entry)> = VecDeque::new();
+        loop {
+            while waiting.len() < QUEUE {
+                let Ok(entry) = entries.try_recv() else { break };
+                waiting.push_back((Instant::now(), entry));
             }
-            sleep(RETRY).await;
+            let now = Instant::now();
+            let ready = waiting.iter().position(|(from, _)| *from <= now);
+            let Some((_, entry)) = ready.and_then(|index| waiting.remove(index)) else {
+                let next = waiting.iter().map(|(from, _)| *from).min();
+                tokio::select! {
+                    entry = entries.recv(), if waiting.len() < QUEUE => match entry {
+                        Some(entry) => waiting.push_back((now, entry)),
+                        None => return,
+                    },
+                    () = sleep_until(next.unwrap_or(now)), if next.is_some() => {}
+                }
+                continue;
+            };
+            match caught(async { Ok(self.deliver(&entry).await) }).await {
+                Ok(Next::Done) => {}
+                Ok(Next::Again) => waiting.push_back((Instant::now() + RETRY, entry)),
+                Err(_) => {
+                    tracing::error!("sending a copied entry failed; the broker is asked about it");
+                }
+            }
         }
-        // Does nothing when it was sent: then the keeper finds its outcome.
-        self.skip(entry, "too_old").await;
+    }
+
+    /// Try an entry once.
+    async fn deliver(&self, entry: &Entry) -> Next {
+        if OffsetDateTime::now_utc() - entry.posted_at > MAX_AGE {
+            // Does nothing when it was sent: then the keeper finds its outcome.
+            return self.skip(entry, "too_old").await;
+        }
+        match self.nothing_runs(&entry.row_id()).await {
+            Ok(true) => self.attempt(entry).await,
+            Ok(false) | Err(_) => Next::Again,
+        }
     }
 
     /// Whether the broker is done with every entry sent before, so that there
@@ -396,12 +434,14 @@ impl Desk {
         Ok(())
     }
 
-    async fn alert(&self, alert: CopierAlert) {
-        tracing::warn!(?alert, "the copier needs the owner");
+    /// Whether the alert is on its way. Not while it is unknown whose phones
+    /// it is for.
+    async fn alert(&self, alert: CopierAlert) -> bool {
         let event = NotifyEvent::Copier(alert);
         match timeout(LOAD_LIMIT, jarvis_identity::first_user(&self.db)).await {
             Ok(Ok(Some(owner))) => self.notifier.notify_user(event, owner.id),
-            _ => self.notifier.notify(event),
+            Ok(Ok(None)) => self.notifier.notify(event),
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 }
@@ -414,24 +454,35 @@ struct StopCancel {
     since: Instant,
     /// The broker has it and keeps trying by itself.
     recorded: bool,
+    /// Why it was not taken, each logged once.
+    refused: Vec<BrokerFailure>,
 }
 
 struct Keeper {
     desk: Desk,
+    limits: Limits,
     /// By dispatch row.
     stops: HashMap<String, StopCancel>,
     /// What the owner was told, and about which row.
-    told: HashSet<(CopierAlert, String)>,
+    told: BTreeSet<(CopierAlert, String)>,
+    /// Alerts that are not on their way yet. One covers every row it is about.
+    // ponytail: in memory, so a crash in the minute they can wait loses them.
+    due: BTreeSet<CopierAlert>,
+    /// Since when a halt of an account is not known to be finished.
+    halting_since: [Option<Instant>; 2],
     silent_since: Option<Instant>,
     compared: Option<Instant>,
 }
 
 impl Keeper {
-    fn new(desk: Desk) -> Self {
+    fn new(desk: Desk, limits: Limits) -> Self {
         Self {
             desk,
+            limits,
             stops: HashMap::new(),
-            told: HashSet::new(),
+            told: BTreeSet::new(),
+            due: BTreeSet::new(),
+            halting_since: [None; 2],
             silent_since: None,
             compared: None,
         }
@@ -440,25 +491,35 @@ impl Keeper {
     async fn run(mut self) {
         let mut logged = None;
         loop {
-            match caught(self.round()).await {
+            let followed = caught(self.round()).await;
+            // Also while the database is down.
+            let compared = caught(self.compare()).await;
+            match followed.and(compared) {
                 Ok(()) => logged = None,
                 Err(error) if is_news(&mut logged, &error) => {
                     tracing::warn!(?error, "the copier cannot follow its trades; trying again");
                 }
                 Err(_) => {}
             }
-            let pause = if self.stops.is_empty() {
-                ROUND
-            } else {
-                STOP_ROUND
-            };
+            for alert in self.due.clone() {
+                // The notifier takes one of a kind per minute.
+                if self.desk.alert(alert).await {
+                    self.due.remove(&alert);
+                }
+            }
+            // Once the owner knows, there is no hurry any more.
+            let limit = self.limits.unconfirmed;
+            let hurry = self.stops.values().any(|s| s.since.elapsed() <= limit);
+            let pause = if hurry { STOP_ROUND } else { ROUND };
             let _ = timeout(pause, self.desk.copier.attention.notified()).await;
         }
     }
 
-    async fn tell(&mut self, alert: CopierAlert, about: &str) {
+    /// Tell the owner, once for every row it is about.
+    fn tell(&mut self, alert: CopierAlert, about: &str) {
         if self.told.insert((alert, about.to_owned())) {
-            self.desk.alert(alert).await;
+            tracing::warn!(?alert, about, "the copier needs the owner");
+            self.due.insert(alert);
         }
     }
 
@@ -496,8 +557,8 @@ impl Keeper {
                     self.stops.entry(id.clone()).or_insert(stop)
                 }
             };
-            if stop.since.elapsed() > STOP_LIMIT {
-                self.tell(CopierAlert::StopUnconfirmed, id).await;
+            if stop.since.elapsed() > self.limits.unconfirmed {
+                self.tell(CopierAlert::StopUnconfirmed, id);
             }
         }
         // They come first, so a slow answer about another trade does not
@@ -508,31 +569,38 @@ impl Keeper {
         // so many open trades that a round takes long.
         let mut answered = true;
         for row in &open {
-            answered = self.follow(row, left.contains(&row.id)).await?;
-            if !answered {
-                break;
+            match self.follow(row, left.contains(&row.id)).await? {
+                None => {}
+                // The next ones would take as long.
+                Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
+                    answered = false;
+                    break;
+                }
+                Some(_) => answered = false,
             }
         }
         if answered {
             self.silent_since = None;
             self.told
                 .remove(&(CopierAlert::BrokerSilent, String::new()));
-        } else if self.silent_since.get_or_insert_with(Instant::now).elapsed() > SILENCE_LIMIT {
-            self.tell(CopierAlert::BrokerSilent, "").await;
-        }
-        if self.compared.is_none_or(|at| at.elapsed() > COMPARE) {
-            self.compared = Some(Instant::now());
-            self.compare().await?;
+        } else if self.silent_since.get_or_insert_with(Instant::now).elapsed() > self.limits.silence
+        {
+            self.tell(CopierAlert::BrokerSilent, "");
         }
         Ok(())
     }
 
-    /// Bring one row up to date. False when the broker did not answer.
-    async fn follow(&mut self, row: &Dispatch, stopped: bool) -> Result<bool, ReadError> {
+    /// Bring one row up to date. Returns why the broker gave no answer.
+    async fn follow(
+        &mut self,
+        row: &Dispatch,
+        stopped: bool,
+    ) -> Result<Option<BrokerFailure>, ReadError> {
         let desk = self.desk.clone();
         let asked = OffsetDateTime::now_utc();
-        let Ok(look) = desk.look(row).await else {
-            return Ok(false);
+        let look = match desk.look(row).await {
+            Ok(look) => look,
+            Err(failure) => return Ok(Some(failure)),
         };
         match look {
             Look::Running => {}
@@ -544,7 +612,7 @@ impl Keeper {
             }
             Look::NotOpened | Look::Lost if row.trade.is_some() => {
                 if bounded(store::mark_gone(&desk.db, &row.id, asked)).await? {
-                    desk.alert(CopierAlert::TradeGone).await;
+                    self.tell(CopierAlert::TradeGone, &row.id);
                 }
             }
             // Until then the sender may send it again.
@@ -557,9 +625,9 @@ impl Keeper {
                 bounded(store::settle(&desk.db, &row.id, &settled, asked)).await?;
             }
             Look::NotOpened => {}
-            Look::Lost => self.tell(CopierAlert::OutcomeLost, &row.id).await,
+            Look::Lost => self.tell(CopierAlert::OutcomeLost, &row.id),
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Cancel the resting entries of a trade whose channel was stopped. Its
@@ -585,44 +653,117 @@ impl Keeper {
             // It closed meanwhile; the next round sees that.
             Ok(FollowupReply::NoOpenTrade | FollowupReply::NotUnique) => {}
             Err(failure) => {
-                tracing::warn!(?failure, "the cancel after a stop was not taken");
+                if !stop.refused.contains(&failure) {
+                    stop.refused.push(failure);
+                    tracing::warn!(?failure, "the cancel after a stop was not taken");
+                }
                 if !is_passing(failure) {
-                    self.tell(CopierAlert::StopUnconfirmed, &row.id).await;
+                    self.tell(CopierAlert::StopUnconfirmed, &row.id);
                 }
             }
         }
         Ok(())
     }
 
-    /// A trade at the broker that Core does not know means that something is
-    /// wrong, whoever opened it.
+    /// Look at the broker's own list of trades, of both accounts.
     async fn compare(&mut self) -> Result<(), ReadError> {
-        let Ok(status) = self.desk.broker.status().await else {
+        if self.desk.copier.halt_asked.swap(false, Ordering::AcqRel) {
+            // Until the broker says otherwise, also when it says nothing.
+            for since in &mut self.halting_since {
+                since.get_or_insert_with(Instant::now);
+            }
+            self.compared = None;
+        }
+        // Every round until the halt is finished or the owner knows.
+        let limit = self.limits.unconfirmed + ROUND;
+        let halting = self.halting_since.iter().flatten();
+        let hurry = halting.clone().any(|since| since.elapsed() <= limit);
+        let fresh = |at: Instant| at.elapsed() <= self.limits.compare;
+        if !hurry && self.compared.is_some_and(fresh) {
             return Ok(());
-        };
-        let environments = [
-            (Environment::Simulation, &status.simulation),
-            (Environment::Production, &status.production),
+        }
+        self.compared = Some(Instant::now());
+        let status = self.desk.broker.status().await.ok();
+        let accounts = [
+            (
+                Environment::Simulation,
+                status.as_ref().map(|s| &s.simulation),
+            ),
+            (
+                Environment::Production,
+                status.as_ref().map(|s| &s.production),
+            ),
         ];
-        for (environment, reported) in environments {
-            let trades = reported.trades.iter();
-            let open = trades.filter(|trade| trade.phase != TradePhase::Closed);
-            let ids: Vec<String> = open.map(|t| t.message_id.as_str().to_owned()).collect();
-            for ids in ids.chunks(store::MAX_LIST) {
-                let rows = bounded(store::dispatches(&self.desk.db, ids)).await?;
-                for id in ids {
-                    let known = rows.iter().any(|row| {
-                        row.message_id == *id && row.environment == environment && row.may_be_open()
-                    });
-                    if !known {
-                        let about = format!("{environment:?} {id}");
-                        self.tell(CopierAlert::UnknownTrade, &about).await;
-                    }
+        for (index, (environment, reported)) in accounts.into_iter().enumerate() {
+            self.check_halt(index, environment, reported);
+        }
+        for (environment, reported) in accounts {
+            if let Some(reported) = reported {
+                self.find_unknown(environment, reported).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After a halt no entry may rest for long, nor a position that has to be
+    /// closed. Without an answer from the broker that is as unconfirmed as
+    /// before.
+    fn check_halt(
+        &mut self,
+        index: usize,
+        environment: Environment,
+        reported: Option<&EnvironmentStatus>,
+    ) {
+        let about = format!("{environment:?}");
+        let since = &mut self.halting_since[index];
+        match reported {
+            Some(account)
+                if account.halted
+                    && (account.flatten_pending
+                        || open_trades(account).any(|t| t.entries_resting)) =>
+            {
+                since.get_or_insert_with(Instant::now);
+            }
+            Some(_) => {
+                *since = None;
+                let told = (CopierAlert::HaltUnconfirmed, about.clone());
+                self.told.remove(&told);
+            }
+            None => {}
+        }
+        if since.is_some_and(|at| at.elapsed() > self.limits.unconfirmed) {
+            self.tell(CopierAlert::HaltUnconfirmed, &about);
+        }
+    }
+
+    /// A trade that Core does not know means that something is wrong, whoever
+    /// opened it.
+    async fn find_unknown(
+        &mut self,
+        environment: Environment,
+        reported: &EnvironmentStatus,
+    ) -> Result<(), ReadError> {
+        let ids = open_trades(reported).map(|trade| trade.message_id.as_str().to_owned());
+        let ids: Vec<String> = ids.collect();
+        for ids in ids.chunks(store::MAX_LIST) {
+            let rows = bounded(store::dispatches(&self.desk.db, ids)).await?;
+            for id in ids {
+                let known = rows.iter().any(|row| {
+                    row.message_id == *id && row.environment == environment && row.may_be_open()
+                });
+                if !known {
+                    let about = format!("{environment:?} {id}");
+                    self.tell(CopierAlert::UnknownTrade, &about);
                 }
             }
         }
         Ok(())
     }
+}
+
+fn open_trades(account: &EnvironmentStatus) -> impl Iterator<Item = &TradeStatus> {
+    let trades = account.trades.iter();
+    trades.filter(|trade| trade.phase != TradePhase::Closed)
 }
 
 impl StopCancel {
@@ -632,6 +773,7 @@ impl StopCancel {
             id: MessageId::try_from(id).map_err(|_| ReadError::Database("stop id".into()))?,
             since: Instant::now(),
             recorded: false,
+            refused: Vec::new(),
         })
     }
 }
@@ -641,6 +783,77 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn desk() -> Desk {
+        Desk {
+            db: Database::init(),
+            copier: Arc::new(Copier::new(crate::copier::ingest::IngestClient::new(
+                "/nowhere", 0,
+            ))),
+            broker: Arc::new(BrokerClient::new("/nowhere", 0)),
+            notifier: Notifier::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alert_waits_until_the_owner_is_known() {
+        // The database does not answer.
+        assert!(!desk().alert(CopierAlert::OutcomeLost).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_is_followed_until_nothing_of_it_is_left() {
+        const HALT: CopierAlert = CopierAlert::HaltUnconfirmed;
+        let account = |halted: bool, flatten_pending: bool, resting: bool| -> EnvironmentStatus {
+            serde_json::from_value(json!({
+                "available": true, "credentials": true, "halted": halted,
+                "flatten_pending": flatten_pending, "halt_persisted": true, "reset": false,
+                "halt_sha256": "", "reconciled": true,
+                "account": {
+                    "balance": null, "pnl_24h": "0", "pnl_7d": "0", "daily_used": "0",
+                    "weekly_used": "0",
+                },
+                "strategies": [],
+                "trades": [{
+                    "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT",
+                    "side": "LONG", "phase": "open", "reconciling": false,
+                    "entries_resting": resting, "protected": true, "filled": "1",
+                    "remaining": "1", "entry": "2450", "stop_loss": "2400",
+                    "moving_stop_to": null, "take_profits": ["2500"], "leverage": 5,
+                    "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,
+                }],
+            }))
+            .unwrap()
+        };
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        let soon = Duration::from_secs(100);
+        for (status, unfinished) in [
+            (account(true, false, true), true),
+            (account(true, true, false), true),
+            (account(true, false, false), false),
+            (account(false, true, true), false),
+        ] {
+            keeper.check_halt(1, Environment::Production, Some(&status));
+            tokio::time::advance(soon).await;
+            keeper.check_halt(1, Environment::Production, Some(&status));
+            assert!(keeper.due.is_empty());
+            tokio::time::advance(soon).await;
+            // Silence does not end it.
+            keeper.check_halt(1, Environment::Production, None);
+            assert_eq!(keeper.due.remove(&HALT), unfinished, "{status:?}");
+            let done = account(true, false, false);
+            keeper.check_halt(1, Environment::Production, Some(&done));
+        }
+
+        // Asked for, and the broker never answers.
+        assert!(keeper.compare().await.is_ok());
+        keeper.desk.copier.halt_asked();
+        assert!(keeper.compare().await.is_ok());
+        assert!(keeper.due.is_empty());
+        tokio::time::advance(soon * 2).await;
+        assert!(keeper.compare().await.is_ok());
+        assert!(keeper.due.contains(&HALT));
+    }
 
     fn at(seconds: i64) -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()

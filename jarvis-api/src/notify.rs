@@ -70,11 +70,15 @@ pub enum NotifyEvent {
 }
 
 /// Fixed texts without a name, amount or message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CopierAlert {
     /// The broker does not confirm that the entry orders of a stopped channel
     /// are gone.
     StopUnconfirmed,
+    /// The same after a halt, or a position is still to be closed.
+    HaltUnconfirmed,
+    /// A device was revoked while an entry was leaving.
+    RevokedUnsettled,
     /// A trade is no longer in the broker's ledger.
     TradeGone,
     /// It cannot be found out what became of an entry.
@@ -133,6 +137,8 @@ impl NotifyEvent {
             Self::JobResult(JobResult::HealthUrgent(_)) => "health",
             // Each on its own, so one never hides another.
             Self::Copier(CopierAlert::StopUnconfirmed) => "copier_stop",
+            Self::Copier(CopierAlert::HaltUnconfirmed) => "copier_halt",
+            Self::Copier(CopierAlert::RevokedUnsettled) => "copier_revoked",
             Self::Copier(CopierAlert::TradeGone) => "copier_gone",
             Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
             Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
@@ -235,16 +241,22 @@ impl NotifyEvent {
                 "Signal copier needs you",
                 match alert {
                     CopierAlert::StopUnconfirmed => {
-                        "A channel was stopped, but it is not confirmed that its entry orders are gone. Check them on the exchange."
+                        "A channel was stopped, but it is not confirmed that all its waiting entry orders are gone. Check them on the exchange."
+                    }
+                    CopierAlert::HaltUnconfirmed => {
+                        "The copier was halted, but it is not confirmed that all waiting entry orders are gone and all positions to be closed are closed. Check them on the exchange."
+                    }
+                    CopierAlert::RevokedUnsettled => {
+                        "A device was revoked, but one copied trade that was being sent may still open. Check the copier, or halt it."
                     }
                     CopierAlert::TradeGone => {
-                        "The broker no longer knows a copied trade. Check on the exchange whether it is still open."
+                        "The broker no longer knows one or more copied trades. Check on the exchange whether they are still open."
                     }
                     CopierAlert::OutcomeLost => {
-                        "It is not known whether an entry was opened. Check the exchange for a position."
+                        "It is not known whether one or more entries were opened. Check the exchange for a position."
                     }
                     CopierAlert::UnknownTrade => {
-                        "The broker has a copied trade that Jarvis does not know. Check it on the exchange."
+                        "The broker has one or more copied trades that Jarvis does not know. Check them on the exchange."
                     }
                     CopierAlert::BrokerSilent => {
                         "The copier broker has not answered for 5 minutes while copied trades may be open."
@@ -450,20 +462,21 @@ impl Notifier {
     }
 
     /// Enqueue without waiting. Repeats within `MIN_INTERVAL` are coalesced;
-    /// a full queue drops the event and counts it.
-    pub fn notify(&self, event: NotifyEvent) {
+    /// a full queue drops the event and counts it. Returns whether it was not
+    /// dropped; when notifications are off there is nothing to drop.
+    pub fn notify(&self, event: NotifyEvent) -> bool {
         self.enqueue(Job {
             event,
             audience: None,
-        });
+        })
     }
 
     /// Like `notify`, and also push to all of `user`'s app push targets.
-    pub fn notify_user(&self, event: NotifyEvent, user: Uuid) {
+    pub fn notify_user(&self, event: NotifyEvent, user: Uuid) -> bool {
         self.enqueue(Job {
             event,
             audience: Some(Audience { user, except: None }),
-        });
+        })
     }
 
     /// Like `notify`, and also push to `user`'s app push targets except the
@@ -478,11 +491,11 @@ impl Notifier {
     /// The first event in a window wins. The first later pairing request in
     /// the window sends one `PairingAgain` (fixed text, same collapse id);
     /// anything after that sends nothing until the window ends.
-    fn enqueue(&self, mut job: Job) {
+    fn enqueue(&self, mut job: Job) -> bool {
         let kind = job.event.kind();
         let key = (kind, job.audience.and_then(|audience| audience.except));
         let Some(inner) = &self.inner else {
-            return;
+            return true;
         };
         let now = Instant::now();
         // A reminder is its job's whole point, and the owner always hears of
@@ -498,7 +511,7 @@ impl Notifier {
             match last.get_mut(&key) {
                 Some((at, again)) if now.duration_since(*at) < MIN_INTERVAL => {
                     if *again || !matches!(job.event, NotifyEvent::PairingRequested(_)) {
-                        return;
+                        return false;
                     }
                     *again = true;
                     job.event = NotifyEvent::PairingAgain;
@@ -508,10 +521,12 @@ impl Notifier {
                 }
             }
         }
-        if inner.queue.try_send(job).is_err() {
+        let queued = inner.queue.try_send(job).is_ok();
+        if !queued {
             let dropped = inner.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(kind, dropped, "owner notification queue full; dropped");
         }
+        queued
     }
 
     /// Call after every refresh of this month's spend.
@@ -1123,6 +1138,11 @@ mod tests {
         assert_eq!(receiver.try_recv().map(|job| job.event), Ok(created(1)));
         assert_eq!(receiver.try_recv().map(|job| job.event), Ok(created(2)));
         assert!(receiver.try_recv().is_err());
+        // The caller hears that an alert was dropped, and can give it again.
+        let gone = NotifyEvent::Copier(CopierAlert::TradeGone);
+        assert!(notifier.notify(gone.clone()));
+        assert!(!notifier.notify(gone));
+        assert!(notifier.notify(NotifyEvent::Copier(CopierAlert::OutcomeLost)));
     }
 
     #[tokio::test]

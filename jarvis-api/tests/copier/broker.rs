@@ -6,7 +6,7 @@ use super::*;
 
 const SHA: &str = "abababababababababababababababababababababababababababababababab";
 
-fn environment(production: bool) -> Value {
+pub(super) fn environment(production: bool) -> Value {
     let trade = |id: usize| {
         json!({
             "strategy_id": "dc-11", "message_id": id.to_string(), "symbol": "XAUTUSDT",
