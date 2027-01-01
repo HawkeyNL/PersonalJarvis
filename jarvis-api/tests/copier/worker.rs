@@ -2032,6 +2032,50 @@ async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// The reader also needs the active version, so the owner is not told that
+/// instructions are followed when that one does not count at all.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_active_version_from_after_the_revocation_is_invalid(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(worker::Limits {
+        compare: std::time::Duration::ZERO,
+        ..LATER
+    });
+    rig.post(725);
+    rig.becomes("725", "accepted", "").await;
+    let mut document: Value = serde_json::from_str(&rig.document)?;
+    document["template"]["followups"][0]["pattern"] = "break even".into();
+    let document = Config::parse(&document.to_string())?.canonical()?;
+    let draft = store::Draft {
+        channel_id: "11".into(),
+        guild_id: "1".into(),
+        name: "signals".into(),
+        parent_version: Some(1),
+        author: store::Author::Owner,
+        config: document.clone(),
+        changed_by: "test".into(),
+    };
+    assert_eq!(store::insert_version(&rig.db, &draft).await?, 2);
+    let approved = rig.approve_as(2, &document, rig.document.as_bytes()).await;
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    rig.db
+        .query("UPDATE copier_approvals SET approved_at = approved_at + 1h WHERE version = 2")
+        .await?
+        .check()?;
+    let (_, key, token) = rig.device().await;
+    let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
+    let revoked = rig.revoke(approver, &key, &token).await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    rig.is_told("its approval does not verify").await;
+    assert_eq!(rig.told("The device that approved a copied channel"), 0);
+    rig.say(726, "sl 2410", Some(725));
+    pause(2).await;
+    assert_eq!(rig.followup("726").await, None);
+    Ok(())
+}
+
 const NOT_CLOSED: &str = "has not been able to close a copied trade";
 
 /// The broker can fail to close a position without saying so.
