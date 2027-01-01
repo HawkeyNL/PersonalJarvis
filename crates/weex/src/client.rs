@@ -388,6 +388,14 @@ impl Client {
         self.refused_reads.load(Ordering::SeqCst) != 0
     }
 
+    /// The same for the reads that an open trade is watched with: positions
+    /// and orders. The others are only needed for an entry, so after one wrong
+    /// refusal they can stay refused for long while every trade is watched.
+    pub fn is_watch_refused(&self) -> bool {
+        let others = 1 << Endpoint::Balance as u32 | 1 << Endpoint::SymbolConfig as u32;
+        self.refused_reads.load(Ordering::SeqCst) & !others != 0
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         endpoint: Endpoint,
