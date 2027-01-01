@@ -66,6 +66,7 @@ DEFINE FIELD signal_like ON copier_signals TYPE bool;
 DEFINE FIELD outcome ON copier_signals TYPE string ASSERT string::len($value) <= 4096;
 DEFINE FIELD edit_outcome ON copier_signals TYPE option<string> ASSERT $value = NONE OR string::len($value) <= 4096;
 DEFINE FIELD reason ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
+DEFINE FIELD edit_reason ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[a-z0-9_]{1,64}$/;
 DEFINE FIELD target_message_id ON copier_signals TYPE option<string> ASSERT $value = NONE OR $value = /^[0-9]{1,20}$/;
 DEFINE FIELD config_version ON copier_signals TYPE int ASSERT $value >= 1;
 DEFINE FIELD dispatched ON copier_signals TYPE bool DEFAULT false;

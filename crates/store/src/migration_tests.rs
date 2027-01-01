@@ -1271,6 +1271,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
             "kind =",
             &format!("edit_outcome = '{}', kind =", "x".repeat(4097)),
         ),
+        other_signal.replace("kind =", "edit_reason = 'Buy gold now!', kind ="),
         other_signal.replace("outcome = '{}', ", ""),
         other_dispatch.replace("simulation:22", "live:22"),
         other_dispatch.replace("simulation:22", "simulation:22-x1"),

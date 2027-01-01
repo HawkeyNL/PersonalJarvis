@@ -328,7 +328,7 @@ impl Rig {
         .await
     }
 
-    fn start(&self, limits: worker::Limits) {
+    fn start(&self, limits: worker::Limits) -> tokio::task::JoinHandle<()> {
         let (copier, broker) = (self.copier.clone(), self.broker.clone());
         worker::start(
             self.db.clone(),
@@ -337,7 +337,43 @@ impl Rig {
             self.notifier.clone(),
             limits,
         );
-        reader::start(self.db.clone(), self.copier.clone());
+        reader::start(self.db.clone(), self.copier.clone())
+    }
+
+    /// A follow-up's target, link, version, result and reason.
+    async fn followup(&self, id: &str) -> Option<String> {
+        let rows: Vec<Value> = self
+            .db
+            .query(
+                "SELECT target_message_id, link, config_version, actions, result, reason \
+                 FROM copier_followups WHERE record::id(id) = $id",
+            )
+            .bind_vars(json!({"id": format!("simulation:{id}")}))
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take_serde(0)
+            .unwrap();
+        let row = rows.into_iter().next()?;
+        let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+        assert_eq!(text("actions"), r#"["move_sl_to_entry"]"#);
+        let text = format!(
+            "{} {} v{} {} {}",
+            text("target_message_id"),
+            text("link"),
+            row["config_version"],
+            text("result"),
+            text("reason")
+        );
+        Some(text.trim_end().to_owned())
+    }
+
+    async fn followup_is(&self, id: String, expected: &str) {
+        eventually(&format!("{id} is {expected}"), || async {
+            (self.followup(&id).await? == expected).then_some(())
+        })
+        .await
     }
 
     fn post(&self, id: u64) {
@@ -969,44 +1005,11 @@ async fn follow_ups_are_recorded_and_not_sent() -> Result<(), Box<dyn std::error
     let post = |id, text: &str, reply_to| {
         publish(EventKind::Create, false, says(id, text, reply_to));
     };
-    // Target, link, version, result and reason.
     let row = |id: String| {
-        let db = rig.db.clone();
-        async move {
-            let rows: Vec<Value> = db
-                .query(
-                    "SELECT target_message_id, link, config_version, actions, result, reason \
-                     FROM copier_followups WHERE record::id(id) = $id",
-                )
-                .bind_vars(json!({"id": format!("simulation:{id}")}))
-                .await
-                .unwrap()
-                .check()
-                .unwrap()
-                .take_serde(0)
-                .unwrap();
-            let row = rows.into_iter().next()?;
-            let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
-            assert_eq!(text("actions"), r#"["move_sl_to_entry"]"#);
-            let version = row["config_version"].as_u64().unwrap();
-            Some(format!(
-                "{} {} v{version} {} {}",
-                text("target_message_id"),
-                text("link"),
-                text("result"),
-                text("reason")
-            ))
-        }
+        let rig = &rig;
+        async move { rig.followup(&id).await }
     };
-    let is = |id: &str, expected: &'static str| {
-        let (id, row) = (id.to_owned(), &row);
-        async move {
-            eventually(&format!("{id} is {expected}"), || async {
-                (row(id.clone()).await?.trim_end() == expected).then_some(())
-            })
-            .await
-        }
-    };
+    let is = |id: &str, expected: &'static str| rig.followup_is(id.to_owned(), expected);
 
     rig.post(101);
     rig.becomes("101", "accepted", "").await;
@@ -1066,6 +1069,8 @@ async fn follow_ups_are_recorded_and_not_sent() -> Result<(), Box<dyn std::error
     }
     let none = store::signal(&rig.db, "113").await?.ok_or("no signal")?;
     assert_eq!(none.signal.reason.as_deref(), Some("reply_not_a_signal"));
+    let entry = store::signal(&rig.db, "101").await?.ok_or("no signal")?;
+    assert_eq!(entry.edit_reason.as_deref(), Some("edited_entry"));
 
     // Version 2 has other words for everything. The trade is still that of
     // version 1, and what is an entry for one and a follow-up for the other is
@@ -1141,5 +1146,100 @@ async fn follow_ups_are_recorded_and_not_sent() -> Result<(), Box<dyn std::error
         assert_eq!(request["request"]["link"], "delete", "{request}");
         assert_eq!(request["request"]["actions"], json!(["cancel"]));
     }
+    Ok(())
+}
+
+/// What was linked before a gap stays linked, and a live copy counts after the
+/// one that was fetched.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_waiting_follow_up_survives_what_is_missed() -> Result<(), Box<dyn std::error::Error>> {
+    const MOVE: &str = "sl to entry";
+    let seconds = std::time::Duration::from_secs;
+    let rig = Rig::new().await?;
+    let reading = rig.start(LATER);
+    tokio::time::sleep(seconds(17)).await;
+    let says = |id: u64, text: &str, edited_at_ms: Option<i64>| Message {
+        content: Some(text.into()),
+        edited_at_ms,
+        ..message(id)
+    };
+    let hub = &rig.ingest.hub;
+    let is = |id: &str, expected: &'static str| rig.followup_is(id.to_owned(), expected);
+    const WAITS: &str = "101 last_signal v1 pending";
+
+    rig.post(101);
+    rig.becomes("101", "accepted", "").await;
+    tokio::time::sleep(seconds(1)).await;
+    let close = says(102, MOVE, None);
+    hub.publish(EventKind::Create, true, close.clone());
+    is("102", "101 last_signal v1 skipped late").await;
+    hub.publish(EventKind::Create, false, close);
+    is("102", WAITS).await;
+
+    // Fetched after an edit: of what comes live after that only the edit waits.
+    let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let (first, edited) = (says(103, MOVE, None), says(103, MOVE, Some(at)));
+    let id = format!("103-e{at}");
+    hub.publish(EventKind::Create, true, edited.clone());
+    is(&id, "101 last_signal v1 skipped late").await;
+    hub.publish(EventKind::Create, false, first);
+    is("103", "101 last_signal v1 skipped superseded").await;
+    hub.publish(EventKind::Update, false, edited);
+    is(&id, WAITS).await;
+    is("103", "101 last_signal v1 skipped superseded").await;
+
+    // A gap, and then a new approval. An edit still finds the same trade.
+    let edit = |text: &str| {
+        let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let edited = says(102, text, Some(at));
+        hub.publish(EventKind::Update, false, edited.clone());
+        (format!("102-e{at}"), edited)
+    };
+    let missed = jarvis_signal_ingest::GapReason::Undecodable;
+    hub.gap(missed, snowflake(11));
+    let (first, _) = edit(MOVE);
+    is(&first, WAITS).await;
+    is("102", "101 last_signal v1 skipped superseded").await;
+    let document = rig.document.as_str();
+    let approved = rig.approve_as(1, document, document.as_bytes()).await;
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    let (second, edited) = edit(MOVE);
+    is(&second, WAITS).await;
+    is(&first, "101 last_signal v1 skipped superseded").await;
+
+    // The ingest starts again and fetches the message once more.
+    reading.abort();
+    let dir = tempfile::tempdir()?;
+    let (ingest, copier) = real_ingest(dir.path());
+    let hub = &ingest.hub;
+    hub.publish(EventKind::Create, true, edited.clone());
+    reader::start(rig.db.clone(), Arc::new(copier));
+    let handled = |seq: u64| {
+        let (db, instance) = (&rig.db, hub.instance_id);
+        async move {
+            eventually(&format!("seq {seq} is handled"), || async {
+                let cursor = store::cursor(db).await.unwrap()?;
+                ((cursor.instance_id, cursor.seq) == (instance, seq)).then_some(())
+            })
+            .await
+        }
+    };
+    handled(1).await;
+    is(&second, WAITS).await;
+
+    // Only other words end it.
+    hub.publish(
+        EventKind::Update,
+        false,
+        Message {
+            content: Some("never mind".into()),
+            edited_at_ms: edited.edited_at_ms.map(|at| at + 1),
+            ..edited
+        },
+    );
+    handled(2).await;
+    is(&second, "101 last_signal v1 skipped superseded").await;
+    assert!(rig.ledger().sent.iter().all(|r| r["kind"] == "open"));
     Ok(())
 }
