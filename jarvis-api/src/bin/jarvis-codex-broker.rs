@@ -172,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
         bail!("jarvis-codex-broker must not run as root");
     }
     let config = AppConfig::load().context("load Codex broker configuration")?;
+    jarvis_observability::init(config.log_json);
     let socket = if config.codex_broker_socket.trim().is_empty() {
         DEFAULT_SOCKET
     } else {
@@ -1296,8 +1297,8 @@ async fn audit(
     outcome: &str,
     detail: &str,
 ) {
-    let _ = db.query("CREATE security_audit SET id=$id,ts=time::now(),device_id=$device_id,event='codex_broker',outcome=$outcome,detail=$detail RETURN NONE")
-        .bind_vars(json!({"id":uuid::Uuid::now_v7().to_string(),"device_id":device_id.map(|id| id.to_string()),"outcome":outcome,"detail":detail})).await;
+    jarvis_api::record_security_event_db(db, device_id, "codex_broker", outcome, Some(detail))
+        .await;
 }
 
 #[cfg(test)]

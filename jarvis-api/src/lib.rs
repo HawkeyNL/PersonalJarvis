@@ -61,7 +61,7 @@ mod routes;
 mod state;
 mod validation;
 
-pub use audit::{prune_security_audit, run_audit_maintenance};
+pub use audit::{prune_security_audit, record_security_event_db, run_audit_maintenance};
 pub use extract::Authed;
 pub use jarvis_core::JARVIS_SYSTEM_FALLBACK;
 pub use metering::refresh_usage_snapshot;
