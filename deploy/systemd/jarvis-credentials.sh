@@ -195,6 +195,8 @@ set_weex_sim() (
     require_stopped_copier_broker
     echo 'jarvis-credentials: WARNING a stopped broker can still have open trades. Enter a key of ANOTHER account only when no copied trade is open on WEEX.' >&2
     trap 'unset key secret passphrase' EXIT
+    # Ctrl-\ could write the values to a crash dump.
+    trap '' QUIT
     umask 077
     key=$(market_read_hidden 'WEEX SIMULATION API key') || fail "could not read the API key"
     secret=$(market_read_hidden 'WEEX SIMULATION API secret') || fail "could not read the API secret"
@@ -228,6 +230,7 @@ set_discord_token() (
     local metadata
     require_tty
     trap 'unset token' EXIT
+    trap '' QUIT
     umask 077
     LC_ALL=C
     token=$(market_read_hidden 'Discord account token') || fail "could not read the token"

@@ -1035,17 +1035,18 @@ desktop app has the screens of the copier.
    ```
 
 7. **Check:** `sudo /opt/jarvis/current/verify-home-node`. The broker starts
-   halted, with `state_reset` and `ledger_reset`: it has no files yet. The app
-   then says that the saved state and the trade record were damaged. At the first
-   start that is expected.
+   halted, with `ledger_reset`: it has no trade record yet. At the first start that
+   is expected. `state_reset` is not: then the broker lost its saved state.
 
 8. **The first channel**, in the app on the Mac, under **Trading**, **Copy trading**:
 
    1. **Add channel**. Choose the server and the channel, then **Read messages**.
       Under **Whose messages count**, choose the people to follow.
-   2. **Let Jarvis propose a template** sends the messages of those people to the AI
-      model once. **Start from an example** does not.
-   3. On the tab **Template**, check the rules. Under **Names and WEEX contracts**,
+   2. **Start from an example**. **Let Jarvis propose a template** does not work yet
+      on this Core.
+   3. On the tab **Template**, the example knows one message format only. Change the
+      names and patterns under **Rules as JSON**, or paste your own rules there, until
+      the test in step 4 reads the messages correctly. Under **Names and WEEX contracts**,
       fill in only the column **Simulation**. Then **Save as a new draft**.
    4. Under **Test on past messages**, choose **Test**, and check what the rules read
       in each message. This places no orders.
@@ -1085,7 +1086,8 @@ trades the broker manages. Which steps you need depends on the account:
   ```
 
   The broker then follows the same open trades again. Until then, open positions
-  have only the orders that are on WEEX.
+  have only the orders that are on WEEX. Entry orders that wait there can still
+  fill: cancel them on WEEX if you do not want that.
 - **A key of another account.** Run `sudo jarvis copier halt --flatten` and wait
   until no copied trade is open. Then stop the broker, set the key and start it, as
   above. Does the old key no longer work? Then first make a new key of the OLD
@@ -1094,7 +1096,7 @@ trades the broker manages. Which steps you need depends on the account:
   orders on WEEX yourself, do steps 2 to 4 of
   [Take the WEEX key away](#take-the-weex-key-away-from-the-signal-copier), and
   [end each trade by hand](#end-a-stuck-trade-by-hand-simulation-only) with
-  `--no-key`.
+  `--no-key`. Then stop the broker, set the new key and start it, as above.
 
 **The halt stays in both cases.** Sign the resume in the app afterwards.
 

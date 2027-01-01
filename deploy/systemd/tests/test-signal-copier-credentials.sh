@@ -105,7 +105,7 @@ export key=outer secret=outer passphrase=outer token=outer
 chown() { env >> "$fixture/environment"; }
 
 # A signal during the save does not stop it halfway.
-mv() { kill -TERM "$BASHPID"; kill -INT "$BASHPID"; kill -HUP "$BASHPID"; command mv "$@"; }
+mv() { kill -QUIT "$BASHPID"; kill -TERM "$BASHPID"; kill -INT "$BASHPID"; kill -HUP "$BASHPID"; command mv "$@"; }
 
 # Saved exactly as typed, root-only; each service gets its own account.
 answers "$fx_key" "$fx_secret" "$fx_pass"
