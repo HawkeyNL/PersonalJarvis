@@ -4,7 +4,6 @@
 //! reaching this socket, because every request is independently device-signed,
 //! bound to the exact file version and consumed once here.
 
-use jarvis_store::serde_bridge::BindExt;
 use std::{
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -13,7 +12,6 @@ use std::{
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -61,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let socket = std::env::args().nth(1).unwrap_or_else(|| SOCKET.into());
     let config = AppConfig::load().context("load protected broker configuration")?;
+    jarvis_observability::init(config.log_json);
     let db = jarvis_store::connect(
         &config.surreal_endpoint,
         &config.surreal_namespace,
@@ -428,13 +427,20 @@ fn atomic_root_write_like(
 }
 
 async fn audit(db: &jarvis_store::Database, request: &SignedRequest, outcome: &str) {
-    let _ = db.query("CREATE security_audit SET id = $id, ts = time::now(), device_id = $device_id, event = 'privileged_config', outcome = $outcome, detail = $detail RETURN NONE")
-        .bind_vars(json!({"id": uuid::Uuid::now_v7().to_string(), "device_id": request.device_id.to_string(), "outcome": outcome, "detail": request.operation.action()})).await;
+    jarvis_api::record_security_event_db(
+        db,
+        Some(request.device_id),
+        "privileged_config",
+        outcome,
+        Some(request.operation.action()),
+    )
+    .await;
 }
 
 #[cfg(test)]
 mod request_tests {
     use super::*;
+    use serde_json::json;
     use std::time::Duration;
 
     #[test]

@@ -33,7 +33,7 @@ pub(crate) async fn record_agent_audit(
         agent::RiskClass::NeedsApproval => "needs_approval",
         agent::RiskClass::Denied => "denied",
     };
-    if let Err(error) = state
+    let written = state
         .db
         .query(
             "CREATE agent_audit SET id = $id, ts = time::now(), device_id = $device_id, \
@@ -46,8 +46,15 @@ pub(crate) async fn record_agent_audit(
             "outcome": outcome, "note": note,
         }))
         .await
-    {
-        tracing::warn!(%error, "failed to write agent audit");
+        .and_then(|response| response.check());
+    if let Err(error) = written {
+        // Only the kind: the message can quote the refused value.
+        tracing::warn!(
+            kind = error.kind_str(),
+            action_type,
+            outcome,
+            "failed to write agent audit"
+        );
     }
 }
 
@@ -61,8 +68,9 @@ pub(crate) async fn record_security_event(
     record_security_event_db(&state.db, device_id, event, outcome, detail).await;
 }
 
-/// [`record_security_event`] for a task without the app state.
-pub(crate) async fn record_security_event_db(
+/// [`record_security_event`] for a task without the app state and for the
+/// Codex and config brokers.
+pub async fn record_security_event_db(
     db: &jarvis_store::Database,
     device_id: Option<Uuid>,
     event: &str,
@@ -79,9 +87,15 @@ pub(crate) async fn record_security_event_db(
             "device_id": device_id.map(|id| id.to_string()), "event": event,
             "outcome": outcome, "detail": detail,
         }));
-    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, async { write.await }).await {
+    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, async { write.await?.check() }).await {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!(%error, event, "failed to write security audit"),
+        // Only the kind: the message can quote the refused value.
+        Ok(Err(error)) => tracing::warn!(
+            kind = error.kind_str(),
+            event,
+            outcome,
+            "failed to write security audit"
+        ),
         Err(_) => tracing::warn!(event, outcome, "security audit write timed out; dropped"),
     }
 }
