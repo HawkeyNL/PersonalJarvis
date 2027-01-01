@@ -2185,18 +2185,104 @@ async fn an_edit_cancels_a_trade_that_has_nothing_yet() {
 async fn a_followup_before_the_fill_can_only_cancel() {
     let rig = Rig::new(|_| {}).await;
     rig.accepted(&range("1")).await;
-    let sl = Action::UpdateSl(d("49500"));
     let half = Action::ClosePartial(d("50"));
-    let request = followup("2", Link::Reply, &[sl, half]);
+    let request = followup("2", Link::Reply, &[Action::MoveSlToEntry, half]);
     assert_eq!(
         rig.applied(&request).await,
-        [(sl, SkipReason::NoPosition), (half, SkipReason::NoPosition)]
+        [
+            (Action::MoveSlToEntry, SkipReason::NoPosition),
+            (half, SkipReason::NoPosition)
+        ]
     );
     assert_eq!(rig.count("DELETE order"), 0);
     assert_eq!(rig.applied(&reply("3", Action::Cancel)).await, []);
     let trade = rig.until_closed().await;
     assert_eq!((trade.realized_pnl, trade.issue), (Some(d("0")), None));
     assert_eq!(rig.count("DELETE order"), 2);
+}
+
+#[tokio::test]
+async fn another_stop_before_the_fill_cancels_every_waiting_entry() {
+    for link in [Link::Edit, Link::Reply] {
+        for stop in ["49500", "48500"] {
+            let rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            // The stop it has, also as WEEX rounds it.
+            for (id, same) in [("2", "49000"), ("3", "49000.00"), ("4", "48999.99999")] {
+                let same = Action::UpdateSl(d(same));
+                let skipped = rig.applied(&followup(id, link, &[same])).await;
+                assert_eq!(skipped, [(same, SkipReason::NoPosition)]);
+            }
+            assert_eq!(rig.count("DELETE order"), 0);
+            assert!(rig.trade().status().entries_resting);
+
+            let other = Action::UpdateSl(d(stop));
+            let skipped = rig.applied(&followup("5", link, &[other])).await;
+            assert_eq!(skipped, [(other, SkipReason::EntryCancelled)]);
+            assert!(!rig.fake().orders.iter().any(Fake::is_open));
+            let trade = rig.until_closed().await;
+            assert_eq!((trade.realized_pnl, trade.issue), (Some(d("0")), None));
+            assert!(rig.enabled() && !trade.status().entries_resting);
+            // Nothing opens it again.
+            let again = rig.open(&range("1")).await.unwrap();
+            assert!(matches!(again, OpenReply::Duplicate { .. }));
+            let late = rig.follow(&followup("6", link, &[other])).await;
+            assert_eq!(late, Ok(FollowupReply::NoOpenTrade));
+            assert_eq!(rig.count("POST order"), 2);
+        }
+    }
+}
+
+/// A Core that missed the answer may keep asking.
+#[tokio::test]
+async fn an_entry_cancelled_by_another_stop_is_never_opened_again() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let change = followup("1-e1", Link::Edit, &[Action::UpdateSl(d("49500"))]);
+    let mut edited = range("1");
+    edited.edited_at_ms = Some(edited.posted_at_ms + 1);
+    edited.intent.sl = d("49500");
+    rig.fake().broken_cancels = true;
+    rig.applied(&change).await;
+    // While the cancel is not confirmed, after it, and after a restart.
+    for state in ["cancelling", "closed", "restarted"] {
+        for open in [range("1"), edited.clone(), range("1")] {
+            let again = rig.open(&open).await.unwrap();
+            assert!(matches!(again, OpenReply::Duplicate { .. }), "{state}");
+        }
+        let again = rig.follow(&change).await.unwrap();
+        assert_eq!(again, FollowupReply::Duplicate, "{state}");
+        rig.fake().broken_cancels = false;
+        rig.until_closed().await;
+        if state == "closed" {
+            (rig.store, rig.desk) = load(rig.dir.path());
+            rig.passes(1).await;
+        }
+    }
+    assert_eq!((rig.count("POST order"), rig.trade().filled()), (2, d("0")));
+    assert!(!rig.fake().orders.iter().any(Fake::is_open));
+}
+
+#[tokio::test]
+async fn what_fills_before_that_cancel_gets_the_tighter_stop() {
+    for (stop, expected) in [("49500", "49500"), ("48500", "49000")] {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        // WEEX takes no cancel, and the first entry fills meanwhile.
+        rig.fake().broken_cancels = true;
+        let other = Action::UpdateSl(d(stop));
+        rig.applied(&reply("2", other)).await;
+        let first = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, first);
+        rig.fake().broken_cancels = false;
+        rig.passes(6).await;
+        let trade = rig.trade();
+        assert_eq!((trade.filled(), trade.issue), (first, None), "{stop}");
+        assert_eq!(trade.stop_loss, d(expected), "{stop}");
+        assert!(!trade.status().entries_resting, "{stop}");
+        assert!(trade.status().protected, "{stop}");
+        assert!(!rig.fake().unprotected, "{stop}");
+    }
 }
 
 #[tokio::test]

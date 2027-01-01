@@ -337,6 +337,7 @@ fn other_codes() {
     for (reason, code) in [
         (SkipReason::NotAllowedForLink, "not_allowed_for_link"),
         (SkipReason::NoPosition, "no_position"),
+        (SkipReason::EntryCancelled, "entry_cancelled"),
         (SkipReason::ForeignQuantity, "foreign_quantity"),
         (SkipReason::TooManyFollowups, "too_many_followups"),
         (SkipReason::ClosingAll, "closing_all"),
@@ -346,6 +347,7 @@ fn other_codes() {
         match reason {
             SkipReason::NotAllowedForLink
             | SkipReason::NoPosition
+            | SkipReason::EntryCancelled
             | SkipReason::ForeignQuantity
             | SkipReason::TooManyFollowups
             | SkipReason::ClosingAll

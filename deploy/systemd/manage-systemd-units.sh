@@ -390,6 +390,7 @@ validate_artifacts() {
         # and stays small because the target itself is allowlisted.
         # Version 2 (schema 27-30) also switches the database engine between
         # exactly two immutable digests of the official SurrealDB image.
+        # Version 1 (schema only) may target 28-30 without an `engine` key.
         # Regexes anchor with \A/\z (`$` matches before a trailing newline);
         # versions compare as JSON text, so only the integers 1 and 2 qualify.
         jq -e 'def sha256_hex: type == "string" and test("\\A[0-9a-f]{64}\\z");
@@ -397,7 +398,7 @@ validate_artifacts() {
             .schema_migration | (((.version | tojson) == "2" and ((.target | tojson) as $t | ["27", "28", "29", "30"] | index($t) != null) and
             (.engine | type) == "object" and (.engine | keys) == ["from_image", "to_image"] and
             (.engine.from_image | surrealdb_digest) and (.engine.to_image | surrealdb_digest) and .engine.from_image != .engine.to_image) or
-            ((.version | tojson) == "1" and (.target == 8 or .target == 9 or .target == 10 or .target == 11 or .target == 12 or .target == 13 or .target == 14 or .target == 15 or .target == 16 or .target == 17 or .target == 18 or .target == 19 or .target == 20 or .target == 21 or .target == 22 or .target == 23 or .target == 24 or .target == 25 or .target == 26))) and
+            ((.version | tojson) == "1" and (((has("engine") | not) and ((.target | tojson) as $t | ["28", "29", "30"] | index($t) != null)) or .target == 8 or .target == 9 or .target == 10 or .target == 11 or .target == 12 or .target == 13 or .target == 14 or .target == 15 or .target == 16 or .target == 17 or .target == 18 or .target == 19 or .target == 20 or .target == 21 or .target == 22 or .target == 23 or .target == 24 or .target == 25 or .target == 26))) and
             (.from_sha256 | type == "array" and length > 0) and (.from_sha256 | length) < .target and
             (.from_sha256 | all(sha256_hex))' "$release/release.json" >/dev/null || fail "unsupported schema migration declaration"
         [[ -f $release/schema-backup && ! -L $release/schema-backup && -x $release/schema-backup ]] || fail "schema backup helper is missing or unsafe"

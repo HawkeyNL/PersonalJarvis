@@ -393,6 +393,24 @@ impl Reader {
             .find(|row| row.environment == Environment::Simulation && row.is_followed()))
     }
 
+    /// Whether a message was posted after the text that opened this trade. That
+    /// text can be an edit of something that was no entry before.
+    async fn is_after_entry(
+        &self,
+        trade: Option<&Dispatch>,
+        posted_at: OffsetDateTime,
+    ) -> Result<bool, ReadError> {
+        let Some(trade) = trade else {
+            return Ok(false);
+        };
+        let Some(known) = store::signal(&self.db, &trade.message_id).await? else {
+            return Ok(false);
+        };
+        let edited_at = trade.id.rsplit_once("-e");
+        let edited_at = edited_at.and_then(|(_, ms)| ms.parse().ok().and_then(from_ms));
+        Ok(posted_at > edited_at.unwrap_or(known.signal.posted_at))
+    }
+
     /// A deleted entry only loses its waiting orders. A position stays, with its
     /// stop-loss and take-profits.
     async fn cancel_deleted(&self, message_id: &str) -> Result<(), ReadError> {
@@ -629,7 +647,15 @@ impl Reader {
                 if wanted != version {
                     Some(readings.why_not(wanted))
                 } else if event.backfilled || now - posted_at > worker::MAX_AGE {
-                    Some("late")
+                    // The owner chose that a close of the whole trade is never
+                    // too late for the trade it is about.
+                    if !actions.contains(&Action::CloseAll) {
+                        Some("late")
+                    } else if self.is_after_entry(trade, posted_at).await? {
+                        None
+                    } else {
+                        Some("before_entry")
+                    }
                 } else {
                     None
                 }
@@ -694,8 +720,9 @@ impl Reader {
         };
         store::record_signal(&self.db, &signal).await?;
         // Only now: from here on no older text leaves any more.
-        if followup.is_none() {
-            followup = self.change(&signal, &readings).await?;
+        if matches!(followup, None | Some((_, Some("edited_entry")))) {
+            let change = self.change(&signal, &readings).await?;
+            followup = change.or(followup);
         }
         Ok(Read {
             entry,
@@ -720,9 +747,11 @@ struct Read {
     partial: bool,
 }
 
-/// What an edit asks for of an entry that was sent as `sent`: a new stop-loss
-/// and nothing else, and that only for the same side and instrument. Without
-/// actions nothing is sent, and the owner hears why. `read` is how the version
+/// What an edit asks for of an entry that was sent as `sent`: a new stop-loss,
+/// and that only for the same side and instrument, or to cancel what waits. The
+/// latter only when the template reads the new text as an instruction to
+/// cancel, never because it is no entry any more. Anything else in that
+/// instruction, such as a close, is not for an edit. Without actions nothing is sent, and the owner hears why. `read` is how the version
 /// of the trade reads the new text, `known` whether the trade is known to be
 /// open and `moved` whether an earlier edit asked for another stop-loss.
 fn change_of(
@@ -737,6 +766,9 @@ fn change_of(
             if (new.side, &new.instrument) == (sent.side, &sent.instrument) =>
         {
             new
+        }
+        Some(Outcome::Followup { actions, .. }) if actions.contains(&Action::Cancel) => {
+            return Some((vec![Action::Cancel], None))
         }
         Some(_) => return Some((vec![], Some("edited_entry"))),
     };
@@ -921,6 +953,17 @@ mod tests {
                 nothing("config_refused")
             );
         }
+        let asks = |actions: Vec<Action>| {
+            let read = Outcome::Followup {
+                reply_to: None,
+                actions,
+            };
+            change_of(&sent, Some(&read), true, false)
+        };
+        // Only the cancel, and a close is none.
+        let cancel = Some((vec![Action::Cancel], None));
+        assert_eq!(asks(vec![Action::Cancel, Action::CloseAll]), cancel);
+        assert_eq!(asks(vec![Action::CloseAll]), nothing("edited_entry"));
         assert_eq!(of(&sent, true, false), None);
         assert_eq!(of(&target, true, false), nothing("edit_not_followed"));
         // Whether it opened is not known, so this waits.
