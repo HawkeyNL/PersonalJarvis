@@ -857,16 +857,32 @@ async fn e2e_a_trade_that_the_exchange_ends() -> Result<(), Box<dyn std::error::
         }
         both.is_covered(1011).await;
         let size = both.position();
-        eventually("both targets are set", || async {
+        // Each order of the entry has its own.
+        eventually("both targets are set for all of it", || async {
             let fake = both.fake();
-            let targets = fake.algos.iter();
-            let targets = targets.filter(|o| o["orderType"] == "TAKE_PROFIT_MARKET");
-            (targets.count() == 2).then_some(())
+            let set = |price: &str| -> Decimal {
+                let targets = fake.algos.iter();
+                let targets = targets.filter(|o| o["orderType"] == "TAKE_PROFIT_MARKET");
+                targets
+                    .filter(|o| o["triggerPrice"] == price)
+                    .map(|o| d(o["quantity"].as_str().unwrap()))
+                    .sum()
+            };
+            let (first, second) = (set("51000"), set("52000"));
+            let all = !first.is_zero() && !second.is_zero() && first + second == size;
+            all.then_some(())
         })
         .await;
 
         both.step("the first target is hit, and the stop-loss moves to the entry");
-        both.fake().hit_take_profit();
+        {
+            let mut fake = both.fake();
+            while fake.algos.iter().any(|o| o["triggerPrice"] == "51000") {
+                // Below it again, for the next order with this target.
+                fake.price = d("50000");
+                fake.hit_take_profit();
+            }
+        }
         let sold = size - both.position();
         assert!(sold > Decimal::ZERO && sold < size, "{sold} of {size}");
         let entry = both.trade(1011).unwrap().entry;
