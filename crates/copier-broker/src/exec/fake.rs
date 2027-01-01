@@ -1,5 +1,5 @@
 //! A fake WEEX on loopback that behaves as documented, unless a test says
-//! otherwise. Core's end-to-end test (`jarvis-api/tests/copier/e2e.rs`)
+//! otherwise. Core's end-to-end test (`jarvis-api/tests/copier/worker/e2e.rs`)
 //! includes this file as well, so the module around it has to provide what is
 //! imported from `super`.
 
