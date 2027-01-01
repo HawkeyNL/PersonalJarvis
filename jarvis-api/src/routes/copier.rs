@@ -40,6 +40,8 @@ const WRITES_PER_MIN: u32 = 30;
 const LISTS_PER_MIN: u32 = 30;
 const SCANS_PER_MIN: u32 = 6;
 
+pub(crate) mod trading;
+
 type Failure = (StatusCode, Json<Value>);
 type ApiResult<T = Value> = Result<Json<T>, Failure>;
 

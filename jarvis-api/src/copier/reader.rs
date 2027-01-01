@@ -106,6 +106,18 @@ fn is_news(logged: &mut Option<ReadError>, error: &ReadError) -> bool {
     news
 }
 
+/// The channels the ingest has to follow.
+pub(crate) async fn wanted(db: &Database) -> Result<BTreeSet<Followed>, CopierStoreError> {
+    let channels = store::channels(db).await?.into_iter();
+    Ok(channels
+        .filter(|channel| channel.active_version.is_some())
+        .map(|channel| Followed {
+            guild_id: channel.guild_id,
+            channel_id: channel.id,
+        })
+        .collect())
+}
+
 impl Reader {
     async fn run(mut self) {
         let mut wait = MIN_WAIT;
@@ -192,15 +204,7 @@ impl Reader {
     /// so. The gap is saved first and ends only when the call has, so a crash
     /// in between leaves no hole.
     async fn sync_channels(&mut self) -> Result<(), ReadError> {
-        let wanted: BTreeSet<Followed> = bounded(store::channels(&self.db))
-            .await?
-            .into_iter()
-            .filter(|channel| channel.active_version.is_some())
-            .map(|channel| Followed {
-                guild_id: channel.guild_id,
-                channel_id: channel.id,
-            })
-            .collect();
+        let wanted = bounded(wanted(&self.db)).await?;
         let status = self.copier.ingest.status(APPLY_TIMEOUT).await?;
         let current: BTreeSet<Followed> = status.channels.into_iter().collect();
         self.unconfirmed

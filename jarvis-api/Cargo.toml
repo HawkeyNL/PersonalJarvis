@@ -69,6 +69,7 @@ jarvis-policy.workspace = true
 jarvis-onchain.workspace = true
 jarvis-market-data.workspace = true
 jarvis-signal-template = { path = "../crates/signal-template" }
+jarvis-copier-protocol = { path = "../crates/copier-protocol" }
 rust_decimal.workspace = true
 rand.workspace = true
 time.workspace = true
@@ -88,6 +89,8 @@ jsonwebtoken = "9.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [dev-dependencies]
+# A paused clock for the timeouts of the copier broker client.
+tokio = { workspace = true, features = ["test-util"] }
 # Core's copy of the ingest's wire types is tested against the real ones.
 jarvis-signal-ingest = { path = "../crates/signal-ingest" }
 # Generates a throwaway P-256 key for the APNs tests (already in the tree).

@@ -107,6 +107,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         memecoin: Default::default(),
         auto_research: Default::default(),
         copier: None,
+        copier_broker: None,
         page_reader: None,
         chat_search: None,
         chat_summary: None,
