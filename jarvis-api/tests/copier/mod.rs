@@ -520,9 +520,17 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
 /// Poll until `check` gives a value.
 async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
     what: &str,
+    check: impl FnMut() -> F,
+) -> T {
+    within(20, what, check).await
+}
+
+async fn within<T, F: std::future::Future<Output = Option<T>>>(
+    seconds: u32,
+    what: &str,
     mut check: impl FnMut() -> F,
 ) -> T {
-    for _ in 0..400 {
+    for _ in 0..seconds * 20 {
         if let Some(value) = check().await {
             return value;
         }
