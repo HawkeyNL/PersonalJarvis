@@ -1895,7 +1895,15 @@ impl Trader<'_> {
         trade.realized_pnl = Some(if exited >= filled && !unexplained {
             pnl
         } else {
-            trade.issue = Some(TradeIssue::PnlEstimated);
+            // An order written off without an answer matters more.
+            let mut orders = trade.legs.iter().chain(&trade.exits);
+            let lost =
+                orders.any(|leg| leg.state == LegState::NotPlaced && leg.unread_since_ms.is_some());
+            trade.issue = Some(if lost {
+                TradeIssue::OrderUnresolved
+            } else {
+                TradeIssue::PnlEstimated
+            });
             pnl.min(-trade.risk)
         });
         trade.phase = TradePhase::Closed;
@@ -1945,10 +1953,11 @@ impl Listed {
         all.find(|order| Self::is(leg, order))
     }
 
-    /// It is in the history and no longer open.
+    /// It is in the history and no longer open. A working status there says
+    /// that the open orders are behind.
     fn ended(&self, leg: &Leg) -> bool {
-        self.history.iter().any(|order| Self::is(leg, order))
-            && !self.open.iter().any(|order| Self::is(leg, order))
+        let finished = |order: &Order| Self::is(leg, order) && !order.status.is_working();
+        self.history.iter().any(finished) && !self.open.iter().any(|order| Self::is(leg, order))
     }
 }
 

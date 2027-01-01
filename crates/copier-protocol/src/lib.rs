@@ -388,7 +388,8 @@ pub enum AutoDisable {
 pub enum TradeIssue {
     /// WEEX refused an entry order.
     EntryRejected,
-    /// An entry order's outcome stayed unknown and it was never found.
+    /// An entry order's outcome stayed unknown and it was never found. The
+    /// result of the trade can then be an estimate, as with `PnlEstimated`.
     OrderUnresolved,
     /// A take-profit order was refused or not confirmed. The stop-loss still
     /// covers the position.

@@ -60,6 +60,11 @@ struct Fake {
     fail: Vec<&'static str>,
     /// The stop of an entry is listed before the entry fills.
     early_stops: bool,
+    /// The open orders are behind and show none; the history lists them with
+    /// this status.
+    open_in_history: Option<&'static str>,
+    /// Status that a read by order id gives an open order.
+    status_by_id: Option<&'static str>,
     /// The position list is behind and shows none.
     hide_positions: bool,
     /// Stops at another trigger than the signal's are not listed yet.
@@ -345,13 +350,20 @@ impl Fake {
                 (200, json!(list).to_string())
             }
             ("GET", "account/symbolConfig") => (200, config.to_string()),
+            ("GET", "openOrders") if self.open_in_history.is_some() => (200, "[]".into()),
             ("GET", "openOrders") => of_symbol(&self.orders, true),
             ("GET", "order/history") => {
                 let closed: Vec<Value> = self
                     .orders
                     .iter()
-                    .filter(|o| !Self::is_open(o))
+                    .filter(|o| !Self::is_open(o) || self.open_in_history.is_some())
                     .cloned()
+                    .map(|mut o| {
+                        if Self::is_open(&o) {
+                            o["status"] = json!(self.open_in_history);
+                        }
+                        o
+                    })
                     .collect();
                 of_symbol(&closed, false)
             }
@@ -378,7 +390,13 @@ impl Fake {
                 .iter()
                 .find(|o| o["orderId"].as_u64() == order_id)
             {
-                Some(order) => (200, order.to_string()),
+                Some(order) => {
+                    let mut order = order.clone();
+                    if let Some(status) = self.status_by_id.filter(|_| Self::is_open(&order)) {
+                        order["status"] = json!(status);
+                    }
+                    (200, order.to_string())
+                }
                 _ => (400, REJECTED.into()),
             },
             ("POST", "account/marginType") => {
@@ -1815,6 +1833,47 @@ async fn a_position_without_a_findable_order_is_protected_and_reported() {
     let trade = rig.until_closed().await;
     assert!(rig.fake().positions.is_empty() && rig.fake().algos.is_empty());
     assert_eq!(trade.realized_pnl, Some(-trade.risk));
+    // The estimated result does not hide the order that was written off.
+    assert_eq!(trade.issue, Some(TradeIssue::OrderUnresolved));
+}
+
+#[tokio::test]
+async fn a_working_order_missing_from_the_open_orders_is_not_final() {
+    for status in [
+        "NEW",
+        "PENDING",
+        "UNTRIGGERED",
+        "UNACTIVATED",
+        "PARTIALLY_FILLED",
+        "CANCELING",
+    ] {
+        for by_id in [None, Some("CANCELING"), Some("SOMETHING_NEW")] {
+            let case = format!("{status}, by id {by_id:?}");
+            let rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            let first = rig.trade().legs[0].quantity;
+            rig.fake().fill_order(0, first);
+            rig.passes(2).await;
+            rig.fake().open_in_history = Some(status);
+            rig.fake().status_by_id = by_id;
+            if by_id.is_none() {
+                rig.fake().fail = vec!["order"];
+            }
+            rig.passes(1).await;
+            let trade = rig.trade();
+            assert_eq!(trade.legs[1].state, LegState::Live, "{case}");
+            assert!(trade.status().entries_resting, "{case}");
+            assert_eq!(trade.filled(), first, "{case}");
+            // It is still cancelled, and the flatten ends after that.
+            rig.halt(true);
+            rig.passes(1).await;
+            assert!(!rig.fake().orders.iter().any(Fake::is_open), "{case}");
+            let trade = rig.until_closed().await;
+            assert_eq!(trade.filled(), first, "{case}");
+            assert!(!trade.status().entries_resting, "{case}");
+            assert!(rig.resume().is_ok(), "{case}");
+        }
+    }
 }
 
 #[tokio::test]
