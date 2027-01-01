@@ -158,13 +158,15 @@ fn start_broker(dir: &Path, port: u16, keys: &str) -> Running {
     // Half a minute in real life, between two requests of a person.
     simulation.timing.release_gap = Duration::from_secs(1);
     let production = desk(Environment::Production);
+    let keys = PinnedKeys::parse(keys.as_bytes());
+    simulation.check_signers(&mut store.simulation, keys.as_ref(), now);
     let credentials = Credentials::new("k".into(), "s".into(), "p".into()).unwrap();
     let environment = jarvis_weex::Environment::Simulation;
     let limit = Duration::from_secs(5);
     let client = Client::loopback(environment, credentials, port, limit).unwrap();
     let broker = Arc::new(Broker {
         store: Mutex::new(store),
-        keys: PinnedKeys::parse(keys.as_bytes()),
+        keys,
         clients: Clients {
             simulation: Some(client),
             production: None,

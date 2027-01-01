@@ -80,6 +80,8 @@ async fn run() -> Result<(), String> {
     let simulation = desk(Environment::Simulation)?;
     let production = desk(Environment::Production)?;
     let keys = creds::load_pinned_keys(credentials.as_deref());
+    simulation.check_signers(&mut store.simulation, keys.as_ref(), now);
+    production.check_signers(&mut store.production, keys.as_ref(), now);
     let clients = creds::build_clients(credentials.as_deref(), live_enabled);
     let available = clients.available();
     let halt = store.halt_reply();

@@ -366,6 +366,7 @@ fn other_codes() {
         LedgerNewerFields = "ledger_newer_fields",
         LedgerNotPersisted = "ledger_not_persisted",
         StrategyAutoDisabled = "strategy_auto_disabled",
+        SignerNotTrusted = "signer_not_trusted",
         TradeNeedsAttention = "trade_needs_attention",
     });
     codes!(AutoDisable, text, {
@@ -373,6 +374,7 @@ fn other_codes() {
         StopFailed = "stop_failed",
         OrderUnresolved = "order_unresolved",
         CloseFailed = "close_failed",
+        SignerNotTrusted = "signer_not_trusted",
     });
     codes!(TradeIssue, text, {
         EntryRejected = "entry_rejected",

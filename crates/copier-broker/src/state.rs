@@ -34,7 +34,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    signed::{Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest},
+    signed::{Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest, Signer},
     BrokerError, HaltReply, HaltState, StrategyId, StrategyStatus, MAX_STRATEGIES,
 };
 
@@ -80,12 +80,19 @@ pub struct Halt {
     /// so a resume approval cannot lift a later halt.
     pub since_ms: u64,
     pub flatten_pending: bool,
+    /// Who signed the last resume. Still there while halted only when that
+    /// signer is the reason: see [`EnvStore::drop_untrusted`].
+    #[serde(default)]
+    pub resumed_by: Option<Signer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyRecord {
     pub mandate: Mandate,
+    /// Who signed the mandate. Tightening it keeps this.
+    #[serde(default)]
+    pub signer: Option<Signer>,
     pub enabled: bool,
     pub updated_at_ms: u64,
 }
@@ -108,6 +115,7 @@ impl State {
                 halted: true,
                 since_ms: now_ms,
                 flatten_pending: false,
+                resumed_by: None,
             },
             strategies: BTreeMap::new(),
             // Verification accepts approvals issued up to the clock skew in
@@ -277,6 +285,10 @@ pub struct EnvStore {
     reset: bool,
     /// The last halt is held in memory only: its write failed.
     halt_unpersisted: bool,
+    /// Without a list of trusted devices nobody can say whether a signer still
+    /// counts, so no mandate allows an entry. Nothing is disabled: a list that
+    /// can be read again brings them back at the next start.
+    signers_unknown: bool,
     halt_switch: Arc<HaltSwitch>,
 }
 
@@ -307,6 +319,7 @@ impl EnvStore {
             state,
             reset,
             halt_unpersisted: false,
+            signers_unknown: false,
         })
     }
 
@@ -322,6 +335,60 @@ impl EnvStore {
         &self.state
     }
 
+    /// The strategy's record while its mandate allows entries.
+    pub fn enabled(&self, strategy_id: &StrategyId) -> Option<&StrategyRecord> {
+        let record = self.state.strategies.get(strategy_id)?;
+        (record.enabled && !self.signers_unknown).then_some(record)
+    }
+
+    /// Enabled strategies whose mandate was signed with a key that is not
+    /// trusted any more.
+    pub fn untrusted(&self, keys: &PinnedKeys) -> Vec<StrategyId> {
+        let strategies = self.state.strategies.iter();
+        strategies
+            .filter(|(_, record)| record.enabled && !keys.trusts(record.signer.as_ref()))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// What was signed with a key that is not trusted any more allows no new
+    /// entry: disable those mandates, and halt when the last resume is one.
+    /// Nothing is closed.
+    pub fn drop_untrusted(&mut self, keys: &PinnedKeys, now: OffsetDateTime) {
+        let mut next = self.state.clone();
+        for id in self.untrusted(keys) {
+            if let Some(record) = next.strategies.get_mut(&id) {
+                record.enabled = false;
+                record.updated_at_ms = now_ms(now);
+            }
+        }
+        if !next.halt.halted && !keys.trusts(next.halt.resumed_by.as_ref()) {
+            next.halt.halted = true;
+            next.halt.since_ms = now_ms(now);
+            self.halt_switch
+                .0
+                .fetch_or(HaltSwitch::UP, Ordering::SeqCst);
+        }
+        if next == self.state {
+            return;
+        }
+        if self.commit(next.clone()).is_err() {
+            // Holds in memory, and everything is halted until it is written.
+            self.state = next;
+            self.halt(false, now);
+        }
+    }
+
+    /// See [`Self::signers_unknown`].
+    pub fn set_signers_unknown(&mut self) {
+        self.signers_unknown = true;
+    }
+
+    /// Halted because the signer of the last resume is not trusted any more.
+    pub fn is_halted_for_signer(&self) -> bool {
+        self.state.halt.halted && self.state.halt.resumed_by.is_some()
+    }
+
     /// The state was reset at start.
     pub fn was_reset(&self) -> bool {
         self.reset
@@ -335,6 +402,7 @@ impl EnvStore {
             halted: true,
             since_ms: now_ms(now),
             flatten_pending: self.state.halt.flatten_pending || flatten,
+            resumed_by: None,
         };
         if self.commit(self.state.clone()).is_err() {
             self.halt_unpersisted = true;
@@ -356,7 +424,8 @@ impl EnvStore {
         keys: Option<&PinnedKeys>,
         now: OffsetDateTime,
     ) -> Result<HaltState, BrokerError> {
-        signed.verify(keys.ok_or(BrokerError::DeviceNotTrusted)?, now)?;
+        let keys = keys.ok_or(BrokerError::DeviceNotTrusted)?;
+        signed.verify(keys, now)?;
         if signed.operation.environment != self.environment {
             return Err(BrokerError::InvalidApproval);
         }
@@ -374,6 +443,7 @@ impl EnvStore {
             halted: false,
             since_ms: now_ms(now),
             flatten_pending: false,
+            resumed_by: keys.signer(signed.device_id),
         };
         self.commit(next)?;
         if !self.halt_switch.lower() {
@@ -404,7 +474,8 @@ impl EnvStore {
         production_enabled: bool,
         now: OffsetDateTime,
     ) -> Result<StrategyStatus, BrokerError> {
-        signed.verify(keys.ok_or(BrokerError::DeviceNotTrusted)?, now)?;
+        let keys = keys.ok_or(BrokerError::DeviceNotTrusted)?;
+        signed.verify(keys, now)?;
         let MandateGrant {
             strategy_id,
             mandate,
@@ -432,6 +503,7 @@ impl EnvStore {
         consume(&mut next, signed, now)?;
         let record = StrategyRecord {
             mandate: mandate.clone(),
+            signer: keys.signer(signed.device_id),
             enabled: true,
             updated_at_ms: now_ms,
         };
@@ -458,6 +530,7 @@ impl EnvStore {
         check_tighter(&current.mandate, mandate).map_err(|_| BrokerError::NotTighter)?;
         let record = StrategyRecord {
             mandate: mandate.clone(),
+            signer: current.signer,
             enabled: current.enabled,
             updated_at_ms: now_ms(now),
         };
@@ -867,6 +940,7 @@ mod tests {
                     u64::MAX,
                     vec!["BTCUSDT".into()],
                 ),
+                signer: None,
                 enabled: true,
                 updated_at_ms: 1,
             },
