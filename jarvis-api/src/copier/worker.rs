@@ -831,6 +831,7 @@ impl Keeper {
         }
         for (environment, reported) in accounts {
             if let Some(reported) = reported {
+                self.check_reset(environment, reported);
                 self.check_released(reported);
                 self.find_unknown(environment, reported).await?;
             }
@@ -881,6 +882,18 @@ impl Keeper {
                 false => CopierAlert::HaltUnanswered,
             };
             self.tell(alert, &about);
+        }
+    }
+
+    /// The broker says it until its next start, and the owner has seen it once
+    /// he resumed.
+    fn check_reset(&mut self, environment: Environment, reported: &EnvironmentStatus) {
+        let about = format!("{environment:?}");
+        if !reported.reset {
+            // Later it is news again.
+            self.told.remove(&(CopierAlert::StateReset, about));
+        } else if reported.halted {
+            self.tell(CopierAlert::StateReset, &about);
         }
     }
 
@@ -1062,6 +1075,22 @@ pub(super) mod tests {
             (released.trades[0].phase, released.trades[0].issue) = (TradePhase::Closed, issue);
             keeper.check_released(&released);
             assert_eq!(keeper.due.remove(&APPEARED), told);
+        }
+
+        // So is a reset of an account, until the broker started again.
+        for (environment, reset, halted, told) in [
+            (Environment::Simulation, false, true, false),
+            (Environment::Simulation, true, true, true),
+            (Environment::Simulation, true, true, false),
+            (Environment::Production, true, true, true),
+            (Environment::Simulation, false, true, false),
+            (Environment::Simulation, true, false, false),
+            (Environment::Simulation, true, true, true),
+        ] {
+            let mut status = account(halted, false, false);
+            status.reset = reset;
+            keeper.check_reset(environment, &status);
+            assert_eq!(keeper.due.remove(&CopierAlert::StateReset), told);
         }
 
         let soon = Duration::from_secs(100);

@@ -1081,12 +1081,9 @@ mod tests {
             assert_eq!(ok[env]["available"], true, "{env}");
             assert_eq!(ok[env]["credentials"], true, "{env}");
             assert_eq!(ok[env]["halt_persisted"], true, "{env}");
-            assert_eq!(ok[env]["reset"], true, "{env}");
+            assert_eq!(ok[env]["reset"], false, "{env}");
         }
-        assert_eq!(
-            ok["issues"],
-            serde_json::json!(["state_reset", "ledger_reset"])
-        );
+        assert_eq!(ok["issues"], serde_json::json!(["ledger_reset"]));
         assert_eq!(ok["version"], env!("CARGO_PKG_VERSION"));
     }
 
@@ -1101,7 +1098,6 @@ mod tests {
             serde_json::json!([
                 "credentials_missing",
                 "trusted_keys_missing",
-                "state_reset",
                 "ledger_reset"
             ])
         );
@@ -1316,7 +1312,6 @@ mod tests {
             serde_json::json!([
                 "credentials_missing",
                 "trusted_keys_missing",
-                "state_reset",
                 "ledger_reset"
             ])
         );

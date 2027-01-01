@@ -35,6 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
+    ledger::ledger_file,
     signed::{Approval, Grant, MandateGrant, PinnedKeys, ResumeGrant, SignedRequest, Signer},
     BrokerError, HaltReply, HaltState, StrategyId, StrategyStatus, MAX_STRATEGIES,
 };
@@ -301,12 +302,15 @@ impl EnvStore {
         now: OffsetDateTime,
     ) -> io::Result<Self> {
         let state_name = state_file(environment);
+        // A first start has nothing to lose, so it is no reset.
+        let exists = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok();
+        let is_first = !exists(&state_name) && !exists(&ledger_file(environment));
         let raw = load::<serde_json::Value>(dir, &state_name, owner_uid);
         let loaded = raw
             .as_ref()
             .and_then(|raw| State::deserialize(raw).ok())
             .filter(|state| state.is_valid(environment));
-        let reset = loaded.is_none();
+        let reset = loaded.is_none() && !is_first;
         let state = match loaded {
             Some(state) => state,
             None => {
@@ -891,13 +895,17 @@ mod tests {
         let dir = dir();
         let store = open(dir.path());
         assert!(store.state().halt.halted);
-        assert!(store.was_reset());
+        assert!(!store.was_reset());
         assert!(store.state().strategies.is_empty());
         let meta = fs::metadata(dir.path().join(STATE_FILE)).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
         let again = open(dir.path());
         assert!(!again.was_reset());
         assert_eq!(again.state(), store.state());
+        // A state that is gone while there is a ledger was lost.
+        fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
+        fs::write(dir.path().join("ledger-simulation.json"), b"{}").unwrap();
+        assert!(open(dir.path()).was_reset());
     }
 
     #[test]

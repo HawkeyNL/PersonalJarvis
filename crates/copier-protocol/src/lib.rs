@@ -368,7 +368,7 @@ pub enum Issue {
     TrustedKeysMissing,
     /// An environment's state was missing, unreadable or corrupt at start;
     /// it was set aside and that environment started halted with no
-    /// mandates.
+    /// mandates. A first start, with no ledger either, does not count.
     StateReset,
     /// A halt holds in memory only: its write failed, and a restart would
     /// load the last written state, which may be unhalted.
