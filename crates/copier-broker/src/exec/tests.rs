@@ -3439,7 +3439,10 @@ async fn open_and_flatten_over_the_socket() {
     let stored = ask(mandate("alpha")).await["mandate"].clone();
     assert_eq!(stored["instruments"], json!(["BTCUSDT"]));
     assert!(serde_json::from_value::<Mandate>(stored).is_ok());
-    assert_eq!(ask(mandate("other")).await, json!({"mandate": null}));
+    assert_eq!(
+        ask(mandate("other")).await,
+        json!({"mandate": null, "mandate_sha256": NO_STATE})
+    );
     // Only what can be copied.
     let symbols = ask(json!({"kind": "symbols", "environment": "simulation"})).await;
     assert_eq!(

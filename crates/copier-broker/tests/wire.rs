@@ -186,8 +186,8 @@ fn replies() {
             | FollowupReply::NotUnique => {}
         }
     }
-    same::<MandateReply>(&format!(r#"{{"mandate":{MANDATE}}}"#));
-    same::<MandateReply>(r#"{"mandate":null}"#);
+    same::<MandateReply>(&format!(r#"{{"mandate":{MANDATE},"mandate_sha256":"06"}}"#));
+    same::<MandateReply>(r#"{"mandate":null,"mandate_sha256":"06"}"#);
     same::<TradeReply>(&format!(
         r#"{{"trade":{OPEN_TRADE},"running":false,"ledger_since_ms":1,"followup_handled":true}}"#
     ));

@@ -30,7 +30,7 @@ use crate::{
     exec::{clock_ms, lock, pass_without_client, Desk, Trader},
     ledger::{signal_key, CopiedTrade, LedgerStore},
     signed::PinnedKeys,
-    state::{EnvStore, Store},
+    state::{record_sha256, EnvStore, Store},
     BrokerError, BrokerRequest, EnvironmentStatus, Issue, MandateReply, MessageId, Reply,
     StatusReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
@@ -621,8 +621,11 @@ pub fn execute(
         } => {
             let mut store = store();
             let strategies = &store.env_mut(environment).state().strategies;
-            let mandate = strategies.get(&strategy_id).map(|r| r.mandate.clone());
-            encode(MandateReply { mandate })
+            let record = strategies.get(&strategy_id);
+            encode(MandateReply {
+                mandate: record.map(|record| record.mandate.clone()),
+                mandate_sha256: hex::encode(record_sha256(record)),
+            })
         }
         BrokerRequest::Trade {
             strategy_id,
@@ -975,6 +978,58 @@ mod tests {
             run(&broker, disable(Environment::Simulation))["ok"]["enabled"],
             false
         );
+    }
+
+    /// Each approval below carries the hash from the reply before it, so the
+    /// signature check itself says whether that was the right one.
+    #[test]
+    fn the_mandate_reply_has_the_state_the_next_signature_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path(), None, false, 1000);
+        let (key, device_id, _) = device();
+        let strategy_id: StrategyId = "alpha".to_string().try_into().unwrap();
+        let environment = Environment::Simulation;
+        let send = |request, at| reply(&execute(&broker, request, at).unwrap_or_else(error_line));
+        let read = |at| {
+            let request = BrokerRequest::Mandate {
+                strategy_id: strategy_id.clone(),
+                environment,
+            };
+            let line = send(request, at)["ok"].clone();
+            serde_json::from_value::<MandateReply>(line).unwrap()
+        };
+        let set = |expected: &str, at: OffsetDateTime| {
+            let expires = crate::state::now_ms(at + time::Duration::hours(1));
+            let grant = mandate_grant("alpha", environment, expires, expected);
+            let signed = sign(&key, device_id, grant, at);
+            send(BrokerRequest::SetMandate { signed }, at)
+        };
+        let changed = serde_json::json!({"error": {"code": "state_changed"}});
+
+        let none = read(now());
+        assert_eq!(none.mandate, None);
+        assert_eq!(none.mandate_sha256, NO_STATE);
+        let status = set(&none.mandate_sha256, now());
+        let stored = read(now());
+        assert!(stored.mandate.is_some());
+        assert_eq!(status["ok"]["mandate_sha256"], *stored.mandate_sha256);
+
+        let disable = BrokerRequest::Disable {
+            strategy_id: strategy_id.clone(),
+            environment,
+        };
+        assert_eq!(send(disable, now())["ok"]["enabled"], false);
+        let disabled = read(now());
+        assert_eq!(disabled.mandate, stored.mandate);
+        assert_eq!(set(&stored.mandate_sha256, now()), changed);
+        assert_eq!(set(&disabled.mandate_sha256, now())["ok"]["enabled"], true);
+
+        let later = now() + time::Duration::hours(2);
+        let expired = read(later);
+        let expires = expired.mandate.unwrap().expires_at_ms;
+        assert!(expires < crate::state::now_ms(later));
+        assert_eq!(set(NO_STATE, later), changed);
+        assert_eq!(set(&expired.mandate_sha256, later)["ok"]["enabled"], true);
     }
 
     #[test]
