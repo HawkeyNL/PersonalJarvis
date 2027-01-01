@@ -302,16 +302,17 @@ impl NotifyEvent {
         }
     }
 
-    /// Deep link the app opens when the notification is tapped.
-    fn click(&self) -> &'static str {
-        match self {
+    /// Deep link the app opens when the notification is tapped, if it has a
+    /// page for it.
+    fn click(&self) -> Option<&'static str> {
+        Some(match self {
             Self::BudgetNinetyPercent => "jarvis://health/usage",
             Self::PairingRequested(_) | Self::PairingAgain => "jarvis://approvals/pairing",
             Self::UnlockRequested(_) => "jarvis://approvals/unlock",
             Self::JobResult(_) => "jarvis://jobs",
             // ponytail: no page yet. Point it at the copier's once the app has one.
-            Self::Copier(_) => "jarvis://jobs",
-        }
+            Self::Copier(_) => return None,
+        })
     }
 }
 
@@ -654,18 +655,18 @@ async fn publish(
     event: &NotifyEvent,
 ) -> Result<(), bool> {
     let (title, body) = event.alert();
-    let response = client
+    let mut request = client
         .post(url.clone())
         .header(AUTHORIZATION, token.clone())
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header("Title", title)
         .header("Priority", event.priority())
         .header("Tags", event.tags())
-        .header("Click", event.click())
-        .body(body)
-        .send()
-        .await;
-    match response {
+        .body(body);
+    if let Some(link) = event.click() {
+        request = request.header("Click", link);
+    }
+    match request.send().await {
         Ok(response) if response.status().is_success() => Ok(()),
         Ok(response) => {
             let status = response.status();
@@ -773,7 +774,7 @@ mod tests {
         let disk = NotifyEvent::JobResult(JobResult::Disk(vec![("system", 85), ("data", 91)]));
         assert_eq!(disk.alert().1, "Disk system at 85%, Disk data at 91%");
         assert_eq!(disk.collapse_id(), "disk");
-        assert_eq!(disk.click(), "jarvis://jobs");
+        assert_eq!(disk.click(), Some("jarvis://jobs"));
         let created = NotifyEvent::JobResult(JobResult::Created {
             job,
             title: "Rust\u{202E} releases: https://x".into(),
@@ -787,7 +788,7 @@ mod tests {
             )
         );
         assert_eq!(created.collapse_id(), format!("job-created-{job}"));
-        assert_eq!(created.click(), "jarvis://jobs");
+        assert_eq!(created.click(), Some("jarvis://jobs"));
         let health = NotifyEvent::JobResult(JobResult::HealthUrgent(2));
         assert_eq!(
             health.alert(),
@@ -801,7 +802,7 @@ mod tests {
             "Morning check: 1 urgent thing to fix"
         );
         assert_eq!(health.collapse_id(), "health");
-        assert_eq!(health.click(), "jarvis://jobs");
+        assert_eq!(health.click(), Some("jarvis://jobs"));
         for event in [
             reminder,
             disk,
@@ -933,6 +934,18 @@ mod tests {
         assert!(request.contains("priority: default\r\n"));
         assert!(request.contains("click: jarvis://health/usage\r\n"));
         assert!(request.ends_with("\r\n\r\nBudget reached 90% this month"));
+
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::JobResult(JobResult::Prompt));
+        let request = next(&mut requests).await;
+        assert!(request.contains("click: jarvis://jobs\r\n"));
+
+        // No app has a page for it.
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::Copier(CopierAlert::HaltUnconfirmed));
+        let request = next(&mut requests).await;
+        assert!(request.contains("title: Signal copier needs you\r\n"));
+        assert!(!request.contains("click:"), "{request}");
 
         let (url, mut requests) = mock(Some(200)).await;
         fast(&url).notify(unlock());
