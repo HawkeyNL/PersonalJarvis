@@ -212,6 +212,7 @@ impl Broker {
         // production mandate can never reach an order.
         let client = client.ok_or(match environment {
             Environment::Simulation => BrokerError::CredentialsMissing,
+            Environment::Production if self.live_enabled => BrokerError::CredentialsMissing,
             Environment::Production => BrokerError::EnvironmentNotEnabled,
         })?;
         Ok(Trader {
@@ -256,12 +257,18 @@ impl Broker {
         })
     }
 
-    fn status(&self) -> StatusReply {
+    pub(crate) fn status(&self) -> StatusReply {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let envs = [&store.simulation, &store.production];
         let mut issues = Vec::new();
-        if self.clients.simulation.is_none() {
+        if self.clients.simulation.is_none()
+            || (self.live_enabled && self.clients.production.is_none())
+        {
             issues.push(Issue::CredentialsMissing);
+        }
+        let refused = self.clients.key_refused();
+        if refused.simulation || refused.production {
+            issues.push(Issue::CredentialsRefused);
         }
         if self.keys.as_ref().is_none_or(PinnedKeys::is_empty) {
             issues.push(Issue::TrustedKeysMissing);
@@ -300,13 +307,14 @@ impl Broker {
             issues.push(Issue::StrategyAutoDisabled);
         }
         let available = self.clients.available();
-        // Without a client nobody watches an open trade.
+        // Nobody watches an open trade without a client or with a key that WEEX
+        // refuses.
         let attention = |ledger: &LedgerStore, watched: bool| {
             let mut trades = ledger.ledger().trades.iter();
             trades.any(|trade| trade.is_open() && (trade.issue.is_some() || !watched))
         };
-        if attention(&ledgers[0], available.simulation)
-            || attention(&ledgers[1], available.production)
+        if attention(&ledgers[0], available.simulation && !refused.simulation)
+            || attention(&ledgers[1], available.production && !refused.production)
         {
             issues.push(Issue::TradeNeedsAttention);
         }
@@ -861,6 +869,44 @@ mod tests {
         // Live switched off on the host: the stored mandate is flagged.
         let off = broker(state.path(), Some(creds_dir.path()), false, CORE);
         assert!(issues(&off).as_array().unwrap().contains(&flag));
+    }
+
+    #[test]
+    fn without_a_usable_key_nothing_is_sent_and_status_says_why() {
+        let followup = |environment: &str| -> BrokerRequest {
+            serde_json::from_value(serde_json::json!({"kind": "followup", "request": {
+                "strategy_id": "alpha", "environment": environment, "message_id": "2",
+                "posted_at_ms": 1, "link": "reply", "target_message_id": "1",
+                "actions": ["close_all"]}}))
+            .unwrap()
+        };
+        let missing: fn(&Path) = |secret| fs::remove_file(secret).unwrap();
+        let unreadable: fn(&Path) =
+            |secret| fs::set_permissions(secret, fs::Permissions::from_mode(0o644)).unwrap();
+        for spoil in [missing, unreadable] {
+            for (environment, name, other) in [
+                ("simulation", creds::SIMULATION_CREDENTIAL, "production"),
+                ("production", creds::PRODUCTION_CREDENTIAL, "simulation"),
+            ] {
+                let state = tempfile::tempdir().unwrap();
+                let keys = tempfile::tempdir().unwrap();
+                creds::tests::write_weex(keys.path(), creds::SIMULATION_CREDENTIAL);
+                creds::tests::write_weex(keys.path(), creds::PRODUCTION_CREDENTIAL);
+                spoil(&keys.path().join(format!("{name}_secret")));
+                let broker = broker(state.path(), Some(keys.path()), true, CORE);
+                for request in [open_request("alpha", environment), followup(environment)] {
+                    assert_eq!(
+                        run(&broker, request),
+                        serde_json::json!({"error": {"code": "credentials_missing"}})
+                    );
+                }
+                let status = run(&broker, BrokerRequest::Status {});
+                let issues = status["ok"]["issues"].as_array().unwrap();
+                assert!(issues.contains(&"credentials_missing".into()), "{issues:?}");
+                assert_eq!(status["ok"][environment]["available"], false);
+                assert_eq!(status["ok"][other]["available"], true);
+            }
+        }
     }
 
     #[test]

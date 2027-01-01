@@ -263,6 +263,7 @@ fn error_codes() {
         StateUnavailable = "state_unavailable",
         FlattenPending = "flatten_pending",
         CredentialsMissing = "credentials_missing",
+        CredentialsRefused = "credentials_refused",
         StrategyDisabled = "strategy_disabled",
         NotReconciled = "not_reconciled",
         ExchangeUnavailable = "exchange_unavailable",
@@ -327,6 +328,7 @@ fn other_codes() {
     }
     codes!(Issue, text, {
         CredentialsMissing = "credentials_missing",
+        CredentialsRefused = "credentials_refused",
         TrustedKeysMissing = "trusted_keys_missing",
         StateReset = "state_reset",
         HaltNotPersisted = "halt_not_persisted",

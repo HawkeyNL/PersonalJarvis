@@ -272,7 +272,10 @@ impl From<WeexError> for Refused {
     fn from(error: WeexError) -> Self {
         // WEEX errors never carry credentials, headers or bodies.
         tracing::warn!(%error, "WEEX call failed before an entry");
-        Self::Broker(BrokerError::ExchangeUnavailable)
+        Self::Broker(match error {
+            WeexError::KeyRefused(_) => BrokerError::CredentialsRefused,
+            _ => BrokerError::ExchangeUnavailable,
+        })
     }
 }
 

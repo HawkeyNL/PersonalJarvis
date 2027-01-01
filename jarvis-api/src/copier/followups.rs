@@ -94,6 +94,12 @@ fn is_close(row: &Followup) -> bool {
     row.request.actions.contains(&Action::CloseAll)
 }
 
+/// The broker has no key that works. A close waits for one.
+fn waits_for_key(row: &Followup, error: BrokerError) -> bool {
+    use BrokerError::{CredentialsMissing, CredentialsRefused};
+    is_close(row) && matches!(error, CredentialsMissing | CredentialsRefused)
+}
+
 /// Whether it only takes risk away, which is worth trying for longer.
 fn is_urgent(row: &Followup) -> bool {
     is_close(row) || row.request.actions.contains(&Action::Cancel)
@@ -393,7 +399,9 @@ impl Sender {
                 | BrokerFailure::Unknown
                 | BrokerFailure::Refused(BrokerError::StateUnavailable),
             ) => return Ok(true),
-            Err(BrokerFailure::Refused(error)) if !is_passing(BrokerFailure::Refused(error)) => {
+            Err(BrokerFailure::Refused(error))
+                if !(is_passing(BrokerFailure::Refused(error)) || waits_for_key(row, error)) =>
+            {
                 ("failed", Some(code(error)))
             }
             Err(BrokerFailure::Unreachable | BrokerFailure::Refused(_)) => {
@@ -604,6 +612,13 @@ mod tests {
         assert_eq!(made.posted_at_ms, 1_800_000_000_000);
         assert_eq!(made.actions, [Action::MoveSlToEntry]);
         assert_eq!(request(&asked, at(601)).err(), Some("late"));
+        for error in [
+            BrokerError::CredentialsMissing,
+            BrokerError::CredentialsRefused,
+        ] {
+            assert!(waits_for_key(&close, error) && !waits_for_key(&asked, error));
+        }
+        assert!(!waits_for_key(&close, BrokerError::UnknownStrategy));
         asked.t_first_sent = Some(at(1));
         assert_eq!(request(&asked, at(601)).err(), Some("gave_up"));
         asked.request.target_message_id = None;
