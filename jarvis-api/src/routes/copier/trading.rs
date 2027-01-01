@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 
 use super::*;
-use crate::copier::broker::{BrokerClient, BrokerFailure};
+use crate::copier::broker::{self, BrokerClient, BrokerFailure};
 use crate::copier::reader;
 
 /// Leaves room for what is put around a signed request.
@@ -97,7 +97,15 @@ pub(crate) async fn halt(
     let broker = broker(&state)?;
     finish(async move {
         let halted = broker.halt(req.environment, req.flatten).await;
-        let outcome = outcome(&halted, "halted");
+        let unsaved = |reply: &HaltReply| {
+            let asked = broker::asked(reply, req.environment);
+            asked.iter().any(|state| !state.persisted)
+        };
+        let outcome = match &halted {
+            // It holds until the broker restarts.
+            Ok(reply) if unsaved(reply) => "halted_unsaved",
+            halted => outcome(halted, "halted"),
+        };
         // The answer does not wait for the database.
         tokio::spawn(async move {
             let scope = req.environment.map_or("both", environment_name);
