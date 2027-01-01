@@ -15,7 +15,7 @@ use crate::types::{
 use crate::{
     sign, AlgoOrder, Balance, BookTicker, CancelTarget, CloseAck, Credentials, Endpoint,
     Environment, ExchangeInfo, ModifyTpSlRequest, Order, OrderAck, OrderRequest, Position, Symbol,
-    SymbolConfig, TpSlRequest, WeexError,
+    SymbolConfig, TpSlRequest, WeexError, NO_ORDER_ID, UNCLEAR_CODE,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -550,7 +550,11 @@ fn interpret(
     };
     if mutates && !definite {
         return Err(WeexError::OutcomeUnknown(
-            "WEEX did not confirm whether the request ran",
+            if status < 500 && code.is_some() {
+                UNCLEAR_CODE
+            } else {
+                "WEEX did not confirm whether the request ran"
+            },
         ));
     }
     Err(WeexError::Rejected {
@@ -606,9 +610,7 @@ fn check_ack(ack: RawAck) -> Result<RawAck, WeexError> {
     }
     let code = ack.error_code.trim().parse::<i64>().ok();
     if !definite_code(code) {
-        return Err(WeexError::OutcomeUnknown(
-            "WEEX refused without a concrete error code",
-        ));
+        return Err(WeexError::OutcomeUnknown(UNCLEAR_CODE));
     }
     Err(WeexError::Rejected {
         http_status: 200,
@@ -621,7 +623,7 @@ fn order_ack(ack: RawAck) -> Result<OrderAck, WeexError> {
     let ack = check_ack(ack)?;
     ack.order_id
         .map(|order_id| OrderAck { order_id })
-        .ok_or(WeexError::OutcomeUnknown("accepted without an order id"))
+        .ok_or(WeexError::OutcomeUnknown(NO_ORDER_ID))
 }
 
 #[cfg(test)]
@@ -707,6 +709,31 @@ mod tests {
                 retry_after_secs: Some(10)
             })
         ));
+    }
+
+    #[test]
+    fn an_unclear_answer_is_not_an_outage() {
+        let code = |code: i64| Ok(format!(r#"{{"code":{code},"msg":"?"}}"#).into_bytes());
+        for (status, body, answer) in [
+            (200, code(-1054), true),
+            (400, code(-1054), true),
+            (400, code(-2011), true),
+            (500, code(-1000), false),
+            (503, Ok(Vec::new()), false),
+            (408, Ok(Vec::new()), false),
+            (429, Ok(Vec::new()), false),
+            (200, Err(WeexError::TooLarge), false),
+        ] {
+            let error = interpret(true, status, None, body).unwrap_err();
+            assert_eq!(error.is_answer(), answer, "{status} {error:?}");
+        }
+        for (ack, answer) in [
+            (r#"{"success":false,"errorCode":"-1000"}"#, true),
+            (r#"{"success":true}"#, true),
+        ] {
+            let error = order_ack(serde_json::from_str(ack).unwrap()).unwrap_err();
+            assert_eq!(error.is_answer(), answer, "{error:?}");
+        }
     }
 
     #[test]

@@ -541,7 +541,7 @@ impl Trader<'_> {
                     created_ms: 0,
                     final_since_ms: None,
                     unread_since_ms: None,
-                    unwanted_since_ms: None,
+                    cancel_answered_ms: None,
                     order_id: None,
                     filled: Decimal::ZERO,
                     avg_price: None,
@@ -982,7 +982,7 @@ impl Trader<'_> {
                         created_ms: 0,
                         final_since_ms: None,
                         unread_since_ms: None,
-                        unwanted_since_ms: None,
+                        cancel_answered_ms: None,
                         order_id: None,
                         filled: Decimal::ZERO,
                         avg_price: None,
@@ -1140,8 +1140,8 @@ impl Trader<'_> {
                 || !allowed;
             if unwanted {
                 match self.cancel_entries(trade).await {
-                    Ok(None) => {}
-                    Ok(limited) => return limited,
+                    Ok(Cancels { limited: None, .. }) => {}
+                    Ok(Cancels { limited, .. }) => return limited,
                     Err(error) => tracing::warn!(%error, "entries not cancelled"),
                 }
             }
@@ -1224,14 +1224,33 @@ impl Trader<'_> {
 
         let cancel =
             trade.phase == TradePhase::Closing || trade.cancel_entries || !self.may_rest(trade);
-        for leg in &mut trade.legs {
-            let since = leg.unwanted_since_ms.unwrap_or_else(clock_ms);
-            leg.unwanted_since_ms = cancel.then_some(since);
-        }
-        if cancel && trade.has_pending() {
-            self.cancel_entries(trade).await?;
+        if !cancel {
+            for leg in &mut trade.legs {
+                leg.cancel_answered_ms = None;
+            }
+        } else if trade.has_pending() {
+            let answered = self.cancel_entries(trade).await?.answered;
+            for &i in &answered {
+                trade.legs[i]
+                    .cancel_answered_ms
+                    .get_or_insert_with(clock_ms);
+            }
             // It may have filled up to the cancel.
             fresh = self.observe(trade, &symbol).await?;
+            // Still working long after the first answer, and after another
+            // one now: an outage in between does not count against it. It
+            // stays Live, as it may fill after all.
+            let unresolved = millis(self.desk.timing.unresolved);
+            let outlives = |&i: &usize| {
+                let leg = &trade.legs[i];
+                let since = leg.cancel_answered_ms.unwrap_or(u64::MAX);
+                let read = leg.unread_since_ms.is_none();
+                read && leg.state == LegState::Live
+                    && clock_ms().saturating_sub(since) >= unresolved
+            };
+            if answered.iter().any(outlives) {
+                self.report_unresolved(trade);
+            }
         }
         if gone {
             // Written before the orders that protected it are cancelled.
@@ -1392,13 +1411,10 @@ impl Trader<'_> {
             let now = clock_ms();
             if order.is_some_and(|order| leg.update(&order, ended, now)) {
                 leg.unread_since_ms = None;
-                // An immediate order, or one we cancel, cannot still be
-                // working by then. It stays Live: it may fill after all.
-                let ends = leg.immediate.then_some(leg.sent_at_ms);
-                overdue |= leg.state == LegState::Live
-                    && ends
-                        .or(leg.unwanted_since_ms)
-                        .is_some_and(|since| now.saturating_sub(since) >= unresolved);
+                // An immediate order cannot still be working by then.
+                overdue |= leg.immediate
+                    && leg.state == LegState::Live
+                    && now.saturating_sub(leg.sent_at_ms) >= unresolved;
                 continue;
             }
             let since = *leg.unread_since_ms.get_or_insert(now);
@@ -1417,10 +1433,14 @@ impl Trader<'_> {
         trade.add_fills(before, clock_ms());
         trade.take_off_exits();
         if overdue {
-            trade.issue = Some(TradeIssue::OrderUnresolved);
-            self.auto_disable(&trade.strategy_id, AutoDisable::OrderUnresolved);
+            self.report_unresolved(trade);
         }
         fresh
+    }
+
+    fn report_unresolved(&self, trade: &mut CopiedTrade) {
+        trade.issue = Some(TradeIssue::OrderUnresolved);
+        self.auto_disable(&trade.strategy_id, AutoDisable::OrderUnresolved);
     }
 
     /// A last attempt to cancel an entry that was never found, by its client
@@ -1506,8 +1526,9 @@ impl Trader<'_> {
     /// Cancel every entry order that can still fill. A failed cancel shows
     /// when the order is read next, and is then repeated. At a rate limit it
     /// stops and returns the wait: more calls would only prolong it.
-    async fn cancel_entries(&self, trade: &CopiedTrade) -> Result<Option<Duration>, WeexError> {
-        for leg in &trade.legs {
+    async fn cancel_entries(&self, trade: &CopiedTrade) -> Result<Cancels, WeexError> {
+        let mut cancels = Cancels::default();
+        for (i, leg) in trade.legs.iter().enumerate() {
             let target = match (leg.state, leg.order_id) {
                 (LegState::Live, Some(id)) => CancelTarget::OrderId(id),
                 (LegState::Sent, _) => {
@@ -1515,15 +1536,20 @@ impl Trader<'_> {
                 }
                 _ => continue,
             };
-            if let Err(error) = self.client.cancel_order(&target).await {
+            let sent = self.client.cancel_order(&target).await;
+            if sent.as_ref().err().is_none_or(WeexError::is_answer) {
+                cancels.answered.push(i);
+            }
+            if let Err(error) = sent {
                 tracing::warn!(%error, "entry cancel not confirmed");
                 if let WeexError::RateLimited { retry_after_secs } = error {
                     let wait = Duration::from_secs(retry_after_secs.unwrap_or(1).max(1));
-                    return Ok(Some(wait.min(MAX_CANCEL_PAUSE)));
+                    cancels.limited = Some(wait.min(MAX_CANCEL_PAUSE));
+                    break;
                 }
             }
         }
-        Ok(None)
+        Ok(cancels)
     }
 
     // ---- protection ----
@@ -1974,6 +2000,15 @@ fn drop_planned(trade: &mut CopiedTrade) {
             leg.state = LegState::NotPlaced;
         }
     }
+}
+
+/// What came of cancelling a trade's entries.
+#[derive(Default)]
+struct Cancels {
+    /// Entries whose cancel WEEX answered, accepted or not.
+    answered: Vec<usize>,
+    /// How long WEEX wants us to wait.
+    limited: Option<Duration>,
 }
 
 /// Orders of the symbol since the trade opened.

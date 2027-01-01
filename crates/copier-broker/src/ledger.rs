@@ -176,8 +176,8 @@ pub struct Leg {
     pub final_since_ms: Option<u64>,
     /// Since when it could not be read or found.
     pub unread_since_ms: Option<u64>,
-    /// Since when it should be cancelled; `None` while it may rest.
-    pub unwanted_since_ms: Option<u64>,
+    /// When WEEX first answered a cancel of it; `None` while it may rest.
+    pub cancel_answered_ms: Option<u64>,
     pub order_id: Option<u64>,
     pub filled: Decimal,
     pub avg_price: Option<Decimal>,
