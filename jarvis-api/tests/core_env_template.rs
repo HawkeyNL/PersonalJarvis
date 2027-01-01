@@ -19,7 +19,6 @@ const NOT_CORE: &[(&str, &str)] = &[
         "Codex chat worker env file",
     ),
     ("JARVIS_COPIER_BROKER_CORE_PEER", "copier broker unit"),
-    ("JARVIS_COPIER_BROKER_SOCKET", "copier broker unit"),
     ("JARVIS_COPIER_LIVE_ENABLED", "copier broker unit"),
     ("JARVIS_IBKR_BROKER_ALLOWED_PEERS", "IBKR broker env file"),
     ("JARVIS_IBKR_OAUTH_REALM", "IBKR broker env file"),

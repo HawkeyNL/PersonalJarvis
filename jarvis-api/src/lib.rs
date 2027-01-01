@@ -294,6 +294,34 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
         )
         .route(
+            "/v1/trading/copier/status",
+            get(routes::copier::trading::status),
+        )
+        .route(
+            "/v1/trading/copier/symbols",
+            get(routes::copier::trading::symbols),
+        )
+        .route(
+            "/v1/trading/copier/halt",
+            post(routes::copier::trading::halt)
+                .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/resume",
+            post(routes::copier::trading::resume)
+                .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/mandates",
+            post(routes::copier::trading::set_mandate).layer(DefaultBodyLimit::max(
+                routes::copier::trading::SIGNED_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/trading/copier/mandates/{strategy}/{environment}",
+            get(routes::copier::trading::mandate),
+        )
+        .route(
             "/v1/roadmaps",
             get(routes::roadmaps::list)
                 .post(routes::roadmaps::create)

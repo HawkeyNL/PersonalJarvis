@@ -189,14 +189,17 @@ pub(super) enum Streamed {
 
 /// A channel in the ingest's allowlist.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) struct Followed {
+pub(crate) struct Followed {
     pub guild_id: String,
     pub channel_id: String,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Status {
+pub(crate) struct Status {
     pub instance_id: Uuid,
+    /// Fixed codes.
+    pub state: String,
+    pub issues: Vec<String>,
     pub channels: Vec<Followed>,
     pub next_seq: u64,
 }
@@ -276,7 +279,7 @@ impl IngestClient {
         Ok(listed)
     }
 
-    pub(super) async fn status(&self, limit: Duration) -> Result<Status, IngestError> {
+    pub(crate) async fn status(&self, limit: Duration) -> Result<Status, IngestError> {
         self.call(json!({"kind": "status"}), limit).await
     }
 
