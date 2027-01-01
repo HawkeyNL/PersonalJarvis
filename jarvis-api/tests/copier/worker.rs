@@ -93,7 +93,12 @@ async fn answer(ledger: Shared, request: Value) -> Value {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             let mut ledger = ledger.lock().unwrap();
-            let base = |id: &str| id.split("-e").next().unwrap_or_default().to_owned();
+            // An edit of an entry is one change of it.
+            let own_change = request["link"] == "edit";
+            let base = |id: &str| match own_change {
+                true => id.to_owned(),
+                false => id.split("-e").next().unwrap_or_default().to_owned(),
+            };
             if ledger.handled.iter().any(|id| base(id) == base(&own)) {
                 return json!({"ok": {"result": "duplicate"}});
             }
@@ -1952,8 +1957,8 @@ async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn
     let times = rig.times("703");
     rig.ledger().no_cancel = None;
     rig.say(704, "sl 2404", Some(702));
+    // It comes after the first one, so that one was tried before it.
     rig.ends("704", "applied").await;
-    pause(3).await;
     assert_eq!(rig.times("703"), times);
     rig.ends("703", "pending").await;
     rig.delete(703);
@@ -1980,5 +1985,164 @@ async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn
     }
     rig.is_told("approval its trade was opened with no longer counts")
         .await;
+    Ok(())
+}
+
+/// Every follow-up with this link that the broker got, as "id actions".
+fn changes(rig: &Rig, link: &str) -> Vec<String> {
+    let ledger = rig.ledger();
+    let sent = ledger.sent.iter().filter(|r| r["kind"] == "followup");
+    sent.map(|r| &r["request"])
+        .filter(|r| r["link"] == link)
+        .map(|r| format!("{} {}", r["message_id"], r["actions"]).replace('"', ""))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_edited_or_deleted_entry_changes_only_its_own_trade(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in 801..=805 {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+
+    // A new stop-loss, and another one after that.
+    let first = rig.edit(801, "buy gold sl 2410 tp 2500", None);
+    rig.ends(&first, "applied").await;
+    let second = rig.edit(801, "buy gold sl 2405 tp 2500", None);
+    rig.ends(&second, "applied").await;
+    // Another side, no entry any more, and new targets: nothing is sent.
+    const ELSE: &str = "An entry was edited into something else";
+    const TARGETS: &str = "New targets and entry prices are not followed";
+    for (id, text, reason) in [
+        (802, "sell gold sl 2600 tp 2500", "edited_entry"),
+        (803, "cancelled", "edited_entry"),
+        (804, "buy gold sl 2400 tp 2600", "edit_not_followed"),
+    ] {
+        let edited = rig.edit(id, text, None);
+        rig.ends(&edited, &format!("skipped {reason}")).await;
+    }
+    rig.is_told(ELSE).await;
+    rig.is_told(TARGETS).await;
+    // The same words again ask for nothing.
+    let same = rig.edit(805, SECRET_TEXT, None);
+
+    // Deleted: only what waits is cancelled, once.
+    rig.delete(802);
+    rig.ends("802-d", "applied").await;
+    assert_eq!(rig.followup(&same).await, None);
+    assert_eq!(
+        changes(&rig, "edit"),
+        [
+            format!("{first} [{{update_sl:2410}}]"),
+            format!("{second} [{{update_sl:2405}}]"),
+        ]
+    );
+    assert_eq!(changes(&rig, "delete"), ["802-d [cancel]"]);
+    assert_eq!(rig.ledger().trades["802"]["phase"], "open");
+    Ok(())
+}
+
+/// The change comes while it is not known what became of the entry.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_change_waits_for_the_entry_it_is_about() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(810);
+    rig.becomes("810", "accepted", "").await;
+
+    // It opens after all.
+    for id in ["811", "812"] {
+        rig.ledger().held.insert(id.into());
+    }
+    let leaves = |id: &'static str| {
+        let rig = &rig;
+        async move {
+            eventually(&format!("{id} is at the broker"), || async {
+                rig.opened().iter().any(|sent| sent == id).then_some(())
+            })
+            .await
+        }
+    };
+    rig.post(811);
+    leaves("811").await;
+    let edited = rig.edit(811, "buy gold sl 2411 tp 2500", None);
+    rig.ends(&edited, "pending").await;
+    rig.ledger().held.remove("811");
+    rig.ends(&edited, "applied").await;
+    rig.post(812);
+    leaves("812").await;
+    rig.delete(812);
+    rig.ends("812-d", "pending").await;
+    rig.ledger().held.remove("812");
+    rig.ends("812-d", "applied").await;
+
+    // It opened nothing. The edited text is not sent, and the owner hears it.
+    const NOT_SENT: &str = "the edited entry was not sent either";
+    for (id, text) in [
+        ("813", "buy gold sl 2413 tp 2500"),
+        ("814", "buy gold sl 2400 tp 2600"),
+    ] {
+        rig.ledger().failing.insert(id.into(), "timeout");
+        rig.ledger().running.insert(id.into());
+        rig.post(id.parse()?);
+        eventually(&format!("{id} is at the broker"), || async {
+            rig.opened().iter().any(|sent| sent == id).then_some(())
+        })
+        .await;
+        let edited = rig.edit(id.parse()?, text, None);
+        rig.ends(&edited, "pending").await;
+        rig.ledger().running.clear();
+        rig.ends(&edited, "skipped target_not_traded").await;
+        rig.becomes(id, "skipped", "superseded").await;
+        assert_eq!(rig.opened().iter().filter(|sent| *sent == id).count(), 1);
+    }
+    rig.is_told(NOT_SENT).await;
+    assert_eq!(changes(&rig, "edit").len(), 1);
+    Ok(())
+}
+
+/// An edit that cannot be read still says that the text before it is old.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn the_text_before_an_unreadable_edit_is_not_sent() -> Result<(), Box<dyn std::error::Error>>
+{
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(820);
+    rig.becomes("820", "accepted", "").await;
+    let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let edited = |id: u64| Message {
+        content: Some("buy gold sl 2410 tp 2500".into()),
+        edited_at_ms: Some(at),
+        ..message(id)
+    };
+    let unreadable = [
+        Message {
+            created_at_ms: 0,
+            ..edited(821)
+        },
+        Message {
+            author_id: None,
+            ..edited(822)
+        },
+    ];
+    for message in unreadable {
+        rig.ingest.hub.publish(EventKind::Create, true, message);
+    }
+    rig.post(821);
+    rig.post(822);
+    rig.post(823);
+    rig.becomes("823", "accepted", "").await;
+    assert_eq!(rig.opened(), ["820", "823"]);
+    // The edit itself can still come.
+    let (kind, again) = (EventKind::Update, edited(821));
+    rig.ingest.hub.publish(kind, false, again);
+    rig.becomes(&format!("821-e{at}"), "accepted", "").await;
+    assert_eq!(rig.opened(), ["820", "823", "821"]);
     Ok(())
 }

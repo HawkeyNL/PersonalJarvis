@@ -15,7 +15,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use jarvis_copier_protocol::Link;
-use jarvis_signal_template::{Action, Outcome, SkipReason};
+use jarvis_signal_template::{Action, Intent, Outcome, SkipReason};
 use jarvis_store::Database;
 use time::OffsetDateTime;
 use tokio::time::{sleep, timeout, Instant};
@@ -25,7 +25,8 @@ use super::config::{ApprovalError, ApprovedConfig, ExitConfig};
 use super::ingest::{Event, EventKind, Followed, IngestError, Streamed, WireGap};
 use super::link::Candidate;
 use super::store::{
-    self, CopierStoreError, Cursor, Environment, Gap, NewFollowup, Signal, SignalKind, Waiting,
+    self, CopierStoreError, Cursor, Dispatch, Environment, Gap, NewFollowup, Signal, SignalKind,
+    Waiting, OUTCOME_UNKNOWN,
 };
 use super::worker::{self, Entry};
 use super::{link, Copier};
@@ -73,7 +74,14 @@ struct Reader {
     failed: (Uuid, u64, u32),
     /// Why the channel list is not applied, as last logged.
     unapplied: Option<ReadError>,
+    /// Edits that could not be read, by message, with their time: an older text
+    /// of such a message is not the last word.
+    // ponytail: in memory, so an old text that comes only after a restart of
+    // Core still counts.
+    unread_edits: BTreeMap<String, i64>,
 }
+
+const MAX_UNREAD_EDITS: usize = 1000;
 
 /// Start the reader; one per process and ingest.
 pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
@@ -83,6 +91,7 @@ pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
         unconfirmed: BTreeSet::new(),
         failed: (Uuid::nil(), 0, 0),
         unapplied: None,
+        unread_edits: BTreeMap::new(),
     };
     tokio::spawn(reader.run())
 }
@@ -278,13 +287,23 @@ impl Reader {
     async fn event(&mut self, cursor: &mut Cursor, event: Event) -> Result<(), ReadError> {
         let seq = event.seq;
         let channel_id = event.message.channel_id.clone();
+        let (message_id, edited_at) =
+            (event.message.message_id.clone(), event.message.edited_at_ms);
+        let newer = self.unread_edits.get(&message_id).copied();
+        if event.kind != EventKind::Delete && newer.is_some() && edited_at < newer {
+            tracing::warn!(seq, "the text before an unreadable edit is not used");
+            self.copier.messages_missed();
+            cursor.seq = seq;
+            return bounded(store::save_cursor(&self.db, cursor)).await;
+        }
+        let mut is_read = false;
         let (instance_id, failed, times) = self.failed;
         let again = (instance_id, failed) == (cursor.instance_id, seq);
         let times = if again { times } else { 0 };
         if times < MAX_FAILURES {
             // Counted first, so a panic counts too.
             self.failed = (cursor.instance_id, seq, times + 1);
-            bounded(self.record(cursor, event)).await?;
+            is_read = bounded(self.record(cursor, event)).await?;
         } else {
             // Only when the database takes this is the event itself at fault.
             // Otherwise it gets its tries again.
@@ -296,6 +315,13 @@ impl Reader {
                 "a copier message could not be stored; skipped with a gap"
             );
         }
+        if let (false, Some(at)) = (is_read, edited_at) {
+            self.unread_edits.insert(message_id, at);
+            if self.unread_edits.len() > MAX_UNREAD_EDITS {
+                // The lowest id, which is about the oldest message.
+                self.unread_edits.pop_first();
+            }
+        }
         cursor.seq = seq;
         // ponytail: one write per message in the followed channels, also those
         // of other people. Save less often if a channel is ever that busy.
@@ -303,8 +329,9 @@ impl Reader {
     }
 
     /// Record what the message says, queue its entry and keep its follow-up. A
-    /// change of a message takes the place of what did not leave of it.
-    async fn record(&self, cursor: &Cursor, event: Event) -> Result<(), ReadError> {
+    /// change of a message takes the place of what did not leave of it. Returns
+    /// whether it could be read.
+    async fn record(&self, cursor: &Cursor, event: Event) -> Result<bool, ReadError> {
         let message_id = event.message.message_id.clone();
         let (kind, backfilled) = (event.kind, event.backfilled);
         let first = kind == EventKind::Create && !backfilled;
@@ -316,6 +343,7 @@ impl Reader {
             entry,
             followup,
             unread,
+            partial,
         } = self.read(cursor, event).await?;
         match followup {
             Some((followup, reason)) => {
@@ -332,13 +360,99 @@ impl Reader {
         }
         match entry {
             // Fetched later, so an edit or a deletion before it may be missing.
-            Some(entry) if !backfilled => Ok(worker::queue(&self.db, &self.copier, entry).await?),
-            _ if first => Ok(()),
+            Some(entry) if !backfilled => worker::queue(&self.db, &self.copier, entry).await?,
+            _ if first => {}
             _ => {
                 let waiting = Waiting::Message(&message_id);
-                self.drop_waiting(waiting, reason).await
+                self.drop_waiting(waiting, reason).await?;
             }
         }
+        if kind == EventKind::Delete {
+            self.cancel_deleted(&message_id).await?;
+        }
+        Ok(!unread && !partial)
+    }
+
+    /// The entry that left of a message, if it has not ended.
+    async fn sent_entry(&self, message_id: &str) -> Result<Option<Dispatch>, ReadError> {
+        let rows = store::dispatches(&self.db, &[message_id.to_owned()]).await?;
+        Ok(rows
+            .into_iter()
+            .find(|row| row.environment == Environment::Simulation && row.is_followed()))
+    }
+
+    /// A deleted entry only loses its waiting orders. A position stays, with its
+    /// stop-loss and take-profits.
+    async fn cancel_deleted(&self, message_id: &str) -> Result<(), ReadError> {
+        let Some(sent) = self.sent_entry(message_id).await? else {
+            return Ok(());
+        };
+        let signal = store::signal(&self.db, message_id).await?;
+        // A deletion has no time. The broker refuses one from before the trade.
+        let now = OffsetDateTime::now_utc();
+        let deletion = NewFollowup {
+            id: format!("simulation:{message_id}-d"),
+            message_id: message_id.to_owned(),
+            target_message_id: Some(message_id.to_owned()),
+            channel_id: sent.channel_id,
+            environment: Environment::Simulation,
+            link: Link::Delete,
+            actions: vec![Action::Cancel],
+            config_version: sent.config_version,
+            posted_at: signal.map_or(now, |known| known.signal.posted_at.max(now)),
+            edited_at: None,
+        };
+        store::add_followup(&self.db, &deletion, None).await?;
+        self.copier.followups.notify_one();
+        Ok(())
+    }
+
+    /// What the edit of an entry that left asks for, if anything.
+    async fn change(
+        &self,
+        signal: &Signal<Outcome>,
+        readings: &Readings,
+    ) -> Result<Option<(NewFollowup, Option<&'static str>)>, ReadError> {
+        let Some(edited_at) = signal.edited_at else {
+            return Ok(None);
+        };
+        let Some(sent) = self.sent_entry(&signal.id).await? else {
+            return Ok(None);
+        };
+        let id = worker::row_id(&signal.id, Some(edited_at));
+        // This text is the one that was sent, read again.
+        if sent.id == id {
+            return Ok(None);
+        }
+        let Ok(intent) = serde_json::from_str::<Intent>(&sent.intent) else {
+            return Err(CopierStoreError::InvalidData.into());
+        };
+        let earlier = store::followups_of(&self.db, &signal.id).await?;
+        let moved = earlier.iter().any(|row| {
+            let actions = &row.request.actions;
+            row.request.id != id && actions.iter().any(|a| matches!(a, Action::UpdateSl(_)))
+        });
+        let known = sent.result != OUTCOME_UNKNOWN;
+        let Some((actions, reason)) =
+            change_of(&intent, readings.of(sent.config_version), known, moved)
+        else {
+            return Ok(None);
+        };
+        let late = signal.backfilled || signal.received_at - edited_at > worker::MAX_AGE;
+        let change = NewFollowup {
+            id,
+            message_id: signal.id.clone(),
+            target_message_id: Some(signal.id.clone()),
+            channel_id: signal.channel_id.clone(),
+            environment: Environment::Simulation,
+            link: Link::Edit,
+            actions,
+            config_version: sent.config_version,
+            // It is as old as the edit, not as the entry.
+            posted_at: edited_at.max(signal.posted_at),
+            edited_at: Some(edited_at),
+        };
+        Ok(Some((change, reason.or(late.then_some("late")))))
     }
 
     /// Store the signal in a message, and return what may have to be sent. One
@@ -398,7 +512,10 @@ impl Reader {
             // or it is from before a gap.
             let known = store::signal(&self.db, &message.message_id).await?;
             let Some(known) = known else {
-                return Ok(Read::default());
+                return Ok(Read {
+                    partial: true,
+                    ..Read::default()
+                });
             };
             message.author_id = Some(known.signal.author_id);
         }
@@ -540,10 +657,14 @@ impl Reader {
             config_version: version,
         };
         store::record_signal(&self.db, &signal).await?;
+        // Only now: from here on no older text leaves any more.
+        if followup.is_none() {
+            followup = self.change(&signal, &readings).await?;
+        }
         Ok(Read {
             entry,
             followup,
-            unread: false,
+            ..Read::default()
         })
     }
 }
@@ -559,6 +680,39 @@ struct Read {
     followup: Option<(NewFollowup, Option<&'static str>)>,
     /// What it says is not known.
     unread: bool,
+    /// An edit of a message that is not known, without its author.
+    partial: bool,
+}
+
+/// What an edit asks for of an entry that was sent as `sent`: a new stop-loss
+/// and nothing else, and that only for the same side and instrument. Without
+/// actions nothing is sent, and the owner hears why. `read` is how the version
+/// of the trade reads the new text, `known` whether the trade is known to be
+/// open and `moved` whether an earlier edit asked for another stop-loss.
+fn change_of(
+    sent: &Intent,
+    read: Option<&Outcome>,
+    known: bool,
+    moved: bool,
+) -> Option<(Vec<Action>, Option<&'static str>)> {
+    let new = match read {
+        None => return Some((vec![], Some("config_refused"))),
+        Some(Outcome::Entry(new))
+            if (new.side, &new.instrument) == (sent.side, &sent.instrument) =>
+        {
+            new
+        }
+        Some(_) => return Some((vec![], Some("edited_entry"))),
+    };
+    if moved || new.sl != sent.sl {
+        Some((vec![Action::UpdateSl(new.sl)], None))
+    } else if !known {
+        // It waits for the outcome. When nothing was opened the owner has to
+        // know, because this text is not sent either.
+        Some((vec![], None))
+    } else {
+        (new != sent).then_some((vec![], Some("edit_not_followed")))
+    }
 }
 
 /// An error that is not about the config itself has to be tried again.
@@ -628,6 +782,13 @@ impl Readings {
             .or_else(|| self.versions().find(|(_, read)| **read != not_allowed))
     }
 
+    /// How one version reads it. `None`: it may not be used any more.
+    fn of(&self, version: u32) -> Option<&Outcome> {
+        self.versions()
+            .find(|(read_by, _)| *read_by == version)
+            .map(|(_, read)| read)
+    }
+
     /// The follow-up to keep a row of, also when it is not sent.
     fn followup(&self, trade: Option<u32>) -> Option<(u32, &[Action])> {
         let read = self
@@ -682,6 +843,52 @@ mod tests {
         assert!(!is_news(&mut logged, &error));
         assert!(is_news(&mut logged, &IngestError::Busy.into()));
         assert!(is_news(&mut logged, &error));
+    }
+
+    #[test]
+    fn an_edited_entry_moves_only_its_own_stop() {
+        let intent = |side: &str, instrument: &str, sl: &str, tp: &str| -> Intent {
+            serde_json::from_value(serde_json::json!({
+                "instrument": instrument, "side": side, "entry": "market", "sl": sl, "tps": [tp],
+            }))
+            .unwrap()
+        };
+        let sent = intent("buy", "XAUUSD", "2400", "2500");
+        let of = |read: &Intent, known, moved| {
+            change_of(&sent, Some(&Outcome::Entry(read.clone())), known, moved)
+        };
+        let to = |sl: i64| Some((vec![Action::UpdateSl(sl.into())], None));
+        let nothing = |reason| Some((vec![], Some(reason)));
+
+        let (lower, target) = (
+            intent("buy", "XAUUSD", "2410", "2500"),
+            intent("buy", "XAUUSD", "2400", "2600"),
+        );
+        for known in [true, false] {
+            assert_eq!(of(&lower, known, false), to(2410));
+            // Back to the first stop, after an edit that moved it.
+            assert_eq!(of(&sent, known, true), to(2400));
+            // Another side or instrument never moves a stop.
+            for other in [
+                intent("sell", "XAUUSD", "2600", "2500"),
+                intent("buy", "EURUSD", "2410", "2500"),
+            ] {
+                assert_eq!(of(&other, known, true), nothing("edited_entry"));
+            }
+            let chatter = Outcome::Skipped(SkipReason::NoMatch);
+            assert_eq!(
+                change_of(&sent, Some(&chatter), known, true),
+                nothing("edited_entry")
+            );
+            assert_eq!(
+                change_of(&sent, None, known, true),
+                nothing("config_refused")
+            );
+        }
+        assert_eq!(of(&sent, true, false), None);
+        assert_eq!(of(&target, true, false), nothing("edit_not_followed"));
+        // Whether it opened is not known, so this waits.
+        assert_eq!(of(&sent, false, false), Some((vec![], None)));
     }
 
     #[test]

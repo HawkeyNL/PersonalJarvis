@@ -99,8 +99,12 @@ pub enum FollowupAlert {
     Late,
     /// It is not known which trade it is about, or that one is not open.
     NoTrade,
-    /// An entry was edited into an instruction.
+    /// An entry was edited into something else, or another side or instrument.
     EditedEntry,
+    /// More than the stop-loss of an entry was edited.
+    EntryEdit,
+    /// An entry was edited while it was sent, and opened nothing.
+    EntryNotSent,
     /// Two versions of the channel's settings read it differently.
     Versions,
     /// The settings its trade was opened with do not count any more.
@@ -176,6 +180,8 @@ impl NotifyEvent {
                 FollowupAlert::Late => "copier_followup_late",
                 FollowupAlert::NoTrade => "copier_followup_no_trade",
                 FollowupAlert::EditedEntry => "copier_followup_entry",
+                FollowupAlert::EntryEdit => "copier_followup_entry_edit",
+                FollowupAlert::EntryNotSent => "copier_followup_entry_not_sent",
                 FollowupAlert::Versions => "copier_followup_versions",
                 FollowupAlert::SettingsRefused => "copier_followup_settings",
                 FollowupAlert::NotUnique => "copier_followup_not_unique",
@@ -315,6 +321,12 @@ impl NotifyEvent {
                         }
                         FollowupAlert::EditedEntry => {
                             "An entry was edited into something else. That was not followed. Check the open trades."
+                        }
+                        FollowupAlert::EntryEdit => {
+                            "An entry was edited after it was sent. New targets and entry prices are not followed. Check the trade."
+                        }
+                        FollowupAlert::EntryNotSent => {
+                            "An entry was edited while it was being sent. It opened no trade, and the edited entry was not sent either."
                         }
                         FollowupAlert::Versions => {
                             "An instruction was not carried out, because the settings of its channel have changed since the trade was opened. Check the open trades."

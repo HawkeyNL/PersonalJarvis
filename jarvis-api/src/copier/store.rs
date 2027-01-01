@@ -412,6 +412,11 @@ impl Dispatch {
         self.result != PENDING && self.trade_json()["entries_resting"] != false
     }
 
+    /// Whether it left, and has not ended.
+    pub fn is_followed(&self) -> bool {
+        self.result != PENDING && self.may_be_open() && self.trade_json()["phase"] != "closed"
+    }
+
     /// Whether it accounts for an open trade at the broker.
     pub fn may_be_open(&self) -> bool {
         match self.result.as_str() {
@@ -854,7 +859,7 @@ pub async fn signals(
 /// edited text was fetched first and the live copy of the first text comes
 /// after that. It is not queued, and nothing changes.
 ///
-/// None is added either once a follow-up of this message exists, sent or not:
+/// None is added either once another message followed this one up, sent or not:
 /// it was given up then, and an edit must not bring it back. Nor when the
 /// message was sent as a follow-up itself. This and [`add_followup`] rely on
 /// the one reader that calls both, one message after the other.
@@ -878,7 +883,8 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                  WHERE message_id = $d.message_id AND environment = $d.environment \
                  AND result != 'skipped' LIMIT 1)) = 0 \
                  AND array::len((SELECT VALUE result FROM copier_followups \
-                 WHERE (target_message_id = $d.message_id \
+                 WHERE link IN ['reply', 'last_signal'] \
+                 AND (target_message_id = $d.message_id \
                    OR (message_id = $d.message_id AND result != 'skipped')) \
                  AND environment = $d.environment LIMIT 1)) = 0 { \
                  CREATE $rid SET id = $d.id, message_id = $d.message_id, \
@@ -1121,9 +1127,7 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 ///   sent again. If the broker did handle that text, it answers `duplicate` to
 ///   the edit. After a known outcome the edit is skipped as `already_sent`.
 ///
-/// An edit of the entry takes the place of an earlier edit of it likewise. Call
-/// [`skip_followups`] before adding the deletion of an entry, not after: that
-/// row has the same message id.
+/// An edit of the entry takes the place of an earlier edit of it likewise.
 pub async fn add_followup(
     db: &Database,
     followup: &NewFollowup,
@@ -1248,15 +1252,16 @@ pub async fn mark_followup_unsent(db: &Database, id: &str, sent: OffsetDateTime)
 
 /// Give up what did not leave of a message, as after its deletion. One on its
 /// way may still be carried out. One that was `late` is not for a live copy any
-/// more.
+/// more. The deletion of an entry itself stays: nothing comes after it, and it
+/// can be read twice.
 pub async fn skip_followups(db: &Database, message_id: &str, reason: &str) -> Result<()> {
     rows::<Value>(
         db,
         "UPDATE copier_followups SET result = 'skipped', reason = $reason, \
-         updated_at = time::now() WHERE message_id = $id \
+         updated_at = time::now() WHERE message_id = $id AND link != 'delete' \
          AND (result = 'pending' OR (result = 'skipped' AND reason = 'late')) RETURN NONE; \
          UPDATE copier_followups SET reason = $reason, updated_at = time::now() \
-         WHERE result = 'outcome_unknown' AND message_id = $id RETURN NONE",
+         WHERE result = 'outcome_unknown' AND message_id = $id AND link != 'delete' RETURN NONE",
         json!({"id": message_id, "reason": reason}),
     )
     .await?;
@@ -2534,7 +2539,18 @@ mod tests {
         };
         let deletion = add_followup(&db, &deletion, None).await?;
         assert_eq!(state(&deletion), is(PENDING, ""));
+        // Read again, it does not end itself.
         skip_followups(&db, "13", "deleted").await?;
+        assert!(open_followups(&db).await?.contains(&deletion));
+        assert!(skip_followup(&db, "simulation:13-d", "late").await?);
+        // A change of an entry that opened nothing does not hold up a later
+        // text of it.
+        let change = NewFollowup {
+            link: Link::Edit,
+            ..reply("14-e5", "14", now)
+        };
+        add_followup(&db, &change, Some("target_not_traded")).await?;
+        assert!(add_entry(&db, &entry("14-e6")).await?);
 
         // An edit takes the place of what did not leave, and its actions are
         // the ones that are sent, also when the first text is read again.
