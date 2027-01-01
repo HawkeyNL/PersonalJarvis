@@ -210,15 +210,29 @@ core_admin_version=$(jq -er '.packages[] | select(.name == "jarvis-core-admin") 
 
 # One Cargo invocation produces every release executable. Later steps copy and
 # test these exact bytes; nothing recompiles between acceptance and packaging.
-cargo build --locked --release \
-  -p jarvis-api --bins \
-  -p jarvis-codex --bin jarvis-codex-runtime \
-  -p jarvis-core --bin jarvis-agent-bundle \
-  -p jarvis-ibkr --bin jarvis-ibkr-broker \
-  -p jarvis-page-reader --bin jarvis-page-reader \
-  -p jarvis-copier-broker --bin jarvis-copier-broker \
-  -p jarvis-signal-ingest --bin jarvis-signal-ingest \
-  -p jarvis-admin --bin jarvis
+release_packages=(
+  -p jarvis-api
+  -p jarvis-codex
+  -p jarvis-core
+  -p jarvis-ibkr
+  -p jarvis-page-reader
+  -p jarvis-copier-broker
+  -p jarvis-signal-ingest
+  -p jarvis-admin
+)
+# The WEEX client has a feature for tests, with which it can only reach this
+# machine. Cargo unifies features over all packages of one build, so the check
+# and the build use the same list.
+release_features=$(cargo tree --locked "${release_packages[@]}" -e no-dev,features --prefix none)
+grep -q '^jarvis-weex v' <<<"$release_features" || {
+  echo "the release build does not contain the WEEX client" >&2
+  exit 1
+}
+if grep -q '^jarvis-weex feature "test-util"' <<<"$release_features"; then
+  echo "the release build has the WEEX client for tests" >&2
+  exit 1
+fi
+cargo build --locked --release "${release_packages[@]}" --bins
 
 # The Linux graphical administrator is a separate Tauri workspace. Its Vue
 # assets and Rust executable are built once here; the exact executable is then
@@ -249,6 +263,15 @@ install -m 0755 "$release_target_dir/release/jarvis-copier-broker" "$temporary_r
 install -m 0755 "$release_target_dir/release/jarvis-signal-ingest" "$temporary_release/jarvis-signal-ingest"
 install -m 0755 "$release_target_dir/release/jarvis" "$temporary_release/jarvis"
 install -m 0755 "$release_target_dir/release/jarvis-core-admin" "$temporary_release/jarvis-core-admin"
+# A broker with the WEEX client for tests knows no WEEX host. Knowing the live
+# host does not enable live trading: that needs a switch and a key which the
+# unit does not have.
+for weex_host in api-sim.weex.com api-contract.weex.com; do
+  grep -aFq "https://$weex_host" "$temporary_release/jarvis-copier-broker" || {
+    echo "the copier broker was built without the WEEX host $weex_host" >&2
+    exit 1
+  }
+done
 # A production Core Admin App must serve its embedded Vue assets through
 # Tauri's custom protocol. Tauri retains the devUrl in compiled configuration,
 # so inspect the compile-time feature selection instead of grepping strings.

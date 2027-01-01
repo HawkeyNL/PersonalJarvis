@@ -15,9 +15,9 @@ Wants=network-online.target
 # unit fails to start: /etc/jarvis/secrets/weex-sim may be an empty directory
 # (no exchange client, Status reports credentials_missing) and
 # /etc/jarvis/trusted-device-keys may list no device (signed requests are
-# refused, Status reports trusted_keys_missing). Live trading is off: it
-# needs a host drop-in that sets JARVIS_COPIER_LIVE_ENABLED=true and adds
-# LoadCredential=weex-live:/etc/jarvis/secrets/weex-live.
+# refused, Status reports trusted_keys_missing). Live trading is off and cannot
+# be turned on yet: this unit loads no live key, and a drop-in that sets
+# JARVIS_COPIER_LIVE_ENABLED makes install, repair and update fail.
 # Stopping it is not a halt: open positions keep their stop-loss, but resting
 # entry orders stay on the exchange and may fill unwatched. Halt first.
 # Before going back to an older release, halt with flatten and wait until no
