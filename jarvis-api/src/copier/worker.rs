@@ -627,7 +627,8 @@ impl Keeper {
         let mut answered = true;
         for row in &open {
             match self.follow(row, left.contains(&row.id)).await? {
-                None => {}
+                // That is an answer: the halt has its own alert.
+                None | Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => {}
                 // The next ones would take as long.
                 Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
                     answered = false;

@@ -6,9 +6,9 @@
 //! environment halted.
 //!
 //! For the owner:
-//! - Flatten before going back to an older broker. It refuses a ledger with
-//!   fields it does not know, sets it aside and starts empty and halted, so
-//!   it does not watch the trades that were open.
+//! - Flatten before going back to an older broker. When the ledger has
+//!   something it would misunderstand, it leaves the file alone and starts
+//!   halted, so it does not watch the trades that are open.
 //! - After restoring a ledger from a backup, remove `complete_since_ms` from
 //!   the file before the start, and compare WEEX with Status by hand. The
 //!   backup lacks what happened after it, and its `complete_since_ms` would
@@ -22,11 +22,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jarvis_copier_risk::{Environment, RiskState, Strategy, Trade};
+use jarvis_copier_risk::{EntryMode, Environment, RiskState, Strategy, Trade, TrimSome};
 use jarvis_weex::{AlgoOrder, ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     exec::clock_ms,
@@ -796,8 +796,9 @@ enum Found {
 }
 
 /// Too new is only what says so in a form that this broker knows: a higher
-/// version, a name in `requires`, or a new word where a fixed set is used.
-/// Everything else that cannot be read is damaged.
+/// version, a name in `requires`, a new word where a fixed set is used, or a
+/// new setting in `Strategy`, which refuses what it does not know. Everything
+/// else that cannot be read is damaged.
 fn read(raw: &Value) -> Found {
     let Some(version) = raw["schema_version"].as_u64() else {
         return Found::Damaged;
@@ -832,11 +833,21 @@ fn has_new_word(raw: &Value) -> bool {
     fn is_new<T: DeserializeOwned>(value: &Value) -> bool {
         is_word(value) && T::deserialize(value).is_err()
     }
+    let ours = json!(Strategy::default());
+    let new_setting = |strategy: &Value| {
+        is_new::<EntryMode>(&strategy["entry_mode"])
+            || is_new::<TrimSome>(&strategy["trim_some"])
+            || strategy.as_object().is_some_and(|all| {
+                all.keys()
+                    .any(|name| ours.get(name).is_none() && is_word(&json!(name)))
+            })
+    };
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let disabled = raw["disabled"].as_object();
     disabled.is_some_and(|all| all.values().any(is_new::<AutoDisable>))
         || list(&raw["trades"]).iter().any(|trade| {
-            is_new::<TradePhase>(&trade["phase"])
+            new_setting(&trade["strategy"])
+                || is_new::<TradePhase>(&trade["phase"])
                 || is_new::<TradeIssue>(&trade["issue"])
                 || is_new::<Tp1>(&trade["tp1"])
                 || is_new::<ReleaseProof>(&trade["ended_by_owner"])

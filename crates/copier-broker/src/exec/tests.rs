@@ -40,6 +40,7 @@ const TIMING: Timing = Timing {
     release_stuck: Duration::from_millis(450),
     release_gap: Duration::from_millis(50),
     release_valid: Duration::from_millis(1_000),
+    risk_limits: Duration::from_millis(1_000),
 };
 
 fn whole_now() -> OffsetDateTime {
@@ -2879,10 +2880,17 @@ async fn the_higher_maintenance_margin_picks_the_leverage() {
         // Never lower than the mandate's.
         (of(["0.0015", "0.002"], "100"), Some("0.2"), 5),
         (of(["0.2", "0.3"], "2000000"), Some("20"), 4),
-        // The largest position here is worth 50000.
-        (of(["0.0015", "0.3"], "50001"), Some("0.15"), 5),
-        (of(["0.0015", "0.3"], "50000"), Some("30"), 2),
-        // Not as documented: only the mandate's counts, and it shows.
+        // The largest position here is worth 50000, and a short of that 55000
+        // at the widest stop.
+        (of(["0.0015", "0.3"], "55001"), Some("0.15"), 5),
+        (of(["0.0015", "0.3"], "55000"), Some("30"), 2),
+        // Another contract comes first.
+        (
+            json!([{"symbol": "ETHUSDT", "brackets": []}, of(["0.2", "0.3"], "2000000")[0]]),
+            Some("20"),
+            4,
+        ),
+        // Not as documented: 10 % counts, and it shows.
         (of(["0.3", "1.5"], "100"), None, 5),
         (of(["0.3", "0"], "100"), None, 5),
         (of(["0.3", "x"], "100"), None, 5),
@@ -2898,10 +2906,48 @@ async fn the_higher_maintenance_margin_picks_the_leverage() {
         assert_eq!(trade.weex_maintenance_margin_pct, known.map(d), "{limits}");
         assert_eq!(trade.leverage, Some(leverage), "{limits}");
     }
+}
+
+#[tokio::test]
+async fn without_the_rate_of_weex_a_high_one_counts() {
+    // With a stop this far away, 2.5 % from the mandate would allow 5x.
+    let mut wide = market("1");
+    wide.intent.sl = d("45200");
+    for is_slow in [false, true] {
+        let rig = Rig::new(|_| {}).await;
+        if is_slow {
+            rig.fake().slow = Some("market/riskLimits");
+        } else {
+            rig.fake().fail = vec!["market/riskLimits"];
+        }
+        let trade = rig.accepted(&wide).await;
+        assert_eq!(trade.weex_maintenance_margin_pct, None);
+        assert_eq!(trade.leverage, Some(4));
+    }
+
     let rig = Rig::new(|_| {}).await;
+    let trade = rig.accepted(&wide).await;
+    assert_eq!(trade.leverage, Some(5));
+
+    // Production opens nothing then.
+    let (uid, env) = (unsafe { libc::geteuid() }, Environment::Production);
+    let production = {
+        let mut store = lock(&rig.store);
+        Desk::open(rig.dir.path(), uid, env, &mut store, whole_now()).unwrap()
+    };
+    let trader = Trader {
+        desk: &production,
+        ..rig.trader()
+    };
+    let mandate = rig.trader().mandate(&strategy()).unwrap();
+    let rules = trader.rules(&Symbol::new("BTCUSDT").unwrap()).await;
+    let rules = rules.unwrap_or_else(|_| panic!("no rules"));
+    let rate = async || trader.maintenance(&mandate, &rules, d("10000")).await;
+    assert!(rate().await.is_ok_and(|rate| rate.is_some()));
     rig.fake().fail = vec!["market/riskLimits"];
-    let trade = rig.accepted(&market("1")).await;
-    assert_eq!(trade.weex_maintenance_margin_pct, None);
+    let refused = rate().await;
+    let unavailable = BrokerError::ExchangeUnavailable;
+    assert!(matches!(refused, Err(Refused::Broker(error)) if error == unavailable));
 }
 
 #[tokio::test]
@@ -3502,6 +3548,74 @@ async fn a_ledger_that_is_too_new_is_kept_for_the_newer_broker() {
     assert!(rig.fake().positions.is_empty());
 }
 
+impl Rig {
+    /// The state file with what only a newer broker knows, in the mandate and
+    /// around the signers.
+    fn with_newer_mandate(&self) {
+        let path = self.dir.path().join("state-simulation.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["strategies"]["alpha"]["mandate"]["trailing_stop_pct"] = json!("1");
+        state["strategies"]["alpha"]["countersigner"] = json!({});
+        state["halt"]["countersigner"] = json!({});
+        fs::write(&path, state.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pending_flatten_survives_an_older_broker() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.passes(2).await;
+    rig.halt(true);
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let ours = fs::read(&path).unwrap();
+    let mut newer: Value = serde_json::from_slice(&ours).unwrap();
+    newer["requires"] = json!(["hedges"]);
+    fs::write(&path, newer.to_string()).unwrap();
+    rig.with_newer_mandate();
+
+    (rig.store, rig.desk) = load(rig.dir.path());
+    {
+        let store = lock(&rig.store);
+        assert!(store.simulation.was_reset() && rig.desk.ledger_too_new);
+        let halt = store.simulation.halt_state();
+        assert!(halt.halted && halt.flatten_pending);
+    }
+
+    // The newer one again.
+    fs::write(&path, &ours).unwrap();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!lock(&rig.store).simulation.was_reset());
+    rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty());
+}
+
+#[tokio::test]
+async fn a_trade_is_followed_after_its_mandate_is_gone() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.passes(2).await;
+    rig.with_newer_mandate();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.passes(2).await;
+    rig.assert_covered();
+    assert!(!lock(&rig.store).simulation.halt_state().flatten_pending);
+
+    let unknown = Some(BrokerError::UnknownStrategy);
+    assert_eq!(rig.open(&market("2")).await.err(), unknown);
+    let mut other = reply("3", Action::CloseAll);
+    other.strategy_id = StrategyId::try_from("beta".to_string()).unwrap();
+    assert_eq!(rig.follow(&other).await.err(), unknown);
+
+    let stop = reply("4", Action::UpdateSl(d("49500")));
+    assert_eq!(rig.applied(&stop).await, []);
+    assert_eq!(rig.trade().stop_loss, d("49500"));
+    assert_eq!(rig.applied(&reply("5", Action::CloseAll)).await, []);
+    rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST order"), 1);
+}
+
 #[tokio::test]
 async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
     let mut rig = Rig::new(|_| {}).await;
@@ -3526,6 +3640,78 @@ async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
     assert_eq!(read(&path.with_extension("json.newer")), newer);
 }
 
+/// An older broker leaves an unknown field out, which is only right when the
+/// field merely informs. Two other changes need care as well, because an older
+/// broker takes them for damage and sets the file aside, with the open trades:
+/// removing a field that it requires, and relaxing a limit of `is_valid`, such
+/// as more than `MAX_TRADES` trades. Raise `SCHEMA_VERSION` for those. This
+/// test does not see a field with `skip_serializing_if` unless it is set here.
+#[test]
+fn every_field_of_the_ledger_is_listed_here() {
+    let mut trade = trade_of();
+    trade.ended_by_owner = Some(ReleaseProof::SeenOnWeex);
+    trade.take_profits.push(TakeProfit {
+        client_algo_id: "jc2".into(),
+        trigger_price: d("51000"),
+        quantity: d("1"),
+        sent: true,
+        confirmed: true,
+    });
+    let trade = serde_json::to_value(&trade).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, desk) = load(dir.path());
+    let ledger = serde_json::to_value(desk.ledger().ledger()).unwrap();
+    let names = |value: &Value| -> Vec<String> {
+        let mut names: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    };
+    for (what, value, listed) in [
+        (
+            "Ledger",
+            &ledger,
+            "complete_since_ms disabled requires schema_version trades",
+        ),
+        (
+            "CopiedTrade",
+            &trade,
+            "absent_since_ms cancel_entries close_attempts closed_at_ms edited_at_ms \
+             ended_by_owner excess_since_ms exits fill_since_ms followups foreign \
+             gone_qty held_qty issue late_stop legs leverage message_id new_stop \
+             old_stops opened_at_ms own_qty phase position_id posted_at_ms protected_qty \
+             realized_pnl remaining risk side stop_attempts stop_loss strategy \
+             strategy_id symbol take_profits taker_fee tp1 tp1_moves tp_planned_qty tps \
+             weex_maintenance_margin_pct",
+        ),
+        (
+            "Leg",
+            &trade["legs"][0],
+            "avg_price cancel_answered_ms client_order_id created_ms filled \
+             final_since_ms immediate order_id price quantity sent_at_ms state \
+             unread_since_ms",
+        ),
+        (
+            "TakeProfit",
+            &trade["take_profits"][0],
+            "client_algo_id confirmed quantity sent trigger_price",
+        ),
+        (
+            "Strategy",
+            &trade["strategy"],
+            "entry_mode tp1_moves_sl_to_entry tp_allocation_pct trim_some",
+        ),
+    ] {
+        let listed: Vec<_> = listed.split_whitespace().collect();
+        assert_eq!(
+            names(value),
+            listed,
+            "{what} changed: decide whether this needs a name in Ledger::required(). \
+             Without one an older broker leaves a new field out and goes on."
+        );
+    }
+}
+
 /// Only what says so itself is too new: the rest starts empty.
 #[tokio::test]
 async fn a_damaged_ledger_does_not_count_as_too_new() {
@@ -3533,6 +3719,8 @@ async fn a_damaged_ledger_does_not_count_as_too_new() {
     rig.accepted(&market("1")).await;
     let path = rig.dir.path().join(ledger_file(Environment::Simulation));
     let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut newer_strategy = good["trades"][0]["strategy"].clone();
+    newer_strategy["trailing_stop_pct"] = json!("1");
     for (place, value, too_new) in [
         ("/schema_version", json!(2), true),
         ("/schema_version", json!(0), false),
@@ -3554,6 +3742,12 @@ async fn a_damaged_ledger_does_not_count_as_too_new() {
         ("/trades/0/legs", json!([]), false),
         ("/trades", json!({}), false),
         ("/disabled", json!({"alpha": "hedge_failed"}), true),
+        ("/trades/0/strategy/entry_mode", json!("ladder"), true),
+        ("/trades/0/strategy/entry_mode", json!(1), false),
+        ("/trades/0/strategy/trim_some", json!("half"), true),
+        ("/trades/0/strategy/trim_some", Value::Null, false),
+        ("/trades/0/strategy", newer_strategy, true),
+        ("/trades/0/strategy", json!({}), false),
     ] {
         let mut raw = good.clone();
         *raw.pointer_mut(place).unwrap() = value.clone();
