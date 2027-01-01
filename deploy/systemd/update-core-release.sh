@@ -923,11 +923,19 @@ core_socket_ready() {
 # that stopped in the meantime, so remember what ran and report it at the end.
 readonly -a copier_units=(jarvis-copier-broker.service jarvis-signal-ingest.service)
 copier_was_active=()
+# Starting counts too: a service between two restarts is `activating`.
+copier_unit_runs() {
+    case $(systemctl is-active "$1" 2>/dev/null) in
+        active|activating|reloading) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 capture_copier_runtime_state() {
     local unit
     copier_was_active=()
     for unit in "${copier_units[@]}"; do
-        if systemctl is-active --quiet "$unit"; then copier_was_active+=("$unit"); fi
+        if copier_unit_runs "$unit"; then copier_was_active+=("$unit"); fi
     done
 }
 
@@ -952,7 +960,7 @@ warn_stopped_copier_services() {
 copier_in_use() {
     local unit
     for unit in "${copier_units[@]}"; do
-        if systemctl is-active --quiet "$unit" || unit_enabled "$unit"; then return 0; fi
+        if copier_unit_runs "$unit" || unit_enabled "$unit"; then return 0; fi
     done
     return 1
 }
@@ -1209,6 +1217,8 @@ activate_managed_release() {
     echo "jarvis updater: activation failed; restoring previous release and unit policy" >&2
     if ! restore_release_transaction "$previous" "$unit_manager" "$backup"; then
         echo "jarvis updater: CRITICAL: automatic release/unit restoration failed; recovery files retained at $backup" >&2
+        # The restore stopped before it came to this.
+        warn_stopped_copier_services
         return 1
     fi
     release_restored=true
@@ -1238,6 +1248,8 @@ repair_active_managed_units() {
     "$unit_manager" restore "$release" "$backup" >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
     restart_managed_services >/dev/null 2>&1 || true
+    # Its output is hidden above.
+    warn_stopped_copier_services
     rm -rf -- "$backup"
     fail "same-version unit repair failed; previous unit policy restored"
 }

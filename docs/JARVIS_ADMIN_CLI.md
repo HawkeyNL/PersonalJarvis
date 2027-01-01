@@ -969,6 +969,9 @@ risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first
    only; Core cannot read them. The commands check the form of a value, not whether
    WEEX or Discord accepts it.
 
+   They also create the service accounts `jarvis-copier` and `jarvis-ingest` when
+   those are missing. An update does not, so do this before step 5.
+
    Use the full path. `/usr/local/sbin/jarvis-credentials` is from the day the
    Home Node was set up, updates do not refresh it, and an older one does not know
    these names. `sudo jarvis credentials` is for model providers only.
@@ -1110,12 +1113,27 @@ Check the status in the app, or the broker's log with
 open, is the safe way.
 
 **Going back to a release without the copier** is refused while one of its services
-is enabled or runs. After the halt with `--flatten`, and when no trade is open:
+is enabled or runs. **Check first that you can go back at all**, before you close
+trades and turn the services off:
+
+```bash
+sudo /usr/local/libexec/jarvis/update-core-release --rollback-candidates
+```
+
+A release with `"rollback_capable":false` cannot be chosen; `reason` says why. A
+rollback across a database change is always refused. The first release with the
+copier has such a change, so **it cannot go back to v0.0.103 or older**.
+
+`sudo jarvis update --rollback` takes the highest release that is eligible, which
+can be one that also has the copier. Choose another one in the Update Center
+(`sudo jarvis update`). When the release you want is eligible, halt with
+`--flatten`, wait until no trade is open, and then turn the services off:
 
 ```bash
 sudo systemctl disable --now jarvis-copier-broker.service jarvis-signal-ingest.service
-sudo jarvis update --rollback
 ```
+
+Then roll back.
 
 The files in `/var/lib/jarvis-copier-broker` stay. After a later update to a
 release with the copier, enable the services again yourself.

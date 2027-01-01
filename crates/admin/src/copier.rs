@@ -84,7 +84,9 @@ pub fn run(command: CopierCommand, json: bool) -> Result<()> {
     let account = unsafe { libc::getpwnam(c"jarvis-copier".as_ptr()) };
     ensure!(
         !account.is_null(),
-        "the copier broker's service account does not exist; the broker is not installed"
+        "the service account jarvis-copier does not exist, so the copier broker cannot run. \
+         An update does not create it. To set the copier up, run \
+         `sudo /opt/jarvis/current/jarvis-credentials set weex-sim`"
     );
     let uid = unsafe { (*account).pw_uid };
     let socket = Path::new(DEFAULT_SOCKET);

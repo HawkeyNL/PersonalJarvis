@@ -96,16 +96,18 @@ if [[ ${JARVIS_LAYA_STATE_FIXTURE:-false} == true || ${JARVIS_CLAUDE_STATE_FIXTU
         esac
     fi
 fi
-# Signal copier: JARVIS_COPIER_STATE lists `<unit>:active` and `<unit>:enabled`.
+# Signal copier: JARVIS_COPIER_STATE lists `<unit>:active`, `<unit>:activating` and
+# `<unit>:enabled`.
 # With JARVIS_COPIER_DIES a running service stops at its first restart.
 unit=${!#}
 if [[ -n ${JARVIS_COPIER_STATE+set} && ( $unit == jarvis-copier-broker.service || $unit == jarvis-signal-ingest.service ) ]]; then
     case $1 in
         is-active)
-            [[ " $JARVIS_COPIER_STATE " == *" $unit:active "* ]] || exit 3
             if [[ ${JARVIS_COPIER_DIES:-false} == true ]] && \
-                grep -Fxq "try-restart $unit" "$JARVIS_UPDATER_FIXTURE/systemctl.log"; then exit 3; fi
-            exit 0 ;;
+                grep -Fxq "try-restart $unit" "$JARVIS_UPDATER_FIXTURE/systemctl.log"; then echo failed; exit 3; fi
+            if [[ " $JARVIS_COPIER_STATE " == *" $unit:active "* ]]; then echo active; exit 0; fi
+            if [[ " $JARVIS_COPIER_STATE " == *" $unit:activating "* ]]; then echo activating; exit 3; fi
+            echo inactive; exit 3 ;;
         is-enabled)
             [[ " $JARVIS_COPIER_STATE " == *" $unit:enabled "* ]] || { echo disabled; exit 1; }
             echo enabled; exit 0 ;;
@@ -260,6 +262,11 @@ EOF
     if [[ $systemd_units == true ]]; then
         cp "$repo_dir/deploy/systemd/manage-systemd-units.sh" \
             "$root/jarvis-core-$tag/manage-systemd-units"
+        if [[ ${JARVIS_FIXTURE_NO_COPIER_UNITS:-false} == true ]]; then
+            # A release from before the copier: its manager does not know the units.
+            sed -i -e '/^    jarvis-copier-broker\.service$/d' -e '/^    jarvis-signal-ingest\.service$/d' \
+                "$root/jarvis-core-$tag/manage-systemd-units"
+        fi
         chmod 0755 "$root/jarvis-core-$tag/manage-systemd-units"
         cp "$repo_dir/deploy/systemd/verify-home-node.sh" \
             "$root/jarvis-core-$tag/verify-home-node"
@@ -1591,7 +1598,10 @@ copier_restarts_while_core_is_stopped() {
     done
 }
 export JARVIS_COPIER_STATE=
-seed_active_release v13.1.0 "$same_migrations"
+JARVIS_FIXTURE_NO_COPIER_UNITS=true seed_active_release v13.1.0 "$same_migrations"
+if grep -Eq '^    jarvis-(copier-broker|signal-ingest)\.service$' /opt/jarvis/releases/v13.1.0/manage-systemd-units; then
+    echo "the fixture manager still knows the copier units" >&2; exit 1
+fi
 : > "$fixture_dir/systemctl.log"
 JARVIS_FIXTURE_SIGNAL_COPIER=true prepare_candidate v13.1.1 "$same_migrations"
 run_updater 2> "$fixture_dir/copier.err"
@@ -1638,7 +1648,8 @@ copier_restarts_while_core_is_stopped
 [[ $(grep -cF "WARNING $copier_broker ran before" "$fixture_dir/copier.err") == 1 ]]
 copier_owner_choice_untouched
 
-for state in "$copier_broker:enabled" "$copier_broker:active" "$copier_ingest:enabled" "$copier_ingest:active"; do
+for state in "$copier_broker:enabled" "$copier_broker:active" "$copier_ingest:enabled" "$copier_ingest:active" \
+    "$copier_broker:activating" "$copier_ingest:activating"; do
     JARVIS_COPIER_STATE=$state
     if run_updater --rollback-version v13.1.0 2> "$fixture_dir/copier.err"; then
         echo "rollback ignored the signal copier state: $state" >&2; exit 1
@@ -1654,7 +1665,33 @@ run_updater --rollback-version v13.1.2
 JARVIS_COPIER_STATE=
 run_updater --rollback-version v13.1.0
 [[ $(readlink -f /opt/jarvis/current) == /opt/jarvis/releases/v13.1.0 ]]
+# The target's manager does not know these units, so the current one removed them.
 [[ ! -e $systemd_fixture/$copier_broker && ! -e $systemd_fixture/$copier_ingest ]]
+
+# A repair and a restore that both fail still report the copier: the repair
+# hides the output of its restart, and the restore stops before its own report.
+JARVIS_FIXTURE_SIGNAL_COPIER=true seed_active_release v13.1.5 "$same_migrations"
+JARVIS_COPIER_STATE="$copier_broker:active"
+: > "$fixture_dir/systemctl.log"
+echo 0 > "$fixture_dir/readyz-failed-once"
+printf '# drift\n' >> "$systemd_fixture/jarvis-config-broker.service"
+JARVIS_FIXTURE_SIGNAL_COPIER=true prepare_candidate v13.1.5 "$same_migrations"
+if JARVIS_COPIER_DIES=true JARVIS_UPDATER_READYZ_FAIL=true run_updater --version v13.1.5 2> "$fixture_dir/copier.err"; then
+    echo "failed repair with a signal copier unexpectedly succeeded" >&2; exit 1
+fi
+grep -Fq 'same-version unit repair failed' "$fixture_dir/copier.err"
+[[ $(grep -cF "WARNING $copier_broker ran before" "$fixture_dir/copier.err") == 1 ]]
+
+JARVIS_FIXTURE_SIGNAL_COPIER=true seed_active_release v13.1.6 "$same_migrations"
+: > "$fixture_dir/systemctl.log"
+# 24 failed polls: the new release and the restored one both stay unready.
+echo -12 > "$fixture_dir/readyz-failed-once"
+JARVIS_FIXTURE_SIGNAL_COPIER=true prepare_candidate v13.1.7 "$same_migrations"
+if JARVIS_COPIER_DIES=true JARVIS_UPDATER_READYZ_FAIL=true run_updater 2> "$fixture_dir/copier.err"; then
+    echo "failed restore with a signal copier unexpectedly succeeded" >&2; exit 1
+fi
+grep -Fq 'CRITICAL: automatic release/unit restoration failed' "$fixture_dir/copier.err"
+[[ $(grep -cF "WARNING $copier_broker ran before" "$fixture_dir/copier.err") == 1 ]]
 unset JARVIS_COPIER_STATE
 
 # A candidate that declares core_env_template merges core.env with its own
