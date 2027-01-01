@@ -70,6 +70,13 @@ pub struct CopiedTrade {
     pub old_stops: Vec<Decimal>,
     #[serde(default)]
     pub tp1: Tp1,
+    /// Automatic moves of the stop to the entry so far.
+    #[serde(default)]
+    pub tp1_moves: u32,
+    /// A stop was sent and never listed. It may still appear, also after the
+    /// trade was closed.
+    #[serde(default)]
+    pub late_stop: bool,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
     /// Worst-case loss budgeted at entry. Counted as open risk until closed.
@@ -129,7 +136,7 @@ pub enum Tp1 {
     Waiting,
     /// Reached; the stop still has to move.
     Hit,
-    /// The stop was sent to the entry, or was there or better already.
+    /// The stop is at the entry or better, or moving it was given up.
     Handled,
 }
 

@@ -407,9 +407,8 @@ pub(crate) struct ServerTime {
 }
 
 /// Contracts are parsed one by one, so an odd one does not hide the others.
-/// It is an error when there are some and none can be read.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "RawExchangeInfo")]
+#[serde(from = "RawExchangeInfo")]
 pub struct ExchangeInfo {
     pub symbols: Vec<SymbolInfo>,
     /// Names, cut to 32 characters, of contracts that could not be read.
@@ -422,10 +421,8 @@ struct RawExchangeInfo {
     symbols: Vec<Value>,
 }
 
-impl TryFrom<RawExchangeInfo> for ExchangeInfo {
-    type Error = &'static str;
-
-    fn try_from(raw: RawExchangeInfo) -> Result<Self, Self::Error> {
+impl From<RawExchangeInfo> for ExchangeInfo {
+    fn from(raw: RawExchangeInfo) -> Self {
         let (mut symbols, mut unreadable) = (Vec::new(), Vec::new());
         for value in raw.symbols {
             match SymbolInfo::deserialize(&value) {
@@ -436,13 +433,10 @@ impl TryFrom<RawExchangeInfo> for ExchangeInfo {
                 }
             }
         }
-        if symbols.is_empty() && !unreadable.is_empty() {
-            return Err("no readable contract");
-        }
-        Ok(Self {
+        Self {
             symbols,
             unreadable,
-        })
+        }
     }
 }
 

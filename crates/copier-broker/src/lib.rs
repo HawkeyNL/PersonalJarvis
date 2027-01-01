@@ -235,6 +235,17 @@ pub enum BrokerRequest {
         strategy_id: StrategyId,
         environment: Environment,
     },
+    /// Read what became of one signal, from the ledger. For after a crash or
+    /// a timeout: Status lists only the latest closed trades.
+    Trade {
+        strategy_id: StrategyId,
+        environment: Environment,
+        /// The message of the `Open`.
+        message_id: MessageId,
+        /// Also tell whether this follow-up on it was handled.
+        #[serde(default)]
+        followup_id: Option<MessageId>,
+    },
     /// Read which contracts can be copied and their limits, from WEEX.
     Symbols {
         environment: Environment,
@@ -254,6 +265,7 @@ impl BrokerRequest {
             Self::Open { .. } => "open",
             Self::Followup { .. } => "followup",
             Self::Mandate { .. } => "mandate",
+            Self::Trade { .. } => "trade",
             Self::Symbols { .. } => "symbols",
         }
     }
@@ -263,7 +275,8 @@ impl BrokerRequest {
             Self::SetMandate { signed } => Some(&signed.operation.strategy_id),
             Self::Tighten { strategy_id, .. }
             | Self::Disable { strategy_id, .. }
-            | Self::Mandate { strategy_id, .. } => Some(strategy_id),
+            | Self::Mandate { strategy_id, .. }
+            | Self::Trade { strategy_id, .. } => Some(strategy_id),
             Self::Open { request } => Some(&request.strategy_id),
             Self::Followup { request } => Some(&request.strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } | Self::Symbols { .. } => {
@@ -421,6 +434,7 @@ pub enum TradeIssue {
     /// also holds foreign quantity.
     StopMissing,
     /// The stop-loss could not be moved; the earlier one is still in place.
+    /// Stays until a later move works.
     StopMoveFailed,
     /// A partial close was not carried out. It is not sent again.
     PartialCloseFailed,
@@ -552,6 +566,24 @@ pub struct MandateReply {
     pub mandate: Option<Mandate>,
 }
 
+/// Answer to [`BrokerRequest::Trade`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeReply {
+    /// `None` when the message opened no trade here, not yet, or one that
+    /// left the ledger: closed trades stay for 8 days.
+    pub trade: Option<TradeStatus>,
+    /// An `Open` for this message or a follow-up on it is waiting or
+    /// running, also when its caller is gone, so the answer can still
+    /// change. Also set while any request is still being read, as that could
+    /// be one. When it is false and there is no trade, no earlier request
+    /// will open one.
+    pub running: bool,
+    /// `followup_id` itself is recorded on the trade and will not be carried
+    /// out again. A follow-up is not recorded when its link allows none of
+    /// its actions or when the trade has had too many; repeating it is safe.
+    pub followup_handled: bool,
+}
+
 /// Answer to [`BrokerRequest::Symbols`]: only contracts the broker accepts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolsReply {
@@ -659,8 +691,10 @@ pub enum SkipReason {
     NoPosition,
     /// The position also holds quantity that is not the copier's.
     ForeignQuantity,
-    /// The trade has had too many follow-ups.
+    /// The trade has had too many follow-ups for another partial close.
     TooManyFollowups,
+    /// The same message closes the whole trade.
+    ClosingAll,
     /// A code of the risk checks, such as `risk_increasing`.
     #[serde(untagged)]
     Risk(Reject),

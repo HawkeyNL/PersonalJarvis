@@ -77,7 +77,9 @@ const MAX_RATE_WAITS: u32 = 3;
 /// Contracts named in one log line.
 const MAX_LOGGED_NAMES: usize = 20;
 /// Longest pause of the entry cancels, whatever WEEX asks for.
-const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(600);
+const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(60);
+/// Automatic moves of the stop to the entry after TP1 before giving up.
+const MAX_TP1_MOVES: u32 = 5;
 
 /// Waiting times; tests shorten them.
 #[derive(Debug, Clone, Copy)]
@@ -220,7 +222,8 @@ impl Desk {
     /// from [`Self::watch`], so a halt never waits for a pass or an Open that
     /// is busy with another trade or waits for WEEX. When `cancel` returns a
     /// wait, WEEX limits our calls: nothing wakes the next round before that
-    /// is over, so this never prolongs a ban while a stop-loss waits for it.
+    /// is over, so these rounds do not add calls while a stop-loss waits. A
+    /// pass that reaches the trade still tries its cancels once.
     pub async fn watch_entries<F: Future<Output = Option<Duration>>>(
         &self,
         cancel: impl Fn() -> F,
@@ -290,8 +293,8 @@ pub fn pass_without_client(store: &Mutex<Store>, desk: &Desk) -> bool {
     true
 }
 
-fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
-    store.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The halt a pending flatten belongs to.
@@ -468,6 +471,12 @@ impl Trader<'_> {
             intent: request.intent.clone(),
         };
 
+        // Checked again on the live price. Here so an old signal is refused
+        // for good, also when WEEX does not answer.
+        if clock_ms().saturating_sub(request.posted_at_ms) > mandate.max_signal_age_ms {
+            return Err(Reject::SignalTooOld.into());
+        }
+
         self.check_clock().await?;
         self.check_symbol_unused(&symbol).await?;
         let rules = self.rules(&symbol).await?;
@@ -492,6 +501,8 @@ impl Trader<'_> {
             new_stop: None,
             old_stops: Vec::new(),
             tp1: Tp1::Waiting,
+            tp1_moves: 0,
+            late_stop: false,
             tps: request.intent.tps.clone(),
             risk: plan.risk,
             taker_fee,
@@ -617,7 +628,8 @@ impl Trader<'_> {
         Ok((equity, available))
     }
 
-    /// Contracts the broker can copy to; others are left out.
+    /// Contracts the broker can copy to; others are left out. An error when
+    /// there are some and none can be read.
     pub async fn symbols(&self) -> Result<SymbolsReply, BrokerError> {
         let info = self.client.exchange_info(None).await.map_err(|error| {
             tracing::warn!(%error, "contract list not read");
@@ -638,6 +650,9 @@ impl Trader<'_> {
                 let first: &[String] = &names[..names.len().min(MAX_LOGGED_NAMES)];
                 tracing::warn!(why, count = names.len(), ?first, "contracts left out");
             }
+        }
+        if info.symbols.is_empty() && !info.unreadable.is_empty() {
+            return Err(BrokerError::ExchangeUnavailable);
         }
         Ok(SymbolsReply { symbols })
     }
@@ -820,7 +835,11 @@ impl Trader<'_> {
             };
             let reason = if !allowed {
                 SkipReason::NotAllowedForLink
-            } else if trade.followups.len() >= MAX_FOLLOWUPS && action != Action::CloseAll {
+            } else if trade.followups.len() >= MAX_FOLLOWUPS
+                && matches!(action, Action::ClosePartial(_))
+            {
+                // Not remembered means not safe to repeat. The other actions
+                // are: they do nothing twice.
                 SkipReason::TooManyFollowups
             } else {
                 wanted.push(action);
@@ -835,6 +854,11 @@ impl Trader<'_> {
             // Needs no price, so an unreadable market does not hold it up.
             before = trade.clone();
             trade.phase = TradePhase::Closing;
+            let others = wanted.iter().filter(|action| **action != Action::CloseAll);
+            skipped.extend(others.map(|&action| Skipped {
+                action,
+                reason: SkipReason::ClosingAll,
+            }));
         } else {
             if !wanted.is_empty() {
                 self.sync(&mut trade)
@@ -849,7 +873,9 @@ impl Trader<'_> {
                 .set_goals(&mut trade, &wanted, &request.message_id, &mut skipped)
                 .await?;
         }
-        if trade.followups.len() < MAX_FOLLOWUPS {
+        // One whose link allows nothing never does anything, so it takes no
+        // place either.
+        if !wanted.is_empty() && trade.followups.len() < MAX_FOLLOWUPS {
             trade.followups.push(request.message_id.clone());
         }
         if !self.save(&trade) {
@@ -885,6 +911,11 @@ impl Trader<'_> {
             if partial && trade.exit_pending() {
                 // The quantity is a share of what the previous one leaves.
                 return Err(BrokerError::Busy);
+            }
+            if partial && trade.remaining > Decimal::ZERO && !trade.is_mixed() {
+                self.check_share(trade)
+                    .await
+                    .map_err(|_| BrokerError::ExchangeUnavailable)?;
             }
             let reason = if trade.remaining.is_zero() && action != Action::Cancel {
                 SkipReason::NoPosition
@@ -938,6 +969,19 @@ impl Trader<'_> {
             }
         }
         Ok(partial)
+    }
+
+    /// Before a partial close is sized, right after a pass that could read
+    /// everything: is the position still ours? When it holds more than the
+    /// exits leave, the positions are read once more, because an exit may
+    /// have come after they were read. What is still too much then marks the
+    /// trade as mixed.
+    async fn check_share(&self, trade: &mut CopiedTrade) -> Result<(), WeexError> {
+        let symbol = Symbol::new(&trade.symbol)?;
+        if !self.cap_at_exits(trade, &symbol, true).await? {
+            self.observe(trade, &symbol).await?;
+        }
+        Ok(())
     }
 
     /// The steps for a trade at the live price, and that price.
@@ -1037,6 +1081,9 @@ impl Trader<'_> {
         if let Err(error) = self.check_weekly_limit().await {
             tracing::warn!(%error, "weekly limit not checked");
             ok = false;
+        }
+        if let Err(error) = self.cancel_late_stops().await {
+            tracing::warn!(%error, "late stop-loss orders not checked");
         }
         self.desk.ledger().archive(clock_ms());
         ok
@@ -1157,6 +1204,12 @@ impl Trader<'_> {
             }
             let (stop, grace) = (trade.stop_loss, self.desk.timing.stop_grace);
             let Some(listed) = self.cover(trade, &symbol, stop, grace).await? else {
+                // A stop that triggered after the positions were read is not
+                // missing. An unreadable list does not hold up the close.
+                let positions = self.client.positions().await;
+                if positions.is_ok_and(|p| OnSymbol::find(trade, &p).size < trade.remaining) {
+                    return Ok(false);
+                }
                 trade.phase = TradePhase::Closing;
                 trade.issue = Some(TradeIssue::StopMissing);
                 self.save(trade);
@@ -1501,7 +1554,10 @@ impl Trader<'_> {
                     }
                     placed = Some(Instant::now());
                 }
-                Some(at) if at.elapsed() >= timing.confirm => return Ok(None),
+                Some(at) if at.elapsed() >= timing.confirm => {
+                    trade.late_stop = true;
+                    return Ok(None);
+                }
                 _ => tokio::time::sleep(timing.poll).await,
             }
         }
@@ -1519,6 +1575,9 @@ impl Trader<'_> {
             let covered = self.cover(trade, symbol, target, Duration::ZERO).await?;
             trade.old_stops.retain(|stop| *stop != target);
             let leftover = if covered.is_some() {
+                if trade.issue == Some(TradeIssue::StopMoveFailed) {
+                    trade.issue = None;
+                }
                 std::mem::replace(&mut trade.stop_loss, target)
             } else {
                 trade.issue = Some(TradeIssue::StopMoveFailed);
@@ -1552,8 +1611,10 @@ impl Trader<'_> {
 
     /// Once a take-profit was reached: no more entries, and the stop goes to
     /// the entry. Tried again while the price is on the wrong side of the
-    /// entry. A follow-up that says the same does nothing twice: a stop at
-    /// the entry or better is left alone, whoever moved it.
+    /// entry, and [`MAX_TP1_MOVES`] times when the move itself fails; the
+    /// issue of the last failure then stays. A follow-up that says the same
+    /// does nothing twice: a stop at the entry or better is left alone,
+    /// whoever moved it.
     async fn follow_tp1(
         &self,
         trade: &mut CopiedTrade,
@@ -1566,19 +1627,24 @@ impl Trader<'_> {
             trade.tp1 = Tp1::Hit;
             trade.cancel_entries = true;
         }
-        if trade.tp1 != Tp1::Hit {
+        // Also not while a move is under way.
+        if trade.tp1 != Tp1::Hit || trade.new_stop.is_some() {
             return Ok(());
         }
         let Ok((plan, _)) = self.plan(trade, &[Action::Tp1Hit]).await else {
             return Err(WeexError::InvalidInput("no price for the stop at entry"));
         };
-        for step in &plan.steps {
-            if let ManagementStep::MoveSl { stop_loss, .. } = step {
-                move_stop_to(trade, *stop_loss);
+        let target = plan.steps.iter().find_map(|step| match step {
+            ManagementStep::MoveSl { stop_loss, .. } => Some(*stop_loss),
+            _ => None,
+        });
+        match target {
+            Some(stop) if trade.tp1_moves < MAX_TP1_MOVES => {
+                trade.tp1_moves += 1;
+                move_stop_to(trade, stop);
             }
-        }
-        if plan.skipped.is_empty() {
-            trade.tp1 = Tp1::Handled;
+            None if !plan.skipped.is_empty() => {}
+            _ => trade.tp1 = Tp1::Handled,
         }
         Ok(())
     }
@@ -1663,6 +1729,50 @@ impl Trader<'_> {
 
     // ---- close ----
 
+    /// What already left the position by its exits is not ours any more.
+    /// False when the position holds more than can then still be ours;
+    /// `fresh` as for [`most`].
+    async fn cap_at_exits(
+        &self,
+        trade: &mut CopiedTrade,
+        symbol: &Symbol,
+        fresh: bool,
+    ) -> Result<bool, WeexError> {
+        let (exited, _) = trade.realized(&self.history(trade, symbol).await?);
+        let left = (trade.filled() - exited).max(Decimal::ZERO);
+        trade.own_qty = trade.own_qty.min(left);
+        Ok(most(trade, fresh) >= trade.remaining)
+    }
+
+    /// A stop that was never listed may appear after its trade was closed,
+    /// and then act on a later position. Look once more when enough time has
+    /// passed. Only stops named by the broker: anything else can belong to
+    /// the owner or to a newer trade by now.
+    async fn cancel_late_stops(&self) -> Result<(), WeexError> {
+        let gone = millis(self.desk.timing.gone);
+        let late = |trade: &&CopiedTrade| {
+            let waited = |at| clock_ms().saturating_sub(at) >= gone;
+            trade.late_stop && trade.closed_at_ms.is_some_and(waited)
+        };
+        let ledger = self.desk.ledger().ledger().trades.clone();
+        for trade in ledger.iter().filter(late) {
+            let mut left = false;
+            for order in self.algo_orders(trade).await? {
+                if is_placed_stop(trade, &order) {
+                    // Looked for again in the next pass.
+                    left = true;
+                    self.client.cancel_algo_order(order.algo_id).await?;
+                }
+            }
+            if !left {
+                let mut trade = trade.clone();
+                trade.late_stop = false;
+                self.save(&trade);
+            }
+        }
+        Ok(())
+    }
+
     /// Close the position by symbol and position id and wait until it is no
     /// longer listed. Its stop-loss stays until then. Repeating this after an
     /// unknown outcome is safe: it names one position and can only close it.
@@ -1678,15 +1788,10 @@ impl Trader<'_> {
         let Some(position_id) = trade.position_id else {
             return Ok(false);
         };
-        match self.exits(trade, symbol).await {
-            Ok((exited, _)) => {
-                let left = (trade.filled() - exited).max(Decimal::ZERO);
-                trade.own_qty = trade.own_qty.min(left);
-                if most(trade, false) < trade.remaining {
-                    // The next pass compares it with a new position list.
-                    return Ok(false);
-                }
-            }
+        match self.cap_at_exits(trade, symbol, false).await {
+            Ok(true) => {}
+            // The next pass compares it with a new position list.
+            Ok(false) => return Ok(false),
             Err(error) => tracing::warn!(%error, "exits not readable before a close"),
         }
         trade.close_attempts += 1;
