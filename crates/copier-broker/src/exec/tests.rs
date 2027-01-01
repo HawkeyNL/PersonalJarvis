@@ -3523,6 +3523,76 @@ async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
     assert_eq!(read(&path.with_extension("json.newer")), newer);
 }
 
+/// An older broker leaves an unknown field out, which is only right when the
+/// field merely informs. Two other changes need care as well, because an older
+/// broker takes them for damage and sets the file aside, with the open trades:
+/// removing a field that it requires, and relaxing a limit of `is_valid`, such
+/// as more than `MAX_TRADES` trades. Raise `SCHEMA_VERSION` for those.
+#[test]
+fn every_field_of_the_ledger_is_listed_here() {
+    let mut trade = trade_of();
+    trade.ended_by_owner = Some(ReleaseProof::SeenOnWeex);
+    trade.take_profits.push(TakeProfit {
+        client_algo_id: "jc2".into(),
+        trigger_price: d("51000"),
+        quantity: d("1"),
+        sent: true,
+        confirmed: true,
+    });
+    let trade = serde_json::to_value(&trade).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, desk) = load(dir.path());
+    let ledger = serde_json::to_value(desk.ledger().ledger()).unwrap();
+    let names = |value: &Value| -> Vec<String> {
+        let mut names: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    };
+    for (what, value, listed) in [
+        (
+            "Ledger",
+            &ledger,
+            "complete_since_ms disabled requires schema_version trades",
+        ),
+        (
+            "CopiedTrade",
+            &trade,
+            "absent_since_ms cancel_entries close_attempts closed_at_ms edited_at_ms \
+             ended_by_owner excess_since_ms exits fill_since_ms followups foreign \
+             gone_qty held_qty issue late_stop legs leverage message_id new_stop \
+             old_stops opened_at_ms own_qty phase position_id posted_at_ms protected_qty \
+             realized_pnl remaining risk side stop_attempts stop_loss strategy \
+             strategy_id symbol take_profits taker_fee tp1 tp1_moves tp_planned_qty tps",
+        ),
+        (
+            "Leg",
+            &trade["legs"][0],
+            "avg_price cancel_answered_ms client_order_id created_ms filled \
+             final_since_ms immediate order_id price quantity sent_at_ms state \
+             unread_since_ms",
+        ),
+        (
+            "TakeProfit",
+            &trade["take_profits"][0],
+            "client_algo_id confirmed quantity sent trigger_price",
+        ),
+        (
+            "Strategy",
+            &trade["strategy"],
+            "entry_mode tp1_moves_sl_to_entry tp_allocation_pct trim_some",
+        ),
+    ] {
+        let listed: Vec<_> = listed.split_whitespace().collect();
+        assert_eq!(
+            names(value),
+            listed,
+            "{what} changed: decide whether this needs a name in Ledger::required(). \
+             Without one an older broker leaves a new field out and goes on."
+        );
+    }
+}
+
 /// Only what says so itself is too new: the rest starts empty.
 #[tokio::test]
 async fn a_damaged_ledger_does_not_count_as_too_new() {
@@ -3530,6 +3600,8 @@ async fn a_damaged_ledger_does_not_count_as_too_new() {
     rig.accepted(&market("1")).await;
     let path = rig.dir.path().join(ledger_file(Environment::Simulation));
     let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut newer_strategy = good["trades"][0]["strategy"].clone();
+    newer_strategy["trailing_stop_pct"] = json!("1");
     for (place, value, too_new) in [
         ("/schema_version", json!(2), true),
         ("/schema_version", json!(0), false),
@@ -3551,6 +3623,12 @@ async fn a_damaged_ledger_does_not_count_as_too_new() {
         ("/trades/0/legs", json!([]), false),
         ("/trades", json!({}), false),
         ("/disabled", json!({"alpha": "hedge_failed"}), true),
+        ("/trades/0/strategy/entry_mode", json!("ladder"), true),
+        ("/trades/0/strategy/entry_mode", json!(1), false),
+        ("/trades/0/strategy/trim_some", json!("half"), true),
+        ("/trades/0/strategy/trim_some", Value::Null, false),
+        ("/trades/0/strategy", newer_strategy, true),
+        ("/trades/0/strategy", json!({}), false),
     ] {
         let mut raw = good.clone();
         *raw.pointer_mut(place).unwrap() = value.clone();
