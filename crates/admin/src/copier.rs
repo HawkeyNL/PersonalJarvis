@@ -95,19 +95,26 @@ fn halt(
 
 /// Print both accounts; an error when an asked one is not halted for good.
 fn report(reply: &HaltReply, environment: Option<Environment>, flatten: bool) -> Result<()> {
-    let mut confirmed = true;
+    let (mut confirmed, mut too_new) = (true, false);
     for (env, name, state) in [
         (Environment::Simulation, "simulation", reply.simulation),
         (Environment::Production, "production", reply.production),
     ] {
         let asked = environment.is_none_or(|asked| asked == env);
         confirmed &= !asked || (state.halted && state.persisted);
+        too_new |= asked && state.ledger_too_new;
         println!("{name}: {}", describe(state, asked));
     }
     ensure!(
         confirmed,
         "the halt is NOT confirmed: it may not survive a restart of the broker. Repeat this \
          command and do not restart the broker before it succeeds"
+    );
+    ensure!(
+        !(flatten && too_new),
+        "halted, but nothing is closed: the ledger of copied trades is from a newer broker, \
+         which this one cannot read. Close the positions and cancel the orders on WEEX, or \
+         install the newer version again"
     );
     if flatten {
         println!(
@@ -128,7 +135,9 @@ fn describe(state: HaltState, asked: bool) -> String {
         (false, _) => "NOT halted",
     }
     .to_string();
-    if state.flatten_pending {
+    if state.ledger_too_new {
+        text += ", positions and orders NOT touched";
+    } else if state.flatten_pending {
         text += ", closing copied positions";
     }
     text
@@ -149,6 +158,7 @@ mod tests {
             halted,
             flatten_pending: false,
             persisted,
+            ledger_too_new: false,
         }
     }
 
@@ -263,6 +273,21 @@ mod tests {
             };
             assert_eq!(report(&reply, asked, false).is_ok(), confirmed, "{reply:?}");
         }
+        let kept = HaltState {
+            ledger_too_new: true,
+            ..state(true, true)
+        };
+        let reply = HaltReply {
+            simulation: kept,
+            production: state(true, true),
+        };
+        assert!(report(&reply, None, false).is_ok());
+        assert!(report(&reply, None, true).is_err());
+        assert!(report(&reply, Some(production), true).is_ok());
+        assert_eq!(
+            describe(kept, true),
+            "halted, positions and orders NOT touched"
+        );
         assert_eq!(describe(state(true, false), true), "halted, NOT saved yet");
         assert_eq!(describe(state(false, true), true), "NOT halted");
     }

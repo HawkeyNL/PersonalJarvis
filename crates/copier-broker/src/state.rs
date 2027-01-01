@@ -9,7 +9,8 @@
 //!
 //! Fail closed: a missing, unreadable, oversized, foreign-owned or corrupt
 //! file is set aside (`<name>.corrupt`; the first and the latest copy are
-//! kept) and that environment starts halted with no mandates. Approvals
+//! kept) and that environment starts halted with no mandates. Only a pending
+//! flatten is taken over, when the file is JSON that says so. Approvals
 //! issued before that fresh start are refused, so losing the markers cannot
 //! make a used approval valid again. That cut-off is taken from the system
 //! clock, so the unit starts after `time-sync.target`: a clock that is still
@@ -249,6 +250,7 @@ impl HaltSwitch {
             halted: bits & Self::UP != 0,
             flatten_pending: bits & Self::FLATTEN != 0,
             persisted: bits & Self::UNSAVED == 0,
+            ledger_too_new: false,
         }
     }
 
@@ -287,14 +289,26 @@ impl EnvStore {
         now: OffsetDateTime,
     ) -> io::Result<Self> {
         let state_name = state_file(environment);
-        let loaded =
-            load::<State>(dir, &state_name, owner_uid).filter(|state| state.is_valid(environment));
+        let raw = load::<serde_json::Value>(dir, &state_name, owner_uid);
+        let loaded = raw
+            .as_ref()
+            .and_then(|raw| State::deserialize(raw).ok())
+            .filter(|state| state.is_valid(environment));
         let reset = loaded.is_none();
         let state = match loaded {
             Some(state) => state,
             None => {
+                let mut fresh = State::fresh(now_ms(now));
+                // The owner asked for it, and it only closes what is open. So
+                // it also survives a state that a newer broker wrote.
+                if let Some(raw) = &raw {
+                    tracing::error!(
+                        file = state_name,
+                        "copier broker state not usable; starting halted"
+                    );
+                    fresh.halt.flatten_pending = raw["halt"]["flatten_pending"] == true;
+                }
                 set_aside(dir, &state_name);
-                let fresh = State::fresh(now_ms(now));
                 write_atomic(dir, &state_name, &serde_json::to_vec(&fresh)?)?;
                 fresh
             }
@@ -506,6 +520,7 @@ impl EnvStore {
             halted: self.state.halt.halted || raised.halted,
             flatten_pending: self.state.halt.flatten_pending || raised.flatten_pending,
             persisted: !self.halt_unpersisted && raised.persisted,
+            ledger_too_new: false,
         }
     }
 
@@ -1046,6 +1061,7 @@ mod tests {
             halted: true,
             flatten_pending: true,
             persisted: false,
+            ledger_too_new: false,
         };
         assert_eq!(store.halt_state(), unsaved);
         // Also when the halt comes during the write of the Resume.
@@ -1085,7 +1101,8 @@ mod tests {
             HaltState {
                 halted: true,
                 flatten_pending: false,
-                persisted: false
+                persisted: false,
+                ledger_too_new: false,
             }
         );
         assert!(store.state().halt.halted);

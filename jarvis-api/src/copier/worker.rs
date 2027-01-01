@@ -246,6 +246,7 @@ pub(super) fn is_passing(failure: BrokerFailure) -> bool {
                 | BrokerError::NotReconciled
                 | BrokerError::ExchangeUnavailable
                 | BrokerError::StateUnavailable
+                | BrokerError::LedgerTooNew
         ),
         _ => true,
     }
@@ -648,10 +649,14 @@ impl Keeper {
         // ponytail: one question at a time. Ask side by side if there are ever
         // so many open trades that a round takes long.
         let mut answered = true;
+        let mut all_known = true;
         let mut late = Vec::new();
         for row in &open {
             match self.follow(row, left.contains(&row.id), &mut late).await? {
                 None => {}
+                // That is an answer: the halt has its own alert. But it says
+                // nothing about the trade.
+                Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => all_known = false,
                 // The next ones would take as long.
                 Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
                     answered = false;
@@ -668,7 +673,8 @@ impl Keeper {
         {
             self.tell(CopierAlert::BrokerSilent, "");
         }
-        self.tell_unconfirmed(&late, answered, ms(OffsetDateTime::now_utc()));
+        let now = ms(OffsetDateTime::now_utc());
+        self.tell_unconfirmed(&late, answered && all_known, now);
         Ok(())
     }
 
@@ -775,8 +781,9 @@ impl Keeper {
 
     /// One alert for all trades together, and one when all are confirmed again.
     /// Meanwhile another only for a trade that was still confirmed when the
-    /// told ones no longer were. `late` is since when each is not confirmed.
-    fn tell_unconfirmed(&mut self, late: &[u64], answered: bool, now: u64) {
+    /// told ones no longer were. `late` is since when each is not confirmed, and
+    /// `all_known` whether the broker told about every trade.
+    fn tell_unconfirmed(&mut self, late: &[u64], all_known: bool, now: u64) {
         let (may_tell, told_until) = match self.unconfirmed_told {
             Some((at, until)) => (now.saturating_sub(at) >= UNCONFIRMED_AGAIN, until),
             None => (true, 0),
@@ -795,7 +802,7 @@ impl Keeper {
                 )
             });
             self.due.insert(CopierAlert::Unconfirmed(minutes));
-        } else if answered
+        } else if all_known
             && self.unconfirmed_since.is_empty()
             && self.unconfirmed_told.take().is_some()
             && !std::mem::take(&mut self.gone_since_told)
@@ -947,6 +954,8 @@ impl Keeper {
             Some(account)
                 if account.halted
                     && (account.flatten_pending
+                        // Then it does not know what is open or rests.
+                        || account.ledger_too_new
                         || open_trades(account).any(|t| t.entries_resting)) =>
             {
                 since.get_or_insert_with(Instant::now);
@@ -1134,11 +1143,11 @@ pub(super) mod tests {
         const SECOND: u64 = 1_000;
         const MINUTE: u64 = 60 * SECOND;
         let mut keeper = Keeper::new(desk(), Limits::default());
-        // Since when the late trades are not confirmed, whether the broker
-        // answered, the time, and what is then told.
-        let mut told = |late: &[u64], answered: bool, now: u64| {
+        // Since when the late trades are not confirmed, whether the broker told
+        // about all, the time, and what is then told.
+        let mut told = |late: &[u64], all_known: bool, now: u64| {
             keeper.unconfirmed_since = late.iter().map(|at| (at.to_string(), *at)).collect();
-            keeper.tell_unconfirmed(late, answered, now);
+            keeper.tell_unconfirmed(late, all_known, now);
             std::mem::take(&mut keeper.due)
                 .into_iter()
                 .collect::<Vec<_>>()
@@ -1170,7 +1179,7 @@ pub(super) mod tests {
         let now = b + 3 * MINUTE;
         assert_eq!(told(&[a, b], true, now), [CopierAlert::Unconfirmed(3)]);
 
-        // Only when the broker answered about all, and once.
+        // Only when the broker told about all, and once.
         assert_eq!(told(&[], false, now + MINUTE), []);
         assert_eq!(told(&[], true, now + MINUTE), again);
         assert_eq!(told(&[], true, now + 2 * MINUTE), []);
@@ -1229,11 +1238,14 @@ pub(super) mod tests {
         };
         let mut keeper = Keeper::new(desk(), Limits::default());
         let soon = Duration::from_secs(100);
+        let mut too_new = account(true, false, false);
+        (too_new.ledger_too_new, too_new.trades) = (true, Vec::new());
         for (status, unfinished) in [
             (account(true, false, true), true),
             (account(true, true, false), true),
             (account(true, false, false), false),
             (account(false, true, true), false),
+            (too_new, true),
         ] {
             keeper.check_halt(1, Environment::Production, Some(&status));
             tokio::time::advance(soon).await;

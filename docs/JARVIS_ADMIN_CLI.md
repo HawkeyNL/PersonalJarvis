@@ -956,12 +956,37 @@ saved. Otherwise it says that the halt is not confirmed:
   again. If that keeps failing, stop the broker with
   `sudo systemctl stop jarvis-copier-broker.service`. Nothing is copied then,
   but orders and positions stay on WEEX as they are: check them there.
+- `--flatten` was asked, but the ledger of copied trades was written by a newer
+  broker (`ledger_too_new` in the status). See below.
 
 With `--flatten` the command does not wait until the positions are closed.
 Check the result in the app or on WEEX.
 
 Nothing on the Home Node lifts a halt: an owner device must sign the resume in
 the app.
+
+### The status says `ledger_too_new`
+
+An older broker was installed while the ledger of copied trades has something
+only the newer one understands. The older broker leaves that file as it is and
+starts halted. It opens, follows and closes nothing, and it does not know which
+trades are open: **open positions have only the orders that are on WEEX.**
+
+- Install the newer version again. It goes on with the same trades, still
+  halted, and carries out a flatten that was asked before or in the meantime.
+  The older version may have set the trading limits aside. Follow-ups on open
+  trades still work then, but for new trades you sign the limits of every
+  channel again, and then the resume.
+- Or close the positions and cancel the orders on WEEX yourself.
+- Is there no newer version, or does it not help either? Then the file is
+  damaged in a way that looks like a newer one. Close the positions and cancel
+  the orders on WEEX, stop the broker, move `ledger-<environment>.json` out of
+  `/var/lib/jarvis-copier-broker`, and start it again. It starts halted with an
+  empty ledger.
+
+`ledger_newer_fields` is harmless: the newer broker had written extra
+information that this one left out. The original is kept next to the ledger, as
+`ledger-<environment>.json.newer`.
 
 ### Take the WEEX key away from the signal copier
 

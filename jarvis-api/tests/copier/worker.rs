@@ -37,6 +37,8 @@ struct Ledger {
     left_out: BTreeMap<String, Value>,
     /// The error that every follow-up and cancel gets, if any.
     no_cancel: Option<&'static str>,
+    /// Trades that are asked for and answered with this error.
+    hidden: BTreeMap<String, &'static str>,
     /// Answer `trade` with the trade of another message.
     mixed_up: bool,
     /// What `status` answers; busy without one.
@@ -133,6 +135,9 @@ async fn answer(ledger: Shared, request: Value) -> Value {
         }
         "trade" => {
             let (ledger, id) = (ledger.lock().unwrap(), id(&request));
+            if let Some(code) = ledger.hidden.get(&id) {
+                return json!({"error": {"code": code}});
+            }
             let asked = request["followup_id"].as_str().unwrap_or_default();
             let handled = ledger.handled.contains(asked);
             let other = ledger.mixed_up.then(|| trade("99"));
@@ -2313,6 +2318,32 @@ async fn trades_that_are_not_confirmed_are_told_together() -> Result<(), Box<dyn
         .await;
     rounds(&rig).await;
     assert_eq!(rig.told(AGAIN), 0);
+
+    // The last late trade is confirmed while another gives an error, and then
+    // the broker cannot read its ledger: that says nothing about the other.
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [750, 751] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    rig.ledger().trades.get_mut("750").ok_or("trade")?["read_at_ms"] = minutes_ago(5);
+    rounds(&rig).await;
+    rig.is_told(UNCONFIRMED).await;
+    {
+        let mut ledger = rig.ledger();
+        ledger.trades.get_mut("750").ok_or("trade")?["read_at_ms"] = minutes_ago(0);
+        ledger.hidden.insert("751".into(), "exchange_unavailable");
+    }
+    rounds(&rig).await;
+    rig.ledger().hidden = ["750", "751"]
+        .map(|id| (id.to_owned(), "ledger_too_new"))
+        .into();
+    rounds(&rig).await;
+    assert_eq!(rig.told(AGAIN), 0);
+    rig.ledger().hidden.clear();
+    rounds(&rig).await;
+    rig.is_told(AGAIN).await;
     Ok(())
 }
 

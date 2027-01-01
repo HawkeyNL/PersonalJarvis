@@ -306,6 +306,7 @@ fn environment_part(status: &EnvironmentStatus) -> Value {
     json!({
         "available": status.available, "credentials": status.credentials,
         "halted": status.halted, "flatten_pending": status.flatten_pending,
+        "ledger_too_new": status.ledger_too_new,
         "halt_persisted": status.halt_persisted, "halt_sha256": status.halt_sha256,
         "reconciled": status.reconciled, "strategies": strategies,
         // Every open one comes first.
