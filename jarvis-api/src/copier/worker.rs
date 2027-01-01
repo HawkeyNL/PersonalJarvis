@@ -237,6 +237,7 @@ pub(super) fn is_passing(failure: BrokerFailure) -> bool {
                 | BrokerError::NotReconciled
                 | BrokerError::ExchangeUnavailable
                 | BrokerError::StateUnavailable
+                | BrokerError::LedgerTooNew
         ),
         _ => true,
     }
@@ -251,8 +252,15 @@ pub(super) fn code(answer: impl Serialize) -> String {
     }
 }
 
+/// Without the times of the last reads: those change with every look, and
+/// then every look would write the row.
 fn to_json(trade: &TradeStatus) -> Result<String, ReadError> {
-    serde_json::to_string(trade).map_err(|_| ReadError::Database("trade".into()))
+    let trade = TradeStatus {
+        stop_confirmed_at_ms: None,
+        read_at_ms: None,
+        ..trade.clone()
+    };
+    serde_json::to_string(&trade).map_err(|_| ReadError::Database("trade".into()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -619,7 +627,8 @@ impl Keeper {
         let mut answered = true;
         for row in &open {
             match self.follow(row, left.contains(&row.id)).await? {
-                None => {}
+                // That is an answer: the halt has its own alert.
+                None | Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => {}
                 // The next ones would take as long.
                 Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
                     answered = false;
@@ -843,6 +852,8 @@ impl Keeper {
             Some(account)
                 if account.halted
                     && (account.flatten_pending
+                        // Then it does not know what is open or rests.
+                        || account.ledger_too_new
                         || open_trades(account).any(|t| t.entries_resting)) =>
             {
                 since.get_or_insert_with(Instant::now);
@@ -941,6 +952,24 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_later_read_of_a_trade_is_no_change_of_its_row() {
+        let trade = |times: Value| {
+            let mut trade = json!({
+                "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT", "side": "LONG",
+                "phase": "open", "reconciling": false, "entries_resting": false,
+                "protected": true, "filled": "1", "remaining": "1", "entry": "2450",
+                "stop_loss": "2400", "moving_stop_to": null, "take_profits": [], "leverage": 5,
+                "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,
+            });
+            trade["read_at_ms"] = times.clone();
+            trade["stop_confirmed_at_ms"] = times;
+            to_json(&serde_json::from_value(trade).unwrap()).unwrap()
+        };
+        assert_eq!(trade(json!(5)), trade(json!(6)));
+        assert_eq!(trade(json!(5)), trade(Value::Null));
+    }
+
     #[tokio::test]
     async fn an_alert_waits_until_the_owner_is_known() {
         // The database does not answer.
@@ -982,11 +1011,14 @@ pub(super) mod tests {
         };
         let mut keeper = Keeper::new(desk(), Limits::default());
         let soon = Duration::from_secs(100);
+        let mut too_new = account(true, false, false);
+        (too_new.ledger_too_new, too_new.trades) = (true, Vec::new());
         for (status, unfinished) in [
             (account(true, false, true), true),
             (account(true, true, false), true),
             (account(true, false, false), false),
             (account(false, true, true), false),
+            (too_new, true),
         ] {
             keeper.check_halt(1, Environment::Production, Some(&status));
             tokio::time::advance(soon).await;

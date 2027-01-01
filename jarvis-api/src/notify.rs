@@ -99,7 +99,8 @@ pub enum CopierAlert {
     Followup(FollowupAlert),
 }
 
-/// Why, in fixed texts like those of [`CopierAlert`].
+/// Why, in fixed texts like those of [`CopierAlert`]. Only a late close also
+/// says how many minutes late it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FollowupAlert {
     Late,
@@ -113,6 +114,13 @@ pub enum FollowupAlert {
     EntryNotSent,
     /// An entry was edited into a cancel, which the broker took.
     EntryCancelled,
+    /// The stop-loss of an entry was changed before it filled. The broker
+    /// cancels such an entry.
+    EntryStopChanged,
+    /// The whole trade was closed, this many minutes after the message.
+    LateClose(i64),
+    /// The same, and not or not fully carried out.
+    LateCloseFailed(i64),
     /// Two versions of the channel's settings read it differently.
     Versions,
     /// The settings its trade was opened with do not count any more.
@@ -194,6 +202,9 @@ impl NotifyEvent {
                 FollowupAlert::EntryEdit => "copier_followup_entry_edit",
                 FollowupAlert::EntryNotSent => "copier_followup_entry_not_sent",
                 FollowupAlert::EntryCancelled => "copier_followup_entry_cancelled",
+                FollowupAlert::EntryStopChanged => "copier_followup_entry_stop_changed",
+                FollowupAlert::LateClose(_) => "copier_followup_late_close",
+                FollowupAlert::LateCloseFailed(_) => "copier_followup_late_close_failed",
                 FollowupAlert::Versions => "copier_followup_versions",
                 FollowupAlert::SettingsRefused => "copier_followup_settings",
                 FollowupAlert::NotUnique => "copier_followup_not_unique",
@@ -297,6 +308,14 @@ impl NotifyEvent {
                     clean(schedule, MAX_REMINDER_CHARS, "")
                 ),
             ),
+            Self::Copier(CopierAlert::Followup(FollowupAlert::LateClose(minutes))) => (
+                "Signal copier needs you",
+                format!("An instruction to close a copied trade was carried out {minutes} minutes late. Check the result on the exchange."),
+            ),
+            Self::Copier(CopierAlert::Followup(FollowupAlert::LateCloseFailed(minutes))) => (
+                "Signal copier needs you",
+                format!("An instruction to close a copied trade was {minutes} minutes late, and the trade is not surely closed. Check it on the exchange and close it there."),
+            ),
             Self::Copier(alert) => (
                 "Signal copier needs you",
                 match alert {
@@ -352,6 +371,11 @@ impl NotifyEvent {
                         FollowupAlert::EntryCancelled => {
                             "An entry was edited into a cancellation. Its orders that still wait are being cancelled. A position that is already open stays, with its stop-loss."
                         }
+                        FollowupAlert::EntryStopChanged => {
+                            "The stop-loss of an entry was changed before it was filled. Its waiting orders are being cancelled, and no new order was placed. Check the trade."
+                        }
+                        // Above, with the minutes.
+                        FollowupAlert::LateClose(_) | FollowupAlert::LateCloseFailed(_) => "",
                         FollowupAlert::Versions => {
                             "An instruction was not carried out, because the settings of its channel have changed since the trade was opened. Check the open trades."
                         }

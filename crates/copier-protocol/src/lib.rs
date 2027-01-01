@@ -222,6 +222,11 @@ pub enum BrokerRequest {
     Symbols {
         environment: Environment,
     },
+    /// End a stuck trade in the ledger, for root on this machine only. WEEX
+    /// is read, never told anything.
+    Release {
+        request: Box<ReleaseRequest>,
+    },
 }
 
 impl BrokerRequest {
@@ -239,6 +244,7 @@ impl BrokerRequest {
             Self::Mandate { .. } => "mandate",
             Self::Trade { .. } => "trade",
             Self::Symbols { .. } => "symbols",
+            Self::Release { .. } => "release",
         }
     }
 
@@ -251,6 +257,7 @@ impl BrokerRequest {
             | Self::Trade { strategy_id, .. } => Some(strategy_id),
             Self::Open { request } => Some(&request.strategy_id),
             Self::Followup { request } => Some(&request.strategy_id),
+            Self::Release { request } => Some(&request.strategy_id),
             Self::Status {} | Self::Halt { .. } | Self::Resume { .. } | Self::Symbols { .. } => {
                 None
             }
@@ -307,6 +314,8 @@ pub enum BrokerError {
     NotTighter,
     #[error("unknown strategy")]
     UnknownStrategy,
+    #[error("the ledger has no such trade; name its symbol and side")]
+    UnknownTrade,
     #[error("too many strategies")]
     TooManyStrategies,
     #[error("broker state unavailable")]
@@ -315,6 +324,11 @@ pub enum BrokerError {
     FlattenPending,
     #[error("no exchange credentials for this environment")]
     CredentialsMissing,
+    #[error("the exchange refused the API key for this environment")]
+    CredentialsRefused,
+    /// See [`Issue::LedgerTooNew`].
+    #[error("the ledger of copied trades is from a newer broker; install that version again")]
+    LedgerTooNew,
     #[error("strategy is disabled")]
     StrategyDisabled,
     #[error("open trades are not reconciled with the exchange yet")]
@@ -340,8 +354,14 @@ pub struct PerEnvironment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Issue {
-    /// No usable simulation API key.
+    /// No usable API key for an environment that is switched on: simulation
+    /// always is, production only with the host setting. That environment is
+    /// not `available` and refuses every order.
     CredentialsMissing,
+    /// WEEX refused the API key at the last answer to some kind of read: the
+    /// balance, which is read once a minute, or positions or orders. It only
+    /// informs, and goes away when that kind of read works again.
+    CredentialsRefused,
     /// No readable or no pinned device keys: signed requests are refused.
     TrustedKeysMissing,
     /// An environment's state was missing, unreadable or corrupt at start;
@@ -359,13 +379,22 @@ pub enum Issue {
     /// empty and halted. Positions opened before are unknown to the broker
     /// and need the owner.
     LedgerReset,
+    /// An environment's ledger was written by a newer broker and has things
+    /// this one would misunderstand. The file is kept as it is. That
+    /// environment is halted and not `available`: nothing is opened, followed
+    /// or closed, and its trades are not listed. Open positions have only
+    /// their orders on WEEX until the newer version runs again.
+    LedgerTooNew,
+    /// An environment's ledger had fields of a newer broker that could be
+    /// left out. A copy of the file is next to it.
+    LedgerNewerFields,
     /// The last ledger write failed; that environment is halted.
     LedgerNotPersisted,
     /// The broker disabled a strategy itself: see
     /// [`StrategyStatus::disabled_reason`].
     StrategyAutoDisabled,
-    /// An open trade carries a [`TradeIssue`], or is not watched because
-    /// its environment has no exchange client.
+    /// An open trade carries a [`TradeIssue`], or is not watched because its
+    /// environment has no exchange client or WEEX refuses the key.
     TradeNeedsAttention,
 }
 
@@ -417,6 +446,10 @@ pub enum TradeIssue {
     /// The exits were not all found; the full budgeted risk is booked as the
     /// loss.
     PnlEstimated,
+    /// The owner ended this trade by hand, but WEEX shows one of its orders
+    /// or a position on its symbol and side. The broker does not manage it.
+    /// Ends when WEEX shows nothing any more.
+    AppearedAfterRelease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,11 +501,131 @@ pub struct TradeStatus {
     pub take_profits: Vec<Decimal>,
     /// Isolated leverage set for the trade; `None` when it was not recorded.
     pub leverage: Option<u32>,
+    /// Maintenance margin rate that WEEX gave for the contract when the
+    /// leverage was chosen, in percent. The higher of it and the mandate's
+    /// counted. `None`: WEEX gave none that could be used, and the higher of
+    /// 10 and the mandate's counted, or the trade is older than this field.
+    #[serde(default)]
+    pub weex_maintenance_margin_pct: Option<Decimal>,
     pub opened_at_ms: u64,
     pub closed_at_ms: Option<u64>,
     /// Realised PnL in USDT after fees, once closed.
     pub realized_pnl: Option<Decimal>,
     pub issue: Option<TradeIssue>,
+    /// The owner ended it with [`BrokerRequest::Release`]. `realized_pnl` is
+    /// then an assumption: at least the full budgeted risk as a loss, or 0
+    /// for a trade the ledger never had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by_owner: Option<ReleaseProof>,
+    /// When the broker last read both the position and its stop-loss orders
+    /// and found all of it covered at the current stop-loss. Unlike
+    /// `protected` it stands still while WEEX cannot be read, and also while
+    /// the trade is being closed. `None` while it was not confirmed since the
+    /// broker started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_confirmed_at_ms: Option<u64>,
+    /// When the broker last read the position and every entry order that can
+    /// still change. `None` while that did not happen since the broker
+    /// started. It stands still once the trade is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at_ms: Option<u64>,
+}
+
+/// How it was known that nothing of the trade is left on WEEX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseProof {
+    /// The broker read it, twice.
+    SeenOnWeex,
+    /// Only the owner's word: the broker has no key.
+    OwnerStated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRequest {
+    pub environment: Environment,
+    pub strategy_id: StrategyId,
+    /// The message of the `Open`.
+    pub message_id: MessageId,
+    /// With `side`: for a trade the ledger does not have. Otherwise a check.
+    pub symbol: Option<String>,
+    pub side: Option<PositionSide>,
+    /// The owner says he looked on WEEX himself and the symbol has no
+    /// position and no orders. Asked for only when the broker has no key.
+    pub stated: bool,
+    /// The code of an earlier answer. Without it nothing changes.
+    pub confirm: Option<String>,
+}
+
+/// Answer to [`BrokerRequest::Release`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReply {
+    /// `None` when the ledger does not have it.
+    pub trade: Option<Box<TradeStatus>>,
+    pub symbol: String,
+    pub orders: Vec<ReleaseOrder>,
+    /// `None` when WEEX was not read.
+    pub seen: Option<ReleaseSeen>,
+    pub proof: ReleaseProof,
+    /// What is booked as a loss at least; `None` when no budget is known and
+    /// nothing is booked.
+    pub assumed_loss: Option<Decimal>,
+    /// Empty when the trade can be, or was, ended.
+    pub refusals: Vec<ReleaseRefusal>,
+    /// To repeat the request with.
+    pub code: Option<String>,
+    pub released: bool,
+}
+
+/// An entry order or partial close of the trade, as the ledger has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseOrder {
+    pub order_id: Option<u64>,
+    pub client_order_id: String,
+    pub reduces: bool,
+    pub quantity: Decimal,
+    pub filled: Decimal,
+    /// `planned`, `sent`, `live`, `done` or `not_placed`.
+    pub state: String,
+    /// Since when its end is overdue.
+    pub unresolved_since_ms: Option<u64>,
+}
+
+/// What WEEX shows on the symbol, whoever it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSeen {
+    pub positions: Vec<(PositionSide, Decimal)>,
+    /// Ids of open orders.
+    pub orders: Vec<u64>,
+    pub conditional_orders: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseRefusal {
+    SimulationOnly,
+    /// Or the halt is not saved.
+    NotHalted,
+    RequestRunning,
+    OtherSymbol,
+    AlreadyClosed,
+    /// WEEX did not give a complete answer.
+    Unreadable,
+    /// There is a position on the symbol, also when it is not the copier's.
+    PositionOpen,
+    OrderOpen,
+    /// No order of the trade is overdue for long enough.
+    NotStuck,
+    /// There are key files, but they do not work. Repair them, or take them
+    /// away and restart the broker.
+    KeyConfigured,
+    /// `stated` is needed.
+    NotStated,
+    /// The code is unknown or too old, or something changed since.
+    CodeNotValid,
+    /// The second look at WEEX comes too soon after the first.
+    TooSoon,
 }
 
 /// Answer to [`BrokerRequest::Open`].
@@ -511,6 +664,10 @@ pub struct EnvironmentStatus {
     pub halt_persisted: bool,
     /// This environment's state was reset at start (see [`Issue::StateReset`]).
     pub reset: bool,
+    /// See [`Issue::LedgerTooNew`]: `trades` and `account` are then not those
+    /// of the ledger, and say nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_too_new: bool,
     /// The `expected_state_sha256` a `Resume` approval for this environment
     /// must carry.
     pub halt_sha256: String,
@@ -638,6 +795,10 @@ pub struct HaltState {
     /// may be unhalted. While it waits, a flatten that was already pending
     /// before this halt may be missing from `flatten_pending`.
     pub persisted: bool,
+    /// See [`Issue::LedgerTooNew`]: a flatten closes and cancels nothing until
+    /// the newer broker runs again. The owner has to do it on WEEX.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_too_new: bool,
 }
 
 /// Answer to [`BrokerRequest::Followup`].
@@ -672,6 +833,9 @@ pub enum SkipReason {
     NotAllowedForLink,
     /// Nothing has filled yet, so there is nothing to protect or close.
     NoPosition,
+    /// `update_sl` asked for another stop before anything filled. The entry
+    /// orders that waited with the old one are cancelled instead.
+    EntryCancelled,
     /// The position also holds quantity that is not the copier's.
     ForeignQuantity,
     /// The trade has had too many follow-ups for another partial close.

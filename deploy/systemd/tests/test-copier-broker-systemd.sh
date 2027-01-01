@@ -6,7 +6,8 @@
 # that the socket is Core-group connectable while the broker is not in Core's
 # group, that the state directory is private and survives a restart, that
 # root may only read, halt and resume, and that the peer uid check refuses
-# other callers. Never contacts WEEX.
+# other callers. Never contacts WEEX: with a key the broker reads its balance by
+# itself, so the unit runs here in a network namespace with loopback only.
 set -Eeuo pipefail
 trap 'echo "test-copier-broker-systemd: failed at line $LINENO" >&2
       ls -ld /run/jarvis-copier-broker /run/jarvis-copier-broker/broker.sock /var/lib/jarvis-copier-broker >&2 || true
@@ -42,7 +43,7 @@ created=()
 created_dirs=()
 cleanup() {
     systemctl stop "$unit" 2>/dev/null || true
-    rm -rf -- "/run/systemd/system/$unit" "$fixture" /run/jarvis-copier-broker "$state"
+    rm -rf -- "/run/systemd/system/$unit" "/run/systemd/system/$unit.d" "$fixture" /run/jarvis-copier-broker "$state"
     systemctl daemon-reload
     for user in "${created[@]}"; do userdel "$user" 2>/dev/null || true; done
     for ((i = ${#created_dirs[@]} - 1; i >= 0; i--)); do rmdir -- "${created_dirs[i]}" 2>/dev/null || true; done
@@ -62,7 +63,7 @@ for dir in /etc/jarvis /var/lib/jarvis; do
 done
 
 # Disposable credentials in the owner's file layout. The values are unknown
-# to WEEX, and no request is ever sent.
+# to WEEX, and no request can reach WEEX.
 creds=$fixture/creds
 install -d -m 0700 "$creds" "$creds/weex-sim"
 (
@@ -86,7 +87,22 @@ sed -e "s#^ExecStart=/opt/jarvis/current/jarvis-copier-broker\$#ExecStart=$fixtu
 if grep -Eq '^[^#]*(JARVIS_COPIER_LIVE_ENABLED|weex-live)' "/run/systemd/system/$unit"; then
     exit 1
 fi
+# No way out to the network; the socket is a path, so it still works. Checked
+# first on a unit that has nothing to send: systemd can go on without a
+# namespace it cannot make.
+host_net=$(readlink /proc/self/ns/net)
+probe_net=$(systemd-run --quiet --wait --pipe --collect -p PrivateNetwork=yes readlink /proc/self/ns/net)
+[[ $probe_net == net:* && $probe_net != "$host_net" ]]
+install -d -m 0755 "/run/systemd/system/$unit.d"
+printf '[Service]\nPrivateNetwork=yes\n' > "/run/systemd/system/$unit.d/no-network.conf"
 systemctl daemon-reload
+[[ $(systemctl show -p PrivateNetwork --value "$unit") == yes ]]
+# After every start: the broker itself has no network of the host.
+no_network() {
+    local net
+    net=$(readlink "/proc/$(systemctl show -p MainPID --value "$unit")/ns/net")
+    [[ $net == net:* && $net != "$host_net" ]]
+}
 systemctl start "$unit"
 for _ in $(seq 1 50); do
     [[ -S $socket ]] && break
@@ -132,6 +148,7 @@ prop() { systemctl show -p "$1" --value "$unit"; }
 
 # Exactly the fixed credentials, and the broker is not in Core's group.
 pid=$(systemctl show -p MainPID --value "$unit")
+no_network
 [[ $(ls "/run/credentials/$unit" | LC_ALL=C sort | tr '\n' ' ') == 'trusted_device_keys weex-sim_key weex-sim_passphrase weex-sim_secret ' ]]
 jarvis_gid=$(getent group jarvis | cut -d: -f3)
 read -r -a broker_groups < <(awk '/^Groups:/ { $1 = ""; print }' "/proc/$pid/status")
@@ -179,6 +196,16 @@ for secret in ("ci-fake-key-7f3a", "ci-fake-secret-91bd", "ci-fake-pass-c02e"):
 }
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '["state_reset","ledger_reset"]'
 check_status "$(ask '{"kind":"status"}' "${root[@]}")" '["state_reset","ledger_reset"]'
+# WEEX cannot be reached: not by the balance read at the start, and not when
+# Core asks for the contracts.
+no_weex() {
+    journal_has '"message":"balance not read","error":"WEEX request failed"'
+    [[ $(ask '{"kind":"symbols","environment":"simulation"}' "${core[@]}") == '{"error":{"code":"exchange_unavailable"}}' ]]
+    journalctl --no-pager -u "$unit" > "$fixture/journal" 2>&1
+    # Every way in which the client says that something answered.
+    ! grep -Eq 'HTTP [0-9]|API key|credentials_refused|WEEX (rate limit hit|response|outcome unknown|answered)' "$fixture/journal"
+}
+no_weex
 # Root may halt but not change mandates or trade.
 halted='{"halted":true,"flatten_pending":false,"persisted":true}'
 [[ $(ask '{"kind":"halt","flatten":false}' "${root[@]}") == "{\"ok\":{\"simulation\":$halted,\"production\":$halted}}" ]]
@@ -206,7 +233,9 @@ for _ in $(seq 1 50); do
     [[ -S $socket ]] && systemctl is-active --quiet "$unit" && break
     sleep 0.2
 done
+no_network
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '[]'
+no_weex
 
 # No API key and no pinned device: the unit still starts (an empty key
 # directory and an empty key file are valid sources) and serves Status and
@@ -219,6 +248,7 @@ for _ in $(seq 1 50); do
     [[ -S $socket ]] && break
     sleep 0.2
 done
+no_network
 [[ $(ls "/run/credentials/$unit" | tr '\n' ' ') == 'trusted_device_keys ' ]]
 python3 -c '
 import json, sys

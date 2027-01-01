@@ -29,6 +29,8 @@ use super::worker::{
 };
 use crate::notify::{CopierAlert, FollowupAlert};
 
+/// A close that is carried out later than this is told as a late one.
+const LATE_CLOSE: time::Duration = time::Duration::seconds(120);
 /// Most that wait. Above it only closing and cancelling still count.
 const MAX_WAITING: usize = 32;
 
@@ -37,6 +39,8 @@ pub(super) struct Sender {
     limits: Limits,
     /// When the next try of a row may be made.
     retry_at: HashMap<String, Instant>,
+    /// Nothing is open but closes that keep failing.
+    is_calm: bool,
 }
 
 /// What became of the entry of a follow-up.
@@ -56,7 +60,7 @@ fn request(row: &Followup, now: OffsetDateTime) -> Result<FollowupRequest, &'sta
     if asked.environment != Environment::Simulation {
         return Err("production_off");
     }
-    if now - asked.posted_at > MAX_AGE {
+    if now - asked.posted_at > MAX_AGE && !is_close(row) {
         return Err(over(row));
     }
     let (Some(target), Some(id)) = (
@@ -84,10 +88,28 @@ fn over(row: &Followup) -> &'static str {
     }
 }
 
+/// Whether it closes the whole trade. The owner chose that this is never too
+/// late: it is tried until the trade has ended.
+fn is_close(row: &Followup) -> bool {
+    row.request.actions.contains(&Action::CloseAll)
+}
+
+/// The broker has no key that works. A close waits for one.
+fn waits_for_key(row: &Followup, error: BrokerError) -> bool {
+    use BrokerError::{CredentialsMissing, CredentialsRefused};
+    is_close(row) && matches!(error, CredentialsMissing | CredentialsRefused)
+}
+
 /// Whether it only takes risk away, which is worth trying for longer.
 fn is_urgent(row: &Followup) -> bool {
-    let actions = &row.request.actions;
-    actions.contains(&Action::CloseAll) || actions.contains(&Action::Cancel)
+    is_close(row) || row.request.actions.contains(&Action::Cancel)
+}
+
+/// How many minutes after its text was written a close left, if that is late.
+fn late_close(row: &Followup) -> Option<i64> {
+    let written = row.request.edited_at.unwrap_or(row.request.posted_at);
+    let late = row.t_sent? - written;
+    (is_close(row) && late > LATE_CLOSE).then(|| late.whole_minutes())
 }
 
 /// Whether the owner has to know that this was left out of an applied
@@ -95,6 +117,14 @@ fn is_urgent(row: &Followup) -> bool {
 fn matters(left_out: &Skipped, trade: &TradeStatus) -> bool {
     left_out.reason != SkipReason::ClosingAll
         && left_out.action != Action::UpdateSl(trade.stop_loss)
+}
+
+fn left_out_alert(left_out: &[Skipped]) -> Option<FollowupAlert> {
+    let cancelled = |left: &Skipped| left.reason == SkipReason::EntryCancelled;
+    if left_out.iter().any(cancelled) {
+        return Some(FollowupAlert::EntryStopChanged);
+    }
+    (!left_out.is_empty()).then_some(FollowupAlert::LeftOut)
 }
 
 /// What the trade says went wrong with an action. WEEX can refuse one that the
@@ -120,6 +150,7 @@ impl Sender {
             desk,
             limits,
             retry_at: HashMap::new(),
+            is_calm: true,
         }
     }
 
@@ -143,7 +174,7 @@ impl Sender {
                 continue;
             }
             // The rows are asked for again in time, also without a wake-up.
-            let pause = match self.retry_at.is_empty() {
+            let pause = match self.is_calm {
                 true => ROUND.min(self.limits.unconfirmed),
                 false => RETRY,
             };
@@ -156,7 +187,7 @@ impl Sender {
         let db = &self.desk.db.clone();
         let open = bounded(store::open_followups(db)).await?;
         let now = Instant::now();
-        // Also keeps the pause short while anything is open.
+        self.is_calm = open.iter().all(|row| self.is_slow(row));
         let old = std::mem::take(&mut self.retry_at);
         self.retry_at = open
             .iter()
@@ -185,17 +216,20 @@ impl Sender {
 
         let mut waiting: Vec<&Followup> = open.iter().collect();
         waiting.sort_by_key(|row| !is_urgent(row));
-        let mut held = BTreeSet::new();
+        let (mut held, mut first) = (BTreeSet::new(), Vec::new());
         for row in waiting {
             let Some(target) = &row.request.target_message_id else {
                 continue;
             };
             // What is for one trade stays in order, after what closes or
             // cancels.
-            if held.contains(target) {
-                continue;
+            if held.insert(target) {
+                first.push((row, target));
             }
-            held.insert(target);
+        }
+        // A close that keeps failing does not hold up other trades.
+        first.sort_by_key(|(row, _)| self.is_slow(row));
+        for (row, target) in first {
             if self.retry_at[&row.request.id] > Instant::now() {
                 continue;
             }
@@ -225,7 +259,7 @@ impl Sender {
                 let limit = self.limits.unconfirmed;
                 !is_urgent(row) && now - first > limit
             });
-            tried || now - row.request.posted_at > MAX_AGE
+            !is_close(row) && (tried || now - row.request.posted_at > MAX_AGE)
         };
         let (expired, open): (Vec<_>, Vec<_>) = open
             .iter()
@@ -272,7 +306,7 @@ impl Sender {
             bounded(store::settle_followup(db, id, "handled", reason, &[], now)).await?;
         } else if let (Some(_), Some(sent)) = (reply.trade, row.t_sent) {
             bounded(store::mark_followup_unsent(db, id, sent)).await?;
-            self.retry_at.insert(id.clone(), Instant::now() + RETRY);
+            self.retry_at.insert(id.clone(), self.next_try(row));
         } else {
             bounded(store::settle_followup(
                 db,
@@ -342,7 +376,7 @@ impl Sender {
             // An edit or a deletion took its place, or is about to. What is
             // for another trade goes on.
             Ok(Ok(false)) => {
-                self.retry_at.insert(id.clone(), Instant::now() + RETRY);
+                self.retry_at.insert(id.clone(), self.next_try(row));
                 return Ok(true);
             }
             // It may be written. Nothing was sent, which the broker confirms.
@@ -373,11 +407,13 @@ impl Sender {
                 | BrokerFailure::Unknown
                 | BrokerFailure::Refused(BrokerError::StateUnavailable),
             ) => return Ok(true),
-            Err(BrokerFailure::Refused(error)) if !is_passing(BrokerFailure::Refused(error)) => {
+            Err(BrokerFailure::Refused(error))
+                if !(is_passing(BrokerFailure::Refused(error)) || waits_for_key(row, error)) =>
+            {
                 ("failed", Some(code(error)))
             }
             Err(BrokerFailure::Unreachable | BrokerFailure::Refused(_)) => {
-                self.retry_at.insert(id.clone(), Instant::now() + RETRY);
+                self.retry_at.insert(id.clone(), self.next_try(row));
                 bounded(store::mark_followup_unsent(db, id, now)).await?;
                 return Ok(true);
             }
@@ -440,6 +476,15 @@ impl Sender {
         Ok(())
     }
 
+    /// Whether it is a close that did not get through for a while.
+    fn is_slow(&self, row: &Followup) -> bool {
+        is_close(row) && self.is_overdue(row)
+    }
+
+    fn next_try(&self, row: &Followup) -> Instant {
+        Instant::now() + if self.is_slow(row) { ROUND } else { RETRY }
+    }
+
     fn is_overdue(&self, row: &Followup) -> bool {
         let since = row.t_first_sent.unwrap_or(row.t_added);
         OffsetDateTime::now_utc() - since > self.limits.unconfirmed
@@ -462,6 +507,18 @@ impl Sender {
             }
             _ => {}
         }
+        // Always told, unlike one in time.
+        let late = match row.result.as_str() {
+            "applied" | "handled" => late_close(row).map(|minutes| (minutes, reason.is_empty())),
+            "failed" => late_close(row).map(|minutes| (minutes, false)),
+            _ => None,
+        };
+        if let Some((minutes, done)) = late {
+            return Ok(Some(match done {
+                true => Alert::LateClose(minutes),
+                false => Alert::LateCloseFailed(minutes),
+            }));
+        }
         Ok(match (row.result.as_str(), reason) {
             // The message itself took it back.
             (PENDING | OUTCOME_UNKNOWN | "skipped", "superseded" | "deleted") => None,
@@ -469,7 +526,11 @@ impl Sender {
                 Some(Alert::Unconfirmed)
             }
             ("applied" | "handled", issue) if !issue.is_empty() => Some(Alert::LeftOut),
-            ("applied" | "handled", _) if cancels && row.request.link == Link::Edit => {
+            ("applied" | "handled", _)
+                if cancels
+                    && row.request.link == Link::Edit
+                    && matches!(row.left_out.as_deref(), None | Some("[]")) =>
+            {
                 Some(Alert::EntryCancelled)
             }
             ("handled", _) => {
@@ -479,8 +540,11 @@ impl Sender {
                 (!all_sure).then_some(Alert::Unconfirmed)
             }
             ("applied", _) => {
-                let all_done = row.left_out.as_deref() == Some("[]");
-                (!all_done).then_some(Alert::LeftOut)
+                let left_out = row.left_out.as_deref().unwrap_or_default();
+                match serde_json::from_str::<Vec<Skipped>>(left_out) {
+                    Ok(left_out) => left_out_alert(&left_out),
+                    Err(_) => Some(Alert::LeftOut),
+                }
             }
             ("duplicate", _) | ("skipped", "already_sent") => {
                 let texts = store::followups_of(&self.desk.db, &row.request.message_id);
@@ -502,6 +566,7 @@ impl Sender {
             (
                 _,
                 "gap"
+                | "before_entry"
                 | "no_earlier_signal"
                 | "previous_unreadable"
                 | "reply_not_a_signal"
@@ -547,14 +612,24 @@ mod tests {
 
     #[test]
     fn a_follow_up_is_made_from_its_row_for_simulation_and_in_time() {
-        let mut asked = row("2-e5", "1", &[Action::CloseAll], at(0));
+        // A close of the whole trade has no such limit.
+        let close = row("3", "1", &[Action::CloseAll], at(0));
+        assert!(request(&close, at(90_000)).is_ok());
+        let mut asked = row("2-e5", "1", &[Action::MoveSlToEntry], at(0));
         let made = request(&asked, at(600)).unwrap();
         assert_eq!(made.message_id.as_str(), "2-e5");
         assert_eq!(made.target_message_id.as_str(), "1");
         assert_eq!(made.strategy_id.as_str(), "dc-11");
         assert_eq!(made.posted_at_ms, 1_800_000_000_000);
-        assert_eq!(made.actions, [Action::CloseAll]);
+        assert_eq!(made.actions, [Action::MoveSlToEntry]);
         assert_eq!(request(&asked, at(601)).err(), Some("late"));
+        for error in [
+            BrokerError::CredentialsMissing,
+            BrokerError::CredentialsRefused,
+        ] {
+            assert!(waits_for_key(&close, error) && !waits_for_key(&asked, error));
+        }
+        assert!(!waits_for_key(&close, BrokerError::UnknownStrategy));
         asked.t_first_sent = Some(at(1));
         assert_eq!(request(&asked, at(601)).err(), Some("gave_up"));
         asked.request.target_message_id = None;
@@ -579,20 +654,24 @@ mod tests {
         let ago = |seconds| now - time::Duration::seconds(seconds);
         let (mv, close) = (Action::MoveSlToEntry, Action::CloseAll);
 
-        // Only closing and cancelling are tried for more than two minutes.
+        // Only closing and cancelling are tried for more than two minutes, and
+        // only a close of the whole trade for more than ten.
         let mut tried = [
             row("1", "9", &[mv], ago(150)),
             row("2", "8", &[close], ago(150)),
             row("3", "7", &[Action::Cancel], ago(601)),
             row("4", "6", &[mv], ago(150)),
+            row("5", "5", &[close], ago(90_000)),
+            row("6", "4", &[Action::ClosePartial(99.into())], ago(601)),
         ];
         for row in &mut tried[..3] {
             row.t_first_sent = Some(row.t_added);
         }
-        assert_eq!(ended(&tried), [is("1", "gave_up"), is("3", "gave_up")]);
+        let too_late = [is("1", "gave_up"), is("3", "gave_up"), is("6", "late")];
+        assert_eq!(ended(&tried), too_late);
         // One that is given up already is not given up again.
         tried[0].reason = Some("deleted".into());
-        assert_eq!(ended(&tried), [is("3", "gave_up")]);
+        assert_eq!(ended(&tried), too_late[1..]);
 
         let mut rows: Vec<_> = (100..132)
             .map(|id| row(&id.to_string(), &id.to_string(), &[mv], now))
@@ -605,6 +684,41 @@ mod tests {
             ended(&rows),
             [is("131", "queue_full"), is("201", "queue_full")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_was_left_out_is_not_told_as_done() {
+        let sender = Sender::new(super::super::worker::tests::desk(), Limits::default());
+        let mut edited = row("1-e5", "1", &[Action::Cancel], OffsetDateTime::now_utc());
+        edited.request.link = Link::Edit;
+        edited.result = "applied".into();
+        for (left_out, alert) in [
+            (None, FollowupAlert::EntryCancelled),
+            (Some("[]"), FollowupAlert::EntryCancelled),
+            (
+                Some(r#"[{"action":"cancel","reason":"not_allowed_for_link"}]"#),
+                FollowupAlert::LeftOut,
+            ),
+        ] {
+            edited.left_out = left_out.map(Into::into);
+            let told = sender.alert_for(&edited, true).await;
+            assert_eq!(told.unwrap(), Some(alert));
+        }
+    }
+
+    #[test]
+    fn a_close_is_late_by_when_its_text_was_written() {
+        let mut close = row("2", "1", &[Action::CloseAll], at(0));
+        assert_eq!(late_close(&close), None);
+        close.t_sent = Some(at(120));
+        assert_eq!(late_close(&close), None);
+        close.t_sent = Some(at(1859));
+        assert_eq!(late_close(&close), Some(30));
+        close.request.edited_at = Some(at(1800));
+        assert_eq!(late_close(&close), None);
+        close.request.edited_at = None;
+        close.request.actions = vec![Action::MoveSlToEntry];
+        assert_eq!(late_close(&close), None);
     }
 
     #[test]
@@ -623,5 +737,21 @@ mod tests {
         assert!(left_out(Action::UpdateSl(2390.into()), no_position));
         assert!(!left_out(Action::UpdateSl(2400.into()), no_position));
         assert!(!left_out(Action::MoveSlToEntry, SkipReason::ClosingAll));
+    }
+
+    #[test]
+    fn a_cancelled_entry_has_its_own_text() {
+        let left = |reason| Skipped {
+            action: Action::UpdateSl(2390.into()),
+            reason,
+        };
+        let (other, cancelled) = (
+            left(SkipReason::NoPosition),
+            left(SkipReason::EntryCancelled),
+        );
+        assert_eq!(left_out_alert(&[]), None);
+        assert_eq!(left_out_alert(&[other]), Some(FollowupAlert::LeftOut));
+        let changed = Some(FollowupAlert::EntryStopChanged);
+        assert_eq!(left_out_alert(&[other, cancelled]), changed);
     }
 }

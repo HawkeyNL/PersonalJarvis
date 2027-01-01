@@ -393,6 +393,24 @@ impl Reader {
             .find(|row| row.environment == Environment::Simulation && row.is_followed()))
     }
 
+    /// Whether a message was posted after the text that opened this trade. That
+    /// text can be an edit of something that was no entry before.
+    async fn is_after_entry(
+        &self,
+        trade: Option<&Dispatch>,
+        posted_at: OffsetDateTime,
+    ) -> Result<bool, ReadError> {
+        let Some(trade) = trade else {
+            return Ok(false);
+        };
+        let Some(known) = store::signal(&self.db, &trade.message_id).await? else {
+            return Ok(false);
+        };
+        let edited_at = trade.id.rsplit_once("-e");
+        let edited_at = edited_at.and_then(|(_, ms)| ms.parse().ok().and_then(from_ms));
+        Ok(posted_at > edited_at.unwrap_or(known.signal.posted_at))
+    }
+
     /// A deleted entry only loses its waiting orders. A position stays, with its
     /// stop-loss and take-profits.
     async fn cancel_deleted(&self, message_id: &str) -> Result<(), ReadError> {
@@ -629,7 +647,15 @@ impl Reader {
                 if wanted != version {
                     Some(readings.why_not(wanted))
                 } else if event.backfilled || now - posted_at > worker::MAX_AGE {
-                    Some("late")
+                    // The owner chose that a close of the whole trade is never
+                    // too late for the trade it is about.
+                    if !actions.contains(&Action::CloseAll) {
+                        Some("late")
+                    } else if self.is_after_entry(trade, posted_at).await? {
+                        None
+                    } else {
+                        Some("before_entry")
+                    }
                 } else {
                     None
                 }

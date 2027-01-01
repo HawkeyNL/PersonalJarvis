@@ -1290,6 +1290,10 @@ const MAX_LEFT_OUT: usize = 2048;
 
 /// What became of a follow-up that left. The first outcome counts. One that
 /// never left is skipped, with the reason.
+///
+/// The owner may have heard already that it was not confirmed. That it was
+/// handled adds nothing then, but for what is always told: a late close, and
+/// the cancel of an edited entry.
 pub async fn settle_followup(
     db: &Database,
     id: &str,
@@ -1309,7 +1313,10 @@ pub async fn settle_followup(
         "copier_followups",
         id,
         "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at, \
-         notified_at = IF $result = 'handled' AND $reason = NONE THEN notified_at ELSE NONE END",
+         notified_at = IF $result = 'handled' AND $reason = NONE \
+           AND !string::contains(actions, '\"close_all\"') \
+           AND !(link = 'edit' AND string::contains(actions, '\"cancel\"')) \
+           THEN notified_at ELSE NONE END",
         "result = 'outcome_unknown'",
         json!({"result": result, "reason": reason, "left_out": left_out, "at": rfc3339(at)?}),
     )
@@ -1342,14 +1349,14 @@ pub async fn followups_of(db: &Database, message_id: &str) -> Result<Vec<Followu
     .await
 }
 
-/// The follow-ups of the last day the owner was not told about, at most
-/// [`MAX_LIST`].
+/// The follow-ups that changed in the last day and that the owner was not told
+/// about, at most [`MAX_LIST`].
 pub async fn untold_followups(db: &Database) -> Result<Vec<Followup>> {
     rows(
         db,
         &format!(
             "SELECT {FOLLOWUP_FIELDS} FROM copier_followups \
-             WHERE t_added > time::now() - 1d AND notified_at = NONE \
+             WHERE updated_at > time::now() - 1d AND notified_at = NONE \
              ORDER BY t_added, id LIMIT {MAX_LIST}"
         ),
         json!({}),
@@ -2689,6 +2696,32 @@ mod tests {
         assert!(untold().await.is_none());
         assert!(settle_followup(&db, id, "applied", None, &left_out, later).await?);
         assert!(untold().await.is_some());
+
+        // Told as not confirmed, and handled after all: only what is always
+        // told is told again.
+        for (id, link, action, again) in [
+            ("20", Link::Reply, Action::CloseAll, true),
+            ("21", Link::Edit, Action::Cancel, true),
+            ("22", Link::Reply, Action::Cancel, false),
+            ("23", Link::Reply, Action::MoveSlToEntry, false),
+        ] {
+            let asked = NewFollowup {
+                link,
+                actions: vec![action],
+                ..reply(id, "1", now)
+            };
+            add_followup(&db, &asked, None).await?;
+            assert!(mark_followup_sent(&db, &asked.id, now).await?);
+            let is_untold = || async {
+                let rows = untold_followups(&db).await.unwrap();
+                rows.into_iter().find(|row| row.request.id == asked.id)
+            };
+            let row = is_untold().await.unwrap();
+            mark_told(&db, &[&row]).await?;
+            assert!(is_untold().await.is_none(), "{id}");
+            assert!(settle_followup(&db, &asked.id, "handled", None, &[], later).await?);
+            assert_eq!(is_untold().await.is_some(), again, "{id}");
+        }
 
         // Without a target it is kept, and never sent.
         let unclear = NewFollowup {

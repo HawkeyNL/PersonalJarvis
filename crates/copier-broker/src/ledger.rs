@@ -6,9 +6,9 @@
 //! environment halted.
 //!
 //! For the owner:
-//! - Flatten before going back to an older broker. It refuses a ledger with
-//!   fields it does not know, sets it aside and starts empty and halted, so
-//!   it does not watch the trades that were open.
+//! - Flatten before going back to an older broker. When the ledger has
+//!   something it would misunderstand, it leaves the file alone and starts
+//!   halted, so it does not watch the trades that are open.
 //! - After restoring a ledger from a backup, remove `complete_since_ms` from
 //!   the file before the start, and compare WEEX with Status by hand. The
 //!   backup lacks what happened after it, and its `complete_since_ms` would
@@ -22,20 +22,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jarvis_copier_risk::{Environment, RiskState, Strategy, Trade};
+use jarvis_copier_risk::{EntryMode, Environment, RiskState, Strategy, Trade, TrimSome};
 use jarvis_weex::{AlgoOrder, ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::{
     exec::clock_ms,
     position_side,
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
-    AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
-    TradePhase, TradeStatus,
+    AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, ReleaseOrder, ReleaseProof,
+    ReleaseRequest, StrategyId, TradeIssue, TradePhase, TradeStatus,
 };
 
 const SCHEMA_VERSION: u32 = 1;
+/// See [`Ledger::requires`]: such a trade may have no orders and no budget.
+pub(crate) const ENDED_BY_OWNER: &str = "ended_by_owner";
 const DAY_MS: u64 = 86_400_000;
 const WEEK_MS: u64 = 7 * DAY_MS;
 /// Closed trades stay in the ledger for the weekly limit and the longest
@@ -49,9 +52,16 @@ const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
 const STATUS_CLOSED: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Ledger {
+    /// Raised only when an older broker cannot even read `requires`.
     schema_version: u32,
+    /// Names of what this ledger has that an older broker would misunderstand:
+    /// one that does not know a name leaves the file alone. An unknown field
+    /// without a name is left out by an older broker. So a new field that is
+    /// not merely information needs a name in [`Self::required`], and so does
+    /// a new setting in `Strategy` or any other new form of an existing field.
+    #[serde(default)]
+    requires: Vec<String>,
     /// Every trade of a signal sent after this is in `trades`. Moves forward
     /// when a trade goes to the archive. A ledger from before this field
     /// cannot tell whether it was ever reset, so it starts now.
@@ -64,7 +74,6 @@ pub struct Ledger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CopiedTrade {
     pub strategy_id: StrategyId,
     pub message_id: MessageId,
@@ -97,6 +106,12 @@ pub struct CopiedTrade {
     /// started. Not written, so it is false again after a restart.
     #[serde(skip)]
     pub read_since_start: bool,
+    /// See [`TradeStatus::read_at_ms`]. Not written either.
+    #[serde(skip)]
+    pub read_at_ms: Option<u64>,
+    /// See [`TradeStatus::stop_confirmed_at_ms`]. Not written either.
+    #[serde(skip)]
+    pub stop_confirmed_at_ms: Option<u64>,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
     /// Worst-case loss budgeted at entry. Counted as open risk until closed.
@@ -107,6 +122,8 @@ pub struct CopiedTrade {
     pub legs: Vec<Leg>,
     #[serde(default)]
     pub leverage: Option<u32>,
+    #[serde(default)]
+    pub weex_maintenance_margin_pct: Option<Decimal>,
     /// Resting entries are no longer wanted.
     #[serde(default)]
     pub cancel_entries: bool,
@@ -146,6 +163,8 @@ pub struct CopiedTrade {
     pub closed_at_ms: Option<u64>,
     pub realized_pnl: Option<Decimal>,
     pub issue: Option<TradeIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by_owner: Option<ReleaseProof>,
 }
 
 /// TP1 as seen on the exchange, for a strategy that then moves the stop.
@@ -162,7 +181,6 @@ pub enum Tp1 {
 
 /// One entry order or partial close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Leg {
     pub client_order_id: String,
     pub price: Decimal,
@@ -199,7 +217,6 @@ pub enum LegState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TakeProfit {
     pub client_algo_id: String,
     pub trigger_price: Decimal,
@@ -218,6 +235,11 @@ pub fn signal_key(strategy_id: &StrategyId, message_id: &MessageId) -> String {
 impl CopiedTrade {
     pub fn key(&self) -> String {
         signal_key(&self.strategy_id, &self.message_id)
+    }
+
+    /// It is closed here, and WEEX has an order or a position of it after all.
+    pub fn has_appeared(&self) -> bool {
+        self.issue == Some(TradeIssue::AppearedAfterRelease)
     }
 
     pub fn is_open(&self) -> bool {
@@ -414,11 +436,124 @@ impl CopiedTrade {
             moving_stop_to: self.new_stop,
             take_profits: self.tps.clone(),
             leverage: self.leverage,
+            weex_maintenance_margin_pct: self.weex_maintenance_margin_pct,
             opened_at_ms: self.opened_at_ms,
             closed_at_ms: self.closed_at_ms,
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
             issue: self.issue,
+            ended_by_owner: self.ended_by_owner,
+            stop_confirmed_at_ms: self.stop_confirmed_at_ms,
+            read_at_ms: self.read_at_ms,
         }
+    }
+
+    /// The closed record of a trade this ledger never had, so its signal is
+    /// not opened later. It has no orders, prices or budget.
+    pub fn never_known(
+        request: &ReleaseRequest,
+        symbol: &str,
+        side: jarvis_copier_protocol::PositionSide,
+    ) -> Self {
+        let now = clock_ms();
+        Self {
+            strategy_id: request.strategy_id.clone(),
+            message_id: request.message_id.clone(),
+            posted_at_ms: now,
+            edited_at_ms: None,
+            opened_at_ms: now,
+            symbol: symbol.to_owned(),
+            side: match side {
+                jarvis_copier_protocol::PositionSide::Long => PositionSide::Long,
+                jarvis_copier_protocol::PositionSide::Short => PositionSide::Short,
+            },
+            strategy: Strategy::default(),
+            stop_loss: Decimal::ZERO,
+            new_stop: None,
+            old_stops: Vec::new(),
+            tp1: Tp1::Waiting,
+            tp1_moves: 0,
+            late_stop: false,
+            read_since_start: false,
+            read_at_ms: None,
+            stop_confirmed_at_ms: None,
+            tps: Vec::new(),
+            risk: Decimal::ZERO,
+            taker_fee: Decimal::ZERO,
+            phase: TradePhase::Open,
+            legs: Vec::new(),
+            leverage: None,
+            weex_maintenance_margin_pct: None,
+            cancel_entries: false,
+            exits: Vec::new(),
+            followups: Vec::new(),
+            gone_qty: Decimal::ZERO,
+            position_id: None,
+            remaining: Decimal::ZERO,
+            own_qty: Decimal::ZERO,
+            fill_since_ms: None,
+            held_qty: Decimal::ZERO,
+            absent_since_ms: None,
+            excess_since_ms: None,
+            foreign: false,
+            protected_qty: Decimal::ZERO,
+            stop_attempts: 0,
+            close_attempts: 0,
+            tp_planned_qty: Decimal::ZERO,
+            take_profits: Vec::new(),
+            closed_at_ms: None,
+            realized_pnl: None,
+            issue: None,
+            ended_by_owner: None,
+        }
+    }
+
+    /// Since when the end of an order is overdue; of the longest one.
+    pub fn unresolved_since(&self) -> Option<u64> {
+        let legs = self.legs.iter().chain(&self.exits);
+        legs.filter_map(Leg::unresolved_since).min()
+    }
+
+    pub fn release_orders(&self) -> Vec<ReleaseOrder> {
+        let order = |leg: &Leg, reduces| ReleaseOrder {
+            order_id: leg.order_id,
+            client_order_id: leg.client_order_id.clone(),
+            reduces,
+            quantity: leg.quantity,
+            filled: leg.filled,
+            state: match leg.state {
+                LegState::Planned => "planned",
+                LegState::Sent => "sent",
+                LegState::Live => "live",
+                LegState::Done => "done",
+                LegState::NotPlaced => "not_placed",
+            }
+            .into(),
+            unresolved_since_ms: leg.unresolved_since(),
+        };
+        let entries = self.legs.iter().map(|leg| order(leg, false));
+        entries
+            .chain(self.exits.iter().map(|leg| order(leg, true)))
+            .collect()
+    }
+
+    /// Close it on the owner's word or what WEEX showed him. An order
+    /// without an end is written off. `known` is the result of the exits
+    /// that were found; a better one than the full loss is not believed.
+    pub fn end_by_owner(&mut self, known: Decimal, proof: ReleaseProof) {
+        for leg in self.legs.iter_mut().chain(&mut self.exits) {
+            if leg.state != LegState::Done {
+                leg.state = LegState::NotPlaced;
+            }
+        }
+        self.phase = TradePhase::Closed;
+        self.closed_at_ms = Some(clock_ms());
+        self.realized_pnl = Some(known.min(-self.risk));
+        self.remaining = Decimal::ZERO;
+        self.own_qty = Decimal::ZERO;
+        self.held_qty = Decimal::ZERO;
+        self.new_stop = None;
+        self.issue = Some(TradeIssue::OrderUnresolved);
+        self.ended_by_owner = Some(proof);
     }
 
     /// The trade as the risk checks see it. The whole entry budget counts as
@@ -446,8 +581,9 @@ impl CopiedTrade {
 
     fn is_valid(&self) -> bool {
         Symbol::new(&self.symbol).is_ok()
-            && !self.legs.is_empty()
-            && self.stop_loss > Decimal::ZERO
+            // One that the owner ended may have been unknown until then.
+            && (self.ended_by_owner.is_some()
+                || (!self.legs.is_empty() && self.stop_loss > Decimal::ZERO))
             && self.risk >= Decimal::ZERO
             && self.remaining >= Decimal::ZERO
             && self.is_open() == self.closed_at_ms.is_none()
@@ -468,6 +604,12 @@ impl CopiedTrade {
 }
 
 impl Leg {
+    fn unresolved_since(&self) -> Option<u64> {
+        let waits = matches!(self.state, LegState::Sent | LegState::Live);
+        let since = [self.unread_since_ms, self.cancel_answered_ms];
+        since.into_iter().flatten().min().filter(|_| waits)
+    }
+
     /// Take over what WEEX reports. False when the report lacks the filled
     /// quantity: the leg then stays as it was. `ended`: the order is only in
     /// the history, so a status we do not know is final. One that still works
@@ -504,10 +646,20 @@ impl Ledger {
     fn empty() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            requires: Vec::new(),
             complete_since_ms: clock_ms(),
             trades: Vec::new(),
             disabled: BTreeMap::new(),
         }
+    }
+
+    /// The names for what is in it now.
+    fn required(&self) -> Vec<String> {
+        let ended = self.trades.iter().any(|t| t.ended_by_owner.is_some());
+        ended
+            .then(|| ENDED_BY_OWNER.to_owned())
+            .into_iter()
+            .collect()
     }
 
     fn is_valid(&self) -> bool {
@@ -621,13 +773,103 @@ impl Ledger {
         })
     }
 
-    /// Every open trade, then the latest closed ones.
+    /// Every open trade, those that appeared after their release, and then the
+    /// latest closed ones.
     pub fn status(&self) -> Vec<TradeStatus> {
         let open = self.trades.iter().filter(|trade| trade.is_open());
-        let closed = self.trades.iter().rev().filter(|trade| !trade.is_open());
-        open.chain(closed.take(STATUS_CLOSED))
+        let appeared = self.trades.iter().filter(|trade| trade.has_appeared());
+        let closed = self.trades.iter().rev();
+        let closed = closed.filter(|trade| !trade.is_open() && !trade.has_appeared());
+        open.chain(appeared)
+            .chain(closed.take(STATUS_CLOSED))
             .map(CopiedTrade::status)
             .collect()
+    }
+}
+
+/// What a ledger file turned out to be.
+enum Found {
+    /// The flag: it had more than this broker knows, which was left out.
+    Known(Ledger, bool),
+    TooNew,
+    Damaged,
+}
+
+/// Too new is only what says so in a form that this broker knows: a higher
+/// version, a name in `requires`, a new word where a fixed set is used, or a
+/// new setting in `Strategy`, which refuses what it does not know. Everything
+/// else that cannot be read is damaged.
+fn read(raw: &Value) -> Found {
+    let Some(version) = raw["schema_version"].as_u64() else {
+        return Found::Damaged;
+    };
+    if version > SCHEMA_VERSION.into() {
+        return Found::TooNew;
+    }
+    let requires = raw.get("requires").map_or(&[][..], |names| {
+        names.as_array().map_or(&[Value::Null][..], Vec::as_slice)
+    });
+    if !requires.iter().all(is_word) {
+        return Found::Damaged;
+    }
+    if requires.iter().any(|name| name != ENDED_BY_OWNER) || has_new_word(raw) {
+        return Found::TooNew;
+    }
+    let ledger = Ledger::deserialize(raw).ok().filter(Ledger::is_valid);
+    match ledger.and_then(|ledger| Some((serde_json::to_value(&ledger).ok()?, ledger))) {
+        Some((known, ledger)) => Found::Known(ledger, has_more(raw, &known)),
+        None => Found::Damaged,
+    }
+}
+
+fn is_word(value: &Value) -> bool {
+    value.as_str().is_some_and(|word| {
+        let snake = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        !word.is_empty() && word.bytes().all(snake)
+    })
+}
+
+fn has_new_word(raw: &Value) -> bool {
+    fn is_new<T: DeserializeOwned>(value: &Value) -> bool {
+        is_word(value) && T::deserialize(value).is_err()
+    }
+    let ours = json!(Strategy::default());
+    let new_setting = |strategy: &Value| {
+        is_new::<EntryMode>(&strategy["entry_mode"])
+            || is_new::<TrimSome>(&strategy["trim_some"])
+            || strategy.as_object().is_some_and(|all| {
+                all.keys()
+                    .any(|name| ours.get(name).is_none() && is_word(&json!(name)))
+            })
+    };
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let disabled = raw["disabled"].as_object();
+    disabled.is_some_and(|all| all.values().any(is_new::<AutoDisable>))
+        || list(&raw["trades"]).iter().any(|trade| {
+            new_setting(&trade["strategy"])
+                || is_new::<TradePhase>(&trade["phase"])
+                || is_new::<TradeIssue>(&trade["issue"])
+                || is_new::<Tp1>(&trade["tp1"])
+                || is_new::<ReleaseProof>(&trade["ended_by_owner"])
+                || ["legs", "exits"].iter().any(|legs| {
+                    let legs = list(&trade[legs]);
+                    legs.iter().any(|leg| is_new::<LegState>(&leg["state"]))
+                })
+        })
+}
+
+/// Whether `raw` has a field that `known`, read from it, lacks.
+fn has_more(raw: &Value, known: &Value) -> bool {
+    match (raw, known) {
+        (Value::Object(raw), Value::Object(known)) => raw.iter().any(|(name, value)| {
+            let known = known.get(name);
+            known.is_none_or(|known| has_more(value, known))
+        }),
+        (Value::Array(raw), Value::Array(known)) => raw
+            .iter()
+            .zip(known)
+            .any(|(raw, known)| has_more(raw, known)),
+        _ => false,
     }
 }
 
@@ -636,6 +878,8 @@ pub struct LedgerStore {
     environment: Environment,
     ledger: Ledger,
     reset: bool,
+    too_new: bool,
+    newer_fields: bool,
     unpersisted: bool,
 }
 
@@ -644,9 +888,10 @@ pub fn ledger_file(environment: Environment) -> String {
 }
 
 impl LedgerStore {
-    /// A missing or corrupt ledger is replaced by an empty one, but only
+    /// A missing or damaged ledger is replaced by an empty one, but only
     /// after `halt` succeeded: an empty ledger next to an environment that is
-    /// not halted would hide the open trades.
+    /// not halted would hide the open trades. One that is too new stays as it
+    /// is, also after `halt`, and is never written.
     pub fn open(
         dir: &Path,
         owner_uid: u32,
@@ -654,11 +899,24 @@ impl LedgerStore {
         halt: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Self> {
         let name = ledger_file(environment);
-        let loaded = load::<Ledger>(dir, &name, owner_uid).filter(Ledger::is_valid);
-        let reset = loaded.is_none();
-        let ledger = match loaded {
-            Some(ledger) => ledger,
-            None => {
+        let raw = load::<Value>(dir, &name, owner_uid);
+        let found = raw.as_ref().map_or(Found::Damaged, read);
+        let too_new = matches!(found, Found::TooNew);
+        let newer_fields = matches!(found, Found::Known(_, true));
+        let reset = matches!(found, Found::Damaged);
+        if newer_fields {
+            // The next write leaves them out.
+            tracing::warn!(file = name, "the ledger has fields of a newer broker");
+            write_atomic(dir, &format!("{name}.newer"), &serde_json::to_vec(&raw)?)?;
+        }
+        let ledger = match found {
+            Found::Known(ledger, _) => ledger,
+            Found::TooNew => {
+                tracing::error!(file = name, "the ledger is from a newer broker; halted");
+                halt()?;
+                Ledger::empty()
+            }
+            Found::Damaged => {
                 halt()?;
                 set_aside(dir, &name);
                 let empty = Ledger::empty();
@@ -671,6 +929,8 @@ impl LedgerStore {
             environment,
             ledger,
             reset,
+            too_new,
+            newer_fields,
             unpersisted: false,
         })
     }
@@ -683,14 +943,38 @@ impl LedgerStore {
         self.reset
     }
 
+    /// The file is from a newer broker. [`Self::ledger`] is then empty, which
+    /// says nothing about the trades.
+    pub fn is_too_new(&self) -> bool {
+        self.too_new
+    }
+
+    pub fn had_newer_fields(&self) -> bool {
+        self.newer_fields
+    }
+
     pub fn is_persisted(&self) -> bool {
         !self.unpersisted
+    }
+
+    /// Take over when the trade was read, which only memory holds: a pass that
+    /// changes nothing else writes nothing.
+    pub fn note_reads(&mut self, trade: &CopiedTrade) {
+        let key = trade.key();
+        if let Some(slot) = self.ledger.trades.iter_mut().find(|t| t.key() == key) {
+            slot.read_at_ms = trade.read_at_ms;
+            slot.stop_confirmed_at_ms = trade.stop_confirmed_at_ms;
+        }
     }
 
     /// Change the ledger and write it. The change holds in memory even when
     /// the write fails: it describes orders that may exist.
     pub fn update<R>(&mut self, change: impl FnOnce(&mut Ledger) -> R) -> Result<R, BrokerError> {
+        if self.too_new {
+            return Err(BrokerError::LedgerTooNew);
+        }
         let result = change(&mut self.ledger);
+        self.ledger.requires = self.ledger.required();
         let written = serde_json::to_vec(&self.ledger)
             .map_err(io::Error::other)
             .and_then(|bytes| {
@@ -706,12 +990,13 @@ impl LedgerStore {
         })
     }
 
-    /// Move trades closed long ago to `archive-<environment>.jsonl`.
+    /// Move trades closed long ago to `archive-<environment>.jsonl`. One that
+    /// appeared after its release stays until nothing of it is left on WEEX.
     pub fn archive(&mut self, now_ms: u64) {
         let old = |trade: &CopiedTrade| {
-            trade
-                .closed_at_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+            let closed = trade.closed_at_ms;
+            closed.is_some_and(|at| now_ms.saturating_sub(at) > KEEP_CLOSED_MS)
+                && !trade.has_appeared()
         };
         if !self.ledger.trades.iter().any(old) {
             return;

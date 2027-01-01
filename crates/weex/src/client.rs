@@ -1,6 +1,7 @@
 //! Signed HTTP transport over the endpoint allowlist.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE, RETRY_AFTER};
@@ -10,7 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::types::{
-    ClosePositionRequest, IsolatedLeverageRequest, MarginTypeRequest, OneOrMany, RawAck, ServerTime,
+    ClosePositionRequest, IsolatedLeverageRequest, MarginTypeRequest, OneOrMany, RawAck,
+    RiskLimits, ServerTime,
 };
 use crate::{
     sign, AlgoOrder, Balance, BookTicker, CancelTarget, CloseAck, Credentials, Endpoint,
@@ -43,6 +45,8 @@ pub struct Client {
     environment: Environment,
     base_url: String,
     credentials: Credentials,
+    /// One bit for each kind of signed read that WEEX last refused.
+    refused_reads: AtomicU32,
 }
 
 impl fmt::Debug for Client {
@@ -55,6 +59,7 @@ impl fmt::Debug for Client {
 
 impl Client {
     /// HTTPS only, verified TLS (rustls), no redirects, bounded time.
+    #[cfg(not(any(test, feature = "test-util")))]
     pub fn new(environment: Environment, credentials: Credentials) -> Result<Self, WeexError> {
         Self::build(
             environment,
@@ -65,9 +70,16 @@ impl Client {
         )
     }
 
+    /// A test build cannot make a client for WEEX: this one only knows port 1
+    /// of this machine, where nothing listens.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new(environment: Environment, credentials: Credentials) -> Result<Self, WeexError> {
+        Self::loopback(environment, credentials, 1, REQUEST_TIMEOUT)
+    }
+
     /// Client for a fake WEEX on this machine: plain HTTP to
     /// `127.0.0.1:port` and nothing else.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn loopback(
         environment: Environment,
         credentials: Credentials,
@@ -99,6 +111,7 @@ impl Client {
             environment,
             base_url,
             credentials,
+            refused_reads: AtomicU32::new(0),
         })
     }
 
@@ -119,6 +132,20 @@ impl Client {
         let query = symbol.map(|s| ("symbol", s.to_string()));
         self.call(Endpoint::ExchangeInfo, query.as_slice(), None)
             .await
+    }
+
+    /// The brackets of `symbol`. An error when the answer is not exactly as
+    /// documented, see [`RiskLimits::is_complete`].
+    pub async fn risk_limits(&self, symbol: &Symbol) -> Result<RiskLimits, WeexError> {
+        let query = [("symbol", symbol.to_string())];
+        let limits: Vec<RiskLimits> = self.call(Endpoint::RiskLimits, &query, None).await?;
+        limits
+            .into_iter()
+            .find(|limits| limits.symbol == symbol.as_str())
+            .filter(RiskLimits::is_complete)
+            .ok_or(WeexError::InvalidInput(
+                "risk limits are missing or not as documented",
+            ))
     }
 
     pub async fn book_ticker(&self, symbol: &Symbol) -> Result<BookTicker, WeexError> {
@@ -353,22 +380,38 @@ impl Client {
 
     // ---- transport ----
 
+    /// WEEX refused the key at the last answer to some kind of signed read.
+    /// Only that kind of read clears it, when it works again: a key can lack
+    /// one permission, and no answer says nothing about it.
+    pub fn is_key_refused(&self) -> bool {
+        self.refused_reads.load(Ordering::SeqCst) != 0
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         endpoint: Endpoint,
         query: &[(&str, String)],
         body: Option<String>,
     ) -> Result<T, WeexError> {
-        let bytes = self
+        let sent = self
             .send(endpoint, &query_string(query), body.unwrap_or_default())
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            if endpoint.mutates() {
-                WeexError::OutcomeUnknown("accepted response has an unexpected shape")
-            } else {
-                WeexError::Decode(error)
-            }
-        })
+            .await;
+        let read = sent.and_then(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                if endpoint.mutates() {
+                    WeexError::OutcomeUnknown("accepted response has an unexpected shape")
+                } else {
+                    WeexError::Decode(error)
+                }
+            })
+        });
+        let kind = 1 << endpoint as u32;
+        match &read {
+            Err(WeexError::KeyRefused(_)) => self.refused_reads.fetch_or(kind, Ordering::SeqCst),
+            Ok(_) => self.refused_reads.fetch_and(!kind, Ordering::SeqCst),
+            Err(_) => 0,
+        };
+        read
     }
 
     async fn send(
@@ -421,6 +464,11 @@ impl Client {
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok());
+        // A refused change keeps its own error: what that proves is decided
+        // from its answer.
+        if endpoint.signed() && !mutates && matches!(status, 401 | 403) {
+            return Err(WeexError::KeyRefused(status));
+        }
         let body = read_capped(response).await;
         interpret(mutates, status, retry_after_secs, body)
     }
@@ -1020,5 +1068,13 @@ mod tests {
         let text = format!("{client:?}");
         assert!(!text.contains("test-"), "{text}");
         assert_eq!(client.environment(), Environment::Simulation);
+    }
+
+    #[test]
+    fn a_test_build_has_no_client_for_weex() {
+        for environment in [Environment::Simulation, Environment::Production] {
+            let client = Client::new(environment, creds()).unwrap();
+            assert_eq!(client.base_url, "http://127.0.0.1:1");
+        }
     }
 }
