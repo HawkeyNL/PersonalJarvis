@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 
 use super::*;
-use crate::copier::broker::{BrokerClient, BrokerFailure};
+use crate::copier::broker::{self, BrokerClient, BrokerFailure};
 use crate::copier::reader;
 
 /// Leaves room for what is put around a signed request.
@@ -87,8 +87,8 @@ pub(crate) struct HaltReq {
     flatten: bool,
 }
 
-/// Straight to the broker. Not rate limited and not signed: it only reduces
-/// risk, and it has to work when pressed again.
+/// Straight to the broker. Not signed: it only reduces risk. It has no limit
+/// of its own, only the general one per device, so it works when pressed again.
 pub(crate) async fn halt(
     authed: Authed,
     State(state): State<AppState>,
@@ -97,7 +97,15 @@ pub(crate) async fn halt(
     let broker = broker(&state)?;
     finish(async move {
         let halted = broker.halt(req.environment, req.flatten).await;
-        let outcome = outcome(&halted, "halted");
+        let unsaved = |reply: &HaltReply| {
+            let asked = broker::asked(reply, req.environment);
+            asked.iter().any(|state| !state.persisted)
+        };
+        let outcome = match &halted {
+            // It holds until the broker restarts.
+            Ok(reply) if unsaved(reply) => "halted_unsaved",
+            halted => outcome(halted, "halted"),
+        };
         // The answer does not wait for the database.
         tokio::spawn(async move {
             let scope = req.environment.map_or("both", environment_name);
@@ -140,7 +148,7 @@ pub(crate) async fn resume(
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let grant: ResumeGrant = check_signed(&authed, &raw)?;
     finish(async move {
-        let resumed = broker.resume(&raw).await;
+        let resumed = broker.resume(&raw, &grant).await;
         record_security_event(
             &state,
             Some(authed.device.id),
@@ -166,7 +174,7 @@ pub(crate) async fn set_mandate(
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let grant: MandateGrant = check_signed(&authed, &raw)?;
     finish(async move {
-        let set = broker.set_mandate(&raw).await;
+        let set = broker.set_mandate(&raw, &grant).await;
         let environment = environment_name(grant.mandate.environment);
         record_security_event(
             &state,
