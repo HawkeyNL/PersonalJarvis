@@ -87,8 +87,8 @@ pub(crate) struct HaltReq {
     flatten: bool,
 }
 
-/// Straight to the broker. Not rate limited and not signed: it only reduces
-/// risk, and it has to work when pressed again.
+/// Straight to the broker. Not signed: it only reduces risk. It has no limit
+/// of its own, only the general one per device, so it works when pressed again.
 pub(crate) async fn halt(
     authed: Authed,
     State(state): State<AppState>,
@@ -140,7 +140,7 @@ pub(crate) async fn resume(
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let grant: ResumeGrant = check_signed(&authed, &raw)?;
     finish(async move {
-        let resumed = broker.resume(&raw).await;
+        let resumed = broker.resume(&raw, &grant).await;
         record_security_event(
             &state,
             Some(authed.device.id),
@@ -166,7 +166,7 @@ pub(crate) async fn set_mandate(
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let grant: MandateGrant = check_signed(&authed, &raw)?;
     finish(async move {
-        let set = broker.set_mandate(&raw).await;
+        let set = broker.set_mandate(&raw, &grant).await;
         let environment = environment_name(grant.mandate.environment);
         record_security_event(
             &state,

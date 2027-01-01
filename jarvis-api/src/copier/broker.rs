@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jarvis_copier_protocol::{
-    BrokerError, Environment, HaltReply, MandateReply, Reply, StatusReply, StrategyId,
-    StrategyStatus, SymbolsReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    BrokerError, Environment, HaltReply, HaltState, MandateGrant, MandateReply, Reply, ResumeGrant,
+    StatusReply, StrategyId, StrategyStatus, SymbolsReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -93,27 +93,46 @@ impl BrokerClient {
         self.call(&Request::Status {}).await
     }
 
-    /// Never waits for another request. Safe to repeat.
+    /// Never waits for another request. Safe to repeat. An answer that does
+    /// not confirm it is [`BrokerFailure::Unknown`], as for every request here
+    /// that changes something.
     pub async fn halt(
         &self,
         environment: Option<Environment>,
         flatten: bool,
     ) -> Result<HaltReply, BrokerFailure> {
-        self.call(&Request::Halt {
+        let request = Request::Halt {
             flatten,
             environment,
-        })
-        .await
+        };
+        let reply: HaltReply = self.call(&request).await?;
+        let states = match environment {
+            Some(environment) => vec![state_of(&reply, environment)],
+            None => vec![reply.simulation, reply.production],
+        };
+        let confirmed = |state: &HaltState| state.halted && (state.flatten_pending || !flatten);
+        confirm(states.iter().all(confirmed), reply)
     }
 
     /// `signed` goes to the broker as it is; the broker checks it.
-    pub async fn resume(&self, signed: &RawValue) -> Result<HaltReply, BrokerFailure> {
-        self.call(&Request::Resume { signed }).await
+    pub async fn resume(
+        &self,
+        signed: &RawValue,
+        grant: &ResumeGrant,
+    ) -> Result<HaltReply, BrokerFailure> {
+        let reply: HaltReply = self.call(&Request::Resume { signed }).await?;
+        confirm(!state_of(&reply, grant.environment).halted, reply)
     }
 
     /// `signed` goes to the broker as it is; the broker checks it.
-    pub async fn set_mandate(&self, signed: &RawValue) -> Result<StrategyStatus, BrokerFailure> {
-        self.call(&Request::SetMandate { signed }).await
+    pub async fn set_mandate(
+        &self,
+        signed: &RawValue,
+        grant: &MandateGrant,
+    ) -> Result<StrategyStatus, BrokerFailure> {
+        let set: StrategyStatus = self.call(&Request::SetMandate { signed }).await?;
+        let asked = (&grant.strategy_id, grant.mandate.environment);
+        confirm(set.enabled && (&set.id, set.environment) == asked, set)
     }
 
     pub async fn mandate(
@@ -180,6 +199,21 @@ impl BrokerClient {
     }
 }
 
+fn state_of(reply: &HaltReply, environment: Environment) -> HaltState {
+    match environment {
+        Environment::Simulation => reply.simulation,
+        Environment::Production => reply.production,
+    }
+}
+
+fn confirm<T>(confirmed: bool, reply: T) -> Result<T, BrokerFailure> {
+    if confirmed {
+        Ok(reply)
+    } else {
+        Err(BrokerFailure::Unknown)
+    }
+}
+
 async fn exchange<T: DeserializeOwned>(
     socket: PathBuf,
     uid: u32,
@@ -210,7 +244,7 @@ async fn exchange<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
-    use jarvis_copier_protocol::{BrokerRequest, HaltState};
+    use jarvis_copier_protocol::{BrokerRequest, Mandate};
     use serde_json::{json, Value};
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
@@ -280,7 +314,7 @@ mod tests {
         let resume = signed(json!({"environment": environment, "expected_state_sha256": "ef"}));
         let mandate = signed(json!({
             "strategy_id": "dc-11", "expected_state_sha256": "ef",
-            "mandate": jarvis_copier_protocol::Mandate::with_defaults(
+            "mandate": Mandate::with_defaults(
                 environment, 1, vec!["XAUTUSDT".into()],
             ),
         }));
@@ -371,6 +405,74 @@ mod tests {
         let failure = other.halt(None, true).await.unwrap_err();
         assert_eq!(failure, BrokerFailure::Unreachable);
         assert_eq!(received.recv().await.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_confirm_is_unknown() {
+        use Environment::{Production, Simulation};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("broker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (answers, mut next) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Some(answer) = next.recv().await {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+        });
+        let client = BrokerClient::new(socket, own_uid());
+        let answer = |reply: Value| answers.send(json!({ "ok": reply })).unwrap();
+        let state = |halted, flatten_pending| HaltState {
+            halted,
+            flatten_pending,
+            persisted: true,
+        };
+        let halts = |simulation, production| {
+            answer(json!(HaltReply {
+                simulation,
+                production
+            }));
+        };
+
+        let (on, off) = (state(true, false), state(false, false));
+        for (environment, flatten, confirmed) in [
+            (Some(Simulation), false, true),
+            (Some(Production), false, false),
+            (None, false, false),
+            (Some(Simulation), true, false),
+        ] {
+            halts(on, off);
+            let halted = client.halt(environment, flatten).await;
+            assert_eq!(halted.is_ok(), confirmed, "{environment:?} {flatten}");
+        }
+        let signed = &serde_json::value::to_raw_value(&json!({})).unwrap();
+        for (environment, confirmed) in [(Simulation, false), (Production, true)] {
+            halts(on, off);
+            let grant = ResumeGrant {
+                environment,
+                expected_state_sha256: String::new(),
+            };
+            let resumed = client.resume(signed, &grant).await;
+            assert_eq!(resumed.is_ok(), confirmed, "{environment:?}");
+        }
+        let grant = MandateGrant {
+            strategy_id: "dc-11".to_string().try_into().unwrap(),
+            mandate: Mandate::with_defaults(Simulation, 1, vec!["XAUTUSDT".into()]),
+            expected_state_sha256: String::new(),
+        };
+        for (id, environment, enabled, confirmed) in [
+            ("dc-11", Simulation, true, true),
+            ("dc-11", Simulation, false, false),
+            ("dc-11", Production, true, false),
+            ("dc-12", Simulation, true, false),
+        ] {
+            answer(json!({
+                "id": id, "enabled": enabled, "environment": environment, "expires_at_ms": 1,
+                "mandate_sha256": "", "disabled_reason": null,
+            }));
+            let set = client.set_mandate(signed, &grant).await;
+            assert_eq!(set.is_ok(), confirmed, "{id} {environment:?} {enabled}");
+        }
     }
 
     #[tokio::test]
