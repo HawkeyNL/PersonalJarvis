@@ -813,6 +813,9 @@ async fn main() -> anyhow::Result<()> {
             state.ibkr_status.clone(),
         );
     }
+    if let Some(copier) = &state.copier {
+        jarvis_api::copier::reader::start(state.db.clone(), copier.clone());
+    }
     if let Some(sources) = crypto_sources {
         jarvis_api::crypto::start(
             state.db.clone(),

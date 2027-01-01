@@ -449,3 +449,276 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     }
     Ok(())
 }
+
+/// Poll until `check` gives a value.
+async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
+    what: &str,
+    mut check: impl FnMut() -> F,
+) -> T {
+    for _ in 0..400 {
+        if let Some(value) = check().await {
+            return value;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// The ingest's real server and event ring, without Discord behind it.
+fn real_ingest(dir: &std::path::Path) -> (Arc<jarvis_signal_ingest::gateway::Shared>, Copier) {
+    use jarvis_signal_ingest::{gateway::Shared, server};
+    let socket = dir.join("ingest.sock");
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let shared = Arc::new(Shared::new(None, vec![], dir.into(), false));
+    let listener = server::bind(&socket).unwrap();
+    let never = std::future::pending();
+    tokio::spawn(server::serve(listener, shared.clone(), uid, never));
+    (shared, Copier::new(IngestClient::new(socket, uid)))
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn the_reader_records_links_and_marks_what_it_missed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jarvis_api::copier::{config::Config, reader};
+    use jarvis_signal_ingest::{EventKind, GapReason, Message, Snowflake};
+
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    let ns = format!("copier_reader_{}", Uuid::now_v7().simple());
+    jarvis_store::testing::use_scratch(&db, ns, "core").await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let dir = tempfile::tempdir()?;
+    let (ingest, copier) = real_ingest(dir.path());
+    let copier = Arc::new(copier);
+    let mut on = state(db.clone(), None).await;
+    on.copier = Some(copier.clone());
+    let app = build_router(on);
+    let signing = SigningKey::from_bytes(&rand::random());
+    let (token, _) = enroll_login(&app, &signing).await;
+
+    // Channel 11 gets an approved version, 12 only a draft.
+    let document = Config::parse(&config("XAUTUSDT").to_string())?.canonical()?;
+    for channel in ["11", "12"] {
+        let draft = store::Draft {
+            channel_id: channel.into(),
+            guild_id: "1".into(),
+            name: "signals".into(),
+            parent_version: None,
+            author: store::Author::Owner,
+            config: document.clone(),
+            changed_by: "test".into(),
+        };
+        store::insert_version(&db, &draft).await?;
+    }
+    let running = reader::start(db.clone(), copier.clone());
+    let me = Request::builder()
+        .uri("/v1/auth/me")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())?;
+    let me = json_body(app.clone().oneshot(me).await?).await;
+    let id = |key: &str| -> Uuid { me[key].as_str().unwrap().parse().unwrap() };
+    let now = OffsetDateTime::now_utc();
+    let approval = CopierConfigApproval {
+        request_id: Uuid::now_v7(),
+        nonce_hex: hex::encode(rand::random::<[u8; 32]>()),
+        user_id: id("user_id"),
+        device_id: id("device_id"),
+        issued_at: now.unix_timestamp(),
+        expires_at: now.unix_timestamp() + 120,
+        operation: ConfigOperation::new(
+            "11".into(),
+            1,
+            document.as_bytes(),
+            hex::encode(sha2::Sha256::digest(b"")),
+        ),
+    };
+    let signature = hex::encode(signing.sign(&approval.message()?).to_bytes());
+    let signed = approval.signed_request(&signature)?;
+    let route = ("POST", "/channels/11/approve");
+    assert_eq!(
+        call(&app, &token, route, Some(signed)).await.0,
+        StatusCode::OK
+    );
+
+    // The ingest follows the active channel, whose gap was saved first and
+    // ends later than the call can take.
+    let followed = |ingest: &Arc<jarvis_signal_ingest::gateway::Shared>| {
+        let ids = ingest.channels.borrow();
+        ids.iter()
+            .map(|channel| channel.channel_id.to_string())
+            .collect::<Vec<_>>()
+    };
+    eventually("channel 11 is followed", || async {
+        (followed(&ingest) == ["11"]).then_some(())
+    })
+    .await;
+    #[derive(serde::Deserialize, Debug)]
+    struct SavedGap {
+        seq: u64,
+        #[serde(with = "time::serde::rfc3339")]
+        at: OffsetDateTime,
+    }
+    let gap = || async {
+        let mut found = db
+            .query("SELECT seq, at FROM copier_gaps WHERE record::id(id) = '11'")
+            .await
+            .and_then(|r| r.check())
+            .unwrap();
+        let mut found: Vec<SavedGap> = found.take_serde(0).unwrap();
+        found.pop()
+    };
+    let added = gap().await.ok_or("no gap")?;
+    assert!(added.at > now + time::Duration::seconds(9), "{added:?}");
+
+    // Posted well after that gap.
+    let snowflake = |id: u64| Snowflake::try_from(id.to_string()).unwrap();
+    let message = |id: u64, author: u64, content: &str| Message {
+        message_id: snowflake(id),
+        channel_id: snowflake(11),
+        guild_id: snowflake(1),
+        author_id: Some(snowflake(author)),
+        content: Some(content.into()),
+        content_truncated: false,
+        reply_to: None,
+        forwarded: false,
+        created_at_ms: (now.unix_timestamp() + 60 + id as i64) * 1000,
+        edited_at_ms: None,
+        has_attachments: Some(false),
+    };
+    const MOVE: &str = "sl to entry";
+    let handled = |seq: u64| {
+        let db = &db;
+        async move {
+            eventually(&format!("seq {seq} is handled"), || async {
+                let cursor = store::cursor(db).await.unwrap()?;
+                (cursor.seq == seq).then_some(cursor)
+            })
+            .await
+        }
+    };
+    let signal = |id: &'static str| {
+        let db = &db;
+        async move { store::signal(db, id).await.unwrap() }
+    };
+    let link = |id: &'static str| {
+        let signal = signal(id);
+        async move {
+            let signal = signal.await.expect("a stored signal").signal;
+            (signal.target_message_id, signal.reason)
+        }
+    };
+    let to = |entry: &str| (Some(entry.to_string()), None);
+    let none = |reason: &str| (None, Some(reason.to_string()));
+    let hub = &ingest.hub;
+
+    hub.publish(EventKind::Create, false, message(21, 31, SECRET_TEXT));
+    hub.publish(EventKind::Create, false, message(22, 99, SECRET_TEXT));
+    hub.publish(EventKind::Create, false, message(23, 31, MOVE));
+    // An edit that names no author, and a gap in another channel.
+    hub.publish(
+        EventKind::Update,
+        false,
+        Message {
+            author_id: None,
+            edited_at_ms: Some(now.unix_timestamp() * 1000 + 90_000),
+            ..message(21, 31, "never mind")
+        },
+    );
+    hub.gap(GapReason::BackfillIncomplete, snowflake(12));
+    hub.publish(EventKind::Create, false, message(24, 31, MOVE));
+    handled(6).await;
+    let entry = signal("21").await.ok_or("no entry")?;
+    assert_eq!(entry.kind, store::SignalKind::Entry);
+    assert_eq!((entry.signal.seq, entry.signal.config_version), (1, 1));
+    assert!(entry.edit_outcome.is_some());
+    assert_eq!(signal("22").await, None);
+    assert_eq!(link("23").await, to("21"));
+    assert_eq!(link("24").await, to("21"));
+
+    // A gap in this channel: only a reply still finds the entry.
+    hub.gap(GapReason::Undecodable, snowflake(11));
+    hub.publish(EventKind::Create, false, message(25, 31, MOVE));
+    hub.publish(
+        EventKind::Create,
+        false,
+        Message {
+            reply_to: Some(snowflake(21)),
+            ..message(26, 31, MOVE)
+        },
+    );
+    handled(9).await;
+    assert_eq!(link("25").await, none("gap"));
+    assert_eq!(link("26").await, to("21"));
+
+    // A message the database refuses is skipped after a few tries, as a gap.
+    db.query(
+        "DEFINE EVENT refuse ON copier_signals WHEN record::id($after.id) = '28' \
+         THEN { THROW 'refused' }",
+    )
+    .await?
+    .check()?;
+    hub.publish(EventKind::Create, false, message(27, 31, SECRET_TEXT));
+    hub.publish(EventKind::Create, false, message(28, 31, SECRET_TEXT));
+    hub.publish(EventKind::Create, false, message(29, 31, MOVE));
+    handled(12).await;
+    assert_eq!(signal("28").await, None);
+    assert_eq!(link("29").await, none("gap"));
+
+    // What arrives while Core is down is read afterwards, once.
+    running.abort();
+    hub.publish(EventKind::Create, false, message(30, 31, SECRET_TEXT));
+    hub.publish(EventKind::Create, false, message(31, 31, MOVE));
+    let running = reader::start(db.clone(), copier.clone());
+    handled(14).await;
+    assert_eq!(link("31").await, to("30"));
+
+    // Stopped: no longer followed, and a late message leaves a gap.
+    let stop = ("DELETE", "/channels/11");
+    assert_eq!(call(&app, &token, stop, None).await.0, StatusCode::OK);
+    eventually("no channel is followed", || async {
+        followed(&ingest).is_empty().then_some(())
+    })
+    .await;
+    hub.publish(EventKind::Create, false, message(32, 31, SECRET_TEXT));
+    let before = handled(15).await;
+    assert_eq!(signal("32").await, None);
+    assert_eq!(gap().await.ok_or("no gap")?.seq, 15);
+
+    // Another run of the ingest: a gap for every channel, and its list is
+    // brought up to date again.
+    running.abort();
+    db.query("UPDATE copier_channels SET active_version = 1 WHERE record::id(id) = '11'")
+        .await?
+        .check()?;
+    let second = tempfile::tempdir()?;
+    let (ingest, copier) = real_ingest(second.path());
+    ingest
+        .hub
+        .publish(EventKind::Create, false, message(33, 31, MOVE));
+    let running = reader::start(db.clone(), Arc::new(copier));
+    let after = eventually("the new run is read", || async {
+        let cursor = store::cursor(&db).await.unwrap()?;
+        (cursor.instance_id == ingest.hub.instance_id && cursor.seq == 1).then_some(cursor)
+    })
+    .await;
+    assert!(after.last_gap_at > before.last_gap_at);
+    assert_eq!(followed(&ingest), ["11"]);
+    assert_eq!(link("33").await, none("gap"));
+    running.abort();
+
+    let mut stored = db
+        .query("SELECT VALUE outcome + (edit_outcome ?? '') FROM copier_signals")
+        .await?
+        .check()?;
+    let stored: Vec<String> = stored.take_serde(0)?;
+    assert!(!stored
+        .iter()
+        .any(|t| t.contains(SECRET_TEXT) || t.contains("never mind")));
+    Ok(())
+}

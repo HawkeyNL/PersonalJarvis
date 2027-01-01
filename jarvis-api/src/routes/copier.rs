@@ -467,7 +467,7 @@ pub(crate) async fn approve(
     Path(id): Path<String>,
     Json(req): Json<SignedApproval>,
 ) -> ApiResult {
-    enabled(&state)?;
+    let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let approved = config::approve(
@@ -479,6 +479,8 @@ pub(crate) async fn approve(
         OffsetDateTime::now_utc(),
     );
     let approved = tokio::time::timeout(DB_TIMEOUT, approved).await;
+    // Also after a timeout, which may have been stored.
+    copier.channels_changed();
     let outcome = match &approved {
         Ok(Ok(())) => "approved",
         Ok(Err(ApprovalError::Denied)) => "denied",
@@ -511,11 +513,12 @@ pub(crate) async fn deactivate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    enabled(&state)?;
+    let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let device = authed.device.id.to_string();
     let stopped = bounded(store::deactivate(&state.db, &id, &device), store_failure).await;
+    copier.channels_changed();
     record_security_event(
         &state,
         Some(authed.device.id),
