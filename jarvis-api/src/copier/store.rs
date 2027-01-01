@@ -410,17 +410,25 @@ pub async fn insert_version(db: &Database, draft: &Draft) -> Result<u32> {
 }
 
 /// The newest versions of a channel, newest first, without the documents.
-pub async fn versions(db: &Database, channel_id: &str, limit: usize) -> Result<Vec<Version>> {
-    rows(
+/// `active` is always one of them, however old it is: an approval names it.
+pub async fn versions(
+    db: &Database,
+    channel_id: &str,
+    active: Option<u32>,
+    limit: usize,
+) -> Result<Vec<Version>> {
+    let mut versions: Vec<Version> = rows(
         db,
         &format!(
-            "SELECT version, parent_version, author, config_sha256, created_at \
-             FROM copier_configs WHERE channel_id = $channel \
-             ORDER BY version DESC LIMIT {limit}"
+            "SELECT version, parent_version, author, config_sha256, created_at, \
+             version = $active AS is_active FROM copier_configs WHERE channel_id = $channel \
+             ORDER BY is_active DESC, version DESC LIMIT {limit}"
         ),
-        json!({"channel": channel_id}),
+        json!({"channel": channel_id, "active": active}),
     )
-    .await
+    .await?;
+    versions.sort_by_key(|version| std::cmp::Reverse(version.version));
+    Ok(versions)
 }
 
 pub async fn config(db: &Database, channel_id: &str, version: u32) -> Result<Option<Config>> {
@@ -914,7 +922,7 @@ mod tests {
             ..draft("11", "[2]")
         };
         assert_eq!(insert_version(&db, &second).await?, 2);
-        let listed = versions(&db, "11", MAX_VERSIONS).await?;
+        let listed = versions(&db, "11", None, MAX_VERSIONS).await?;
         assert_eq!(
             listed
                 .iter()
