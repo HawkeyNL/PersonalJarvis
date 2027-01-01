@@ -892,7 +892,14 @@ impl Trader<'_> {
             .state()
             .strategies
             .contains_key(&request.strategy_id);
-        if !known {
+        // The mandates are gone after a reset of the state, which must not
+        // leave a trade without its follow-ups: it holds its own settings.
+        let has_trade = || {
+            let ledger = self.desk.ledger();
+            let mut trades = ledger.ledger().trades.iter();
+            trades.any(|trade| trade.is_open() && trade.strategy_id == request.strategy_id)
+        };
+        if !known && !has_trade() {
             return Err(BrokerError::UnknownStrategy);
         }
         if !self.desk.is_reconciled() {

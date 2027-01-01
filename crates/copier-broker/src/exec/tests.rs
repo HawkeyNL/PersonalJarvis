@@ -3545,6 +3545,71 @@ async fn a_ledger_that_is_too_new_is_kept_for_the_newer_broker() {
     assert!(rig.fake().positions.is_empty());
 }
 
+impl Rig {
+    /// The state file with a setting of a newer broker in the mandate.
+    fn with_newer_mandate(&self) {
+        let path = self.dir.path().join("state-simulation.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["strategies"]["alpha"]["mandate"]["trailing_stop_pct"] = json!("1");
+        fs::write(&path, state.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pending_flatten_survives_an_older_broker() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.passes(2).await;
+    rig.halt(true);
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let ours = fs::read(&path).unwrap();
+    let mut newer: Value = serde_json::from_slice(&ours).unwrap();
+    newer["requires"] = json!(["hedges"]);
+    fs::write(&path, newer.to_string()).unwrap();
+    rig.with_newer_mandate();
+
+    (rig.store, rig.desk) = load(rig.dir.path());
+    {
+        let store = lock(&rig.store);
+        assert!(store.simulation.was_reset() && rig.desk.ledger_too_new);
+        let halt = store.simulation.halt_state();
+        assert!(halt.halted && halt.flatten_pending);
+    }
+
+    // The newer one again.
+    fs::write(&path, &ours).unwrap();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!lock(&rig.store).simulation.was_reset());
+    rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty());
+}
+
+#[tokio::test]
+async fn a_trade_is_followed_after_its_mandate_is_gone() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.passes(2).await;
+    rig.with_newer_mandate();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    rig.passes(2).await;
+    rig.assert_covered();
+    assert!(!lock(&rig.store).simulation.halt_state().flatten_pending);
+
+    let unknown = Some(BrokerError::UnknownStrategy);
+    assert_eq!(rig.open(&market("2")).await.err(), unknown);
+    let mut other = reply("3", Action::CloseAll);
+    other.strategy_id = StrategyId::try_from("beta".to_string()).unwrap();
+    assert_eq!(rig.follow(&other).await.err(), unknown);
+
+    let stop = reply("4", Action::UpdateSl(d("49500")));
+    assert_eq!(rig.applied(&stop).await, []);
+    assert_eq!(rig.trade().stop_loss, d("49500"));
+    assert_eq!(rig.applied(&reply("5", Action::CloseAll)).await, []);
+    rig.until_closed().await;
+    assert!(rig.fake().positions.is_empty());
+    assert_eq!(rig.count("POST order"), 1);
+}
+
 #[tokio::test]
 async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
     let mut rig = Rig::new(|_| {}).await;
@@ -3573,7 +3638,8 @@ async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
 /// field merely informs. Two other changes need care as well, because an older
 /// broker takes them for damage and sets the file aside, with the open trades:
 /// removing a field that it requires, and relaxing a limit of `is_valid`, such
-/// as more than `MAX_TRADES` trades. Raise `SCHEMA_VERSION` for those.
+/// as more than `MAX_TRADES` trades. Raise `SCHEMA_VERSION` for those. This
+/// test does not see a field with `skip_serializing_if` unless it is set here.
 #[test]
 fn every_field_of_the_ledger_is_listed_here() {
     let mut trade = trade_of();
