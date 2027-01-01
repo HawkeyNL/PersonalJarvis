@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jarvis_copier_protocol::{
-    BrokerError, EnvironmentStatus, FollowupReply, MessageId, OpenReply, OpenRequest, StrategyId,
-    TradeIssue, TradePhase, TradeReply, TradeStatus,
+    BrokerError, EnvironmentStatus, FollowupReply, Issue, MessageId, OpenReply, OpenRequest,
+    StrategyId, TradeIssue, TradePhase, TradeReply, TradeStatus,
 };
 use jarvis_signal_template::Intent;
 use jarvis_store::Database;
@@ -928,6 +928,9 @@ impl Keeper {
         for (index, (environment, reported)) in accounts.into_iter().enumerate() {
             self.check_halt(index, environment, reported);
         }
+        if let Some(status) = &status {
+            self.check_signers(&status.issues);
+        }
         for (environment, reported) in accounts {
             if let Some(reported) = reported {
                 self.find_unknown(environment, reported).await?;
@@ -979,6 +982,17 @@ impl Keeper {
                 false => CopierAlert::HaltUnanswered,
             };
             self.tell(alert, &about);
+        }
+    }
+
+    /// The broker disabled or halted what a revoked device had signed.
+    fn check_signers(&mut self, issues: &[Issue]) {
+        let alert = CopierAlert::SignerNotTrusted;
+        if issues.contains(&Issue::SignerNotTrusted) {
+            self.tell(alert, "");
+        } else {
+            // Later it is news again.
+            self.told.remove(&(alert, String::new()));
         }
     }
 
@@ -1209,6 +1223,20 @@ pub(super) mod tests {
             keeper.send_due().await;
             assert_eq!(keeper.due.len(), 2);
             assert_eq!(keeper.without_phones, [CopierAlert::HaltUnanswered].into());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signer_that_is_not_trusted_is_told_once() {
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        for (issue, told) in [
+            (Issue::SignerNotTrusted, true),
+            (Issue::SignerNotTrusted, false),
+            (Issue::StateReset, false),
+            (Issue::SignerNotTrusted, true),
+        ] {
+            keeper.check_signers(&[issue]);
+            assert_eq!(keeper.due.remove(&CopierAlert::SignerNotTrusted), told);
         }
     }
 

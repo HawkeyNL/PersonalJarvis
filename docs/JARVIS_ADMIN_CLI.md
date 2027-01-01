@@ -856,11 +856,27 @@ its key is no longer trusted by the brokers.
 The copier broker reads the pinned keys once when it starts. After `revoke`
 or `trust --replace` changes the file, the CLI restarts that broker with
 `systemctl try-restart jarvis-copier-broker.service` if the unit is
-installed, so the old key stops verifying at once. If only the restart
+installed, so the old key stops verifying at once. At that start the broker also
+looks at what was signed before: trading limits signed with a key that is no
+longer pinned are disabled, and an account is halted when its last resume was
+signed with one. Waiting entry orders are cancelled. Nothing is closed: open
+trades keep their stop-loss and are still followed. The status shows
+`signer_not_trusted` and you get one alert. Sign the limits again and resume
+with a trusted device to go on. When the list of keys is empty or cannot be read
+(`trusted_keys_missing`), the broker opens nothing and cancels waiting entries,
+but disables nothing. If only the restart
 fails, the CLI says that the key change itself succeeded and prints
 systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
 Adding a key (`trust`, `approve`) does not restart it; the key is used
 after the broker's next start.
+
+So after you lost your only device, in this order:
+
+1. `sudo jarvis devices revoke <old-device-uuid>`
+2. `sudo jarvis devices trust <new-device-uuid>`, once the new device is paired.
+3. `sudo systemctl restart jarvis-copier-broker.service`. Without this the broker
+   refuses what the new device signs.
+4. Sign the trading limits again in the app, and then the resume.
 
 A device paired through the app (approved from another signed-in device) or
 activated with a first-device activation code is not pinned automatically.
