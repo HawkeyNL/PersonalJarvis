@@ -6,9 +6,9 @@
 //! environment halted.
 //!
 //! For the owner:
-//! - Flatten before going back to an older broker. It refuses a ledger with
-//!   fields it does not know, sets it aside and starts empty and halted, so
-//!   it does not watch the trades that were open.
+//! - Flatten before going back to an older broker. When the ledger has
+//!   something it would misunderstand, it leaves the file alone and starts
+//!   halted, so it does not watch the trades that are open.
 //! - After restoring a ledger from a backup, remove `complete_since_ms` from
 //!   the file before the start, and compare WEEX with Status by hand. The
 //!   backup lacks what happened after it, and its `complete_since_ms` would
