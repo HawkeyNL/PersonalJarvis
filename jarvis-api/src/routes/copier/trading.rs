@@ -66,6 +66,8 @@ fn outcome<T>(result: &Result<T, BrokerFailure>, done: &'static str) -> &'static
         Ok(_) => done,
         Err(BrokerFailure::Unreachable) => "unreachable",
         Err(BrokerFailure::Unknown | BrokerFailure::TimedOut) => "unknown",
+        // Also given when the broker's task crashed, and a halt is raised by then.
+        Err(BrokerFailure::Refused(BrokerError::StateUnavailable)) => "unknown",
         Err(BrokerFailure::Refused(_)) => "refused",
     }
 }
@@ -358,6 +360,13 @@ async fn reader_part(state: &AppState) -> (Option<Value>, Option<&'static str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audit_says_refused_only_when_nothing_was_done() {
+        let of = |error| outcome::<()>(&Err(BrokerFailure::Refused(error)), "halted");
+        assert_eq!(of(BrokerError::StateUnavailable), "unknown");
+        assert_eq!(of(BrokerError::EnvironmentNotEnabled), "refused");
+    }
 
     #[test]
     fn what_is_used_is_a_share_of_the_equity() {
