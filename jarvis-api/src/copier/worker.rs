@@ -756,9 +756,14 @@ impl Keeper {
             [CopierAlert::ApprovalRevoked, CopierAlert::ApprovalInvalid];
         self.told
             .retain(|(alert, about)| !ALERTS.contains(alert) || channels.contains_key(about));
-        for (channel, versions) in channels {
+        for (channel, mut versions) in channels {
             let active = async { ApprovedConfig::load(&db, &channel).await.map(drop) };
             let mut checks = vec![bounded_check(active).await];
+            if checks[0] == Err(Some(CopierAlert::ApprovalRevoked)) {
+                // The reader needs it as well, to tell a new entry.
+                let active = bounded(store::channel(&db, &channel)).await?;
+                versions.extend(active.and_then(|channel| channel.active_version));
+            }
             for version in versions {
                 let exit = async { ExitConfig::load(&db, &channel, version).await.map(drop) };
                 checks.push(bounded_check(exit).await);

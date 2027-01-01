@@ -453,7 +453,9 @@ impl Sender {
         use FollowupAlert as Alert;
         let reason = row.reason.as_deref().unwrap_or_default();
         // A change of an entry itself matters only for a trade of it.
+        let cancels = row.request.actions.contains(&Action::Cancel);
         match (row.request.link, reason) {
+            (Link::Edit, "target_not_traded") if cancels => return Ok(None),
             (Link::Edit, "target_not_traded") => return Ok(Some(Alert::EntryNotSent)),
             (Link::Delete, "target_not_traded") | (Link::Edit | Link::Delete, "no_open_trade") => {
                 return Ok(None)
@@ -467,6 +469,9 @@ impl Sender {
                 Some(Alert::Unconfirmed)
             }
             ("applied" | "handled", issue) if !issue.is_empty() => Some(Alert::LeftOut),
+            ("applied" | "handled", _) if cancels && row.request.link == Link::Edit => {
+                Some(Alert::EntryCancelled)
+            }
             ("handled", _) => {
                 // These are never left out.
                 let sure = |action: &Action| matches!(action, Action::CloseAll | Action::Cancel);
