@@ -30,6 +30,8 @@ jobs:
       - run: cargo test --all
       - name: SurrealDB persistence security tests
         run: |
+          # Fail a command whose name filter matches no test.
+          cargo() { bash scripts/ci/require-tests.sh cargo "$@"; }
           docker run --detach --rm --name jarvis-surreal-test -p 127.0.0.1:8000:8000 \
             surrealdb/surrealdb@sha256:815b6c5014bba3d4056cceae3f2cd5bfe0264fb55033ee2298978a190b91d56e start --bind 0.0.0.0:8000 --user root --pass test-root-password memory
           # Migrations also run on SurrealKV, the production engine, which
