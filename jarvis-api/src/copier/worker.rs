@@ -440,14 +440,14 @@ impl Desk {
         Ok(())
     }
 
-    /// Whether the alert is on its way. Not while it is unknown whose phones
-    /// it is for.
-    async fn alert(&self, alert: CopierAlert) -> bool {
+    /// Whether the alert is on its way, `None` while it is unknown whose
+    /// phones it is for.
+    async fn alert(&self, alert: CopierAlert) -> Option<bool> {
         let event = NotifyEvent::Copier(alert);
         match timeout(LOAD_LIMIT, jarvis_identity::first_user(&self.db)).await {
-            Ok(Ok(Some(owner))) => self.notifier.notify_user(event, owner.id),
-            Ok(Ok(None)) => self.notifier.notify(event),
-            Ok(Err(_)) | Err(_) => false,
+            Ok(Ok(Some(owner))) => Some(self.notifier.notify_user(event, owner.id)),
+            Ok(Ok(None)) => Some(self.notifier.notify(event)),
+            Ok(Err(_)) | Err(_) => None,
         }
     }
 }
@@ -474,8 +474,12 @@ struct Keeper {
     /// Alerts that are not on their way yet. One covers every row it is about.
     // ponytail: in memory, so a crash in the minute they can wait loses them.
     due: BTreeSet<CopierAlert>,
+    /// Those of them that went out without the owner's phones.
+    without_phones: BTreeSet<CopierAlert>,
     /// Since when a halt of an account is not known to be finished.
     halting_since: [Option<Instant>; 2],
+    /// Whether the broker said that the account is halted.
+    halted: [bool; 2],
     silent_since: Option<Instant>,
     compared: Option<Instant>,
 }
@@ -488,7 +492,9 @@ impl Keeper {
             stops: HashMap::new(),
             told: BTreeSet::new(),
             due: BTreeSet::new(),
+            without_phones: BTreeSet::new(),
             halting_since: [None; 2],
+            halted: [false; 2],
             silent_since: None,
             compared: None,
         }
@@ -507,17 +513,39 @@ impl Keeper {
                 }
                 Err(_) => {}
             }
-            for alert in self.due.clone() {
-                // The notifier takes one of a kind per minute.
-                if self.desk.alert(alert).await {
-                    self.due.remove(&alert);
-                }
-            }
+            self.send_due().await;
             // Once the owner knows, there is no hurry any more.
             let limit = self.limits.unconfirmed;
             let hurry = self.stops.values().any(|s| s.since.elapsed() <= limit);
             let pause = if hurry { STOP_ROUND } else { ROUND };
             let _ = timeout(pause, self.desk.copier.attention.notified()).await;
+        }
+    }
+
+    async fn send_due(&mut self) {
+        for alert in self.due.clone() {
+            match self.desk.alert(alert).await {
+                Some(true) => {
+                    self.due.remove(&alert);
+                    self.without_phones.remove(&alert);
+                }
+                // The notifier takes one of a kind per minute.
+                Some(false) => {}
+                // A halt does not wait for the database: once without the
+                // phones, which still get it later.
+                None => {
+                    let halt = matches!(
+                        alert,
+                        CopierAlert::HaltUnconfirmed | CopierAlert::HaltUnanswered
+                    );
+                    if halt
+                        && !self.without_phones.contains(&alert)
+                        && self.desk.notifier.notify(NotifyEvent::Copier(alert))
+                    {
+                        self.without_phones.insert(alert);
+                    }
+                }
+            }
         }
     }
 
@@ -673,11 +701,13 @@ impl Keeper {
 
     /// Look at the broker's own list of trades, of both accounts.
     async fn compare(&mut self) -> Result<(), ReadError> {
-        if self.desk.copier.halt_asked.swap(false, Ordering::AcqRel) {
+        let asked = self.desk.copier.halt_asked.swap(0, Ordering::AcqRel);
+        if asked > 0 {
             // Until the broker says otherwise, also when it says nothing.
             for since in &mut self.halting_since {
                 since.get_or_insert_with(Instant::now);
             }
+            self.halted = [asked > 1; 2];
             self.compared = None;
         }
         // Every round until the halt is finished or the owner knows.
@@ -722,6 +752,9 @@ impl Keeper {
     ) {
         let about = format!("{environment:?}");
         let since = &mut self.halting_since[index];
+        if let Some(account) = reported {
+            self.halted[index] = account.halted;
+        }
         match reported {
             Some(account)
                 if account.halted
@@ -732,13 +765,18 @@ impl Keeper {
             }
             Some(_) => {
                 *since = None;
-                let told = (CopierAlert::HaltUnconfirmed, about.clone());
-                self.told.remove(&told);
+                for alert in [CopierAlert::HaltUnconfirmed, CopierAlert::HaltUnanswered] {
+                    self.told.remove(&(alert, about.clone()));
+                }
             }
             None => {}
         }
         if since.is_some_and(|at| at.elapsed() > self.limits.unconfirmed) {
-            self.tell(CopierAlert::HaltUnconfirmed, &about);
+            let alert = match self.halted[index] {
+                true => CopierAlert::HaltUnconfirmed,
+                false => CopierAlert::HaltUnanswered,
+            };
+            self.tell(alert, &about);
         }
     }
 
@@ -804,7 +842,16 @@ mod tests {
     #[tokio::test]
     async fn an_alert_waits_until_the_owner_is_known() {
         // The database does not answer.
-        assert!(!desk().alert(CopierAlert::OutcomeLost).await);
+        assert_eq!(desk().alert(CopierAlert::OutcomeLost).await, None);
+
+        // A halt goes out without the phones, and stays for them.
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        keeper.due = [CopierAlert::OutcomeLost, CopierAlert::HaltUnanswered].into();
+        for _ in 0..2 {
+            keeper.send_due().await;
+            assert_eq!(keeper.due.len(), 2);
+            assert_eq!(keeper.without_phones, [CopierAlert::HaltUnanswered].into());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -853,12 +900,17 @@ mod tests {
 
         // Asked for, and the broker never answers.
         assert!(keeper.compare().await.is_ok());
-        keeper.desk.copier.halt_asked();
+        keeper.desk.copier.halt_asked(false);
         assert!(keeper.compare().await.is_ok());
         assert!(keeper.due.is_empty());
         tokio::time::advance(soon * 2).await;
         assert!(keeper.compare().await.is_ok());
-        assert!(keeper.due.contains(&HALT));
+        assert_eq!(keeper.due, [CopierAlert::HaltUnanswered].into());
+        // The broker said it halted, and then nothing any more.
+        keeper.due.clear();
+        keeper.desk.copier.halt_asked(true);
+        assert!(keeper.compare().await.is_ok());
+        assert_eq!(keeper.due, [HALT].into());
     }
 
     fn at(seconds: i64) -> OffsetDateTime {

@@ -91,7 +91,7 @@ pub(crate) async fn halt(
     finish(async move {
         let halted = broker.halt(req.environment, req.flatten).await;
         if let Some(copier) = &state.copier {
-            copier.halt_asked();
+            copier.halt_asked(halted.is_ok());
         }
         let unsaved = |reply: &HaltReply| {
             let asked = broker::asked(reply, req.environment);

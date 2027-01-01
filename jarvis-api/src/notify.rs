@@ -77,6 +77,8 @@ pub enum CopierAlert {
     StopUnconfirmed,
     /// The same after a halt, or a position is still to be closed.
     HaltUnconfirmed,
+    /// A halt was asked, and the broker has not said that it halted.
+    HaltUnanswered,
     /// A device was revoked while an entry was leaving.
     RevokedUnsettled,
     /// A trade is no longer in the broker's ledger.
@@ -138,6 +140,7 @@ impl NotifyEvent {
             // Each on its own, so one never hides another.
             Self::Copier(CopierAlert::StopUnconfirmed) => "copier_stop",
             Self::Copier(CopierAlert::HaltUnconfirmed) => "copier_halt",
+            Self::Copier(CopierAlert::HaltUnanswered) => "copier_halt_asked",
             Self::Copier(CopierAlert::RevokedUnsettled) => "copier_revoked",
             Self::Copier(CopierAlert::TradeGone) => "copier_gone",
             Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
@@ -245,6 +248,9 @@ impl NotifyEvent {
                     }
                     CopierAlert::HaltUnconfirmed => {
                         "The copier was halted, but it is not confirmed that all waiting entry orders are gone and all positions to be closed are closed. Check them on the exchange."
+                    }
+                    CopierAlert::HaltUnanswered => {
+                        "A halt was asked, but the copier broker has not confirmed it. Entry orders may still be waiting. Check the exchange, and halt again."
                     }
                     CopierAlert::RevokedUnsettled => {
                         "A device was revoked, but one copied trade that was being sent may still open. Check the copier, or halt it."
