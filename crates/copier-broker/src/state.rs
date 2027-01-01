@@ -410,7 +410,7 @@ impl EnvStore {
         self.state.halt.halted && self.state.halt.resumed_by.is_some()
     }
 
-    /// The state was reset at start.
+    /// The state was reset at start, and the owner did not resume since.
     pub fn was_reset(&self) -> bool {
         self.reset
     }
@@ -472,6 +472,8 @@ impl EnvStore {
             self.settle(now);
             return Err(BrokerError::StateChanged);
         }
+        // The owner has started again after it.
+        self.reset = false;
         Ok(self.halt_state())
     }
 
@@ -909,7 +911,15 @@ mod tests {
         // A state that is gone while there is a ledger was lost.
         fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
         fs::write(dir.path().join("ledger-simulation.json"), b"{}").unwrap();
-        assert!(open(dir.path()).was_reset());
+        let mut store = open(dir.path());
+        assert!(store.was_reset());
+        // Until the owner resumes; a later halt does not bring it back.
+        let (key, device_id, keys) = device();
+        let resume = sign(&key, device_id, resume_grant(&store), now());
+        assert!(store.resume(&resume, None, now()).is_err() && store.was_reset());
+        store.resume(&resume, Some(&keys), now()).unwrap();
+        store.halt(false, now());
+        assert!(store.state().halt.halted && !store.was_reset());
     }
 
     #[test]

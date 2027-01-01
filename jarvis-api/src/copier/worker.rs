@@ -934,7 +934,7 @@ impl Keeper {
         for (environment, reported) in accounts {
             if let Some(reported) = reported {
                 self.check_reset(environment, reported);
-                self.check_released(reported);
+                self.check_released(environment, reported);
                 self.find_unknown(environment, reported).await?;
             }
         }
@@ -987,8 +987,7 @@ impl Keeper {
         }
     }
 
-    /// The broker says it until its next start, and the owner has seen it once
-    /// he resumed.
+    /// The broker says it until the owner resumes, or until its next start.
     fn check_reset(&mut self, environment: Environment, reported: &EnvironmentStatus) {
         let about = format!("{environment:?}");
         if !reported.reset {
@@ -1002,10 +1001,11 @@ impl Keeper {
     /// The broker does not touch a trade that the owner ended, so only he can
     /// act on what shows up later. Told once for each trade, because the issue
     /// can come and go.
-    fn check_released(&mut self, reported: &EnvironmentStatus) {
+    fn check_released(&mut self, environment: Environment, reported: &EnvironmentStatus) {
         for trade in &reported.trades {
             if trade.issue == Some(TradeIssue::AppearedAfterRelease) {
-                self.tell(CopierAlert::AppearedAfterRelease, trade.message_id.as_str());
+                let about = format!("{environment:?} {}", trade.message_id.as_str());
+                self.tell(CopierAlert::AppearedAfterRelease, &about);
             }
         }
     }
@@ -1340,18 +1340,31 @@ pub(super) mod tests {
         // Of a trade that the owner ended, something shows up once.
         const APPEARED: CopierAlert = CopierAlert::AppearedAfterRelease;
         let mut released = account(true, false, false);
-        for (issue, told) in [
-            (None, false),
-            (Some(TradeIssue::AppearedAfterRelease), true),
-            (None, false),
-            (Some(TradeIssue::AppearedAfterRelease), false),
+        for (environment, issue, told) in [
+            (Environment::Simulation, None, false),
+            (
+                Environment::Simulation,
+                Some(TradeIssue::AppearedAfterRelease),
+                true,
+            ),
+            (Environment::Simulation, None, false),
+            (
+                Environment::Simulation,
+                Some(TradeIssue::AppearedAfterRelease),
+                false,
+            ),
+            (
+                Environment::Production,
+                Some(TradeIssue::AppearedAfterRelease),
+                true,
+            ),
         ] {
             (released.trades[0].phase, released.trades[0].issue) = (TradePhase::Closed, issue);
-            keeper.check_released(&released);
+            keeper.check_released(environment, &released);
             assert_eq!(keeper.due.remove(&APPEARED), told);
         }
 
-        // So is a reset of an account, until the broker started again.
+        // So is a reset of an account, until the broker reports none.
         for (environment, reset, halted, told) in [
             (Environment::Simulation, false, true, false),
             (Environment::Simulation, true, true, true),
