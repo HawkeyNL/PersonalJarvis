@@ -1059,11 +1059,50 @@ grep -Fq 'use --version v10.1.2' "$fixture_dir/stage-same.err"
 
 # Every newly supported target stages; the default (newest) target also runs
 # the full stage-then-migrate flow below.
-for target in 22 23 24 25; do
+for target in 22 23 24 25 28 29 30; do
     prepare_migration_candidate v10.1.1 "$same_migrations" "$target"
     run_updater --stage v10.1.1
     rm -rf -- /opt/jarvis/releases/v10.1.1
 done
+
+# Schema-only migrations after the engine switch (contract version 1, targets
+# 28-30). The updater and the unit manager each refuse every other
+# combination: the updater's own predicate is loaded here, because the unit
+# manager's artifact check would otherwise refuse the release before it.
+prepare_migration_candidate v10.1.1 "$same_migrations" 28
+run_updater --stage v10.1.1
+schema_only_release=/opt/jarvis/releases/v10.1.1
+eval "$(sed -n -e "/^readonly migration_jq='/,/;'\$/p" -e '/^candidate_migration_supported() {$/,/^}$/p' "$updater")"
+current_schema_sha256=$same_migrations
+candidate_migration_supported "$schema_only_release/release.json"
+cp "$schema_only_release/release.json" "$fixture_dir/schema-only-release.json"
+engine_change='{from_image: ("surrealdb/surrealdb@sha256:" + "d" * 64), to_image: ("surrealdb/surrealdb@sha256:" + "e" * 64)}'
+for filter in '.schema_migration.target = 27' '.schema_migration.target = 31' '.schema_migration.target = "28"' \
+    '.schema_migration.target = 28.5' '.schema_migration.target = null' '.schema_migration.version = "1"' \
+    '.schema_migration.version = 2' '.schema_migration.version = 3' '.schema_migration.engine = null' \
+    '.schema_migration.engine = {}' ".schema_migration.engine = $engine_change" \
+    ".schema_migration.version = 2 | .schema_migration.engine = $engine_change | .schema_migration.engine.to_image = .schema_migration.engine.from_image"; do
+    jq "$filter" "$fixture_dir/schema-only-release.json" > "$schema_only_release/release.json"
+    if candidate_migration_supported "$schema_only_release/release.json"; then
+        echo "updater accepted a malformed schema-only migration: $filter" >&2; exit 1
+    fi
+    if "$schema_only_release/manage-systemd-units" validate-artifacts "$schema_only_release" 2>"$fixture_dir/schema-only.err"; then
+        echo "unit manager accepted a malformed schema-only migration: $filter" >&2; exit 1
+    fi
+    grep -Fq 'unsupported schema migration declaration' "$fixture_dir/schema-only.err"
+done
+# The full migration runs without any engine step.
+install -m 0644 "$fixture_dir/schema-only-release.json" "$schema_only_release/release.json"
+printf 'old database\n' > "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
+rm -f -- "$fixture_dir/migrated-once"
+: > "$fixture_dir/systemctl.log"
+run_updater --migrate-staged v10.1.1
+[[ $(readlink -f /opt/jarvis/current) == "$schema_only_release" ]]
+cmp <(printf 'candidate database\n') "$JARVIS_SCHEMA_FIXTURE_ROOT/surrealdb/CURRENT"
+if grep -q '^engine ' "$fixture_dir/systemctl.log"; then
+    echo 'a schema-only migration ran the engine helper' >&2; exit 1
+fi
+seed_active_release v10.1.0 "$same_migrations"
 
 # Contract version 2: schema 27 plus a database engine switch between two
 # immutable digests of the official SurrealDB image.
