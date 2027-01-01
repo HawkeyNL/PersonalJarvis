@@ -562,7 +562,9 @@ pub struct TradeReply {
     /// those; for an earlier `Open` it means unknown, and there may be a
     /// position. It is the time at which the ledger was last started empty,
     /// or later: closed trades leave the ledger after 8 days, and this then
-    /// becomes the closing time of the last one that left.
+    /// becomes the closing time of the last one that left. The caller must
+    /// store the time of sending before it connects: a later time could
+    /// fall after a reset that lost the trade.
     pub ledger_since_ms: u64,
     /// `followup_id` itself is recorded on the trade and will not be carried
     /// out again. A follow-up is not recorded when its link allows none of

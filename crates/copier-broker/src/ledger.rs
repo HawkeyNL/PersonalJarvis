@@ -4,6 +4,15 @@
 //! recorded before it is sent, so after a crash the broker knows every order
 //! that may exist. A missing or corrupt ledger starts empty with that
 //! environment halted.
+//!
+//! For the owner:
+//! - Flatten before going back to an older broker. It refuses a ledger with
+//!   fields it does not know, sets it aside and starts empty and halted, so
+//!   it does not watch the trades that were open.
+//! - After restoring a ledger from a backup, remove `complete_since_ms` from
+//!   the file before the start, and compare WEEX with Status by hand. The
+//!   backup lacks what happened after it, and its `complete_since_ms` would
+//!   claim otherwise.
 
 use std::{
     collections::BTreeMap,
@@ -705,7 +714,11 @@ impl LedgerStore {
             Ok(()) => {
                 let _ = self.update(|ledger| {
                     let gone = ledger.trades.iter().filter(|trade| old(trade));
-                    let latest = gone.filter_map(|trade| trade.closed_at_ms).max();
+                    // Opened later than closed when the clock was set back.
+                    let latest = gone
+                        .flat_map(|trade| [Some(trade.opened_at_ms), trade.closed_at_ms])
+                        .flatten()
+                        .max();
                     ledger.complete_since_ms = ledger.complete_since_ms.max(latest.unwrap_or(0));
                     ledger.trades.retain(|trade| !old(trade));
                 });

@@ -3341,10 +3341,18 @@ async fn old_closed_trades_move_to_the_archive() {
     // Its absence does not say that it never opened.
     assert!(closed > since);
     assert_eq!(ledger.ledger().complete_since_ms(), closed);
+    // The clock was set back while this one was open.
+    let mut trade = trade_of();
+    trade.phase = TradePhase::Closed;
+    (trade.opened_at_ms, trade.closed_at_ms) = (closed + 5_000, Some(closed + 1));
+    ledger.update(|l| l.trades.push(trade)).unwrap();
+    ledger.archive(clock_ms() + 9 * 86_400_000);
+    assert_eq!(ledger.ledger().complete_since_ms(), closed + 5_000);
     let archive = rig.dir.path().join("archive-simulation.jsonl");
     let lines = fs::read_to_string(archive).unwrap();
-    assert_eq!(lines.lines().count(), 1);
-    let trade: CopiedTrade = serde_json::from_str(lines.trim()).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    let first = lines.lines().next().unwrap();
+    let trade: CopiedTrade = serde_json::from_str(first).unwrap();
     assert_eq!(trade.key(), "alpha:1");
 }
 
