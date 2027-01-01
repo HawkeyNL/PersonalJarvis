@@ -195,19 +195,24 @@ impl Sender {
     /// The rows that are not sent (again), and why.
     fn to_end<'a>(&self, open: &'a [Followup]) -> Vec<(&'a Followup, &'static str)> {
         let now = OffsetDateTime::now_utc();
-        let open: Vec<_> = open.iter().filter(|row| row.reason.is_none()).collect();
-        let mut ended = BTreeMap::new();
-        let mut end = |row: &'a Followup, reason| {
-            ended.entry(&row.request.id).or_insert((row, reason));
-        };
-        for row in &open {
+        let is_over = |row: &Followup| {
             let tried = row.t_first_sent.is_some_and(|first| {
                 let limit = self.limits.unconfirmed;
                 !is_urgent(row) && now - first > limit
             });
-            if tried || now - row.request.posted_at > MAX_AGE {
-                end(row, over(row));
-            }
+            tried || now - row.request.posted_at > MAX_AGE
+        };
+        // One that is over itself takes no other's place.
+        let (expired, open): (Vec<_>, Vec<_>) = open
+            .iter()
+            .filter(|row| row.reason.is_none())
+            .partition(|row| is_over(row));
+        let mut ended = BTreeMap::new();
+        let mut end = |row: &'a Followup, reason| {
+            ended.entry(&row.request.id).or_insert((row, reason));
+        };
+        for row in expired {
+            end(row, over(row));
         }
         // Closing takes the place of what still waits for the same trade.
         let waiting = || open.iter().filter(|row| row.result == PENDING);
@@ -573,6 +578,9 @@ mod tests {
             row("4", "9", &[mv], now),
         ];
         assert_eq!(ended(&rows), [is("1", "replaced_by_close")]);
+        // Not one that is too late itself.
+        let rows = [row("1", "9", &[mv], now), row("2", "9", &[close], ago(601))];
+        assert_eq!(ended(&rows), [is("2", "late")]);
 
         let mut rows: Vec<_> = (100..132)
             .map(|id| row(&id.to_string(), &id.to_string(), &[mv], now))
