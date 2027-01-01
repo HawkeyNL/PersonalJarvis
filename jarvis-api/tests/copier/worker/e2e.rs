@@ -893,6 +893,8 @@ async fn e2e_a_halt_cancels_what_rests() -> Result<(), Box<dyn std::error::Error
         let (size, stops) = (both.position(), both.fake().stops());
         let halt = Some(json!({"flatten": false}));
         assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
+        // Also after a few passes of the broker, one every 5 seconds.
+        tokio::time::sleep(Duration::from_secs(12)).await;
         both.is_covered(705).await;
         assert_eq!((both.position(), both.fake().stops()), (size, stops));
         both.owner_heard(&[HALT]);
@@ -965,14 +967,17 @@ async fn e2e_production_is_refused_on_both_sides() -> Result<(), Box<dyn std::er
         let sent = stream.write_all(format!("{line}\n").as_bytes()).await;
         sent.unwrap();
         let mut answer = String::new();
-        let read = BufReader::new(stream).read_line(&mut answer).await;
-        read.unwrap();
+        let mut stream = BufReader::new(stream);
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_line(&mut answer));
+        read.await.expect("the broker answers").unwrap();
         let answer: Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["error"]["code"], "environment_not_enabled");
 
         both.step("the broker refuses a production mandate that the owner signed");
         let (status, refused) = both.sign_mandate(CopierEnvironment::Production).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let off = BrokerError::EnvironmentNotEnabled.to_string();
+        assert!(refused.to_string().contains(&off), "{refused}");
         assert_eq!(both.fake().log, [""; 0]);
     })
     .await
