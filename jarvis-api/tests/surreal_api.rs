@@ -572,6 +572,69 @@ async fn owner_brain_preference_round_trips() -> Result<(), Box<dyn std::error::
 
 #[tokio::test]
 #[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_second_voice_enrolment_replaces_the_first() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
+    db.signin(Root {
+        username: env::var("JARVIS_SURREAL_TEST_USER")?,
+        password: env::var("JARVIS_SURREAL_TEST_PASS")?,
+    })
+    .await?;
+    jarvis_store::testing::use_scratch(
+        &db,
+        format!("voice_{}", uuid::Uuid::now_v7().simple()),
+        "core",
+    )
+    .await?;
+    jarvis_store::apply_baseline_schema(&db).await?;
+    let app = build_router(state(db.clone(), None).await);
+    let (token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
+    let enrol = |hertz: f32| {
+        // A second of a tone with an overtone; another pitch is another voice.
+        let pcm: Vec<i16> = (0..16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0 * std::f32::consts::TAU;
+                ((t * hertz).sin() * 8_000.0 + (t * hertz * 2.7).sin() * 4_000.0) as i16
+            })
+            .collect();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/voice/enroll")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"sample_rate": 16_000, "pcm": pcm}).to_string(),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let profiles = || async {
+        db.query("SELECT VALUE encoding::base64::encode(embedding) FROM voice_profiles")
+            .await?
+            .check()?
+            .take_serde::<Vec<String>>(0)
+    };
+    assert_eq!(enrol(180.0).await.status(), StatusCode::OK);
+    let first = profiles().await?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(enrol(900.0).await.status(), StatusCode::OK);
+    let second = profiles().await?;
+    assert_eq!(second.len(), 1);
+    assert_ne!(second, first, "the second enrolment is the stored one");
+
+    // A refused enrolment says so and keeps the profile.
+    db.query("DEFINE FIELD OVERWRITE dims ON voice_profiles TYPE int ASSERT false")
+        .await?
+        .check()?;
+    let refused = enrol(300.0).await;
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(refused).await, json!({"error": "internal error"}));
+    assert_eq!(profiles().await?, second);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
 async fn security_audit_retention_and_dropped_summary() -> Result<(), Box<dyn std::error::Error>> {
     let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
     db.signin(Root {
