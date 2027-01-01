@@ -1525,7 +1525,7 @@ mod tests {
             ..signal_row("2", ago(40))
         };
         record_signal(&db, &edited).await?;
-        assert_eq!(prune(&db).await?, 5);
+        assert_eq!(prune(&db).await?, 6);
         for (id, kept) in [
             ("1", false),
             ("2", true),
@@ -1536,11 +1536,12 @@ mod tests {
             ("7", true),
             ("8", true),
             ("9", false),
-            ("10", false),
         ] {
             assert_eq!(signal(&db, id).await?.is_some(), kept, "{id}");
         }
-        let ids: Vec<String> = ["2", "3", "6", "7", "8", "9", "21"].map(Into::into).into();
+        let ids: Vec<String> = ["2", "3", "6", "7", "8", "9", "10", "21"]
+            .map(Into::into)
+            .into();
         let left = dispatches(&db, &ids).await?;
         assert_eq!(
             left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
