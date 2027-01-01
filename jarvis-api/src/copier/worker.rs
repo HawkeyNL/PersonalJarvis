@@ -55,8 +55,8 @@ const STOP_ROUND: Duration = Duration::from_secs(3);
 /// How patient the keeper is. The tests have less time.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// After this long the owner hears that a stop, a halt or a follow-up is
-    /// not confirmed.
+    /// After this long the owner hears that a stop, a halt, a follow-up or a
+    /// close is not confirmed.
     pub unconfirmed: Duration,
     /// After this long the owner hears that the broker does not answer.
     pub silence: Duration,
@@ -490,6 +490,8 @@ struct Keeper {
     silent_since: Option<Instant>,
     compared: Option<Instant>,
     approvals_checked: Option<Instant>,
+    /// Since when the broker is closing a position that is still there.
+    closing_since: HashMap<String, Instant>,
 }
 
 impl Keeper {
@@ -506,6 +508,7 @@ impl Keeper {
             silent_since: None,
             compared: None,
             approvals_checked: None,
+            closing_since: HashMap::new(),
         }
     }
 
@@ -575,6 +578,8 @@ impl Keeper {
         bounded(store::skip_waiting(&desk.db, old, "too_old")).await?;
         let mut open = bounded(store::open_dispatches(&desk.db, None)).await?;
         open.retain(|row| row.result != store::PENDING);
+        self.closing_since
+            .retain(|id, _| open.iter().any(|row| row.id == *id));
         let channels = bounded(store::channels(&desk.db)).await?;
         let active: BTreeSet<String> = channels
             .into_iter()
@@ -650,12 +655,7 @@ impl Keeper {
             Look::Running => {}
             Look::Found(trade) => {
                 desk.found(row, &trade, asked).await?;
-                if close_failed(&trade) {
-                    self.tell(CopierAlert::CloseFailed, &row.id);
-                } else {
-                    self.told
-                        .remove(&(CopierAlert::CloseFailed, row.id.clone()));
-                }
+                self.check_close(row, &trade);
                 if stopped && trade.phase != TradePhase::Closed && trade.entries_resting {
                     self.cancel(row).await?;
                 }
@@ -678,6 +678,26 @@ impl Keeper {
             Look::Lost => self.tell(CopierAlert::OutcomeLost, &row.id),
         }
         Ok(None)
+    }
+
+    /// Whether the broker gets a position closed. It can also fail without
+    /// saying so: when it cannot read the exchange, or when the position holds
+    /// someone else's quantity and may have no stop-loss. Told once for each
+    /// trade, because the issue can come and go.
+    fn check_close(&mut self, row: &Dispatch, trade: &TradeStatus) {
+        let is_closing = trade.phase == TradePhase::Closing && !trade.remaining.is_zero();
+        let is_late = if is_closing {
+            let since = self.closing_since.entry(row.id.clone());
+            since.or_insert_with(Instant::now).elapsed() > self.limits.unconfirmed
+        } else {
+            self.closing_since.remove(&row.id);
+            false
+        };
+        let has_failed =
+            trade.issue == Some(TradeIssue::CloseFailed) && trade.phase != TradePhase::Closed;
+        if is_late || has_failed {
+            self.tell(CopierAlert::CloseFailed, &row.id);
+        }
     }
 
     /// Cancel the resting entries of a trade whose channel was stopped. Its
@@ -875,16 +895,6 @@ async fn bounded_check(
         Ok(Err(ApprovalError::Revoked)) => Err(Some(CopierAlert::ApprovalRevoked)),
         Ok(Err(error)) if !error.is_unavailable() => Err(Some(CopierAlert::ApprovalInvalid)),
         Ok(Err(_)) | Err(_) => Err(None),
-    }
-}
-
-/// Whether the broker gave up closing a position, or may not close it because
-/// it holds someone else's quantity.
-fn close_failed(trade: &TradeStatus) -> bool {
-    match trade.issue {
-        Some(TradeIssue::CloseFailed) => trade.phase != TradePhase::Closed,
-        Some(TradeIssue::ForeignQuantity) => trade.phase == TradePhase::Closing,
-        _ => false,
     }
 }
 
