@@ -486,6 +486,16 @@ impl Rig {
         pushes.iter().filter(|push| push.contains(text)).count()
     }
 
+    /// Nothing is left to tell of this follow-up.
+    async fn is_told_all(&self, id: &str) {
+        eventually(&format!("all of {id} is told"), || async {
+            let untold = store::untold_followups(&self.db).await.ok()?;
+            let is_left = untold.iter().any(|row| row.request.message_id == id);
+            (!is_left).then_some(())
+        })
+        .await
+    }
+
     async fn is_told(&self, text: &str) {
         eventually(text, || async { (self.told(text) > 0).then_some(()) }).await
     }
@@ -1729,30 +1739,32 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
     let rig = Rig::new().await?;
     let db = &rig.db;
     let now = OffsetDateTime::now_utc();
-    let open = trade("401");
-    let entry = store::NewDispatch {
-        id: "simulation:401".into(),
-        message_id: "401".into(),
-        channel_id: "11".into(),
-        environment: store::Environment::Simulation,
-        config_version: 1,
-        intent: intent(),
-        edited_at: None,
-    };
-    assert!(store::add_entry(db, &entry).await?);
-    assert!(store::mark_sent(db, &entry.id, now).await?);
-    let text = open.to_string();
-    let settled = store::Settled {
-        result: "accepted",
-        reason: None,
-        trade: Some(&text),
-    };
-    assert!(store::settle(db, &entry.id, &settled, now).await?);
+    for id in ["401", "410", "412"] {
+        let open = trade(id);
+        let entry = store::NewDispatch {
+            id: format!("simulation:{id}"),
+            message_id: id.into(),
+            channel_id: "11".into(),
+            environment: store::Environment::Simulation,
+            config_version: 1,
+            intent: intent(),
+            edited_at: None,
+        };
+        assert!(store::add_entry(db, &entry).await?);
+        assert!(store::mark_sent(db, &entry.id, now).await?);
+        let text = open.to_string();
+        let settled = store::Settled {
+            result: "accepted",
+            reason: None,
+            trade: Some(&text),
+        };
+        assert!(store::settle(db, &entry.id, &settled, now).await?);
+        rig.ledger().trades.insert(id.into(), open);
+    }
     {
         let mut ledger = rig.ledger();
-        ledger.trades.insert("401".into(), open);
         ledger.running.insert("401".into());
-        ledger.handled.insert("404".into());
+        ledger.handled.extend(["404".into(), "413".into()]);
     }
 
     let stop = |sl: i64| Action::UpdateSl(sl.into());
@@ -1766,7 +1778,7 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
     add(recorded("402", "401", stop(2402))).await;
     add(store::NewFollowup {
         posted_at: now - Duration::seconds(700),
-        ..recorded("403", "401", Action::CloseAll)
+        ..recorded("403", "401", Action::ClosePartial(50.into()))
     })
     .await;
     // On its way: carried out, or not.
@@ -1781,6 +1793,17 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
     add(recorded("408", "401", stop(2408))).await;
     sent("simulation:408").await;
     store::skip_followups(db, "408", "deleted").await?;
+    // A close is never too late. It left before the restart: one got lost, and
+    // the other was carried out.
+    for (id, target) in [("411", "410"), ("413", "412")] {
+        add(store::NewFollowup {
+            posted_at: now - Duration::seconds(1300),
+            ..recorded(id, target, Action::CloseAll)
+        })
+        .await;
+    }
+    sent("simulation:411").await;
+    sent("simulation:413").await;
 
     rig.start(LATER);
     // The channel was approved just before, which counts as a gap.
@@ -1797,6 +1820,8 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
         ("406", "skipped superseded"),
         ("406-e5", "applied"),
         ("408", "skipped deleted"),
+        ("411", "applied"),
+        ("413", "handled"),
     ] {
         rig.ends(id, end).await;
     }
@@ -1808,8 +1833,12 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
             "402 401 reply [{update_sl:2402}]",
             "405 401 reply [{update_sl:2405}]",
             "406-e5 401 reply [{update_sl:2407}]",
+            "411 410 reply [close_all]",
         ]
     );
+    // Also the one whose answer was lost.
+    rig.is_told("carried out 21 minutes late").await;
+    rig.is_told_all("413").await;
     Ok(())
 }
 
@@ -2277,6 +2306,136 @@ async fn a_change_waits_for_the_entry_it_is_about() -> Result<(), Box<dyn std::e
     }
     rig.is_told(NOT_SENT).await;
     assert_eq!(changes(&rig, "edit").len(), 1);
+    Ok(())
+}
+
+/// Make a message of the past of one that is known already.
+async fn move_back(rig: &Rig, table: &str, fields: &[&str], id: &str) {
+    let set: Vec<_> = fields.iter().map(|f| format!("{f} = {f} - 1h")).collect();
+    let set = set.join(", ");
+    // Core may be writing the same row.
+    eventually("the row is moved back", || async {
+        let query = format!("UPDATE {table} SET {set} WHERE record::id(id) = $id");
+        let moved = rig.db.query(query).bind_vars(json!({"id": id})).await;
+        moved.ok()?.check().ok().map(drop)
+    })
+    .await;
+}
+
+/// The owner chose that closing the whole trade is never too late, but only
+/// for the trade it is about.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_late_close_closes_only_its_own_trade() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    after_the_first_gap().await;
+    let late = |id: u64, text: &str, reply_to: Option<u64>, minutes: i64| {
+        let message = Message {
+            content: Some(text.into()),
+            reply_to: reply_to.map(snowflake),
+            created_at_ms: message(id).created_at_ms - minutes * 60_000,
+            ..message(id)
+        };
+        rig.ingest.hub.publish(EventKind::Create, true, message);
+    };
+    let phase = |id: &str| rig.ledger().trades[id]["phase"].clone();
+
+    // Fetched later, without a reply.
+    rig.post(840);
+    rig.becomes("840", "accepted", "").await;
+    pause(1).await;
+    late(841, "close all", None, 0);
+    rig.ends("841", "applied").await;
+    assert_eq!(phase("840"), "closed");
+
+    // A newer trade on the same symbol stays out of it.
+    for id in [842, 843] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    move_back(&rig, "copier_signals", &["posted_at"], "842").await;
+    late(844, "close 50%", Some(842), 30);
+    rig.ends("844", "skipped late").await;
+    late(845, "close all", Some(842), 120);
+    rig.ends("845", "skipped before_entry").await;
+    late(846, "close all", Some(843), 30);
+    rig.ends("846", "skipped before_entry").await;
+    pause(1).await;
+    late(847, "close all", None, 0);
+    rig.ends("847", "not_unique").await;
+    late(848, "close all", Some(842), 30);
+    rig.ends("848", "applied").await;
+    assert_eq!(phase("842"), "closed");
+    assert_eq!(phase("843"), "open");
+    rig.is_told("carried out 30 minutes late").await;
+
+    // One that the broker refuses is told as well.
+    move_back(&rig, "copier_signals", &["posted_at"], "843").await;
+    rig.ledger()
+        .refusing
+        .insert("849".into(), "invalid_request");
+    late(849, "close all", Some(843), 30);
+    rig.ends("849", "failed invalid_request").await;
+    rig.is_told("30 minutes late, and the trade is not surely closed")
+        .await;
+    Ok(())
+}
+
+/// It goes on also when the broker is away for long.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_close_waits_for_a_broker_that_is_away() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [850, 851, 852] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    for id in ["853", "854"] {
+        rig.ledger()
+            .refusing
+            .insert(id.into(), "exchange_unavailable");
+    }
+    rig.say(853, "close all", Some(850));
+    rig.say(854, "close all", Some(851));
+    for id in ["853", "854"] {
+        rig.arrives(id).await;
+        let id = format!("simulation:{id}");
+        let fields = ["posted_at", "t_added", "t_first_sent"];
+        move_back(&rig, "copier_followups", &fields, &id).await;
+    }
+
+    // Calmly, and not before what is for another trade.
+    pause(3).await;
+    let tries = rig.times("853");
+    rig.say(855, "sl 2410", Some(852));
+    rig.ends("855", "applied").await;
+    pause(6).await;
+    assert!(rig.times("853") <= tries + 1, "{}", rig.times("853"));
+    rig.ends("853", "pending").await;
+    rig.is_told("not confirmed that an instruction").await;
+
+    // Taken back while it waited.
+    rig.delete(854);
+    rig.ends("854", "skipped deleted").await;
+    let taken_back = rig.times("854");
+
+    // The broker is back, and its answer is lost.
+    {
+        let mut ledger = rig.ledger();
+        ledger.lost.insert("853".into());
+        ledger.refusing.clear();
+    }
+    rig.ends("853", "handled").await;
+    assert_eq!(rig.ledger().trades["850"]["phase"], "closed");
+    assert_eq!(rig.ledger().trades["851"]["phase"], "open");
+    assert_eq!(rig.times("854"), taken_back);
+    // Once, although the owner heard already that it was not confirmed.
+    rig.is_told("carried out 6").await;
+    rig.is_told_all("853").await;
+    pause(3).await;
+    assert_eq!(rig.told("carried out 6"), 1);
     Ok(())
 }
 
