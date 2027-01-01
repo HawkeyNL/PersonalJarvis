@@ -177,11 +177,11 @@ impl ApprovalError {
     /// The database did not answer, so this says nothing about the approval:
     /// wait and try again. Any other error is a refusal.
     pub fn is_unavailable(&self) -> bool {
-        matches!(
-            self,
-            Self::Unavailable
-                | Self::Store(CopierStoreError::Database(_) | CopierStoreError::Conflict)
-        )
+        match self {
+            Self::Unavailable => true,
+            Self::Store(error) => error.is_unavailable(),
+            _ => false,
+        }
     }
 }
 

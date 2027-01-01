@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use jarvis_signal_template::{Outcome, SkipReason};
@@ -17,7 +19,7 @@ use time::OffsetDateTime;
 use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
 
-use super::config::ApprovedConfig;
+use super::config::{ApprovalError, ApprovedConfig};
 use super::ingest::{Event, EventKind, Followed, IngestError, Streamed, WireGap};
 use super::store::{self, CopierStoreError, Cursor, Gap, Signal};
 use super::{link, Copier};
@@ -31,13 +33,15 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_RETRY: Duration = Duration::from_secs(30);
 const MIN_WAIT: Duration = Duration::from_secs(1);
 const MAX_WAIT: Duration = Duration::from_secs(60);
-/// An event that fails this often while the database works is given up.
+/// An event that failed this often is given up once the database works.
 const MAX_FAILURES: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadError {
     Ingest(IngestError),
-    Database,
+    /// The kind of error, never a value.
+    Database(String),
+    Panicked,
 }
 
 impl From<IngestError> for ReadError {
@@ -47,8 +51,8 @@ impl From<IngestError> for ReadError {
 }
 
 impl From<CopierStoreError> for ReadError {
-    fn from(_: CopierStoreError) -> Self {
-        Self::Database
+    fn from(error: CopierStoreError) -> Self {
+        Self::Database(error.to_string())
     }
 }
 
@@ -60,6 +64,8 @@ struct Reader {
     unconfirmed: BTreeSet<Followed>,
     /// The event that failed last, and how often.
     failed: (Uuid, u64, u32),
+    /// Why the channel list is not applied, as last logged.
+    unapplied: Option<ReadError>,
 }
 
 /// Start the reader; one per process and ingest.
@@ -69,6 +75,7 @@ pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
         copier,
         unconfirmed: BTreeSet::new(),
         failed: (Uuid::nil(), 0, 0),
+        unapplied: None,
     };
     tokio::spawn(reader.run())
 }
@@ -78,8 +85,25 @@ async fn bounded<T, E: Into<ReadError>>(
 ) -> Result<T, ReadError> {
     match timeout(DB_TIMEOUT, work).await {
         Ok(result) => result.map_err(Into::into),
-        Err(_) => Err(ReadError::Database),
+        Err(_) => Err(ReadError::Database("timeout".into())),
     }
+}
+
+/// A panic is a failure like any other, so the reader goes on after it.
+async fn caught<T>(work: impl Future<Output = Result<T, ReadError>>) -> Result<T, ReadError> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        let poll = AssertUnwindSafe(|| work.as_mut().poll(cx));
+        catch_unwind(poll).unwrap_or(Poll::Ready(Err(ReadError::Panicked)))
+    })
+    .await
+}
+
+/// Whether `error` differs from the one logged last, which it then is.
+fn is_news(logged: &mut Option<ReadError>, error: &ReadError) -> bool {
+    let news = logged.as_ref() != Some(error);
+    *logged = Some(error.clone());
+    news
 }
 
 impl Reader {
@@ -88,15 +112,14 @@ impl Reader {
         let mut logged = None;
         loop {
             let started = Instant::now();
-            let Err(error) = self.follow().await;
+            let Err(error) = caught(self.follow()).await;
             if started.elapsed() > MAX_WAIT {
                 wait = MIN_WAIT;
                 logged = None;
             }
             // Once per kind of failure, not once per try.
-            if logged != Some(error) {
+            if is_news(&mut logged, &error) {
                 tracing::warn!(?error, "the copier does not read signals; trying again");
-                logged = Some(error);
             }
             sleep(wait).await;
             wait = (wait * 2).min(MAX_WAIT);
@@ -148,11 +171,20 @@ impl Reader {
     }
 
     async fn try_sync(&mut self) -> bool {
-        let synced = self.sync_channels().await;
-        if let Err(error) = &synced {
-            tracing::warn!(?error, "the copier's channel list is not applied yet");
+        match self.sync_channels().await {
+            Ok(()) => {
+                if self.unapplied.take().is_some() {
+                    tracing::info!("the copier's channel list is applied");
+                }
+                true
+            }
+            Err(error) => {
+                if is_news(&mut self.unapplied, &error) {
+                    tracing::warn!(?error, "the copier's channel list is not applied yet");
+                }
+                false
+            }
         }
-        synced.is_ok()
     }
 
     /// Make the ingest follow exactly the active channels. What was posted in
@@ -220,15 +252,17 @@ impl Reader {
     async fn event(&mut self, cursor: &mut Cursor, event: Event) -> Result<(), ReadError> {
         let seq = event.seq;
         let channel_id = event.message.channel_id.clone();
-        if let Err(error) = bounded(self.record(cursor, event)).await {
-            let (instance_id, failed, times) = self.failed;
-            let again = (instance_id, failed) == (cursor.instance_id, seq);
-            let times = if again { times + 1 } else { 1 };
-            self.failed = (cursor.instance_id, seq, times);
-            if times < MAX_FAILURES {
-                return Err(error);
-            }
+        let (instance_id, failed, times) = self.failed;
+        let again = (instance_id, failed) == (cursor.instance_id, seq);
+        let times = if again { times } else { 0 };
+        if times < MAX_FAILURES {
+            // Counted first, so a panic counts too.
+            self.failed = (cursor.instance_id, seq, times + 1);
+            bounded(self.record(cursor, event)).await?;
+        } else {
             // Only when the database takes this is the event itself at fault.
+            // Otherwise it gets its tries again.
+            self.failed = (Uuid::nil(), 0, 0);
             self.channel_gap(cursor, &channel_id, seq).await?;
             tracing::error!(
                 seq,
@@ -252,11 +286,15 @@ impl Reader {
         let mut message = event.message;
         let channel_id = message.channel_id.clone();
         let unread = || self.channel_gap(cursor, &channel_id, event.seq);
-        // ponytail: verified and compiled again for every message. Measure
-        // before caching: a cache must notice a revoked device.
+        // ponytail: verified and compiled again for every message, a few
+        // milliseconds. A cache may only ever hold the compiled template,
+        // never the check.
         let config = match ApprovedConfig::load(&self.db, &channel_id).await {
             Ok(Some(config)) => config,
-            Err(error) if error.is_unavailable() => return Err(ReadError::Database),
+            Err(ApprovalError::Store(error)) if error.is_unavailable() => return Err(error.into()),
+            Err(ApprovalError::Unavailable) => {
+                return Err(ReadError::Database("device key unavailable".into()))
+            }
             Ok(None) | Err(_) => return unread().await,
         };
         if message.author_id.is_none() {
@@ -320,4 +358,31 @@ fn later(cursor: Option<&Cursor>) -> OffsetDateTime {
 
 fn from_ms(ms: i64) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_a_failure_the_reader_goes_on_after() {
+        let work = async {
+            tokio::task::yield_now().await;
+            assert_eq!(std::env::args().count(), 0, "a panic");
+            Ok(())
+        };
+        assert_eq!(caught(work).await, Err(ReadError::Panicked));
+        assert_eq!(caught(async { Ok(1) }).await, Ok(1));
+    }
+
+    #[test]
+    fn an_error_names_its_kind_and_is_news_once() {
+        let error = ReadError::from(CopierStoreError::Database("Query".into()));
+        assert!(format!("{error:?}").contains("Query"));
+        let mut logged = None;
+        assert!(is_news(&mut logged, &error));
+        assert!(!is_news(&mut logged, &error));
+        assert!(is_news(&mut logged, &IngestError::Busy.into()));
+        assert!(is_news(&mut logged, &error));
+    }
 }

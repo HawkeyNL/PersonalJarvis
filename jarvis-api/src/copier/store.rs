@@ -28,9 +28,10 @@ pub const MAX_CONFIG_BYTES: usize = 80 * 1024;
 pub const MAX_VERSIONS: usize = 500;
 /// Most rows one list returns.
 pub const MAX_LIST: usize = 200;
-/// Signals that led to no dispatch are kept this long.
-pub const SIGNAL_RETENTION_DAYS: u32 = 30;
-/// Dispatches, and the signals behind them, are kept this long.
+/// Messages that are neither signal-like nor a follow-up are kept this long.
+pub const CHATTER_RETENTION_DAYS: u32 = 30;
+/// Signals, follow-ups and dispatches are kept this long, and longer while a
+/// trade is open or its outcome is not known.
 pub const DISPATCH_RETENTION_DAYS: u32 = 365;
 /// Rows deleted per statement and statements per sweep.
 const PRUNE_BATCH: usize = 5_000;
@@ -65,6 +66,13 @@ impl std::fmt::Display for CopierStoreError {
 }
 
 impl std::error::Error for CopierStoreError {}
+
+impl CopierStoreError {
+    /// It says nothing about the data: try again.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Database(_) | Self::Conflict)
+    }
+}
 
 impl From<surrealdb::Error> for CopierStoreError {
     fn from(error: surrealdb::Error) -> Self {
@@ -442,10 +450,11 @@ pub async fn config(db: &Database, channel_id: &str, version: u32) -> Result<Opt
 
 /// Record a verified approval and activate its version, in one transaction:
 /// only while the active config is still the one the owner saw, and once per
-/// request id.
+/// request id. It is also a gap in the channel: the version before may have
+/// read an author's last signal as nothing, so without a reply no follow-up is
+/// linked past this moment.
 pub async fn approve(db: &Database, approval: &Approval) -> Result<()> {
-    run(
-        db,
+    db.query(
         "BEGIN TRANSACTION; \
          LET $channel = (SELECT active_version FROM $rid)[0]; \
          IF $channel = NONE { THROW 'copier not found'; }; \
@@ -465,14 +474,29 @@ pub async fn approve(db: &Database, approval: &Approval) -> Result<()> {
            approved_at = time::now() RETURN NONE; \
          UPDATE $rid SET active_version = $a.version, changed_at = time::now(), \
            changed_by = $a.changed_by RETURN NONE; \
+         LET $gap = (SELECT instance_id, seq, at FROM $gap_rid)[0]; \
+         LET $now = time::now(); \
+         UPSERT $gap_rid SET id = $a.channel_id, \
+           instance_id = $gap.instance_id ?? $no_instance, seq = $gap.seq ?? 0, \
+           at = IF $gap != NONE AND $gap.at > $now THEN $gap.at ELSE $now END, \
+           updated_at = $now RETURN NONE; \
          COMMIT TRANSACTION;",
-        RecordId::new("copier_channels", approval.channel_id.clone()),
-        json!({
-            "a": approval,
-            "no_state": sha256_hex(b""),
-        }),
     )
-    .await?;
+    .bind_vars(json!({
+        "a": approval,
+        "no_state": sha256_hex(b""),
+        "no_instance": Uuid::nil(),
+    }))
+    .bind_vars((
+        "rid",
+        RecordId::new("copier_channels", approval.channel_id.clone()),
+    ))
+    .bind_vars((
+        "gap_rid",
+        RecordId::new("copier_gaps", approval.channel_id.clone()),
+    ))
+    .await?
+    .check_cause()?;
     Ok(())
 }
 
@@ -762,31 +786,45 @@ pub async fn save_gap(db: &Database, channel_id: &str, gap: &Gap) -> Result<()> 
     Ok(())
 }
 
-/// Delete signals without a dispatch after [`SIGNAL_RETENTION_DAYS`], and
-/// dispatches and their signals after [`DISPATCH_RETENTION_DAYS`], in bounded
-/// batches. Channels, configs and approvals are never pruned.
+/// Delete chatter after [`CHATTER_RETENTION_DAYS`] and the rest after
+/// [`DISPATCH_RETENTION_DAYS`], in bounded batches. Nothing of a message goes
+/// while a dispatch of it has no known outcome or a trade that is not closed.
+/// Channels, configs and approvals are never pruned.
 pub async fn prune(db: &Database) -> Result<usize> {
+    // `trade` is the broker's status as serde_json writes it, without spaces.
+    // Anything else counts as open, which only keeps more.
+    const OPEN: &str = "result IN ['pending', 'outcome_unknown'] \
+         OR (trade != NONE AND !string::contains(trade, '\"phase\":\"closed\"'))";
     let mut total = 0;
     for (table, expired) in [
         (
             "copier_signals",
-            format!("dispatched = false AND posted_at < time::now() - {SIGNAL_RETENTION_DAYS}d"),
+            format!(
+                "dispatched = false AND signal_like = false AND kind = 'skipped' \
+                 AND posted_at < time::now() - {CHATTER_RETENTION_DAYS}d"
+            ),
         ),
         (
             "copier_signals",
-            format!("posted_at < time::now() - {DISPATCH_RETENTION_DAYS}d"),
+            format!(
+                "posted_at < time::now() - {DISPATCH_RETENTION_DAYS}d \
+                 AND record::id(id) NOT IN $open"
+            ),
         ),
         (
             "copier_dispatches",
-            format!("t_sent < time::now() - {DISPATCH_RETENTION_DAYS}d"),
+            format!(
+                "t_sent < time::now() - {DISPATCH_RETENTION_DAYS}d AND message_id NOT IN $open"
+            ),
         ),
     ] {
         let query = format!(
-            "LET $ids = (SELECT VALUE id FROM {table} WHERE {expired} LIMIT {PRUNE_BATCH}); \
+            "LET $open = (SELECT VALUE message_id FROM copier_dispatches WHERE {OPEN}); \
+             LET $ids = (SELECT VALUE id FROM {table} WHERE {expired} LIMIT {PRUNE_BATCH}); \
              DELETE $ids RETURN NONE; RETURN array::len($ids);"
         );
         for _ in 0..PRUNE_MAX_BATCHES {
-            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(2)?;
+            let deleted: Option<usize> = db.query(query.as_str()).await?.check()?.take_serde(3)?;
             let deleted = deleted.unwrap_or(0);
             total += deleted;
             if deleted < PRUNE_BATCH {
@@ -966,7 +1004,37 @@ mod tests {
             Err(CopierStoreError::Replayed)
         ));
 
+        // Another version is a gap: the first may have read a signal as
+        // nothing. An earlier gap's position stays, and its time if later.
+        // As if version 1 was approved long ago.
+        db.query("DELETE copier_gaps").await?.check()?;
+        let now = OffsetDateTime::now_utc();
+        let cursor = Cursor {
+            instance_id: Uuid::from_bytes([5; 16]),
+            seq: 7,
+            last_gap_seq: 0,
+            last_gap_at: now - Duration::hours(2),
+        };
+        save_cursor(&db, &cursor).await?;
+        let gap = Gap {
+            instance_id: cursor.instance_id,
+            seq: 3,
+            at: now - Duration::hours(2),
+        };
+        save_gap(&db, "11", &gap).await?;
+        record_signal(&db, &signal_row("21", now - Duration::hours(1))).await?;
+        let previous = || previous_signal_like(&db, "11", "31", now);
+        assert!(matches!(previous().await?, PreviousSignal::Found(_)));
         approve(&db, &approval(2, "[2]", "{}")).await?;
+        assert_eq!(previous().await?, PreviousSignal::Gap);
+        let after = channel_gap(&db, "11").await?.ok_or("no gap")?;
+        assert_eq!((after.instance_id, after.seq), (gap.instance_id, 3));
+        assert!(after.at >= now - Duration::minutes(1));
+        let late = Gap {
+            at: now + Duration::hours(1),
+            ..gap
+        };
+        save_gap(&db, "11", &late).await?;
         assert_eq!(channels(&db).await?[0].active_version, Some(2));
         // A new draft leaves the active version alone.
         let renamed = Draft {
@@ -986,6 +1054,8 @@ mod tests {
         ));
         // Back to version 1: the owner now saw no active config.
         approve(&db, &approval(1, "{}", "")).await?;
+        let kept = channel_gap(&db, "11").await?.ok_or("no gap")?;
+        assert!(kept.at > now + Duration::minutes(59));
 
         for other in 100..100 + MAX_CHANNELS - 1 {
             insert_version(&db, &draft(&other.to_string(), "{}")).await?;
@@ -1116,31 +1186,80 @@ mod tests {
             .await
             .is_err());
 
-        // 40 days old: kept only with a dispatch, also after an edit
-        // replaced the row. 400 days old: gone with its dispatch.
-        for (id, days) in [("1", 40), ("2", 40), ("3", 400)] {
-            record_signal(&db, &signal_row(id, ago(days))).await?;
+        // 40 days old: only chatter goes, also when an edit replaced the
+        // row. 400 days old: gone with its dispatch, unless a trade is open
+        // or its outcome is not known.
+        for (id, days) in [
+            ("1", 40),
+            ("2", 40),
+            ("3", 400),
+            ("4", 40),
+            ("5", 40),
+            ("6", 400),
+            ("7", 400),
+            ("8", 400),
+            ("9", 400),
+        ] {
+            let mut row = signal_row(id, ago(days));
+            if id == "1" || id == "4" {
+                row.outcome = Outcome::Skipped(SkipReason::NoMatch);
+                row.signal_like = id == "4"; // It was unreadable.
+            }
+            if id == "5" {
+                row.outcome = Outcome::Followup {
+                    reply_to: None,
+                    actions: vec![],
+                };
+                row.signal_like = false;
+            }
+            record_signal(&db, &row).await?;
         }
-        for (id, days) in [("2", 40), ("3", 400)] {
-            record_dispatch(
-                &db,
-                &dispatch_row(&format!("simulation:{id}"), id, ago(days)),
-            )
-            .await?;
+        let (open, closed) = (r#"{"phase":"open"}"#, r#"{"phase":"closed"}"#);
+        for (id, days, result, trade) in [
+            ("2", 40, "accepted", None),
+            ("3", 400, "rejected", None),
+            ("6", 400, "pending", None),
+            ("7", 400, "outcome_unknown", None),
+            ("8", 400, "accepted", Some(open)),
+            ("9", 400, "accepted", Some(closed)),
+        ] {
+            let dispatch = Dispatch {
+                result: result.into(),
+                trade: trade.map(Into::into),
+                ..dispatch_row(&format!("simulation:{id}"), id, ago(days))
+            };
+            record_dispatch(&db, &dispatch).await?;
         }
         let edited = Signal {
             edited_at: Some(ago(39)),
             ..signal_row("2", ago(40))
         };
         record_signal(&db, &edited).await?;
-        assert_eq!(prune(&db).await?, 3);
-        assert_eq!(signal(&db, "1").await?, None);
-        assert!(signal(&db, "2").await?.is_some());
-        assert_eq!(signal(&db, "3").await?, None);
-        let left = dispatches(&db, &["2".into(), "3".into(), "21".into()]).await?;
+        assert_eq!(prune(&db).await?, 5);
+        for (id, kept) in [
+            ("1", false),
+            ("2", true),
+            ("3", false),
+            ("4", true),
+            ("5", true),
+            ("6", true),
+            ("7", true),
+            ("8", true),
+            ("9", false),
+        ] {
+            assert_eq!(signal(&db, id).await?.is_some(), kept, "{id}");
+        }
+        let ids: Vec<String> = ["2", "3", "6", "7", "8", "9", "21"].map(Into::into).into();
+        let left = dispatches(&db, &ids).await?;
         assert_eq!(
             left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-            ["simulation:21", "simulation:2"]
+            [
+                "simulation:21",
+                "simulation:2",
+                "simulation:6",
+                "simulation:7",
+                "simulation:8"
+            ]
         );
         assert_eq!(prune(&db).await?, 0);
         Ok(())
