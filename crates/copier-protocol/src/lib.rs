@@ -390,6 +390,8 @@ pub enum TradeIssue {
     EntryRejected,
     /// An entry order's outcome stayed unknown and it was never found. The
     /// result of the trade can then be an estimate, as with `PnlEstimated`.
+    /// Or WEEX still lists an entry order as working long after it should
+    /// have ended: then `entries_resting` is true and the trade stays open.
     OrderUnresolved,
     /// A take-profit order was refused or not confirmed. The stop-loss still
     /// covers the position.
@@ -630,8 +632,10 @@ pub struct HaltReply {
 pub struct HaltState {
     pub halted: bool,
     pub flatten_pending: bool,
-    /// False when the halt holds in memory only: the state write failed, and
-    /// a restart would load the last written state, which may be unhalted.
+    /// False when the halt holds in memory only: the state write failed or is
+    /// still waiting, and a restart would load the last written state, which
+    /// may be unhalted. While it waits, a flatten that was already pending
+    /// before this halt may be missing from `flatten_pending`.
     pub persisted: bool,
 }
 

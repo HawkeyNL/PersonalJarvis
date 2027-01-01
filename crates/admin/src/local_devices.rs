@@ -400,6 +400,26 @@ fn jarvis_gid() -> Result<u32> {
     Ok(unsafe { (*group).gr_gid })
 }
 
+/// The uid of the process that serves the socket, from the kernel.
+pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32> {
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let read = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    ensure!(
+        read == 0 && size as usize == std::mem::size_of::<libc::ucred>(),
+        "unknown local socket peer"
+    );
+    Ok(peer.uid)
+}
+
 /// One request over the root-peer local socket; returns the reply's `data`.
 pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
     let mut bytes = serde_json::to_vec(request)?;
@@ -422,20 +442,7 @@ pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
         bail!("unsafe local device administration socket");
     }
     let mut stream = UnixStream::connect(SOCKET_PATH)?;
-    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut peer as *mut libc::ucred).cast(),
-            &mut size,
-        )
-    } != 0
-        || size as usize != std::mem::size_of::<libc::ucred>()
-        || peer.uid != uid
-    {
+    if peer_uid(&stream)? != uid {
         bail!("unexpected local device administration peer");
     }
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;

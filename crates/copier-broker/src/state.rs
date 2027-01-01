@@ -22,7 +22,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
 };
@@ -197,11 +197,74 @@ impl Store {
         self.halt_reply()
     }
 
+    /// See [`EnvStore::settle`].
+    pub fn settle(&mut self, now: OffsetDateTime) {
+        self.simulation.settle(now);
+        self.production.settle(now);
+    }
+
     pub fn halt_reply(&self) -> HaltReply {
         HaltReply {
             simulation: self.simulation.halt_state(),
             production: self.production.halt_state(),
         }
+    }
+}
+
+/// One environment's halt outside the store lock. Order execution reads it
+/// immediately before every order. The server raises it as soon as it has
+/// read a halt, without waiting for a lock or the disk; the halt is then
+/// unsaved until [`EnvStore::settle`] or [`EnvStore::halt`] takes it over.
+/// Only a signed Resume lowers it, and never over an unsaved halt.
+pub struct HaltSwitch(AtomicU8);
+
+impl HaltSwitch {
+    const UP: u8 = 1;
+    const UNSAVED: u8 = 2;
+    const FLATTEN: u8 = 4;
+
+    fn new(halted: bool) -> Self {
+        Self(AtomicU8::new(if halted { Self::UP } else { 0 }))
+    }
+
+    pub fn raise(&self, flatten: bool) {
+        let flatten = if flatten { Self::FLATTEN } else { 0 };
+        let raised = Self::UP | Self::UNSAVED | flatten;
+        self.0.fetch_or(raised, Ordering::SeqCst);
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.state().halted
+    }
+
+    fn is_unsaved(&self) -> bool {
+        !self.state().persisted
+    }
+
+    /// What was raised here; a flatten that the store already has is not in
+    /// it.
+    pub fn state(&self) -> HaltState {
+        let bits = self.0.load(Ordering::SeqCst);
+        HaltState {
+            halted: bits & Self::UP != 0,
+            flatten_pending: bits & Self::FLATTEN != 0,
+            persisted: bits & Self::UNSAVED == 0,
+        }
+    }
+
+    /// The store takes the halt over; true when a flatten was asked with it.
+    /// The switch stays up.
+    fn take(&self) -> bool {
+        self.0.swap(Self::UP, Ordering::SeqCst) & Self::FLATTEN != 0
+    }
+
+    /// False, and still up, when a halt is unsaved.
+    fn lower(&self) -> bool {
+        let lower = |bits| (bits & Self::UNSAVED == 0).then_some(0);
+        let lowered = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, lower);
+        lowered.is_ok()
     }
 }
 
@@ -213,10 +276,7 @@ pub struct EnvStore {
     reset: bool,
     /// The last halt is held in memory only: its write failed.
     halt_unpersisted: bool,
-    /// Mirror of `state.halt.halted` that order execution reads without the
-    /// store lock, immediately before every order. The server also raises
-    /// it before it waits for that lock; only a signed Resume lowers it.
-    halt_flag: Arc<AtomicBool>,
+    halt_switch: Arc<HaltSwitch>,
 }
 
 impl EnvStore {
@@ -242,15 +302,15 @@ impl EnvStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             environment,
-            halt_flag: Arc::new(AtomicBool::new(state.halt.halted)),
+            halt_switch: Arc::new(HaltSwitch::new(state.halt.halted)),
             state,
             reset,
             halt_unpersisted: false,
         })
     }
 
-    pub fn halt_flag(&self) -> Arc<AtomicBool> {
-        self.halt_flag.clone()
+    pub fn halt_switch(&self) -> Arc<HaltSwitch> {
+        self.halt_switch.clone()
     }
 
     pub fn environment(&self) -> Environment {
@@ -269,7 +329,7 @@ impl EnvStore {
     /// Always accepted. The halt holds in memory even when the write fails;
     /// [`HaltState::persisted`] says whether it was written.
     pub fn halt(&mut self, flatten: bool, now: OffsetDateTime) -> HaltState {
-        self.halt_flag.store(true, Ordering::SeqCst);
+        let flatten = self.halt_switch.take() || flatten;
         self.state.halt = Halt {
             halted: true,
             since_ms: now_ms(now),
@@ -279,6 +339,14 @@ impl EnvStore {
             self.halt_unpersisted = true;
         }
         self.halt_state()
+    }
+
+    /// Write a halt that was only raised on the [`HaltSwitch`] so far, or
+    /// whose write failed.
+    pub fn settle(&mut self, now: OffsetDateTime) {
+        if self.halt_switch.is_unsaved() || self.halt_unpersisted {
+            self.halt(false, now);
+        }
     }
 
     pub fn resume(
@@ -291,6 +359,8 @@ impl EnvStore {
         if signed.operation.environment != self.environment {
             return Err(BrokerError::InvalidApproval);
         }
+        // This approval is from before such a halt.
+        self.settle(now);
         if signed.expected_state()? != self.state.halt_sha256() {
             return Err(BrokerError::StateChanged);
         }
@@ -305,7 +375,11 @@ impl EnvStore {
             flatten_pending: false,
         };
         self.commit(next)?;
-        self.halt_flag.store(false, Ordering::SeqCst);
+        if !self.halt_switch.lower() {
+            // Halted again during the write.
+            self.settle(now);
+            return Err(BrokerError::StateChanged);
+        }
         Ok(self.halt_state())
     }
 
@@ -427,10 +501,11 @@ impl EnvStore {
     }
 
     pub fn halt_state(&self) -> HaltState {
+        let raised = self.halt_switch.state();
         HaltState {
-            halted: self.state.halt.halted,
-            flatten_pending: self.state.halt.flatten_pending,
-            persisted: !self.halt_unpersisted,
+            halted: self.state.halt.halted || raised.halted,
+            flatten_pending: self.state.halt.flatten_pending || raised.flatten_pending,
+            persisted: !self.halt_unpersisted && raised.persisted,
         }
     }
 
@@ -942,7 +1017,7 @@ mod tests {
         let dir = dir();
         let (key, device_id, keys) = device();
         let mut store = open(dir.path());
-        let flag = store.halt_flag();
+        let switch = store.halt_switch();
         store.halt(true, now());
         let resume = |store: &mut EnvStore| {
             let resume = sign(&key, device_id, resume_grant(store), now());
@@ -954,9 +1029,42 @@ mod tests {
         store.flatten_done(since - 1).unwrap();
         assert!(store.state().halt.flatten_pending);
         store.flatten_done(since).unwrap();
-        assert!(flag.load(Ordering::SeqCst));
+        assert!(switch.is_up());
         assert!(!resume(&mut store).unwrap().halted);
-        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!switch.is_up());
+    }
+
+    #[test]
+    fn a_raised_halt_outlives_an_earlier_approval() {
+        let dir = dir();
+        let (key, device_id, keys) = device();
+        let mut store = open(dir.path());
+        let switch = store.halt_switch();
+        let early = sign(&key, device_id, resume_grant(&store), now());
+        switch.raise(true);
+        let unsaved = HaltState {
+            halted: true,
+            flatten_pending: true,
+            persisted: false,
+        };
+        assert_eq!(store.halt_state(), unsaved);
+        // Also when the halt comes during the write of the Resume.
+        assert!(!switch.lower() && switch.is_up());
+        assert_eq!(
+            store.resume(&early, Some(&keys), now()),
+            Err(BrokerError::StateChanged)
+        );
+        let saved = HaltState {
+            persisted: true,
+            ..unsaved
+        };
+        assert_eq!(store.halt_state(), saved);
+        assert!(switch.is_up());
+        assert_eq!(open(dir.path()).halt_state(), saved);
+        // Nothing is left to save.
+        let since = store.state().halt;
+        store.settle(now() + time::Duration::seconds(1));
+        assert_eq!(store.state().halt, since);
     }
 
     #[test]
@@ -981,8 +1089,9 @@ mod tests {
             }
         );
         assert!(store.state().halt.halted);
-        // The next successful write clears the flag.
-        assert!(store.halt(false, now()).persisted);
+        // The watchdog writes it once that works again.
+        store.settle(now());
+        assert!(store.halt_state().persisted && open(dir.path()).state().halt.halted);
     }
 
     #[test]

@@ -55,7 +55,7 @@ struct Fake {
     /// Part of an IOC order that fills.
     fill: Decimal,
     /// Raised as soon as an entry order arrives.
-    halt_on_entry: Option<Arc<AtomicBool>>,
+    halt_on_entry: Option<Arc<HaltSwitch>>,
     /// Reads that answer 503.
     fail: Vec<&'static str>,
     /// The stop of an entry is listed before the entry fills.
@@ -217,8 +217,8 @@ impl Fake {
     }
 
     fn place(&mut self, body: &Value) -> (u16, String) {
-        if let Some(flag) = &self.halt_on_entry {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(switch) = &self.halt_on_entry {
+            switch.raise(false);
         }
         let mode = self.place.pop_front().unwrap_or(Place::Normal);
         match mode {
@@ -803,6 +803,7 @@ fn trade_of() -> CopiedTrade {
         created_ms: 0,
         final_since_ms: None,
         unread_since_ms: None,
+        unwanted_since_ms: None,
         order_id: Some(1),
         filled: Decimal::ZERO,
         avg_price: None,
@@ -1877,6 +1878,65 @@ async fn a_working_order_missing_from_the_open_orders_is_not_final() {
 }
 
 #[tokio::test]
+async fn an_entry_that_keeps_working_after_its_cancel_is_reported() {
+    for status in ["CANCELING", "PARTIALLY_FILLED"] {
+        for stopped_by in ["cancel", "flatten", "disable", "exit"] {
+            let case = format!("{status}, {stopped_by}");
+            let rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            let first = rig.trade().legs[0].quantity;
+            rig.fake().fill_order(0, first);
+            // Resting this long is no problem by itself.
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+            assert_eq!(rig.trade().issue, None, "{case}");
+            // WEEX keeps listing it like this, whatever we send.
+            rig.fake().orders[1]["status"] = json!(status);
+            let id = rig.fake().positions[0].0;
+            match stopped_by {
+                "cancel" => drop(rig.applied(&reply("2", Action::Cancel)).await),
+                "flatten" => rig.halt(true),
+                "disable" => {
+                    let mut store = lock(&rig.store);
+                    let disabled = store.simulation.disable(&strategy(), whole_now());
+                    disabled.unwrap();
+                }
+                _ => rig.fake().exit(id, d("49000")),
+            }
+            rig.passes(2).await;
+            assert_eq!(rig.trade().issue, None, "{case}");
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+            let trade = rig.trade();
+            assert_eq!(trade.issue, Some(TradeIssue::OrderUnresolved), "{case}");
+            assert!(!rig.enabled(), "{case}");
+            // Nothing is given up: the order may still fill.
+            assert!(trade.is_open(), "{case}");
+            assert!(trade.status().entries_resting, "{case}");
+            if stopped_by == "flatten" {
+                assert!(rig.fake().positions.is_empty(), "{case}");
+                assert_eq!(rig.resume(), Err(BrokerError::FlattenPending), "{case}");
+            }
+            let covered = rig.fake().positions.is_empty() || trade.status().protected;
+            assert!(covered, "{case}");
+
+            // It goes on by itself once WEEX gives a final status.
+            rig.fake().orders[1]["status"] = json!("CANCELED");
+            if ["cancel", "disable"].contains(&stopped_by) {
+                rig.passes(2).await;
+                assert!(!rig.trade().status().entries_resting, "{case}");
+                rig.fake().exit(id, d("49000"));
+            }
+            rig.until_closed().await;
+            assert!(rig.fake().algos.is_empty(), "{case}");
+            if stopped_by == "flatten" {
+                assert!(rig.resume().is_ok(), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_refused_entry_ends_the_trade() {
     let rig = Rig::new(|_| {}).await;
     rig.fake().place.push_back(Place::Reject);
@@ -1910,7 +1970,8 @@ async fn a_halt_keeps_the_stop_but_not_the_take_profits() {
     let trade = rig.accepted(&market("1")).await;
     assert!(trade.protected);
     assert_eq!((rig.count("STOP_LOSS"), rig.count("TAKE_PROFIT")), (1, 0));
-    rig.desk.halted.store(false, Ordering::SeqCst);
+    assert!(rig.trader().pass().await);
+    rig.resume().unwrap();
     assert!(rig.trader().pass().await);
     assert_eq!(rig.count("TAKE_PROFIT"), 2);
 }
@@ -3047,7 +3108,7 @@ async fn a_ledger_is_only_reset_behind_a_written_halt() {
     // No empty ledger that the next start would take for a good one.
     assert!(opened.is_err() && !path.exists());
     let (store, desk) = load(rig.dir.path());
-    assert!(desk.halted.load(Ordering::SeqCst) && desk.ledger().was_reset());
+    assert!(desk.halted.is_up() && desk.ledger().was_reset());
     assert!(lock(&store).simulation.halt_state().persisted);
 }
 
@@ -3360,7 +3421,7 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     fs::write(&path, ledger.to_string()).unwrap();
 
     (rig.store, rig.desk) = load(rig.dir.path());
-    assert!(!rig.desk.halted.load(Ordering::SeqCst) && !rig.desk.ledger().was_reset());
+    assert!(!rig.desk.halted.is_up() && !rig.desk.ledger().was_reset());
     let loaded = CopiedTrade {
         leverage: before.leverage,
         read_since_start: true,
@@ -3390,7 +3451,7 @@ async fn a_restart_reconciles_before_it_accepts_an_open() {
 
     let (store, desk) = load(rig.dir.path());
     (rig.store, rig.desk) = (store, desk);
-    assert!(!rig.desk.halted.load(Ordering::SeqCst));
+    assert!(!rig.desk.halted.is_up());
     assert_eq!(
         rig.open(&market("2")).await,
         Err(BrokerError::NotReconciled)
@@ -3413,7 +3474,7 @@ async fn a_corrupt_or_missing_ledger_starts_halted() {
     );
     fs::write(&path, b"{\"schema_version\":1}").unwrap();
     let (store, desk) = load(rig.dir.path());
-    assert!(desk.halted.load(Ordering::SeqCst) && desk.ledger().was_reset());
+    assert!(desk.halted.is_up() && desk.ledger().was_reset());
     assert!(lock(&store).simulation.state().halt.halted);
     assert!(rig
         .dir
@@ -3436,7 +3497,7 @@ async fn no_order_goes_out_when_the_ledger_cannot_be_written() {
     rig.accepted(&market("1")).await;
     mode(0o700).unwrap();
     assert_eq!(rig.count("POST order"), 0);
-    assert!(rig.desk.halted.load(Ordering::SeqCst));
+    assert!(rig.desk.halted.is_up());
 }
 
 #[tokio::test]
@@ -3666,4 +3727,298 @@ async fn open_and_flatten_over_the_socket() {
     assert!(fake.lock().unwrap().positions.is_empty());
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
+}
+
+// ---- a halt while the broker is stuck ----
+
+/// The broker over its socket, with entry 1 of a range filled and entry 2
+/// resting.
+struct Served {
+    dir: tempfile::TempDir,
+    fake: Arc<Mutex<Fake>>,
+    broker: Arc<Broker>,
+    /// The uid that the next connections come from.
+    peer: Arc<std::sync::atomic::AtomicU32>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    service: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+const CORE: u32 = 4321;
+const ROOT: u32 = 0;
+
+impl Served {
+    async fn new(tick: Duration) -> Self {
+        let rig = Rig::new(|_| {}).await;
+        rig.accepted(&range("1")).await;
+        let first = rig.trade().legs[0].quantity;
+        rig.fake().fill_order(0, first);
+        rig.passes(2).await;
+        let Rig {
+            dir,
+            fake,
+            store,
+            mut desk,
+            client,
+        } = rig;
+        desk.timing.tick = tick;
+        let uid = unsafe { libc::geteuid() };
+        let mut store = store.into_inner().unwrap();
+        let env = Environment::Production;
+        let mut production = Desk::open(dir.path(), uid, env, &mut store, whole_now()).unwrap();
+        production.timing = desk.timing;
+        // So that a halt of it shows.
+        let (key, device_id, keys) = device();
+        let grant = ResumeGrant {
+            environment: env,
+            expected_state_sha256: hex::encode(store.production.state().halt_sha256()),
+        };
+        let signed = sign(&key, device_id, grant, whole_now());
+        let resumed = store.production.resume(&signed, Some(&keys), whole_now());
+        assert!(!resumed.unwrap().halted);
+        let broker = Arc::new(Broker {
+            store: Mutex::new(store),
+            keys: None,
+            clients: Clients {
+                simulation: Some(client),
+                ..creds::build_clients(None, false)
+            },
+            live_enabled: false,
+            core_uid: CORE,
+            simulation: desk,
+            production,
+            requests: Default::default(),
+        });
+        let listener = tokio::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let peer = Arc::new(std::sync::atomic::AtomicU32::new(CORE));
+        let from = peer.clone();
+        let service = tokio::spawn(server::serve_peers(
+            listener,
+            broker.clone(),
+            async {
+                let _ = stopped.await;
+            },
+            move |_| Some(from.load(Ordering::SeqCst)),
+        ));
+        // Past the round at the start.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Self {
+            dir,
+            fake,
+            broker,
+            peer,
+            stop,
+            service,
+        }
+    }
+
+    /// Returns once the broker has accepted the connection.
+    async fn connect(&self, peer: u32, request: &str) -> tokio::net::UnixStream {
+        self.peer.store(peer, Ordering::SeqCst);
+        let socket = self.dir.path().join("socket");
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // The accept loop shares this thread.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream
+    }
+
+    async fn ask(&self, peer: u32, request: &str) -> Value {
+        let mut stream = self.connect(peer, request).await;
+        let mut line = Vec::new();
+        let read = stream.read_to_end(&mut line);
+        let read = tokio::time::timeout(Duration::from_secs(2), read).await;
+        // A connection refused unread ends in a reset, after the answer.
+        let _ = read.expect("no answer");
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    fn resting(&self) -> bool {
+        self.fake.lock().unwrap().orders.iter().any(Fake::is_open)
+    }
+
+    fn positions(&self) -> usize {
+        self.fake.lock().unwrap().positions.len()
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let wait = async {
+            while !done(self) {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        waited.unwrap_or_else(|_| panic!("not in time: {what}"));
+    }
+
+    fn state(&self, environment: Environment) -> crate::HaltState {
+        let mut store = lock(&self.broker.store);
+        store.env_mut(environment).halt_state()
+    }
+}
+
+/// Holds a lock of the broker, as a write to a stuck disk would.
+fn stuck(
+    broker: &Arc<Broker>,
+    hold: fn(&Broker, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>),
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, released) = std::sync::mpsc::channel();
+    let (held, holding) = std::sync::mpsc::channel();
+    let broker = broker.clone();
+    let thread = std::thread::spawn(move || hold(&broker, released, held));
+    holding.recv().unwrap();
+    (release, thread)
+}
+
+fn halt_line(environment: Option<Environment>, flatten: bool) -> String {
+    let request = BrokerRequest::Halt {
+        flatten,
+        environment,
+    };
+    serde_json::to_string(&request).unwrap() + "\n"
+}
+
+const MANDATE: &str =
+    "{\"kind\":\"mandate\",\"strategy_id\":\"alpha\",\"environment\":\"simulation\"}\n";
+const STATUS: &str = "{\"kind\":\"status\"}\n";
+
+#[tokio::test]
+async fn a_halt_works_while_every_request_is_stuck() {
+    let (simulation, production) = (Environment::Simulation, Environment::Production);
+    for peer in [CORE, ROOT] {
+        for (asked, other) in [(simulation, production), (production, simulation)] {
+            for flatten in [false, true] {
+                let case = format!("{peer} {asked:?} flatten={flatten}");
+                let served = Served::new(TIMING.tick).await;
+                let broker = &served.broker;
+                let (release, thread) = stuck(broker, |broker, released, held| {
+                    let _store = lock(&broker.store);
+                    held.send(()).unwrap();
+                    let _ = released.recv();
+                });
+                let mut waiting = Vec::new();
+                for _ in 0..8 {
+                    waiting.push(served.connect(CORE, MANDATE).await);
+                }
+                waiting.push(served.connect(ROOT, STATUS).await);
+                let busy = json!({"error": {"code": "busy"}});
+                assert_eq!(served.ask(CORE, MANDATE).await, busy);
+                assert_eq!(served.ask(ROOT, STATUS).await, busy);
+                // Takes the slot that is kept for halts.
+                let line = halt_line(Some(asked), false);
+                waiting.push(served.connect(CORE, &line).await);
+
+                let line = halt_line(Some(asked), flatten);
+                let answer = served.ask(peer, &line).await["ok"].clone();
+                let desk = |environment| match environment {
+                    Environment::Simulation => &broker.simulation,
+                    Environment::Production => &broker.production,
+                };
+                assert!(desk(asked).halted.is_up(), "{case}");
+                assert!(!desk(other).halted.is_up(), "{case}");
+                let name = |environment| match environment {
+                    Environment::Simulation => "simulation",
+                    Environment::Production => "production",
+                };
+                let raised =
+                    json!({"halted": true, "flatten_pending": flatten, "persisted": false});
+                assert_eq!(answer[name(asked)], raised, "{case}");
+                assert_eq!(answer[name(other)]["halted"], false, "{case}");
+                if asked == simulation {
+                    let what = format!("entries cancelled, {case}");
+                    served.until(&what, |served| !served.resting()).await;
+                }
+                assert_eq!(served.positions(), 1, "{case}");
+
+                release.send(()).unwrap();
+                thread.join().unwrap();
+                let what = format!("saved, {case}");
+                served
+                    .until(&what, |served| {
+                        let state = served.state(asked);
+                        state.halted && state.persisted && !state.flatten_pending
+                    })
+                    .await;
+                let closed = flatten && asked == simulation;
+                let what = format!("flatten, {case}");
+                served
+                    .until(&what, |served| (served.positions() == 0) == closed)
+                    .await;
+                assert_eq!(served.resting(), asked == production, "{case}");
+                assert!(!served.state(other).halted, "{case}");
+                drop(waiting);
+                served.stop.send(()).unwrap();
+                served.service.await.unwrap().unwrap();
+                let (store, _desk) = load(served.dir.path());
+                let halted = lock(&store).env_mut(asked).state().halt.halted;
+                assert!(halted, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slot_is_kept_for_a_halt() {
+    let served = Served::new(TIMING.tick).await;
+    // These wait for the ledger, so the state can still be written.
+    let (release, thread) = stuck(&served.broker, |broker, released, held| {
+        let _ledger = broker.simulation.ledger();
+        held.send(()).unwrap();
+        let _ = released.recv();
+    });
+    let trade = "{\"kind\":\"trade\",\"strategy_id\":\"alpha\",\
+        \"environment\":\"simulation\",\"message_id\":\"1\"}\n";
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(served.connect(CORE, trade).await);
+    }
+    let both = json!({"halted": true, "flatten_pending": true, "persisted": true});
+    // Also a second time: the slot is free again.
+    for _ in 0..2 {
+        let answer = served.ask(CORE, &halt_line(None, true)).await["ok"].clone();
+        assert_eq!(answer["simulation"], both);
+        assert_eq!(answer["production"]["persisted"], true);
+    }
+    release.send(()).unwrap();
+    thread.join().unwrap();
+    served
+        .until("flatten", |served| served.positions() == 0)
+        .await;
+}
+
+#[tokio::test]
+async fn a_flood_from_core_does_not_keep_root_out() {
+    let served = Served::new(TIMING.tick).await;
+    // None of them sends a request.
+    let mut silent = Vec::new();
+    for _ in 0..40 {
+        silent.push(served.connect(CORE, "").await);
+    }
+    let busy = json!({"error": {"code": "busy"}});
+    assert_eq!(served.ask(CORE, STATUS).await, busy);
+    let halted = json!({"halted": true, "flatten_pending": false, "persisted": true});
+    assert_eq!(
+        served.ask(ROOT, &halt_line(None, false)).await,
+        json!({"ok": {"simulation": halted, "production": halted}})
+    );
+    served.until("cancel", |served| !served.resting()).await;
+}
+
+#[tokio::test]
+async fn a_raised_halt_is_saved_at_shutdown() {
+    let served = Served::new(Duration::from_secs(60)).await;
+    // Without a wake: no round runs any more.
+    served.broker.simulation.halted.raise(true);
+    served.stop.send(()).unwrap();
+    served.service.await.unwrap().unwrap();
+    let (store, _desk) = load(served.dir.path());
+    let halt = lock(&store).simulation.state().halt;
+    assert!(halt.halted && halt.flatten_pending);
+}
+
+#[tokio::test]
+async fn a_peer_that_may_not_halt_raises_nothing() {
+    let served = Served::new(TIMING.tick).await;
+    served.connect(CORE + 1, &halt_line(None, true)).await;
+    assert!(!served.broker.simulation.halted.is_up() && served.resting());
 }
