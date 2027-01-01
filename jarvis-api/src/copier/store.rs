@@ -2497,7 +2497,7 @@ mod tests {
         assert!(settle_followup(&db, "simulation:7", "duplicate", None, &[], now).await?);
 
         // A list that is too long does not keep the row open.
-        let long = vec![left_out[0]; 40];
+        let long = vec![left_out[0]; 100];
         add_followup(&db, &reply("8", "1", now), None).await?;
         assert!(mark_followup_sent(&db, "simulation:8", now).await?);
         assert!(settle_followup(&db, "simulation:8", "applied", None, &long, now).await?);
