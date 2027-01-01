@@ -981,8 +981,16 @@ starts halted. It opens, follows and closes nothing, and it does not know which
 trades are open: **open positions have only the orders that are on WEEX.**
 
 - Install the newer version again. It goes on with the same trades, still
-  halted, and carries out a flatten that was asked in the meantime.
+  halted, and carries out a flatten that was asked before or in the meantime.
+  The older version may have set the trading limits aside. Follow-ups on open
+  trades still work then, but for new trades you sign the limits of every
+  channel again, and then the resume.
 - Or close the positions and cancel the orders on WEEX yourself.
+- Is there no newer version, or does it not help either? Then the file is
+  damaged in a way that looks like a newer one. Close the positions and cancel
+  the orders on WEEX, stop the broker, move `ledger-<environment>.json` out of
+  `/var/lib/jarvis-copier-broker`, and start it again. It starts halted with an
+  empty ledger.
 
 `ledger_newer_fields` is harmless: the newer broker had written extra
 information that this one left out. The original is kept next to the ledger, as

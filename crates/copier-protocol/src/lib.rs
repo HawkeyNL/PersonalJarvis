@@ -514,8 +514,8 @@ pub struct TradeStatus {
     pub leverage: Option<u32>,
     /// Maintenance margin rate that WEEX gave for the contract when the
     /// leverage was chosen, in percent. The higher of it and the mandate's
-    /// counted. `None`: WEEX gave none that could be used, or the trade is
-    /// older than this field. Then only the mandate's did.
+    /// counted. `None`: WEEX gave none that could be used, and the higher of
+    /// 10 and the mandate's counted, or the trade is older than this field.
     #[serde(default)]
     pub weex_maintenance_margin_pct: Option<Decimal>,
     pub opened_at_ms: u64,

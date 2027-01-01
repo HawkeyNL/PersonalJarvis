@@ -59,6 +59,7 @@ impl fmt::Debug for Client {
 
 impl Client {
     /// HTTPS only, verified TLS (rustls), no redirects, bounded time.
+    #[cfg(not(any(test, feature = "test-util")))]
     pub fn new(environment: Environment, credentials: Credentials) -> Result<Self, WeexError> {
         Self::build(
             environment,
@@ -69,9 +70,16 @@ impl Client {
         )
     }
 
+    /// A test build cannot make a client for WEEX: this one only knows port 1
+    /// of this machine, where nothing listens.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new(environment: Environment, credentials: Credentials) -> Result<Self, WeexError> {
+        Self::loopback(environment, credentials, 1, REQUEST_TIMEOUT)
+    }
+
     /// Client for a fake WEEX on this machine: plain HTTP to
     /// `127.0.0.1:port` and nothing else.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn loopback(
         environment: Environment,
         credentials: Credentials,
@@ -131,15 +139,13 @@ impl Client {
     pub async fn risk_limits(&self, symbol: &Symbol) -> Result<RiskLimits, WeexError> {
         let query = [("symbol", symbol.to_string())];
         let limits: Vec<RiskLimits> = self.call(Endpoint::RiskLimits, &query, None).await?;
-        let mut limits = limits.into_iter();
-        match (limits.next(), limits.next()) {
-            (Some(limits), None) if limits.symbol == symbol.as_str() && limits.is_complete() => {
-                Ok(limits)
-            }
-            _ => Err(WeexError::InvalidInput(
+        limits
+            .into_iter()
+            .find(|limits| limits.symbol == symbol.as_str())
+            .filter(RiskLimits::is_complete)
+            .ok_or(WeexError::InvalidInput(
                 "risk limits are missing or not as documented",
-            )),
-        }
+            ))
     }
 
     pub async fn book_ticker(&self, symbol: &Symbol) -> Result<BookTicker, WeexError> {
@@ -1062,5 +1068,13 @@ mod tests {
         let text = format!("{client:?}");
         assert!(!text.contains("test-"), "{text}");
         assert_eq!(client.environment(), Environment::Simulation);
+    }
+
+    #[test]
+    fn a_test_build_has_no_client_for_weex() {
+        for environment in [Environment::Simulation, Environment::Production] {
+            let client = Client::new(environment, creds()).unwrap();
+            assert_eq!(client.base_url, "http://127.0.0.1:1");
+        }
     }
 }
