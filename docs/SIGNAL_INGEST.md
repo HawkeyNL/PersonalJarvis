@@ -34,7 +34,10 @@ systemd passes it with
 mode 0600). The file must exist; an empty or malformed one means
 `no_credentials` and no connection. The token never passes through Core, is
 in no log, error or status, and goes only to `discord.com` and
-`*.discord.gg`. Restart the unit after changing it.
+`*.discord.gg`. Set it with
+`sudo /opt/jarvis/current/jarvis-credentials set discord-token`, which also
+restarts a running unit. See
+[Set up the signal copier](JARVIS_ADMIN_CLI.md#set-up-the-signal-copier-simulation-only).
 
 ## Protocol
 

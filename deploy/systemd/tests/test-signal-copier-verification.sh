@@ -17,6 +17,7 @@ ui_success() { echo "ok: $*"; }
 ui_error() { echo "error: $*"; }
 ui_warning() { echo "warning: $*"; }
 ui_detail() { echo "detail: $*"; }
+getent() { [[ $account == true ]]; }
 id() { echo "$groups"; }
 systemctl() {
     case $1 in
@@ -27,10 +28,11 @@ systemctl() {
 }
 result() {
     failures=0 passed=0
-    check_copier_service 'Fixture' jarvis-copier-fixture jarvis-fixture fixture.sock 'nothing is watched'
+    check_copier_service 'Fixture' jarvis-copier-fixture jarvis-fixture fixture.sock 'nothing is watched' fixture-key
     echo "failures: $failures"
 }
 
+account=true copier_run=/nonexistent
 active=false enabled=disabled identity=jarvis-fixture groups=jarvis-fixture
 [[ $(result) == $'detail: Fixture: inactive (optional)\nfailures: 0' ]]
 enabled=not-found
@@ -38,8 +40,36 @@ enabled=not-found
 
 enabled=enabled
 [[ $(result) == $'warning: Fixture is enabled but does not run: nothing is watched. See: systemctl status jarvis-copier-fixture.service\nfailures: 0' ]]
+account=false
+[[ $(result) == $'warning: Fixture is enabled but cannot run: the service account jarvis-fixture does not exist. Create it with: sudo /opt/jarvis/current/jarvis-credentials set fixture-key\nfailures: 0' ]]
+account=true
 
-# Running, but there is no socket on this machine: exactly that fails.
+# Running and healthy: a real socket with its real modes; only the owner, which
+# needs root to set, comes from the fixture.
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+copier_run=$fixture
+mkdir "$copier_run/jarvis-copier-fixture"
+chmod 2750 "$copier_run/jarvis-copier-fixture"
+socket=$copier_run/jarvis-copier-fixture/fixture.sock
+python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$socket"
+chmod 0660 "$socket"
+stat() { echo "$owner:$(command stat -c %a "${@: -1}")"; }
+owner=jarvis-fixture:jarvis
+active=true
+[[ $(result) == "ok: Fixture uses its own identity and group
+ok: Fixture identity has no extra group access
+ok: Fixture socket is private to Core's group
+detail: Fixture: active (optional; simulation only)
+failures: 0" ]]
+chmod 0666 "$socket"
+result | grep -Fxq 'failures: 1'
+chmod 0660 "$socket"
+owner=root:root
+result | grep -Fxq 'failures: 1'
+
+# Running without a socket: exactly that fails.
+copier_run=/nonexistent
 active=true
 output=$(result)
 grep -Fxq "error: Fixture socket is private to Core's group" <<< "$output"

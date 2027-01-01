@@ -947,6 +947,165 @@ approval used in the five minutes before the upgrade (or before a rollback to
 an earlier release) could be replayed once. That is not a regression: Core
 could already reset the old directory.
 
+### Set up the signal copier (simulation only)
+
+The release holds both services, but they stay off until you do this. There is no
+command for a live WEEX key, and nothing here turns live trading on. Read the
+risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first.
+
+You need the Jarvis app on a Mac with Touch ID. Core accepts an approval from an
+iOS, Android or macOS device and refuses one from Windows or Linux, but only the
+desktop app has the screens of the copier.
+
+0. **The release.** The first release with the copier changes the database, and you
+   cannot roll back to the release before it. Make a backup first
+   ([Home Node backup and restore](BACKUP_AND_RESTORE.md)). Then:
+
+   ```bash
+   sudo jarvis update --migrate vX.Y.Z
+   sudo /opt/jarvis/current/verify-home-node
+   ```
+
+   See [Schema-changing releases](#schema-changing-releases). Later releases
+   without a database change use the normal update.
+
+1. **The WEEX key.** Make a key for simulated trading on WEEX, without the right
+   to withdraw. Then:
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+   ```
+
+2. **The Discord token:**
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set discord-token
+   ```
+
+   Both ask for the values with hidden input. They take nothing from arguments or
+   standard input, so nothing ends up in your shell history. The files are for root
+   only; Core cannot read them. The commands check the form of a value, not whether
+   WEEX or Discord accepts it.
+
+   They also create the service accounts `jarvis-copier` and `jarvis-ingest` when
+   those are missing. An update does not, so do this before step 5.
+
+   Use the full path. `/usr/local/sbin/jarvis-credentials` is from the day the
+   Home Node was set up, updates do not refresh it, and an older one does not know
+   these names. `sudo jarvis credentials` is for model providers only.
+
+3. **Your device key.** The broker accepts limits and a resume only when a pinned
+   device signed them, and does not start without the key file. Find the UUID of
+   the Mac you sign with, and pin it:
+
+   ```bash
+   sudo jarvis devices list
+   sudo jarvis devices trust <device-uuid>
+   ```
+
+   Check the fingerprint before you confirm, see
+   [Trusted device keys](#trusted-device-keys-for-privileged-changes).
+
+4. **Outgoing traffic.** If your firewall limits it, both accounts need TCP 443.
+   This sends no key; any three-digit code except `000` means that it works:
+
+   ```bash
+   sudo runuser -u jarvis-copier -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://api-sim.weex.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://discord.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://gateway.discord.gg/
+   ```
+
+   Discord can also send the ingest to another host below `discord.gg`, so a
+   firewall that works with names must allow `*.discord.gg`.
+
+   Nothing needs an incoming port.
+
+5. **Start the services:**
+
+   ```bash
+   sudo systemctl enable --now jarvis-copier-broker.service jarvis-signal-ingest.service
+   ```
+
+6. **Let Core use them.** Set both lines in `/etc/jarvis/core.env` and restart Core with
+   `sudo systemctl restart jarvis-core.service`:
+
+   ```text
+   JARVIS_SIGNAL_INGEST_SOCKET=/run/jarvis-signal-ingest/ingest.sock
+   JARVIS_COPIER_BROKER_SOCKET=/run/jarvis-copier-broker/broker.sock
+   ```
+
+7. **Check:** `sudo /opt/jarvis/current/verify-home-node`. The broker starts
+   halted, with `ledger_reset`: it has no trade record yet. At the first start that
+   is expected. `state_reset` is not: then the broker lost its saved state.
+
+8. **The first channel**, in the app on the Mac, under **Trading**, **Copy trading**:
+
+   1. **Add channel**. Choose the server and the channel, then **Read messages**.
+      Under **Whose messages count**, choose the people to follow.
+   2. **Start from an example**. **Let Jarvis propose a template** does not work yet
+      on this Core.
+   3. On the tab **Template**, the example knows one message format only. Change the
+      names and patterns under **Rules as JSON**, or paste your own rules there, until
+      the test in step 4 reads the messages correctly. Under **Names and WEEX contracts**,
+      fill in only the column **Simulation**. Then **Save as a new draft**.
+   4. Under **Test on past messages**, choose **Test**, and check what the rules read
+      in each message. This places no orders.
+   5. **Approve version N**, and sign with Touch ID.
+   6. On the tab **Settings**, check every limit in the card **Simulation**. Then
+      **Sign simulation limits**.
+   7. Back on **Copy trading**, **Resume simulation** in the card **Simulation**.
+   8. Check the status: the card **Simulation** says **Trading**, and the top of the
+      page says **Reading Discord**. **Live** stays **Off**.
+
+   Only messages posted after the approval can open a trade. The first one appears
+   under **Open trades**; compare it with the simulated account on WEEX.
+
+To see which values are saved, without showing them:
+
+```bash
+sudo /opt/jarvis/current/jarvis-credentials status weex-sim
+sudo /opt/jarvis/current/jarvis-credentials status discord-token
+```
+
+A missing or malformed value does not stop a service: it runs, does nothing and
+reports `credentials_missing` or `no_credentials`. A missing file or directory does
+stop it from starting.
+
+**A new WEEX key** is refused while the broker runs, because it decides whose
+trades the broker manages. Which steps you need depends on the account:
+
+- **A new key of the same account**, for example because the old one expired or was
+  withdrawn. Do not use `--flatten` and do not wait: without a working key the
+  broker cannot close anything, so that never ends.
+
+  ```bash
+  sudo jarvis copier halt
+  sudo systemctl stop jarvis-copier-broker.service
+  sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+  sudo systemctl start jarvis-copier-broker.service
+  ```
+
+  The broker then follows the same open trades again. Until then, open positions
+  have only the orders that are on WEEX. Entry orders that wait there can still
+  fill: cancel them on WEEX if you do not want that.
+- **A key of another account.** Run `sudo jarvis copier halt --flatten` and wait
+  until no copied trade is open. Then stop the broker, set the key and start it, as
+  above. Does the old key no longer work? Then first make a new key of the OLD
+  account and set it, as in the first case, so that the broker can close its
+  trades. Is that not possible either? Then close the positions and cancel the
+  orders on WEEX yourself, do steps 2 to 4 of
+  [Take the WEEX key away](#take-the-weex-key-away-from-the-signal-copier), and
+  [end each trade by hand](#end-a-stuck-trade-by-hand-simulation-only) with
+  `--no-key`. Then stop the broker, set the new key and start it, as above.
+
+**The halt stays in both cases.** Sign the resume in the app afterwards.
+
+A broker that is stopped or failed can also still have open trades. The command
+then only warns, because it cannot see them.
+
+**A new Discord token** restarts a running ingest at once. Messages posted
+during the restart are not copied.
+
 ### Emergency halt of the signal copier
 
 Use the app first. When Core or its database is down, halt the copier on the
@@ -1005,6 +1164,19 @@ The updater prints `WARNING jarvis-copier-broker.service ran before and does not
 run now` when a service did not come back. The update itself then stays in place:
 Core works, but nothing is copied or watched. Follow the commands in the message.
 
+**A drop-in of your own that is refused** stops an update before it replaces a
+unit or switches the release. You see
+`conflicting release-owned directive Environment in administrator drop-in <file>`
+and then `managed unit installation failed`. A drop-in that sets
+`JARVIS_COPIER_LIVE_ENABLED` is one of these: live trading is not supported yet.
+The check runs only at an install, repair or update and in `verify-home-node`, not
+when you make the file. Remove the file and run `sudo systemctl daemon-reload`.
+
+The refused release stays on disk. A retry of `sudo jarvis update` with the same
+version then says `release directory already exists` and names the directory: remove
+exactly that one first. After `sudo jarvis update --migrate` you do not remove it:
+run the same command again.
+
 **When an update fails**, the updater prints `activation failed; restoring previous
 release and unit policy` and puts the previous release back, and the broker that
 ran restarts in its old version. Nothing in the broker's own files is put back.
@@ -1021,12 +1193,27 @@ Check the status in the app, or the broker's log with
 open, is the safe way.
 
 **Going back to a release without the copier** is refused while one of its services
-is enabled or runs. After the halt with `--flatten`, and when no trade is open:
+is enabled or runs. **Check first that you can go back at all**, before you close
+trades and turn the services off:
+
+```bash
+sudo /usr/local/libexec/jarvis/update-core-release --rollback-candidates
+```
+
+A release with `"rollback_capable":false` cannot be chosen; `reason` says why. A
+rollback across a database change is always refused. The first release with the
+copier has such a change, so **it cannot go back to v0.0.103 or older**.
+
+`sudo jarvis update --rollback` takes the highest release that is eligible, which
+can be one that also has the copier. Choose another one in the Update Center
+(`sudo jarvis update`). When the release you want is eligible, halt with
+`--flatten`, wait until no trade is open, and then turn the services off:
 
 ```bash
 sudo systemctl disable --now jarvis-copier-broker.service jarvis-signal-ingest.service
-sudo jarvis update --rollback
 ```
+
+Then roll back.
 
 The files in `/var/lib/jarvis-copier-broker` stay. After a later update to a
 release with the copier, enable the services again yourself.
@@ -1150,7 +1337,9 @@ overdue for 10 minutes.
 - **The broker has no WEEX key any more:** look on WEEX yourself and add
   `--no-key` to both calls. The second then asks you to type that you did. The
   broker cannot check it, and as long as it has no key it does not look afterwards
-  whether the trade shows up after all. Better: put the key back.
+  whether the trade shows up after all. Better: set a new key of the same
+  account, see "A new WEEX key" in
+  [Set up the signal copier](#set-up-the-signal-copier-simulation-only).
 - **The broker does not know the trade**, and the app says it is not known whether
   an entry was opened: add `--symbol <contract> --side long|short` to both calls.
 
