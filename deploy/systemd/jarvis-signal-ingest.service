@@ -2,12 +2,12 @@
 Description=Jarvis read-only Discord signal ingest
 After=network-online.target time-sync.target
 Wants=network-online.target
-# Never enabled by an install or update, and not in the release bundle yet.
-# The owner enables it with `systemctl enable --now`. The LoadCredential=
-# source must exist, or the unit fails to start; an empty file is valid (no
-# Discord connection, Status reports no_credentials). The token gives full
-# access to the owner's Discord account: root-owned, mode 0600, never in
-# core.env. It is read once at start: restart the unit after changing it.
+# Never enabled by an install or update. The owner enables it with `systemctl
+# enable --now`. The LoadCredential= source must exist, or the unit fails to
+# start; an empty file is valid (no Discord connection, Status reports
+# no_credentials). The token gives full access to the owner's Discord account:
+# root-owned, mode 0600, never in core.env. It is read once at start: restart
+# the unit after changing it.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

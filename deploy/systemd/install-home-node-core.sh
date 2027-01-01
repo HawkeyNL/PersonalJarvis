@@ -250,6 +250,13 @@ fi
 if ! getent passwd jarvis-reader >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jarvis-reader
 fi
+# The optional signal copier identities, the same way; both units stay
+# disabled until the owner sets the credentials and enables them.
+for copier_user in jarvis-copier jarvis-ingest; do
+    if ! getent passwd "$copier_user" >/dev/null; then
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$copier_user"
+    fi
+done
 
 [[ -f /etc/jarvis/surrealdb.env && ! -L /etc/jarvis/surrealdb.env ]] || {
     echo "missing root-only /etc/jarvis/surrealdb.env" >&2
