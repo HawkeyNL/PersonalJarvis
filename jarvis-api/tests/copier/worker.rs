@@ -1126,7 +1126,7 @@ async fn follow_ups_are_recorded_with_what_they_are_about() -> Result<(), Box<dy
     post(114, MOVE, Some(101));
     is("114", "101 reply v1 pending").await;
     assert_eq!(row("106".into()).await, None);
-    is(&changed, "last_signal v1 skipped edited_entry").await;
+    is(&changed, "101 edit v1 skipped edited_entry").await;
     is("113", "reply v1 skipped reply_not_a_signal").await;
     let none = store::signal(&rig.db, "113").await?.ok_or("no signal")?;
     assert_eq!(none.signal.reason.as_deref(), Some("reply_not_a_signal"));
@@ -2195,6 +2195,76 @@ async fn a_change_waits_for_the_entry_it_is_about() -> Result<(), Box<dyn std::e
     }
     rig.is_told(NOT_SENT).await;
     assert_eq!(changes(&rig, "edit").len(), 1);
+    Ok(())
+}
+
+/// Only the words of the template cancel an entry, and only what waits.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_entry_edited_into_a_cancel_is_cancelled() -> Result<(), Box<dyn std::error::Error>> {
+    const CANCEL: &str = "cancel";
+    const CANCELLED: &str = "An entry was edited into a cancellation";
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [830, 831] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    let sent = |id: &str| changes(&rig, "edit").contains(&format!("{id} [cancel]"));
+
+    // Other words do not, also when they are about it.
+    for text in ["please do not cancel this one", "nice entry", "close all"] {
+        let edited = rig.edit(831, text, None);
+        rig.ends(&edited, "skipped edited_entry").await;
+    }
+    assert_eq!(changes(&rig, "edit"), Vec::<String>::new());
+    let edited = rig.edit(830, CANCEL, None);
+    rig.ends(&edited, "applied").await;
+    assert!(sent(&edited));
+    rig.is_told(CANCELLED).await;
+    assert_eq!(rig.ledger().trades["830"]["phase"], "open");
+
+    // It waits for an entry whose outcome is unknown.
+    rig.ledger().held.insert("832".into());
+    rig.post(832);
+    eventually("832 is at the broker", || async {
+        rig.opened().iter().any(|id| id == "832").then_some(())
+    })
+    .await;
+    let edited = rig.edit(832, CANCEL, None);
+    rig.ends(&edited, "pending").await;
+    assert!(!sent(&edited));
+    rig.ledger().held.remove("832");
+    rig.ends(&edited, "applied").await;
+    assert!(sent(&edited));
+
+    // One that did not open is not sent again, nor is one that did not leave,
+    // also when it is edited back into an entry.
+    rig.ledger().failing.insert("833".into(), "timeout");
+    rig.ledger().running.insert("833".into());
+    rig.post(833);
+    eventually("833 is at the broker", || async {
+        rig.opened().iter().any(|id| id == "833").then_some(())
+    })
+    .await;
+    let edited = rig.edit(833, CANCEL, None);
+    rig.ends(&edited, "pending").await;
+    rig.ledger().running.clear();
+    rig.ends(&edited, "skipped target_not_traded").await;
+    rig.becomes("833", "skipped", "superseded").await;
+    rig.ledger().refusing.insert("834".into(), "busy");
+    rig.post(834);
+    eventually("834 waits", || rig.row("834")).await;
+    rig.edit(834, CANCEL, None);
+    rig.becomes("834", "skipped", "superseded").await;
+    rig.ledger().refusing.clear();
+    let before = rig.opened().len();
+    for id in [833, 834] {
+        let again = rig.edit(id, "buy gold sl 2410 tp 2500", None);
+        pause(2).await;
+        assert_eq!(rig.row(&again).await, None);
+    }
+    assert_eq!(rig.opened().len(), before);
     Ok(())
 }
 
