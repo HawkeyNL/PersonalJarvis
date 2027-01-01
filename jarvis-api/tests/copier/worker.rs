@@ -2004,7 +2004,23 @@ async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error:
     pause(1).await;
     rig.say(709, "sl 2409", None);
     rig.ends("709", "skipped target_not_traded").await;
-    assert_eq!(rig.row("708").await, None);
+    // The signals themselves are followed too: a new stop-loss and a deletion
+    // for the trade that is open, and nothing for the one that never left.
+    let unsent = rig.edit(708, "buy gold sl 2410 tp 2500", None);
+    let tighter = rig.edit(702, "buy gold sl 2411 tp 2500", None);
+    rig.ends(&tighter, "applied").await;
+    rig.delete(708);
+    rig.delete(702);
+    rig.ends("702-d", "applied").await;
+    let sent = [format!("{tighter} [{{update_sl:2411}}]")];
+    assert_eq!(changes(&rig, "edit"), sent);
+    assert_eq!(changes(&rig, "delete"), ["702-d [cancel]"]);
+    for id in [&unsent, "708-d"] {
+        assert_eq!(rig.followup(id).await, None, "{id}");
+    }
+    for id in [&unsent, "708"] {
+        assert_eq!(rig.row(id).await, None, "{id}");
+    }
     assert_eq!(rig.opened(), ["701", "702"]);
 
     // A close that fails only after the broker answered.
