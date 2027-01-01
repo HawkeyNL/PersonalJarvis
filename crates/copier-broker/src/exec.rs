@@ -543,6 +543,8 @@ impl Trader<'_> {
             tp1_moves: 0,
             late_stop: false,
             read_since_start: true,
+            read_at_ms: None,
+            stop_confirmed_at_ms: None,
             tps: request.intent.tps.clone(),
             risk: plan.risk,
             taker_fee,
@@ -1206,7 +1208,11 @@ impl Trader<'_> {
         let result = self.sync_steps(trade).await;
         // Compared with what is written, not with the state before: the steps
         // write in between.
-        let written = self.desk.ledger().ledger().find(&trade.key()) == Some(&*trade);
+        let written = {
+            let mut ledger = self.desk.ledger();
+            ledger.note_reads(trade);
+            ledger.ledger().find(&trade.key()) == Some(&*trade)
+        };
         if !written {
             self.save(trade);
         }
@@ -1218,6 +1224,8 @@ impl Trader<'_> {
             return Ok(true);
         }
         let symbol = Symbol::new(&trade.symbol)?;
+        // Not later than the reads below.
+        let started = clock_ms();
         let mut fresh = self.observe(trade, &symbol).await?;
 
         // A position that is gone ends the trade: what fills later is closed.
@@ -1312,6 +1320,7 @@ impl Trader<'_> {
                 }
                 return Ok(false);
             };
+            trade.stop_confirmed_at_ms = Some(started);
             let tidy = self.cancel_old_stops(trade, &listed).await;
             if fresh && !trade.is_mixed() {
                 self.follow_tp1(trade, &listed).await?;
@@ -1347,6 +1356,7 @@ impl Trader<'_> {
     /// when an entry order could not be read: the position is then still
     /// taken over and protected, up to what that order may have filled.
     async fn observe(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let started = clock_ms();
         let positions = self.client.positions().await?;
         let position = OnSymbol::find(trade, &positions);
         let held = position.count > 0;
@@ -1364,7 +1374,10 @@ impl Trader<'_> {
         let confirm = millis(self.desk.timing.confirm);
         let most = most(trade, fresh);
         observe_position(trade, &position, most, clock_ms(), confirm);
-        trade.read_since_start |= fresh;
+        if fresh {
+            trade.read_since_start = true;
+            trade.read_at_ms = Some(started);
+        }
         Ok(fresh)
     }
 

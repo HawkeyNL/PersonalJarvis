@@ -97,6 +97,12 @@ pub struct CopiedTrade {
     /// started. Not written, so it is false again after a restart.
     #[serde(skip)]
     pub read_since_start: bool,
+    /// See [`TradeStatus::read_at_ms`]. Not written either.
+    #[serde(skip)]
+    pub read_at_ms: Option<u64>,
+    /// See [`TradeStatus::stop_confirmed_at_ms`]. Not written either.
+    #[serde(skip)]
+    pub stop_confirmed_at_ms: Option<u64>,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
     /// Worst-case loss budgeted at entry. Counted as open risk until closed.
@@ -426,6 +432,8 @@ impl CopiedTrade {
             realized_pnl: self.realized_pnl.map(|pnl| pnl.round_dp(4)),
             issue: self.issue,
             ended_by_owner: self.ended_by_owner,
+            stop_confirmed_at_ms: self.stop_confirmed_at_ms,
+            read_at_ms: self.read_at_ms,
         }
     }
 
@@ -456,6 +464,8 @@ impl CopiedTrade {
             tp1_moves: 0,
             late_stop: false,
             read_since_start: false,
+            read_at_ms: None,
+            stop_confirmed_at_ms: None,
             tps: Vec::new(),
             risk: Decimal::ZERO,
             taker_fee: Decimal::ZERO,
@@ -810,6 +820,16 @@ impl LedgerStore {
 
     pub fn is_persisted(&self) -> bool {
         !self.unpersisted
+    }
+
+    /// Take over when the trade was read, which only memory holds: a pass that
+    /// changes nothing else writes nothing.
+    pub fn note_reads(&mut self, trade: &CopiedTrade) {
+        let key = trade.key();
+        if let Some(slot) = self.ledger.trades.iter_mut().find(|t| t.key() == key) {
+            slot.read_at_ms = trade.read_at_ms;
+            slot.stop_confirmed_at_ms = trade.stop_confirmed_at_ms;
+        }
     }
 
     /// Change the ledger and write it. The change holds in memory even when

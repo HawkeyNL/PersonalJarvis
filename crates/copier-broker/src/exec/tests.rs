@@ -511,6 +511,68 @@ async fn an_unreadable_entry_order_does_not_stop_the_protection() {
     assert_eq!(rig.trade().protected_qty, d("0.01"));
 }
 
+/// `protected` keeps what was seen last; the two times say how old that is.
+#[tokio::test]
+async fn a_status_says_when_the_stop_was_last_confirmed() {
+    let mut rig = Rig::new(|_| {}).await;
+    let opened = rig.accepted(&range("1")).await;
+    assert!(opened.read_at_ms.is_some() && opened.stop_confirmed_at_ms.is_none());
+    rig.fake().fill_order(0, d("0.01"));
+    rig.passes(2).await;
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let written = || fs::metadata(&path).unwrap().modified().unwrap();
+    // Whether a pass moved the time of the read, and that of the stop.
+    let moves = async |rig: &Rig| {
+        let before = rig.trade().status();
+        rig.passes(1).await;
+        let after = rig.trade().status();
+        assert!(after.protected && after.phase == TradePhase::Open);
+        (
+            after.read_at_ms > before.read_at_ms,
+            after.stop_confirmed_at_ms > before.stop_confirmed_at_ms,
+        )
+    };
+    let unchanged = written();
+    assert_eq!(moves(&rig).await, (true, true));
+    assert_eq!(written(), unchanged);
+
+    for (unreadable, moved) in [
+        (vec!["account/position/allPosition"], (false, false)),
+        (vec!["openAlgoOrders"], (true, false)),
+        (vec!["order", "openOrders", "order/history"], (false, true)),
+    ] {
+        rig.fake().fail = unreadable.clone();
+        for _ in 0..2 {
+            assert_eq!(moves(&rig).await, moved, "{unreadable:?}");
+        }
+        rig.fake().fail.clear();
+        assert_eq!(moves(&rig).await, (true, true), "after {unreadable:?}");
+    }
+
+    // Nothing is known after a restart until WEEX was read.
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let times = |trade: crate::TradeStatus| (trade.read_at_ms, trade.stop_confirmed_at_ms);
+    assert_eq!(times(rig.trade().status()), (None, None));
+    rig.fake().fail = vec!["account/position/allPosition"];
+    rig.passes(1).await;
+    assert_eq!(times(rig.trade().status()), (None, None));
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    let (read, confirmed) = times(rig.trade().status());
+    assert!(read.is_some() && confirmed.is_some());
+
+    // Half covered, and WEEX takes no other stop.
+    for stop in &mut rig.fake().algos {
+        stop["quantity"] = json!("0.005");
+    }
+    rig.fake().reject_stops = true;
+    rig.fake().ignore_close = true;
+    rig.passes(2).await;
+    let trade = rig.trade().status();
+    assert!(!trade.protected && trade.read_at_ms > read);
+    assert_eq!(trade.stop_confirmed_at_ms, confirmed);
+}
+
 #[tokio::test]
 async fn the_stop_of_an_unfilled_entry_covers_nothing() {
     let rig = Rig::new(|_| {}).await;
@@ -3091,6 +3153,7 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     (status.filled, status.remaining) = (number, number);
     (status.entry, status.stop_loss) = (number, number);
     (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    (status.stop_confirmed_at_ms, status.read_at_ms) = (Some(u64::MAX), Some(u64::MAX));
     let size = serde_json::to_vec(&status).unwrap().len() + 1;
     assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
 }
@@ -3124,6 +3187,8 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     let loaded = CopiedTrade {
         leverage: before.leverage,
         read_since_start: true,
+        read_at_ms: before.read_at_ms,
+        stop_confirmed_at_ms: before.stop_confirmed_at_ms,
         ..rig.trade()
     };
     assert_eq!(loaded, before);
@@ -3798,6 +3863,10 @@ async fn the_owner_ends_a_stuck_trade() {
     let soon = rig.release(&confirm).await;
     assert_eq!(soon.refusals, [ReleaseRefusal::TooSoon]);
     tokio::time::sleep(TIMING.release_gap).await;
+    // As a pass in between does.
+    let mut read = rig.trade();
+    read.read_at_ms = Some(clock_ms());
+    rig.desk.ledger().note_reads(&read);
     let done = rig.release(&confirm).await;
     assert!(done.released && done.refusals.is_empty(), "{done:?}");
     assert_eq!(rig.fake().log.len(), sent, "only reads");

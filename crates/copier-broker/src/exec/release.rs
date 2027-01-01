@@ -36,7 +36,11 @@ impl Asked<'_> {
         // No pass and no order sequence runs meanwhile.
         let _sequence = desk.sequence.lock().await;
         let key = signal_key(&request.strategy_id, &request.message_id);
-        let found = desk.ledger().ledger().find(&key).cloned();
+        let mut found = desk.ledger().ledger().find(&key).cloned();
+        if let Some(trade) = &mut found {
+            // A pass between the two requests must not make the code invalid.
+            (trade.read_at_ms, trade.stop_confirmed_at_ms) = (None, None);
+        }
         let mut refusals = Vec::new();
         if request.environment != Environment::Simulation {
             refusals.push(ReleaseRefusal::SimulationOnly);
