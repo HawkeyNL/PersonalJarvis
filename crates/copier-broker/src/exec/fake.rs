@@ -469,10 +469,11 @@ impl Fake {
             ("DELETE", "order") if self.broken_cancels => (503, String::new()),
             ("DELETE", "order") => {
                 let by_client = param("origClientOrderId");
-                let found = self
-                    .orders
-                    .iter_mut()
-                    .find(|o| o["orderId"].as_u64() == order_id || o["clientOrderId"] == by_client);
+                // Several orders have no client id, so an empty one names none.
+                let found = self.orders.iter_mut().find(|o| {
+                    o["orderId"].as_u64() == order_id
+                        || (!by_client.is_empty() && o["clientOrderId"] == by_client)
+                });
                 match found {
                     Some(order) if Self::is_open(order) => {
                         order["status"] = json!("CANCELED");

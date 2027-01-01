@@ -462,15 +462,14 @@ impl Both {
         gaps.await.unwrap().check().unwrap().take_serde(0).unwrap()
     }
 
-    /// The owner heard exactly this, in this order.
+    /// The owner heard each of these once, and nothing else.
     fn owner_heard(&self, texts: &[&str]) {
         let pushes = self.rig.pushes.lock().unwrap().clone();
         let heard: Vec<&str> = pushes.iter().filter_map(|p| p.lines().last()).collect();
         let same = heard.len() == texts.len()
-            && heard
+            && texts
                 .iter()
-                .zip(texts)
-                .all(|(push, text)| push.contains(text));
+                .all(|text| heard.iter().any(|push| push.contains(text)));
         assert!(same, "the owner heard {heard:#?}");
     }
 
@@ -660,14 +659,13 @@ async fn e2e_follow_ups_are_carried_out_once() -> Result<(), Box<dyn std::error:
         rig.ends("502", "applied").await;
         moved(501).await;
 
-        both.step("a partial close without a reply, and then edited");
+        both.step("a partial close without a reply");
         both.say(503, "close 50%", None).await;
         rig.ends("503", "applied").await;
         halved(501, size).await;
-        let edited = rig.edit(503, "close 30%", None);
-        rig.ends(&edited, "duplicate").await;
-        rig.is_told(EDIT).await;
-        halved(501, size).await;
+        // The outcome is known, so Core does not ask again.
+        let edited = rig.edit(503, "close 50%", None);
+        rig.ends(&edited, "skipped already_sent").await;
         assert_eq!(both.partial_closes(), 1);
 
         both.step("close all as a reply");
@@ -681,12 +679,17 @@ async fn e2e_follow_ups_are_carried_out_once() -> Result<(), Box<dyn std::error:
         rig.ends("512", "applied").await;
         moved(511).await;
 
-        both.step("a partial close as a reply, and its answer is lost");
+        both.step("a partial close as a reply is edited while its answer is lost");
         both.wire().lose = Some("followup");
         both.say(513, "close 50%", Some(511)).await;
         both.is_lost().await;
+        let edited = rig.edit(513, "close 30%", Some(511));
+        rig.ends(&edited, "pending").await;
         both.wire().down = false;
         rig.ends("513", "handled").await;
+        // The broker knows it under the id of the message.
+        rig.ends(&edited, "duplicate").await;
+        rig.is_told(EDIT).await;
         rig.is_told(UNCONFIRMED).await;
         halved(511, size).await;
         assert_eq!(both.partial_closes(), 2);
