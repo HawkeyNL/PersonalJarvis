@@ -355,10 +355,18 @@ pub(super) async fn execute_chat(
                 .unwrap_or_default()
         });
     let owner_brain = if requested_mode == llm::RoutingMode::Auto {
-        match conversation_brain_override(&state.db, conv_id, authed.user.id).await {
-            Some(preferred) => Some(preferred),
-            None => async_global_brain(&state, authed.user.id).await,
-        }
+        // Unreadable is not "no preference": another brain would then see a
+        // chat the owner keeps on, say, a local one. End the turn here, before
+        // any model or the classifier reads it.
+        preferred_brain(&state.db, conv_id, authed.user.id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    kind = error.kind_str(),
+                    "brain preference unreadable; turn ended"
+                );
+                internal_error()
+            })?
     } else {
         None
     };
@@ -2120,39 +2128,33 @@ async fn research_reply(
     }
 }
 
-async fn conversation_brain_override(
+/// The brain this chat is pinned to, else the owner's default; `None` when
+/// neither is set.
+async fn preferred_brain(
     db: &jarvis_store::Database,
     conversation_id: Uuid,
     user_id: Uuid,
-) -> Option<(String, String)> {
-    #[derive(Deserialize)]
-    struct Row {
-        brain_provider: Option<String>,
-        brain_model: Option<String>,
-    }
-    db.query("SELECT brain_provider, brain_model FROM conversations WHERE record::id(id) = $id AND user_id = $user_id LIMIT 1")
-        .bind_vars(json!({"id":conversation_id.to_string(), "user_id":user_id.to_string()})).await.ok()
-        .and_then(|mut r| r.take_serde::<Option<Row>>(0).ok()).flatten()
-        .and_then(|r| r.brain_provider.zip(r.brain_model))
-}
-
-async fn async_global_brain(state: &AppState, user_id: Uuid) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, surrealdb::Error> {
     #[derive(Deserialize)]
     struct Row {
         provider: Option<String>,
         model: Option<String>,
     }
-    state
-        .db
-        .query(
-            "SELECT provider, model FROM owner_brain_preferences WHERE user_id = $user_id LIMIT 1",
-        )
-        .bind_vars(json!({"user_id":user_id.to_string()}))
-        .await
-        .ok()
-        .and_then(|mut r| r.take_serde::<Option<Row>>(0).ok())
-        .flatten()
-        .and_then(|r| r.provider.zip(r.model))
+    for query in [
+        "SELECT brain_provider AS provider, brain_model AS model FROM conversations \
+         WHERE record::id(id) = $id AND user_id = $user_id LIMIT 1",
+        "SELECT provider, model FROM owner_brain_preferences WHERE user_id = $user_id LIMIT 1",
+    ] {
+        let row: Option<Row> = db
+            .query(query)
+            .bind_vars(json!({"id": conversation_id.to_string(), "user_id": user_id.to_string()}))
+            .await?
+            .take_serde(0)?;
+        if let Some(brain) = row.and_then(|row| row.provider.zip(row.model)) {
+            return Ok(Some(brain));
+        }
+    }
+    Ok(None)
 }
 
 /// Preserve the legacy response shape without a second paid classification
