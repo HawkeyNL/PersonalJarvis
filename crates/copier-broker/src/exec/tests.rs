@@ -2737,6 +2737,70 @@ async fn a_key_that_weex_refuses_opens_nothing() {
     assert!(rig.desk.ledger().ledger().trades.is_empty());
 }
 
+const SIGNED_READS: [&str; 7] = [
+    "account/balance",
+    "account/position/allPosition",
+    "account/symbolConfig",
+    "openOrders",
+    "openAlgoOrders",
+    "order",
+    "order/history",
+];
+
+#[tokio::test]
+async fn a_refused_key_is_only_shown_and_ends_with_the_same_read() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().fail = SIGNED_READS.to_vec();
+    rig.fake().fail_status = 401;
+    rig.passes(1).await;
+    assert!(rig.trader().equity().await.is_err());
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    assert!(
+        rig.client.is_key_refused(),
+        "the balance was not read again"
+    );
+    // The trade is managed as ever.
+    let stop = reply("2", Action::UpdateSl(d("49500")));
+    assert_eq!(rig.applied(&stop).await, []);
+    let trade = rig.trade();
+    assert!(trade.status().protected && trade.stop_loss == d("49500"));
+    assert!(rig.client.is_key_refused());
+    rig.trader().equity().await.unwrap();
+    assert!(!rig.client.is_key_refused());
+}
+
+#[tokio::test]
+async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
+    use crate::Issue::{CredentialsRefused, TradeNeedsAttention};
+    let served = Served::new(TIMING.tick).await;
+    for (fail, shown) in [
+        // The balance still works.
+        (&SIGNED_READS[1..], true),
+        (&[], false),
+        (&SIGNED_READS[..], true),
+    ] {
+        {
+            let mut fake = served.fake.lock().unwrap();
+            (fake.fail, fake.fail_status) = (fail.to_vec(), 403);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = served.broker.status();
+                let has = |issue| status.issues.contains(&issue);
+                if has(CredentialsRefused) == shown && has(TradeNeedsAttention) == shown {
+                    break;
+                }
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{fail:?}: {:?}", served.broker.status().issues));
+    }
+    served.stop.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn a_failing_balance_read_is_not_repeated_at_once() {
     let mut rig = Rig::new(|_| {}).await;
@@ -2817,7 +2881,16 @@ async fn the_service_reads_the_balance_until_it_stops() {
     assert_eq!(broker.production.balance(), None);
 
     // WEEX refuses the key, and takes it again.
-    for (status, refused) in [(401, true), (503, false), (403, true), (200, false)] {
+    for (status, refused) in [
+        (401, true),
+        // These say nothing about the key.
+        (503, true),
+        (429, true),
+        (200, false),
+        (503, false),
+        (403, true),
+        (200, false),
+    ] {
         {
             let mut fake = fake.lock().unwrap();
             fake.fail = vec!["account/balance"];
@@ -2826,19 +2899,18 @@ async fn the_service_reads_the_balance_until_it_stops() {
                 fake.fail.clear();
             }
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let shown = || {
-                broker
-                    .status()
-                    .issues
-                    .contains(&crate::Issue::CredentialsRefused)
-            };
-            while shown() != refused {
+        // The second one is surely from after the change, and its end too.
+        let before = reads();
+        let read = async {
+            while reads() < before + 3 {
                 tokio::time::sleep(TIMING.poll).await;
             }
-        })
-        .await
-        .expect("Status does not follow the key");
+        };
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        read.expect("no balance task");
+        let issues = broker.status().issues;
+        let shown = issues.contains(&crate::Issue::CredentialsRefused);
+        assert_eq!(shown, refused, "{status}");
     }
 
     // A read in flight does not hold up the stop.
