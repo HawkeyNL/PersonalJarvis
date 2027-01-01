@@ -149,10 +149,24 @@ pub enum WeexError {
     Decode(#[source] serde_json::Error),
 }
 
+const UNCLEAR_CODE: &str = "WEEX answered without a code that says whether the request ran";
+const NO_ORDER_ID: &str = "accepted without an order id";
+
 impl WeexError {
     /// True when WEEX certainly did not execute the request.
     pub fn definitely_not_executed(&self) -> bool {
         !matches!(self, Self::OutcomeUnknown(_))
+    }
+
+    /// WEEX handled the request and answered, with a refusal or with
+    /// something that does not tell whether it ran. False for a rate limit,
+    /// a server error and no answer.
+    pub fn is_answer(&self) -> bool {
+        match self {
+            Self::Rejected { .. } => true,
+            Self::OutcomeUnknown(text) => [UNCLEAR_CODE, NO_ORDER_ID].contains(text),
+            _ => false,
+        }
     }
 }
 
