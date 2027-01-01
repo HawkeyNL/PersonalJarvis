@@ -16,9 +16,9 @@ use jiff::{tz::TimeZone, Timestamp};
 use rust_decimal::{Decimal, RoundingStrategy};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
-use super::crypto::{self as wallet_routes, Part, CHAINS, CRYPTO, IBKR};
 use crate::auto_research::WEB_SEARCH_MARKER;
 use crate::crypto::store::Wallet;
+use crate::crypto::{Part, CHAINS, CRYPTO, IBKR};
 use crate::ibkr::store;
 use crate::jobs::{
     store::RunOutcome, Job, Kind, Origin, RunStatus, MAX_JARVIS_JOBS, MAX_OWNER_JOBS, TIME_ZONE,
@@ -129,7 +129,7 @@ pub(super) enum Crypto {
 }
 
 impl CryptoWallets {
-    fn new(wallets: &[Wallet], valuation: &wallet_routes::Valuation) -> Self {
+    fn new(wallets: &[Wallet], valuation: &crate::crypto::Valuation) -> Self {
         Self {
             count: wallets.len(),
             chains: CHAINS
@@ -308,7 +308,7 @@ async fn crypto(state: &AppState) -> Crypto {
     if !state.crypto.enabled() {
         return Crypto::NotEnabled;
     }
-    match wallet_routes::valued(&state.db, DB_TIMEOUT, OffsetDateTime::now_utc()).await {
+    match crate::crypto::valued(&state.db, DB_TIMEOUT, OffsetDateTime::now_utc()).await {
         Some(Ok((wallets, valuation))) => Crypto::Wallets(CryptoWallets::new(&wallets, &valuation)),
         _ => Crypto::Unreadable,
     }
@@ -902,7 +902,7 @@ fn crypto_lines(facts: &Facts) -> Vec<String> {
     };
     let mut lines = vec![line];
     // Out of range: no total rather than a wrong one.
-    if let Ok(total) = wallet_routes::total([(IBKR, ibkr), (CRYPTO, part)]) {
+    if let Ok(total) = crate::crypto::total([(IBKR, ibkr), (CRYPTO, part)]) {
         let head = "Portfolio total (IBKR + crypto wallets):";
         let missing: Vec<&str> = total
             .missing
@@ -1343,7 +1343,7 @@ mod tests {
                 as_of: now,
             }
         });
-        let valuation = wallet_routes::valuation(&wallets, &balances, &prices, now).unwrap();
+        let valuation = crate::crypto::valuation(&wallets, &balances, &prices, now).unwrap();
         Crypto::Wallets(CryptoWallets::new(&wallets, &valuation))
     }
 
