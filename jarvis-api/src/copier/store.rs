@@ -1096,9 +1096,10 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 
 /// Add a follow-up and return its row; one that is known already stays as it
 /// is. Only one that was `late` waits after all when it is added again without
-/// a reason, and no newer text of the message is known: then its live copy came
-/// after the one that was fetched. With a `reason` it is stored as skipped and never sent. Record the
-/// signal first, and call it again after a [`CopierStoreError::Conflict`].
+/// a reason: then its live copy came after the one that was fetched. With a
+/// `reason` it is stored as skipped and never sent. So is a text older than the
+/// one the signal has, as `superseded`, and nothing else changes then. Record
+/// the signal first, and call it again after a [`CopierStoreError::Conflict`].
 ///
 /// For a message of its own (a reply, or about the last signal)
 /// - its entry is given up when it did not leave, also when this follow-up is
@@ -1118,22 +1119,36 @@ pub async fn add_followup(
     let mut response = db
         .query(format!(
             "BEGIN TRANSACTION; \
-             LET $known = (SELECT result FROM $rid)[0].result; \
+             LET $row = (SELECT result, reason, t_sent FROM $rid)[0]; \
              LET $edited = IF $f.edited_at = NONE THEN NONE ELSE <datetime>$f.edited_at END; \
+             LET $latest = (SELECT edited_at FROM $signal)[0].edited_at; \
              LET $own = $f.link IN ['reply', 'last_signal']; \
+             LET $old = $f.link != 'delete' AND $latest != NONE \
+               AND ($edited = NONE OR $edited < $latest); \
              LET $sent = $own AND array::len((SELECT VALUE result FROM copier_followups \
                WHERE message_id = $f.message_id AND environment = $f.environment \
                AND result NOT IN ['pending', 'outcome_unknown', 'skipped'] LIMIT 1)) > 0; \
-             LET $why = $reason ?? (IF $sent THEN 'already_sent' ELSE NONE END); \
-             IF $known = NONE {{ \
+             LET $why = IF $old THEN 'superseded' \
+               ELSE $reason ?? (IF $sent THEN 'already_sent' ELSE NONE END) END; \
+             LET $revived = $row != NONE AND $why = NONE AND $row.result = 'skipped' \
+               AND $row.reason = 'late' AND $row.t_sent = NONE; \
+             IF $revived OR ($row = NONE AND !$old) {{ \
                UPDATE copier_followups SET result = 'skipped', reason = 'superseded', \
                  updated_at = time::now() WHERE message_id = $f.message_id \
-                 AND environment = $f.environment AND link = $f.link \
-                 AND result = 'pending' RETURN NONE; \
+                 AND environment = $f.environment AND result = 'pending' \
+                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal'])) \
+                 RETURN NONE; \
                UPDATE copier_followups SET reason = 'superseded', updated_at = time::now() \
                  WHERE message_id = $f.message_id AND environment = $f.environment \
-                 AND link = $f.link AND result = 'outcome_unknown' RETURN NONE; \
-               IF $own {{ \
+                 AND result = 'outcome_unknown' \
+                 AND (link = $f.link OR ($own AND link IN ['reply', 'last_signal'])) \
+                 RETURN NONE; \
+             }}; \
+             IF $revived {{ \
+               UPDATE $rid SET result = 'pending', reason = NONE, notified_at = NONE, \
+                 updated_at = time::now() RETURN NONE; \
+             }} ELSE IF $row = NONE {{ \
+               IF $own AND !$old {{ \
                  UPDATE copier_dispatches SET result = 'skipped', reason = 'followed_up', \
                    updated_at = time::now() WHERE message_id = $f.target_message_id \
                    AND environment = $f.environment AND result = 'pending' RETURN NONE; \
@@ -1149,9 +1164,6 @@ pub async fn add_followup(
                  posted_at = <datetime>$f.posted_at, edited_at = $edited, \
                  t_added = time::now(), updated_at = time::now() RETURN NONE; \
                UPDATE $signal SET dispatched = true RETURN NONE; \
-             }} ELSE IF $why = NONE AND (SELECT edited_at FROM $signal)[0].edited_at = $edited {{ \
-               UPDATE $rid SET result = 'pending', reason = NONE, notified_at = NONE, updated_at = time::now() \
-                 WHERE result = 'skipped' AND reason = 'late' AND t_sent = NONE RETURN NONE; \
              }}; \
              SELECT {FOLLOWUP_FIELDS} FROM $rid; \
              COMMIT TRANSACTION;"
@@ -1219,12 +1231,14 @@ pub async fn mark_followup_unsent(db: &Database, id: &str, sent: OffsetDateTime)
 }
 
 /// Give up what did not leave of a message, as after its deletion. One on its
-/// way may still be carried out.
+/// way may still be carried out. One that was `late` is not for a live copy any
+/// more.
 pub async fn skip_followups(db: &Database, message_id: &str, reason: &str) -> Result<()> {
     rows::<Value>(
         db,
         "UPDATE copier_followups SET result = 'skipped', reason = $reason, \
-         updated_at = time::now() WHERE result = 'pending' AND message_id = $id RETURN NONE; \
+         updated_at = time::now() WHERE message_id = $id \
+         AND (result = 'pending' OR (result = 'skipped' AND reason = 'late')) RETURN NONE; \
          UPDATE copier_followups SET reason = $reason, updated_at = time::now() \
          WHERE result = 'outcome_unknown' AND message_id = $id RETURN NONE",
         json!({"id": message_id, "reason": reason}),
@@ -2422,6 +2436,51 @@ mod tests {
         skip_followups(&db, "4", "deleted").await?;
         let again = add_followup(&db, &reply("4", "3", now), None).await?;
         assert_eq!(state(&again), is("skipped", "deleted"));
+
+        // Deleted while it was late.
+        add_followup(&db, &reply("11", "1", now), Some("late")).await?;
+        skip_followups(&db, "11", "deleted").await?;
+        let again = add_followup(&db, &reply("11", "1", now), None).await?;
+        assert_eq!(state(&again), is("skipped", "deleted"));
+
+        // The edited text was fetched first. Its first text comes after that
+        // and is no new work, also not for its entry. The live edit replaces
+        // what waits, also when one copy did not say what it answers.
+        assert!(add_entry(&db, &entry("12")).await?);
+        let fetched = Signal {
+            edited_at: Some(now),
+            ..signal_row("13", now)
+        };
+        record_signal(&db, &fetched).await?;
+        let first = add_followup(&db, &reply("13", "12", now), None).await?;
+        assert_eq!(state(&first), is("skipped", "superseded"));
+        assert_eq!(entry_state("12").await, is(PENDING, ""));
+        let edit = NewFollowup {
+            edited_at: Some(now),
+            ..reply("13-e5", "12", now)
+        };
+        add_followup(&db, &edit, Some("late")).await?;
+        let older = NewFollowup {
+            link: Link::LastSignal,
+            edited_at: Some(now),
+            ..reply("13-e4", "12", now)
+        };
+        let older = add_followup(&db, &older, None).await?;
+        assert_eq!(state(&older), is(PENDING, ""));
+        let edited = add_followup(&db, &edit, None).await?;
+        assert_eq!(state(&edited), is(PENDING, ""));
+        let mut open = open_followups(&db).await?;
+        open.retain(|row| row.request.message_id == "13");
+        assert_eq!(open, [edited]);
+        skip_followups(&db, "13", "deleted").await?;
+        // A deletion has no time, and is never the older text.
+        let deletion = NewFollowup {
+            link: Link::Delete,
+            ..reply("13-d", "13", now)
+        };
+        let deletion = add_followup(&db, &deletion, None).await?;
+        assert_eq!(state(&deletion), is(PENDING, ""));
+        skip_followups(&db, "13", "deleted").await?;
 
         // An edit takes the place of what did not leave, and its actions are
         // the ones that are sent, also when the first text is read again.
