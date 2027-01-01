@@ -134,14 +134,17 @@ schema_fingerprint() {
 # Schema migration contract version 2 also switches the database engine:
 # `engine` names exactly the SurrealDB image the data comes from and the one
 # it is converted to, as immutable digests of the official image, for a
-# target in the closed range 27-30.
+# target in the closed range 27-30. Version 1 changes the schema only; for
+# the targets that version 2 may use too (28-30; 27 was the engine switch)
+# it must not carry an `engine` key at all.
 readonly migration_jq='
 def sha256_hex: type == "string" and test("\\A[0-9a-f]{64}\\z");
 def surrealdb_digest: type == "string" and test("\\Asurrealdb/surrealdb@sha256:[0-9a-f]{64}\\z");
 def version_is($v): (.version | tojson) == $v;
 def engine_valid: (.engine | type) == "object" and (.engine | keys) == ["from_image", "to_image"] and
     (.engine.from_image | surrealdb_digest) and (.engine.to_image | surrealdb_digest) and .engine.from_image != .engine.to_image;
-def engine_target: (.target | tojson) as $t | ["27", "28", "29", "30"] | index($t) != null;'
+def engine_target: (.target | tojson) as $t | ["27", "28", "29", "30"] | index($t) != null;
+def schema_only_target: (has("engine") | not) and ((.target | tojson) as $t | ["28", "29", "30"] | index($t) != null);'
 
 # Classify a manifest's schema against the active release: unchanged,
 # migration required, unsupported transition, or unknown (fields missing).
@@ -161,15 +164,16 @@ schema_transition() {
     ' "$manifest" 2>/dev/null || printf 'unknown'
 }
 
-# The migration contracts this updater can stage: version 1 (schema only)
-# and version 2 (schema 27-30 with a database engine switch). --stage and
-# --migrate-staged share it, so staging never accepts a candidate that the
-# migration would refuse after the owner confirmed it. Version 2 is migrated
-# only by the candidate's own updater (see --migrate-staged).
+# The migration contracts this updater can stage: version 1 (schema only,
+# targets 8-26 and 28-30) and version 2 (schema 27-30 with a database engine
+# switch). --stage and --migrate-staged share it, so staging never accepts a
+# candidate that the migration would refuse after the owner confirmed it.
+# Version 2 is migrated only by the candidate's own updater (see
+# --migrate-staged).
 candidate_migration_supported() {
     jq -e --arg previous "$current_schema_sha256" "$migration_jq"'
         ((.schema_migration | version_is("2") and engine_target and engine_valid) or
-        ((.schema_migration | version_is("1")) and (.schema_migration.target == 8 or .schema_migration.target == 9 or .schema_migration.target == 10 or .schema_migration.target == 11 or .schema_migration.target == 12 or .schema_migration.target == 13 or .schema_migration.target == 14 or .schema_migration.target == 15 or .schema_migration.target == 16 or .schema_migration.target == 17 or .schema_migration.target == 18 or .schema_migration.target == 19 or .schema_migration.target == 20 or .schema_migration.target == 21 or .schema_migration.target == 22 or .schema_migration.target == 23 or .schema_migration.target == 24 or .schema_migration.target == 25 or .schema_migration.target == 26))) and
+        ((.schema_migration | version_is("1")) and ((.schema_migration | schema_only_target) or .schema_migration.target == 8 or .schema_migration.target == 9 or .schema_migration.target == 10 or .schema_migration.target == 11 or .schema_migration.target == 12 or .schema_migration.target == 13 or .schema_migration.target == 14 or .schema_migration.target == 15 or .schema_migration.target == 16 or .schema_migration.target == 17 or .schema_migration.target == 18 or .schema_migration.target == 19 or .schema_migration.target == 20 or .schema_migration.target == 21 or .schema_migration.target == 22 or .schema_migration.target == 23 or .schema_migration.target == 24 or .schema_migration.target == 25 or .schema_migration.target == 26))) and
         (.schema_migration.from_sha256 | type == "array") and
         (.schema_migration.from_sha256 | index($previous) != null) and
         .tooling.systemd_units == 1 and .tooling.local_devices == 1
