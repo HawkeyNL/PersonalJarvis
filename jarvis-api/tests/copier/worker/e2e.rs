@@ -596,15 +596,27 @@ async fn e2e_a_signal_opens_one_trade() -> Result<(), Box<dyn std::error::Error>
         assert_eq!((orders.len(), &orders[5]["sl"]), (6, &json!("49200")));
 
         both.step("the signal is edited, and then deleted, after it was sent");
-        both.is_read(async {
-            rig.edit(453, "buy gold sl 49400 tp 51000", None);
-        })
-        .await;
-        both.is_read(async { rig.delete(453) }).await;
+        let edited = rig.edit(453, "buy gold sl 49400 tp 51000", None);
+        rig.ends(&edited, "applied").await;
         both.is_covered(453).await;
-        assert_eq!(both.fake().stops()[0].0, d("49200"));
+        let stops = both.fake().stops();
+        assert!(stops.iter().all(|(trigger, _)| *trigger == d("49400")));
+        rig.delete(453);
+        rig.ends("453-d", "applied").await;
+        both.is_covered(453).await;
+        assert_eq!(both.fake().stops(), stops);
         both.close(453).await;
         assert_eq!(both.entry_orders().len(), 6);
+
+        both.step("a signal is deleted while its orders wait");
+        both.say(461, RESTING, None).await;
+        rig.becomes("461", "accepted", "").await;
+        assert!(both.trade(461).unwrap().entries_resting);
+        rig.delete(461);
+        rig.ends("461-d", "applied").await;
+        both.is_closed(461).await;
+        let orders = both.entry_orders();
+        assert!(orders[6..].iter().all(|o| o["status"] == "CANCELED"));
         both.owner_heard(&[]);
     })
     .await
