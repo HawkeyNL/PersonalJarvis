@@ -536,6 +536,7 @@ fn message(id: u64) -> Message {
 
 const LATER: worker::Limits = worker::Limits {
     unconfirmed: std::time::Duration::from_secs(120),
+    unread: std::time::Duration::from_secs(120),
     silence: std::time::Duration::from_secs(300),
     compare: std::time::Duration::from_secs(60),
 };
@@ -797,6 +798,7 @@ async fn the_owner_hears_what_is_not_confirmed() -> Result<(), Box<dyn std::erro
         unconfirmed: seconds(2),
         silence: seconds(4),
         compare: std::time::Duration::ZERO,
+        ..LATER
     });
     const UNKNOWN: &str = "trades that Jarvis does not know";
     const HALT: &str = "The copier was halted, but it is not confirmed";

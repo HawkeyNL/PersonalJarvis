@@ -58,6 +58,9 @@ pub struct Limits {
     /// After this long the owner hears that a stop, a halt, a follow-up or a
     /// close is not confirmed.
     pub unconfirmed: Duration,
+    /// The same for the stop-loss of an open trade, or what its entries did.
+    /// The broker itself looks only every 5 to 30 seconds.
+    pub unread: Duration,
     /// After this long the owner hears that the broker does not answer.
     pub silence: Duration,
     /// Between two looks at the broker's own list of trades, and at the
@@ -69,6 +72,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             unconfirmed: Duration::from_secs(120),
+            unread: Duration::from_secs(120),
             silence: Duration::from_secs(300),
             compare: Duration::from_secs(60),
         }
@@ -748,7 +752,7 @@ impl Keeper {
             None => self.unconfirmed_since.get(id).copied().unwrap_or(now),
         };
         let time = now.saturating_sub(since);
-        let is_late = u128::from(time) > self.limits.unconfirmed.as_millis();
+        let is_late = u128::from(time) > self.limits.unread.as_millis();
         if is_late || confirmed.is_none() {
             self.unconfirmed_since.insert(id.to_owned(), since);
         } else {
