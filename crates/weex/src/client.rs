@@ -1,6 +1,7 @@
 //! Signed HTTP transport over the endpoint allowlist.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE, RETRY_AFTER};
@@ -44,6 +45,8 @@ pub struct Client {
     environment: Environment,
     base_url: String,
     credentials: Credentials,
+    /// One bit for each kind of signed read that WEEX last refused.
+    refused_reads: AtomicU32,
 }
 
 impl fmt::Debug for Client {
@@ -100,6 +103,7 @@ impl Client {
             environment,
             base_url,
             credentials,
+            refused_reads: AtomicU32::new(0),
         })
     }
 
@@ -370,22 +374,38 @@ impl Client {
 
     // ---- transport ----
 
+    /// WEEX refused the key at the last answer to some kind of signed read.
+    /// Only that kind of read clears it, when it works again: a key can lack
+    /// one permission, and no answer says nothing about it.
+    pub fn is_key_refused(&self) -> bool {
+        self.refused_reads.load(Ordering::SeqCst) != 0
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         endpoint: Endpoint,
         query: &[(&str, String)],
         body: Option<String>,
     ) -> Result<T, WeexError> {
-        let bytes = self
+        let sent = self
             .send(endpoint, &query_string(query), body.unwrap_or_default())
-            .await?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            if endpoint.mutates() {
-                WeexError::OutcomeUnknown("accepted response has an unexpected shape")
-            } else {
-                WeexError::Decode(error)
-            }
-        })
+            .await;
+        let read = sent.and_then(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                if endpoint.mutates() {
+                    WeexError::OutcomeUnknown("accepted response has an unexpected shape")
+                } else {
+                    WeexError::Decode(error)
+                }
+            })
+        });
+        let kind = 1 << endpoint as u32;
+        match &read {
+            Err(WeexError::KeyRefused(_)) => self.refused_reads.fetch_or(kind, Ordering::SeqCst),
+            Ok(_) => self.refused_reads.fetch_and(!kind, Ordering::SeqCst),
+            Err(_) => 0,
+        };
+        read
     }
 
     async fn send(
