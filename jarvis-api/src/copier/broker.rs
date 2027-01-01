@@ -28,8 +28,9 @@ const SLOT_WAIT: Duration = Duration::from_secs(5);
 const SLOTS: usize = 2;
 /// A request that timed out may still hold its connection slot in the broker,
 /// so ours stays taken too.
-// ponytail: a guess, as the broker does not tell when such a request ends. A
-// slot for Halt in the broker itself would make this unnecessary.
+/// A halt gets in without one, but entries and their cancels share those slots
+/// with the reads here.
+// ponytail: a guess, as the broker does not tell when such a request ends.
 const STUCK: Duration = Duration::from_secs(120);
 /// The contract list comes from WEEX and rarely changes.
 const SYMBOLS_FRESH: Duration = Duration::from_secs(3600);
@@ -106,12 +107,8 @@ impl BrokerClient {
             environment,
         };
         let reply: HaltReply = self.call(&request).await?;
-        let states = match environment {
-            Some(environment) => vec![state_of(&reply, environment)],
-            None => vec![reply.simulation, reply.production],
-        };
         let confirmed = |state: &HaltState| state.halted && (state.flatten_pending || !flatten);
-        confirm(states.iter().all(confirmed), reply)
+        confirm(asked(&reply, environment).iter().all(confirmed), reply)
     }
 
     /// `signed` goes to the broker as it is; the broker checks it.
@@ -196,6 +193,14 @@ impl BrokerClient {
             drop(slot);
         });
         answered.await.unwrap_or(Err(BrokerFailure::Unknown))
+    }
+}
+
+/// The accounts a halt was asked for.
+pub fn asked(reply: &HaltReply, environment: Option<Environment>) -> Vec<HaltState> {
+    match environment {
+        Some(environment) => vec![state_of(reply, environment)],
+        None => vec![reply.simulation, reply.production],
     }
 }
 

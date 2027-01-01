@@ -53,7 +53,7 @@ fn fake_broker(dir: &std::path::Path) -> (BrokerClient, Sent) {
             let halt = |halted: bool| {
                 let state = json!({
                     "halted": halted, "flatten_pending": request["flatten"] == true,
-                    "persisted": true,
+                    "persisted": request["environment"] != "simulation",
                 });
                 json!({"ok": {"simulation": state, "production": state}})
             };
@@ -185,6 +185,34 @@ async fn the_broker_routes_relay_and_report() -> Result<(), Box<dyn std::error::
     let (status, refused) = post("/halt", live).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert!(refused["error"].as_str().unwrap().contains("unknown"));
+    // One the broker could not save yet holds, but is not recorded as done.
+    let (status, unsaved) = post(
+        "/halt",
+        json!({"environment": "simulation", "flatten": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unsaved["simulation"]["persisted"], false);
+    // The audit does not hold up the answer, so the order is not fixed.
+    let halts = eventually("the halts are in the audit", || async {
+        let mut rows = db
+            .query("SELECT VALUE outcome + ' ' + detail FROM security_audit WHERE event = 'copier.halt'")
+            .await
+            .and_then(|r| r.check())
+            .unwrap();
+        let mut rows: Vec<String> = rows.take_serde(0).unwrap();
+        rows.sort();
+        (rows.len() == 3).then_some(rows)
+    })
+    .await;
+    assert_eq!(
+        halts,
+        [
+            "halted both:flatten=true",
+            "halted_unsaved simulation:flatten=false",
+            "unknown production:flatten=false"
+        ]
+    );
     let before = count();
     let typo = json!({"enviroment": "production", "flatten": false});
     assert!(post("/halt", typo).await.0.is_client_error());
