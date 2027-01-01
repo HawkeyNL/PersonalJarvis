@@ -390,6 +390,8 @@ pub enum TradeIssue {
     EntryRejected,
     /// An entry order's outcome stayed unknown and it was never found. The
     /// result of the trade can then be an estimate, as with `PnlEstimated`.
+    /// Or WEEX still lists an entry order as working long after it should
+    /// have ended: then `entries_resting` is true and the trade stays open.
     OrderUnresolved,
     /// A take-profit order was refused or not confirmed. The stop-loss still
     /// covers the position.

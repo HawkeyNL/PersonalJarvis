@@ -541,6 +541,7 @@ impl Trader<'_> {
                     created_ms: 0,
                     final_since_ms: None,
                     unread_since_ms: None,
+                    unwanted_since_ms: None,
                     order_id: None,
                     filled: Decimal::ZERO,
                     avg_price: None,
@@ -981,6 +982,7 @@ impl Trader<'_> {
                         created_ms: 0,
                         final_since_ms: None,
                         unread_since_ms: None,
+                        unwanted_since_ms: None,
                         order_id: None,
                         filled: Decimal::ZERO,
                         avg_price: None,
@@ -1222,6 +1224,10 @@ impl Trader<'_> {
 
         let cancel =
             trade.phase == TradePhase::Closing || trade.cancel_entries || !self.may_rest(trade);
+        for leg in &mut trade.legs {
+            let since = leg.unwanted_since_ms.unwrap_or_else(clock_ms);
+            leg.unwanted_since_ms = cancel.then_some(since);
+        }
         if cancel && trade.has_pending() {
             self.cancel_entries(trade).await?;
             // It may have filled up to the cancel.
@@ -1386,10 +1392,13 @@ impl Trader<'_> {
             let now = clock_ms();
             if order.is_some_and(|order| leg.update(&order, ended, now)) {
                 leg.unread_since_ms = None;
-                // An immediate order cannot still be working by then.
-                overdue |= leg.immediate
-                    && leg.state == LegState::Live
-                    && now.saturating_sub(leg.sent_at_ms) >= unresolved;
+                // An immediate order, or one we cancel, cannot still be
+                // working by then. It stays Live: it may fill after all.
+                let ends = leg.immediate.then_some(leg.sent_at_ms);
+                overdue |= leg.state == LegState::Live
+                    && ends
+                        .or(leg.unwanted_since_ms)
+                        .is_some_and(|since| now.saturating_sub(since) >= unresolved);
                 continue;
             }
             let since = *leg.unread_since_ms.get_or_insert(now);

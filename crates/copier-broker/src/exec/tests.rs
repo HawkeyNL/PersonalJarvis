@@ -803,6 +803,7 @@ fn trade_of() -> CopiedTrade {
         created_ms: 0,
         final_since_ms: None,
         unread_since_ms: None,
+        unwanted_since_ms: None,
         order_id: Some(1),
         filled: Decimal::ZERO,
         avg_price: None,
@@ -1872,6 +1873,65 @@ async fn a_working_order_missing_from_the_open_orders_is_not_final() {
             assert_eq!(trade.filled(), first, "{case}");
             assert!(!trade.status().entries_resting, "{case}");
             assert!(rig.resume().is_ok(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entry_that_keeps_working_after_its_cancel_is_reported() {
+    for status in ["CANCELING", "PARTIALLY_FILLED"] {
+        for stopped_by in ["cancel", "flatten", "disable", "exit"] {
+            let case = format!("{status}, {stopped_by}");
+            let rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            let first = rig.trade().legs[0].quantity;
+            rig.fake().fill_order(0, first);
+            // Resting this long is no problem by itself.
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+            assert_eq!(rig.trade().issue, None, "{case}");
+            // WEEX keeps listing it like this, whatever we send.
+            rig.fake().orders[1]["status"] = json!(status);
+            let id = rig.fake().positions[0].0;
+            match stopped_by {
+                "cancel" => drop(rig.applied(&reply("2", Action::Cancel)).await),
+                "flatten" => rig.halt(true),
+                "disable" => {
+                    let mut store = lock(&rig.store);
+                    let disabled = store.simulation.disable(&strategy(), whole_now());
+                    disabled.unwrap();
+                }
+                _ => rig.fake().exit(id, d("49000")),
+            }
+            rig.passes(2).await;
+            assert_eq!(rig.trade().issue, None, "{case}");
+            tokio::time::sleep(TIMING.unresolved).await;
+            rig.passes(2).await;
+            let trade = rig.trade();
+            assert_eq!(trade.issue, Some(TradeIssue::OrderUnresolved), "{case}");
+            assert!(!rig.enabled(), "{case}");
+            // Nothing is given up: the order may still fill.
+            assert!(trade.is_open(), "{case}");
+            assert!(trade.status().entries_resting, "{case}");
+            if stopped_by == "flatten" {
+                assert!(rig.fake().positions.is_empty(), "{case}");
+                assert_eq!(rig.resume(), Err(BrokerError::FlattenPending), "{case}");
+            }
+            let covered = rig.fake().positions.is_empty() || trade.status().protected;
+            assert!(covered, "{case}");
+
+            // It goes on by itself once WEEX gives a final status.
+            rig.fake().orders[1]["status"] = json!("CANCELED");
+            if ["cancel", "disable"].contains(&stopped_by) {
+                rig.passes(2).await;
+                assert!(!rig.trade().status().entries_resting, "{case}");
+                rig.fake().exit(id, d("49000"));
+            }
+            rig.until_closed().await;
+            assert!(rig.fake().algos.is_empty(), "{case}");
+            if stopped_by == "flatten" {
+                assert!(rig.resume().is_ok(), "{case}");
+            }
         }
     }
 }

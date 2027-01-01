@@ -963,6 +963,38 @@ Check the result in the app or on WEEX.
 Nothing on the Home Node lifts a halt: an owner device must sign the resume in
 the app.
 
+### A copied trade that does not end
+
+The issue `order_unresolved` on a trade that still has waiting entries
+(`entries_resting`) means that WEEX keeps listing an entry order as working
+for more than two minutes after it should have ended, for example as
+`CANCELING`. The broker has disabled the strategy and keeps trying to cancel
+the order. It does not give the order up, because it could still fill. Until
+WEEX reports a final status:
+
+- the trade stays open, and no other trade can open on its symbol in that
+  account;
+- the strategy is disabled again after every newly signed mandate;
+- a flatten stays pending, so the halt of that account cannot be lifted.
+
+What you can do:
+
+1. Look up the order on WEEX, under open orders and in the order history of the
+   right account. Cancel it there if it is still open. Once WEEX reports it as
+   cancelled or filled, the broker finishes the trade by itself.
+2. Check the position on that symbol and side. While there is one, leave its
+   stop-loss alone.
+3. Only when there is no position left: cancel the conditional orders
+   (stop-loss and take-profit) that this trade left behind by hand. The broker
+   removes them only when it finishes the trade, and they could act on a later
+   position.
+
+If WEEX never reports a final status, there is no safe way out today. No
+command ends the trade, and restarting the broker does not help. Do not edit or
+delete the files in `/var/lib/jarvis-copier-broker`: the broker would lose
+track of its other trades. Keep the strategy disabled, manage the position on
+WEEX yourself and have the broker fixed first.
+
 ## Home Node development without replacing production
 
 Clone and build as the normal owner, never through `sudo cargo` or `sudo cargo
