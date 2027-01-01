@@ -29,7 +29,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant},
 };
@@ -52,7 +52,7 @@ use tokio::sync::Notify;
 
 use crate::{
     ledger::{signal_key, CopiedTrade, LedgerStore, Leg, LegState, TakeProfit, Tp1},
-    state::{now_ms, Store},
+    state::{now_ms, HaltSwitch, Store},
     symbol_limits, AccountBalance, AutoDisable, BrokerError, FollowupReply, FollowupRequest, Link,
     MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
     TradePhase,
@@ -126,7 +126,7 @@ pub struct Desk {
     pub environment: Environment,
     pub ledger: Mutex<LedgerStore>,
     /// Shared with the store, readable without its lock.
-    pub halted: Arc<AtomicBool>,
+    pub halted: Arc<HaltSwitch>,
     stopping: AtomicBool,
     /// The open trades were reconciled once since the start.
     reconciled: AtomicBool,
@@ -165,7 +165,7 @@ impl Desk {
         Ok(Self {
             environment,
             ledger: Mutex::new(ledger),
-            halted: env.halt_flag(),
+            halted: env.halt_switch(),
             stopping: AtomicBool::new(false),
             reconciled: AtomicBool::new(false),
             sequence: tokio::sync::Mutex::new(()),
@@ -287,9 +287,10 @@ pub struct Trader<'a> {
 /// Finishes what a pass can finish without an exchange client: a flatten
 /// with nothing to close.
 pub fn pass_without_client(store: &Mutex<Store>, desk: &Desk) -> bool {
+    let flatten = flatten_since(store, desk);
     if desk.ledger().ledger().open_keys().is_empty() {
         desk.reconciled.store(true, Ordering::SeqCst);
-        finish_flatten(store, desk, flatten_since(store, desk));
+        finish_flatten(store, desk, flatten);
     }
     true
 }
@@ -298,10 +299,22 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The halt a pending flatten belongs to.
+/// `None` while another thread holds it.
+pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The halt a pending flatten belongs to. Saves a raised halt first, so a
+/// flatten asked with it counts.
 fn flatten_since(store: &Mutex<Store>, desk: &Desk) -> Option<u64> {
     let mut store = lock(store);
-    let halt = store.env_mut(desk.environment).state().halt;
+    let env = store.env_mut(desk.environment);
+    env.settle(OffsetDateTime::now_utc());
+    let halt = env.state().halt;
     halt.flatten_pending.then_some(halt.since_ms)
 }
 
@@ -341,7 +354,7 @@ impl Trader<'_> {
         if clock_ms() >= mandate.expires_at_ms {
             return Err(Reject::Expired.into());
         }
-        if self.desk.halted.load(Ordering::SeqCst) || self.desk.stopping.load(Ordering::SeqCst) {
+        if self.desk.halted.is_up() || self.desk.stopping.load(Ordering::SeqCst) {
             return Err(Reject::Halted.into());
         }
         Ok(())
@@ -361,10 +374,16 @@ impl Trader<'_> {
     /// tighter limit applies to new entries, because one that already rests
     /// was sized and budgeted under the limits of its time.
     fn may_rest(&self, trade: &CopiedTrade) -> bool {
-        !self.desk.halted.load(Ordering::SeqCst)
-            && self.mandate(&trade.strategy_id).is_some_and(|mandate| {
-                clock_ms() < mandate.expires_at_ms && mandate.instruments.contains(&trade.symbol)
-            })
+        !self.desk.halted.is_up() && self.mandate_allows(&mut lock(self.store), trade)
+    }
+
+    fn mandate_allows(&self, store: &mut Store, trade: &CopiedTrade) -> bool {
+        let strategies = &store.env_mut(self.desk.environment).state().strategies;
+        strategies.get(&trade.strategy_id).is_some_and(|record| {
+            record.enabled
+                && clock_ms() < record.mandate.expires_at_ms
+                && record.mandate.instruments.contains(&trade.symbol)
+        })
     }
 
     // ---- ledger ----
@@ -522,6 +541,7 @@ impl Trader<'_> {
                     created_ms: 0,
                     final_since_ms: None,
                     unread_since_ms: None,
+                    unwanted_since_ms: None,
                     order_id: None,
                     filled: Decimal::ZERO,
                     avg_price: None,
@@ -735,7 +755,7 @@ impl Trader<'_> {
         available: Decimal,
         now: u64,
     ) -> Result<RiskState, Reject> {
-        let halted = self.desk.halted.load(Ordering::SeqCst);
+        let halted = self.desk.halted.is_up();
         let ledger = self.desk.ledger();
         ledger
             .ledger()
@@ -911,7 +931,7 @@ impl Trader<'_> {
         for &action in actions {
             let partial = matches!(action, Action::ClosePartial(_));
             // First: one that is skipped anyway does not hold up the others.
-            let halted = partial && self.desk.halted.load(Ordering::SeqCst);
+            let halted = partial && self.desk.halted.is_up();
             if partial && !halted && trade.exit_pending() {
                 // The quantity is a share of what the previous one leaves.
                 return Err(BrokerError::Busy);
@@ -962,6 +982,7 @@ impl Trader<'_> {
                         created_ms: 0,
                         final_since_ms: None,
                         unread_since_ms: None,
+                        unwanted_since_ms: None,
                         order_id: None,
                         filled: Decimal::ZERO,
                         avg_price: None,
@@ -1034,7 +1055,7 @@ impl Trader<'_> {
             sl_working_type: None,
             reduce_only: true,
         };
-        let refused = if self.desk.halted.load(Ordering::SeqCst) {
+        let refused = if self.desk.halted.is_up() {
             true
         } else {
             match self.client.place_order(&request).await {
@@ -1097,15 +1118,26 @@ impl Trader<'_> {
     /// allows, for all trades, without reading WEEX first and without waiting
     /// for a sequence in flight: neither may keep an entry open. The next
     /// pass reads the outcome. Ends at the first rate limit and returns how
-    /// long WEEX wants us to wait.
+    /// long WEEX wants us to wait. A halt also ends the wait for the store
+    /// lock, which a stuck write can hold; a flatten always comes with a halt.
     pub async fn cancel_unwanted_entries(&self) -> Option<Duration> {
-        let flatten = flatten_since(self.store, self.desk).is_some();
-        let trades = self.desk.ledger().ledger().trades.clone();
-        for trade in trades.iter().filter(|trade| trade.has_pending()) {
-            let unwanted = flatten
-                || trade.phase == TradePhase::Closing
+        let mut trades = self.desk.ledger().ledger().trades.clone();
+        trades.retain(CopiedTrade::has_pending);
+        let allowed: Vec<bool> = loop {
+            if self.desk.halted.is_up() {
+                break vec![false; trades.len()];
+            }
+            if let Some(mut store) = try_lock(self.store) {
+                let allows = |trade| self.mandate_allows(&mut store, trade);
+                break trades.iter().map(allows).collect();
+            }
+            tokio::time::sleep(self.desk.timing.poll).await;
+        };
+        for (trade, allowed) in trades.iter().zip(allowed) {
+            let unwanted = trade.phase == TradePhase::Closing
                 || trade.cancel_entries
-                || !self.may_rest(trade);
+                || self.desk.halted.is_up()
+                || !allowed;
             if unwanted {
                 match self.cancel_entries(trade).await {
                     Ok(None) => {}
@@ -1192,6 +1224,10 @@ impl Trader<'_> {
 
         let cancel =
             trade.phase == TradePhase::Closing || trade.cancel_entries || !self.may_rest(trade);
+        for leg in &mut trade.legs {
+            let since = leg.unwanted_since_ms.unwrap_or_else(clock_ms);
+            leg.unwanted_since_ms = cancel.then_some(since);
+        }
         if cancel && trade.has_pending() {
             self.cancel_entries(trade).await?;
             // It may have filled up to the cancel.
@@ -1356,10 +1392,13 @@ impl Trader<'_> {
             let now = clock_ms();
             if order.is_some_and(|order| leg.update(&order, ended, now)) {
                 leg.unread_since_ms = None;
-                // An immediate order cannot still be working by then.
-                overdue |= leg.immediate
-                    && leg.state == LegState::Live
-                    && now.saturating_sub(leg.sent_at_ms) >= unresolved;
+                // An immediate order, or one we cancel, cannot still be
+                // working by then. It stays Live: it may fill after all.
+                let ends = leg.immediate.then_some(leg.sent_at_ms);
+                overdue |= leg.state == LegState::Live
+                    && ends
+                        .or(leg.unwanted_since_ms)
+                        .is_some_and(|since| now.saturating_sub(since) >= unresolved);
                 continue;
             }
             let since = *leg.unread_since_ms.get_or_insert(now);
@@ -1719,12 +1758,12 @@ impl Trader<'_> {
                 }));
         }
         for i in 0..trade.take_profits.len() {
-            if trade.take_profits[i].sent || self.desk.halted.load(Ordering::SeqCst) {
+            if trade.take_profits[i].sent || self.desk.halted.is_up() {
                 continue;
             }
             trade.take_profits[i].sent = true;
             let saved = self.save(trade);
-            if !saved || self.desk.halted.load(Ordering::SeqCst) {
+            if !saved || self.desk.halted.is_up() {
                 // Placed by a pass after the halt.
                 trade.take_profits[i].sent = false;
                 return Ok(());
