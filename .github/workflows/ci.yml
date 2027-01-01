@@ -63,7 +63,7 @@ jobs:
       - name: Core does not link the WEEX client
         run: |
           # Only the copier broker may: it is the one that holds the keys.
-          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-protocol --all-features -e no-dev --prefix none)
+          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-protocol --all-features --target all -e no-dev --prefix none)
           ! grep -E '^jarvis-(weex|copier-risk|copier-broker) ' <<<"$tree"
       - name: Tests
         run: cargo test --all

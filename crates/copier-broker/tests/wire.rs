@@ -7,6 +7,7 @@ use jarvis_copier_broker::{
     OpenReply, Reply, SkipReason, StatusReply, SymbolsReply, TradeIssue, TradePhase, TradeReply,
 };
 use jarvis_copier_risk::{EntryMode, Environment, Reject, TrimSome};
+use jarvis_signal_template::{Action, EntryPrice};
 use serde::{de::DeserializeOwned, Serialize};
 
 const MANDATE: &str = r#"{"environment":"simulation","expires_at_ms":1800000000000,"instruments":["BTCUSDT"],"risk_per_trade_pct":"0.5","daily_loss_pct":"3","weekly_loss_pct":"8","max_open_positions":3,"max_trades_per_day":10,"max_leverage":5,"sl_min_distance_pct":"0.2","sl_max_distance_pct":"10","tp_max_distance_pct":"50","max_signal_age_ms":60000,"max_entry_deviation_bps":50,"slippage_bps":30,"stop_slippage_bps":100,"maintenance_margin_pct":"2.5","cooldown_after_losses":3,"cooldown_ms":14400000,"strategy":{"entry_mode":"split","tp1_moves_sl_to_entry":true,"tp_allocation_pct":["50","50"],"trim_some":"move_sl_to_entry"}}"#;
@@ -91,6 +92,18 @@ fn requests() {
             open(r#"{"instrument":"BTCUSDT","side":"sell","entry":"market","sl":"51000","tps":[]}"#),
         ),
         (
+            "open",
+            open(
+                r#"{"instrument":"BTCUSDT","side":"buy","entry":{"limit":"50000"},"sl":"48000","tps":["51000"]}"#,
+            ),
+        ),
+        (
+            "open",
+            open(
+                r#"{"instrument":"BTCUSDT","side":"buy","entry":{"market_and_limit":"49500"},"sl":"48000","tps":["51000"]}"#,
+            ),
+        ),
+        (
             "followup",
             r#"{"kind":"followup","request":{"strategy_id":"alpha","environment":"simulation","message_id":"1201-e5","posted_at_ms":1,"target_message_id":"1200","link":"reply","actions":["move_sl_to_entry","close_all",{"close_partial":"50"},{"update_sl":"49500"},"cancel","tp1_hit","trim_some"]}}"#.into(),
         ),
@@ -110,7 +123,19 @@ fn requests() {
     for (kind, json) in &samples {
         let request: BrokerRequest = same(json);
         assert_eq!(request.kind(), *kind);
-        // A new request must be added to `samples`.
+        // No object in a request may have a field the broker does not know.
+        for (at, _) in json.match_indices('{') {
+            let mut extra = json.clone();
+            extra.insert_str(at + 1, r#""extra":1,"#);
+            let error = serde_json::from_str::<BrokerRequest>(&extra).expect_err(&extra);
+            let error = error.to_string();
+            // The second is for an entry or action, which has one key.
+            assert!(
+                error.starts_with("unknown ") || error.contains("map with a single key"),
+                "{error}: {extra}"
+            );
+        }
+        // A new request, entry or action must be added to `samples`.
         match request {
             BrokerRequest::Status {}
             | BrokerRequest::Halt { .. }
@@ -118,11 +143,28 @@ fn requests() {
             | BrokerRequest::SetMandate { .. }
             | BrokerRequest::Tighten { .. }
             | BrokerRequest::Disable { .. }
-            | BrokerRequest::Open { .. }
-            | BrokerRequest::Followup { .. }
             | BrokerRequest::Mandate { .. }
             | BrokerRequest::Trade { .. }
             | BrokerRequest::Symbols { .. } => {}
+            BrokerRequest::Open { request } => match request.intent.entry {
+                EntryPrice::Market
+                | EntryPrice::Limit(_)
+                | EntryPrice::Range { .. }
+                | EntryPrice::MarketAndLimit(_) => {}
+            },
+            BrokerRequest::Followup { request } => {
+                for action in request.actions {
+                    match action {
+                        Action::MoveSlToEntry
+                        | Action::CloseAll
+                        | Action::ClosePartial(_)
+                        | Action::UpdateSl(_)
+                        | Action::Cancel
+                        | Action::Tp1Hit
+                        | Action::TrimSome => {}
+                    }
+                }
+            }
         }
     }
     // What a caller may leave out.
