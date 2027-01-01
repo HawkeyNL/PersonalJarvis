@@ -1177,6 +1177,18 @@ async fn a_waiting_follow_up_survives_what_is_missed() -> Result<(), Box<dyn std
     hub.publish(EventKind::Create, false, close);
     is("102", WAITS).await;
 
+    // Fetched after an edit: of what comes live after that only the edit waits.
+    let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let (first, edited) = (says(103, MOVE, None), says(103, MOVE, Some(at)));
+    let id = format!("103-e{at}");
+    hub.publish(EventKind::Create, true, edited.clone());
+    is(&id, "101 last_signal v1 skipped late").await;
+    hub.publish(EventKind::Create, false, first);
+    is("103", "101 last_signal v1 skipped superseded").await;
+    hub.publish(EventKind::Update, false, edited);
+    is(&id, WAITS).await;
+    is("103", "101 last_signal v1 skipped superseded").await;
+
     // A gap, and then a new approval. An edit still finds the same trade.
     let edit = |text: &str| {
         let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
