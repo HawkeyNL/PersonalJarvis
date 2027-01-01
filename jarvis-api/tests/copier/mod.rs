@@ -370,6 +370,7 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         intent: serde_json::from_value(json!({
             "instrument": "XAUUSD", "side": "buy", "entry": "market", "sl": "2400", "tps": ["2500"],
         }))?,
+        edited_at: None,
     };
     assert!(store::add_entry(&db, &entry).await?);
     let sent_at = OffsetDateTime::now_utc();
