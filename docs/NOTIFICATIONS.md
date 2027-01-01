@@ -17,7 +17,7 @@ until `JARVIS_NOTIFY_NTFY_URL` is set.
 | A scheduled disk check finds disks at or above its threshold | Jarvis | `Disk data at 91%` (every full disk, comma-separated) | default | `jarvis://jobs` |
 | Jarvis made a research job for itself from a chat answer | Jarvis added a research job | `Rust releases — weekly on Monday at 08:00`: the job's title, cleaned like a reminder's, and its schedule | default | `jarvis://jobs` |
 | The morning check newly proposes urgent findings to its roadmap | Jarvis | `Morning check: 2 urgent things to fix` (a count only) | default | `jarvis://jobs` |
-| The signal copier needs the owner: a stop or a halt is not confirmed after 2 minutes, copied trades are gone from the broker or unknown to Core, the outcome of entries is lost, or the broker is silent for 5 minutes. An alert that falls within the minute after one of the same kind is sent after it. Only when both copier sockets are set | Signal copier needs you | A fixed text that says what to check on the exchange, without a name, amount or message | high | `jarvis://jobs` |
+| The signal copier needs the owner: a stop or a halt is not confirmed after 2 minutes, a device was revoked while an entry was being sent, copied trades are gone from the broker or unknown to Core, the outcome of entries is lost, or the broker is silent for 5 minutes. An alert that falls within the minute after one of the same kind is sent after it. Only when both copier sockets are set | Signal copier needs you | A fixed text that says what to check on the exchange, without a name, amount or message | high | `jarvis://jobs` |
 
 Scheduled job pushes (docs/SCHEDULED_JOBS.md) go to ntfy and to every app
 push target of the job's owner. A research result carries no content; a

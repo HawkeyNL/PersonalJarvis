@@ -23,7 +23,7 @@ use crate::copier::ingest::{is_id, History, HistoryMessage, IngestError, Named};
 use crate::copier::preview::PreviewRow;
 use crate::copier::store::{self, Author, CopierStoreError, StopState};
 use crate::copier::Copier;
-use crate::error::bad_request;
+use crate::error::{bad_request, finish};
 use crate::rate_limit::allow_authenticated_device;
 use crate::{AppState, Authed};
 
@@ -469,6 +469,15 @@ pub(crate) async fn approve(
     Path(id): Path<String>,
     Json(req): Json<SignedApproval>,
 ) -> ApiResult {
+    finish(approve_to_the_end(authed, state, id, req)).await
+}
+
+async fn approve_to_the_end(
+    authed: Authed,
+    state: AppState,
+    id: String,
+    req: SignedApproval,
+) -> ApiResult {
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
@@ -581,6 +590,10 @@ pub(crate) async fn deactivate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult {
+    finish(deactivate_to_the_end(authed, state, id)).await
+}
+
+async fn deactivate_to_the_end(authed: Authed, state: AppState, id: String) -> ApiResult {
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;

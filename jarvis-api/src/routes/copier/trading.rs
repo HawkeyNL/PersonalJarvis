@@ -72,15 +72,6 @@ fn outcome<T>(result: &Result<T, BrokerFailure>, done: &'static str) -> &'static
     }
 }
 
-/// Finish `work` and its audit line also when the caller is gone.
-async fn finish<T: Send + 'static>(
-    work: impl Future<Output = Result<T, Failure>> + Send + 'static,
-) -> Result<T, Failure> {
-    tokio::spawn(work)
-        .await
-        .unwrap_or_else(|_| Err(unavailable()))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HaltReq {
@@ -99,6 +90,9 @@ pub(crate) async fn halt(
     let broker = broker(&state)?;
     finish(async move {
         let halted = broker.halt(req.environment, req.flatten).await;
+        if let Some(copier) = &state.copier {
+            copier.halt_asked();
+        }
         let unsaved = |reply: &HaltReply| {
             let asked = broker::asked(reply, req.environment);
             asked.iter().any(|state| !state.persisted)

@@ -75,8 +75,10 @@ pub enum CopierAlert {
     /// The broker does not confirm that the entry orders of a stopped channel
     /// are gone.
     StopUnconfirmed,
-    /// The same after a halt.
+    /// The same after a halt, or a position is still to be closed.
     HaltUnconfirmed,
+    /// A device was revoked while an entry was leaving.
+    RevokedUnsettled,
     /// A trade is no longer in the broker's ledger.
     TradeGone,
     /// It cannot be found out what became of an entry.
@@ -136,6 +138,7 @@ impl NotifyEvent {
             // Each on its own, so one never hides another.
             Self::Copier(CopierAlert::StopUnconfirmed) => "copier_stop",
             Self::Copier(CopierAlert::HaltUnconfirmed) => "copier_halt",
+            Self::Copier(CopierAlert::RevokedUnsettled) => "copier_revoked",
             Self::Copier(CopierAlert::TradeGone) => "copier_gone",
             Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
             Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
@@ -241,7 +244,10 @@ impl NotifyEvent {
                         "A channel was stopped, but it is not confirmed that all its waiting entry orders are gone. Check them on the exchange."
                     }
                     CopierAlert::HaltUnconfirmed => {
-                        "The copier was halted, but it is not confirmed that all waiting entry orders are gone. Check them on the exchange."
+                        "The copier was halted, but it is not confirmed that all waiting entry orders are gone and all positions to be closed are closed. Check them on the exchange."
+                    }
+                    CopierAlert::RevokedUnsettled => {
+                        "A device was revoked, but one copied trade that was being sent may still open. Check the copier, or halt it."
                     }
                     CopierAlert::TradeGone => {
                         "The broker no longer knows one or more copied trades. Check on the exchange whether they are still open."

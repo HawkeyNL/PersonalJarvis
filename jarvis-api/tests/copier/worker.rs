@@ -172,6 +172,7 @@ impl Rig {
                 keep.lock().unwrap().push(push);
             }
         });
+        on.notifier = notifier.clone();
         let app = build_router(on);
         let signing = SigningKey::from_bytes(&rand::random());
         let (token, _) = enroll_login(&app, &signing).await;
@@ -247,6 +248,76 @@ impl Rig {
 
     async fn call(&self, route: (&str, &str), body: Option<Value>) -> (StatusCode, Value) {
         call(&self.app, &self.token, route, body).await
+    }
+
+    /// A paired device with its key and session.
+    async fn device(&self) -> (Uuid, SigningKey, String) {
+        let key = SigningKey::from_bytes(&rand::random());
+        let owner = self.me["user_id"].as_str().unwrap().parse().unwrap();
+        let (device, _) = jarvis_identity::register_device(
+            &self.db,
+            owner,
+            "phone",
+            jarvis_identity::Platform::Ios,
+            "ed25519",
+            &key.verifying_key().to_bytes(),
+        )
+        .await
+        .unwrap();
+        let challenge = jarvis_identity::create_challenge(&self.db, device.id)
+            .await
+            .unwrap();
+        let proof = jarvis_client_core::login_message(challenge.id, device.id, &challenge.nonce);
+        let proof = key.sign(&proof.unwrap()).to_bytes();
+        let login = jarvis_identity::login(&self.db, device.id, challenge.id, &proof).await;
+        (device.id, key, login.unwrap().token)
+    }
+
+    /// The signed request with which a session's device revokes another one.
+    async fn revoke(
+        &self,
+        target: Uuid,
+        key: &SigningKey,
+        token: &str,
+    ) -> axum::response::Response {
+        let caller = jarvis_identity::authenticate(&self.db, token)
+            .await
+            .unwrap();
+        let revoke = jarvis_client_core::account::AccountAction::DeviceRevoke;
+        let (user, device) = (caller.user.id, caller.device.id);
+        let action = account::request_action(&self.db, user, device, revoke, target, None)
+            .await
+            .unwrap();
+        let message = jarvis_client_core::account::account_approval_message(&action).unwrap();
+        let path = format!("/v1/auth/account/requests/{}/approve", action.request_id);
+        let body = json!({"signature": hex::encode(key.sign(&message).to_bytes())});
+        crate::account::request(&self.app, &path, token, body).await
+    }
+
+    async fn is_active(&self, device: Uuid) -> bool {
+        let owner = self.me["user_id"].as_str().unwrap().parse().unwrap();
+        let active = jarvis_identity::list_active_devices(&self.db, owner).await;
+        active.unwrap().iter().any(|known| known.id == device)
+    }
+
+    async fn active_version(&self) -> Option<u32> {
+        store::channels(&self.db).await.unwrap()[0].active_version
+    }
+
+    async fn is_audited(&self, line: &str) {
+        eventually(line, || async {
+            let lines: Vec<String> = self
+                .db
+                .query("SELECT VALUE event + ' ' + outcome FROM security_audit")
+                .await
+                .unwrap()
+                .check()
+                .unwrap()
+                .take_serde(0)
+                .unwrap();
+            lines.iter().any(|known| known == line).then_some(())
+        })
+        .await
     }
 
     fn start(&self, limits: worker::Limits) {
@@ -674,10 +745,7 @@ async fn a_stop_and_a_revocation_confirm_only_what_is_true(
     let rig = Rig::new().await?;
     let gate = &rig.copier.gate;
     let seconds = std::time::Duration::from_secs;
-    let active = || async {
-        let channels = store::channels(&rig.db).await.unwrap();
-        channels[0].active_version
-    };
+    let active = || rig.active_version();
 
     // Stopped behind an approval that takes too long: not confirmed, and what
     // the approval does afterwards does not undo it.
@@ -729,54 +797,136 @@ async fn a_stop_and_a_revocation_confirm_only_what_is_true(
 
     // A device is revoked while an entry is leaving. It is done either way,
     // and confirmed only when that entry is gone.
-    let caller = jarvis_identity::authenticate(&rig.db, &rig.token).await?;
     for settles in [true, false] {
-        let key = SigningKey::from_bytes(&rand::random());
-        let (device, _) = jarvis_identity::register_device(
-            &rig.db,
-            caller.user.id,
-            "phone",
-            jarvis_identity::Platform::Ios,
-            "ed25519",
-            &key.verifying_key().to_bytes(),
-        )
-        .await?;
-        let action = account::request_action(
-            &rig.db,
-            caller.user.id,
-            caller.device.id,
-            jarvis_client_core::account::AccountAction::DeviceRevoke,
-            device.id,
-            None,
-        )
-        .await?;
-        let signature = rig
-            .signing
-            .sign(&jarvis_client_core::account::account_approval_message(
-                &action,
-            )?);
-        let path = format!("/v1/auth/account/requests/{}/approve", action.request_id);
-        let body = json!({"signature": hex::encode(signature.to_bytes())});
+        let (device, _, _) = rig.device().await;
         let leaving = gate.enter().await;
-        let revoking = crate::account::request(&rig.app, &path, &rig.token, body);
-        let (answer, ()) = tokio::join!(revoking, async {
+        let (answer, ()) = tokio::join!(rig.revoke(device, &rig.signing, &rig.token), async {
             // Done after 10 s, while the entry is still leaving.
             tokio::time::sleep(seconds(13)).await;
-            let active = jarvis_identity::list_active_devices(&rig.db, caller.user.id).await;
-            assert!(!active.unwrap().iter().any(|known| known.id == device.id));
+            assert!(!rig.is_active(device).await);
             if !settles {
                 tokio::time::sleep(seconds(10)).await;
             }
             drop(leaving);
         });
+        // The apps take anything else for "not revoked".
+        assert_eq!(answer.status(), StatusCode::OK);
+        let answer = json_body(answer).await;
+        assert_eq!(answer["status"], "completed");
+        let warning = answer["warning"].as_str();
+        assert_eq!(warning.is_none(), settles, "{warning:?}");
+        const REVOKED: &str = "A device was revoked, but one copied trade";
         if settles {
-            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(rig.told(REVOKED), 0);
         } else {
-            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body = json_body(answer).await;
-            let text = body["error"].as_str().unwrap_or_default();
-            assert!(text.contains("is revoked, but"), "{text}");
+            rig.is_told(REVOKED).await;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_revocation_waits_for_the_entry_that_is_leaving() -> Result<(), Box<dyn std::error::Error>>
+{
+    use futures_util::FutureExt;
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(90);
+    rig.becomes("90", "accepted", "").await;
+
+    // The last write before an entry leaves is slow, so the revocation of the
+    // device that approved the config arrives in the middle of it.
+    rig.db
+        .query(
+            "DEFINE EVENT slow ON copier_dispatches WHEN $before.result = 'pending' \
+             AND $after.result = 'outcome_unknown' THEN { sleep(600ms) }",
+        )
+        .await?
+        .check()?;
+    let (_, key, token) = rig.device().await;
+    let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
+    rig.post(91);
+    eventually("the entry is leaving", || async {
+        let free = rig.copier.gate.enter().now_or_never();
+        free.is_none().then_some(())
+    })
+    .await;
+    let answer = rig.revoke(approver, &key, &token).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(json_body(answer).await, json!({"status": "completed"}));
+    assert!(!rig.is_active(approver).await);
+
+    // It left before the confirmation, and nothing does after it.
+    eventually("the entry has left", || async {
+        (rig.opened().len() > 1).then_some(())
+    })
+    .await;
+    rig.post(92);
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(rig.opened(), ["90", "91"]);
+    Ok(())
+}
+
+/// The apps give up after 15 s, and a closed connection drops the request.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn what_the_owner_asked_goes_on_without_the_app() -> Result<(), Box<dyn std::error::Error>> {
+    async fn hang_up<T>(asked: impl std::future::Future<Output = T>) {
+        let second = std::time::Duration::from_secs(1);
+        assert!(tokio::time::timeout(second, asked).await.is_err());
+    }
+    let rig = Rig::new().await?;
+    let gate = &rig.copier.gate;
+
+    let (device, _, _) = rig.device().await;
+    let held = gate.enter().await;
+    hang_up(rig.revoke(device, &rig.signing, &rig.token)).await;
+    assert!(rig.is_active(device).await);
+    drop(held);
+    let revoked = jarvis_client_core::account::AccountAction::DeviceRevoke.as_str();
+    rig.is_audited(&format!("{revoked} ok")).await;
+    assert!(!rig.is_active(device).await);
+
+    let held = gate.enter().await;
+    hang_up(rig.stop()).await;
+    drop(held);
+    rig.is_audited("copier.channel.deactivate inactive").await;
+    assert_eq!(rig.active_version().await, None);
+
+    let held = gate.enter().await;
+    hang_up(rig.approve()).await;
+    drop(held);
+    eventually("the approval is stored", || async {
+        rig.active_version().await
+    })
+    .await;
+    assert!(!gate.is_stopped("11"));
+
+    // Both, and the stop was later: it holds, also in the database.
+    assert_eq!(rig.stop().await.0, StatusCode::OK);
+    let held = gate.enter().await;
+    hang_up(rig.approve()).await;
+    hang_up(rig.stop()).await;
+    drop(held);
+    rig.is_audited("copier.config.approve stopped_meanwhile")
+        .await;
+    eventually("the stop is stored", || async {
+        rig.active_version().await.is_none().then_some(())
+    })
+    .await;
+    assert!(gate.is_stopped("11"));
+
+    // A halt is followed at once, also when the broker says nothing more and
+    // Core has no trade.
+    rig.start(worker::Limits {
+        unconfirmed: std::time::Duration::from_secs(2),
+        ..LATER
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let halt = Some(json!({"flatten": false}));
+    assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
+    rig.is_told("The copier was halted, but it is not confirmed")
+        .await;
     Ok(())
 }
