@@ -954,7 +954,8 @@ async fn follow_ups_are_recorded_and_not_sent() -> Result<(), Box<dyn std::error
         ..message(id)
     };
     let edit = |id: u64, text: &str, reply_to: Option<u64>| {
-        let at = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        // The ingest drops a second edit with the same time.
+        let at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         let message = Message {
             edited_at_ms: Some(at),
             ..says(id, text, reply_to)
