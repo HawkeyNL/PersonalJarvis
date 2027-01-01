@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
 use jarvis_copier_protocol::{
-    BrokerError, FollowupReply, FollowupRequest, MessageId, SkipReason, Skipped, TradeIssue,
+    BrokerError, FollowupReply, FollowupRequest, Link, MessageId, SkipReason, Skipped, TradeIssue,
     TradePhase, TradeStatus,
 };
 use jarvis_signal_template::Action;
@@ -200,6 +200,12 @@ impl Sender {
                 continue;
             }
             match self.target(row, target).await? {
+                // An edit that only waited to hear whether the entry opened.
+                Target::Open if row.request.actions.is_empty() => {
+                    let reason = "edit_not_followed";
+                    bounded(store::skip_followup(db, &row.request.id, reason)).await?;
+                    return Ok(true);
+                }
                 Target::Open => return self.attempt(row).await,
                 Target::Unknown => {}
                 Target::Ended(reason) => {
@@ -447,6 +453,14 @@ impl Sender {
     ) -> Result<Option<FollowupAlert>, ReadError> {
         use FollowupAlert as Alert;
         let reason = row.reason.as_deref().unwrap_or_default();
+        // A change of an entry itself matters only for a trade of it.
+        match (row.request.link, reason) {
+            (Link::Edit, "target_not_traded") => return Ok(Some(Alert::EntryNotSent)),
+            (Link::Delete, "target_not_traded") | (Link::Edit | Link::Delete, "no_open_trade") => {
+                return Ok(None)
+            }
+            _ => {}
+        }
         Ok(match (row.result.as_str(), reason) {
             // The message itself took it back.
             (PENDING | OUTCOME_UNKNOWN | "skipped", "superseded" | "deleted") => None,
@@ -478,6 +492,7 @@ impl Sender {
             _ if !trade_open => None,
             (_, "late") => Some(Alert::Late),
             (_, "edited_entry") => Some(Alert::EditedEntry),
+            (_, "edit_not_followed") => Some(Alert::EntryEdit),
             (_, "versions_disagree" | "not_read_by_trade") => Some(Alert::Versions),
             (_, "config_refused") => Some(Alert::SettingsRefused),
             (
@@ -496,8 +511,6 @@ impl Sender {
 
 #[cfg(test)]
 mod tests {
-    use jarvis_copier_protocol::Link;
-
     use super::*;
     use crate::copier::store::NewFollowup;
 
