@@ -1342,14 +1342,14 @@ pub async fn followups_of(db: &Database, message_id: &str) -> Result<Vec<Followu
     .await
 }
 
-/// The follow-ups of the last day the owner was not told about, at most
-/// [`MAX_LIST`].
+/// The follow-ups that changed in the last day and that the owner was not told
+/// about, at most [`MAX_LIST`].
 pub async fn untold_followups(db: &Database) -> Result<Vec<Followup>> {
     rows(
         db,
         &format!(
             "SELECT {FOLLOWUP_FIELDS} FROM copier_followups \
-             WHERE t_added > time::now() - 1d AND notified_at = NONE \
+             WHERE updated_at > time::now() - 1d AND notified_at = NONE \
              ORDER BY t_added, id LIMIT {MAX_LIST}"
         ),
         json!({}),
