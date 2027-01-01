@@ -28,7 +28,7 @@ use std::{
     future::Future,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant},
@@ -41,7 +41,7 @@ use jarvis_copier_risk::{
 };
 use jarvis_signal_template::Action;
 use jarvis_weex::{
-    math::{client_order_id, SymbolRules},
+    math::{client_order_id, round_stop, SymbolRules},
     AlgoOrder, CancelTarget, Client, ClientOrderId, Order, OrderRequest, OrderStatus, OrderType,
     PlanType, Position, PositionSide, Symbol, SymbolConfig, TimeInForce, TpSlRequest, WeexError,
     WorkingType,
@@ -57,6 +57,8 @@ use crate::{
     MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
     TradePhase,
 };
+
+pub mod release;
 
 /// Largest accepted difference between the local and the WEEX clock.
 const MAX_SKEW_MS: u64 = 2_000;
@@ -102,8 +104,14 @@ pub struct Timing {
     /// Watchdog interval, doubled per failed pass up to `max_tick`.
     pub tick: Duration,
     pub max_tick: Duration,
-    /// Between two reads of the balance for Status.
+    /// Between two reads of the balance for Status, and between two looks
+    /// for trades the owner ended.
     pub balance: Duration,
+    /// How long an order must be overdue before the owner may end its trade.
+    pub release_stuck: Duration,
+    /// Shortest and longest time between the two requests that end it.
+    pub release_gap: Duration,
+    pub release_valid: Duration,
 }
 
 impl Default for Timing {
@@ -117,6 +125,9 @@ impl Default for Timing {
             tick: Duration::from_secs(5),
             max_tick: Duration::from_secs(30),
             balance: Duration::from_secs(60),
+            release_stuck: Duration::from_secs(600),
+            release_gap: Duration::from_secs(30),
+            release_valid: Duration::from_secs(600),
         }
     }
 }
@@ -138,6 +149,9 @@ pub struct Desk {
     /// The last one with a USDT row. For Status only: every order is sized
     /// on a balance read for it.
     balance: Mutex<Option<AccountBalance>>,
+    offer: Mutex<Option<release::Offer>>,
+    /// When trades the owner ended were last looked for.
+    released_read_ms: AtomicU64,
     pub timing: Timing,
 }
 
@@ -172,6 +186,8 @@ impl Desk {
             wake: Notify::new(),
             wake_entries: Notify::new(),
             balance: Mutex::new(None),
+            offer: Mutex::new(None),
+            released_read_ms: AtomicU64::new(0),
             timing: Timing::default(),
         })
     }
@@ -272,7 +288,10 @@ impl From<WeexError> for Refused {
     fn from(error: WeexError) -> Self {
         // WEEX errors never carry credentials, headers or bodies.
         tracing::warn!(%error, "WEEX call failed before an entry");
-        Self::Broker(BrokerError::ExchangeUnavailable)
+        Self::Broker(match error {
+            WeexError::KeyRefused(_) => BrokerError::CredentialsRefused,
+            _ => BrokerError::ExchangeUnavailable,
+        })
     }
 }
 
@@ -524,6 +543,8 @@ impl Trader<'_> {
             tp1_moves: 0,
             late_stop: false,
             read_since_start: true,
+            read_at_ms: None,
+            stop_confirmed_at_ms: None,
             tps: request.intent.tps.clone(),
             risk: plan.risk,
             taker_fee,
@@ -568,6 +589,7 @@ impl Trader<'_> {
             closed_at_ms: None,
             realized_pnl: None,
             issue: None,
+            ended_by_owner: None,
         };
         self.place_legs(&mut trade, &plan, &mandate).await;
 
@@ -941,7 +963,20 @@ impl Trader<'_> {
                     .await
                     .map_err(|_| BrokerError::ExchangeUnavailable)?;
             }
-            let reason = if trade.remaining.is_zero() && action != Action::Cancel {
+            let other_stop = match action {
+                Action::UpdateSl(stop) if trade.remaining.is_zero() && trade.has_pending() => {
+                    self.changes_stop(trade, stop).await?
+                }
+                _ => None,
+            };
+            let reason = if let Some(stop) = other_stop {
+                trade.cancel_entries = true;
+                // For what fills before the cancel, when that lowers its risk.
+                if is_tighter(trade, stop) {
+                    move_stop_to(trade, stop);
+                }
+                SkipReason::EntryCancelled
+            } else if trade.remaining.is_zero() && action != Action::Cancel {
                 SkipReason::NoPosition
             } else if partial && trade.is_mixed() {
                 SkipReason::ForeignQuantity
@@ -994,6 +1029,19 @@ impl Trader<'_> {
             }
         }
         Ok(partial)
+    }
+
+    /// `stop` as WEEX takes it, when that is not the stop the trade has.
+    async fn changes_stop(
+        &self,
+        trade: &CopiedTrade,
+        stop: Decimal,
+    ) -> Result<Option<Decimal>, BrokerError> {
+        let symbol = Symbol::new(&trade.symbol).map_err(|_| BrokerError::InvalidRequest)?;
+        let rules = self.rules(&symbol).await;
+        let rules = rules.map_err(|_| BrokerError::ExchangeUnavailable)?;
+        let stop = round_stop(trade.side, stop, rules.price_precision);
+        Ok((stop != trade.stop_loss).then_some(stop))
     }
 
     /// Before a partial close is sized, right after a pass that could read
@@ -1110,6 +1158,9 @@ impl Trader<'_> {
         if let Err(error) = self.cancel_late_stops().await {
             tracing::warn!(%error, "late stop-loss orders not checked");
         }
+        if let Err(error) = self.watch_released().await {
+            tracing::warn!(%error, "trades ended by the owner not looked for");
+        }
         self.desk.ledger().archive(clock_ms());
         ok
     }
@@ -1183,7 +1234,11 @@ impl Trader<'_> {
         let result = self.sync_steps(trade).await;
         // Compared with what is written, not with the state before: the steps
         // write in between.
-        let written = self.desk.ledger().ledger().find(&trade.key()) == Some(&*trade);
+        let written = {
+            let mut ledger = self.desk.ledger();
+            ledger.note_reads(trade);
+            ledger.ledger().find(&trade.key()) == Some(&*trade)
+        };
         if !written {
             self.save(trade);
         }
@@ -1195,6 +1250,8 @@ impl Trader<'_> {
             return Ok(true);
         }
         let symbol = Symbol::new(&trade.symbol)?;
+        // Not later than the reads below.
+        let started = clock_ms();
         let mut fresh = self.observe(trade, &symbol).await?;
 
         // A position that is gone ends the trade: what fills later is closed.
@@ -1289,6 +1346,7 @@ impl Trader<'_> {
                 }
                 return Ok(false);
             };
+            trade.stop_confirmed_at_ms = Some(started);
             let tidy = self.cancel_old_stops(trade, &listed).await;
             if fresh && !trade.is_mixed() {
                 self.follow_tp1(trade, &listed).await?;
@@ -1324,6 +1382,7 @@ impl Trader<'_> {
     /// when an entry order could not be read: the position is then still
     /// taken over and protected, up to what that order may have filled.
     async fn observe(&self, trade: &mut CopiedTrade, symbol: &Symbol) -> Result<bool, WeexError> {
+        let started = clock_ms();
         let positions = self.client.positions().await?;
         let position = OnSymbol::find(trade, &positions);
         let held = position.count > 0;
@@ -1341,7 +1400,10 @@ impl Trader<'_> {
         let confirm = millis(self.desk.timing.confirm);
         let most = most(trade, fresh);
         observe_position(trade, &position, most, clock_ms(), confirm);
-        trade.read_since_start |= fresh;
+        if fresh {
+            trade.read_since_start = true;
+            trade.read_at_ms = Some(started);
+        }
         Ok(fresh)
     }
 
@@ -1971,6 +2033,7 @@ impl Trader<'_> {
             });
             pnl.min(-trade.risk)
         });
+        trade.new_stop = None;
         trade.phase = TradePhase::Closed;
         trade.closed_at_ms = Some(clock_ms());
         Ok(true)
@@ -1992,6 +2055,13 @@ fn move_stop_to(trade: &mut CopiedTrade, stop: Decimal) {
         (Some(other), PositionSide::Long) => other.max(stop),
         (Some(other), PositionSide::Short) => other.min(stop),
     });
+}
+
+fn is_tighter(trade: &CopiedTrade, stop: Decimal) -> bool {
+    match trade.side {
+        PositionSide::Long => stop > trade.stop_loss,
+        PositionSide::Short => stop < trade.stop_loss,
+    }
 }
 
 fn drop_planned(trade: &mut CopiedTrade) {

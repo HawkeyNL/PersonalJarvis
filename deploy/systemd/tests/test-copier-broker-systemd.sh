@@ -63,7 +63,7 @@ for dir in /etc/jarvis /var/lib/jarvis; do
 done
 
 # Disposable credentials in the owner's file layout. The values are unknown
-# to WEEX, and no request can leave the machine.
+# to WEEX, and no request can reach WEEX.
 creds=$fixture/creds
 install -d -m 0700 "$creds" "$creds/weex-sim"
 (
@@ -97,6 +97,12 @@ install -d -m 0755 "/run/systemd/system/$unit.d"
 printf '[Service]\nPrivateNetwork=yes\n' > "/run/systemd/system/$unit.d/no-network.conf"
 systemctl daemon-reload
 [[ $(systemctl show -p PrivateNetwork --value "$unit") == yes ]]
+# After every start: the broker itself has no network of the host.
+no_network() {
+    local net
+    net=$(readlink "/proc/$(systemctl show -p MainPID --value "$unit")/ns/net")
+    [[ $net == net:* && $net != "$host_net" ]]
+}
 systemctl start "$unit"
 for _ in $(seq 1 50); do
     [[ -S $socket ]] && break
@@ -142,8 +148,7 @@ prop() { systemctl show -p "$1" --value "$unit"; }
 
 # Exactly the fixed credentials, and the broker is not in Core's group.
 pid=$(systemctl show -p MainPID --value "$unit")
-broker_net=$(readlink "/proc/$pid/ns/net")
-[[ $broker_net == net:* && $broker_net != "$host_net" ]]
+no_network
 [[ $(ls "/run/credentials/$unit" | LC_ALL=C sort | tr '\n' ' ') == 'trusted_device_keys weex-sim_key weex-sim_passphrase weex-sim_secret ' ]]
 jarvis_gid=$(getent group jarvis | cut -d: -f3)
 read -r -a broker_groups < <(awk '/^Groups:/ { $1 = ""; print }' "/proc/$pid/status")
@@ -197,7 +202,8 @@ no_weex() {
     journal_has '"message":"balance not read","error":"WEEX request failed"'
     [[ $(ask '{"kind":"symbols","environment":"simulation"}' "${core[@]}") == '{"error":{"code":"exchange_unavailable"}}' ]]
     journalctl --no-pager -u "$unit" > "$fixture/journal" 2>&1
-    ! grep -Eq 'HTTP [0-9]|API key|credentials_refused' "$fixture/journal"
+    # Every way in which the client says that something answered.
+    ! grep -Eq 'HTTP [0-9]|API key|credentials_refused|WEEX (rate limit hit|response|outcome unknown|answered)' "$fixture/journal"
 }
 no_weex
 # Root may halt but not change mandates or trade.
@@ -227,6 +233,7 @@ for _ in $(seq 1 50); do
     [[ -S $socket ]] && systemctl is-active --quiet "$unit" && break
     sleep 0.2
 done
+no_network
 check_status "$(ask '{"kind":"status"}' "${core[@]}")" '[]'
 no_weex
 
@@ -241,6 +248,7 @@ for _ in $(seq 1 50); do
     [[ -S $socket ]] && break
     sleep 0.2
 done
+no_network
 [[ $(ls "/run/credentials/$unit" | tr '\n' ' ') == 'trusted_device_keys ' ]]
 python3 -c '
 import json, sys

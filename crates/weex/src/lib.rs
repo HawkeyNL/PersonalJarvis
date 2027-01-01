@@ -132,6 +132,10 @@ pub enum WeexError {
         code: Option<i64>,
         message: String,
     },
+    /// A signed read was answered with 401 (invalid API key) or 403 (access
+    /// denied): the key does not work, or not for this.
+    #[error("WEEX refused the API key (HTTP {0})")]
+    KeyRefused(u16),
     /// HTTP 429. Stop sending; WEEX bans the IP for 10 s on further abuse.
     #[error("WEEX rate limit hit")]
     RateLimited { retry_after_secs: Option<u64> },

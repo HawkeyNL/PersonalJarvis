@@ -114,6 +114,9 @@ pub enum FollowupAlert {
     EntryNotSent,
     /// An entry was edited into a cancel, which the broker took.
     EntryCancelled,
+    /// The stop-loss of an entry was changed before it filled. The broker
+    /// cancels such an entry.
+    EntryStopChanged,
     /// The whole trade was closed, this many minutes after the message.
     LateClose(i64),
     /// The same, and not or not fully carried out.
@@ -199,6 +202,7 @@ impl NotifyEvent {
                 FollowupAlert::EntryEdit => "copier_followup_entry_edit",
                 FollowupAlert::EntryNotSent => "copier_followup_entry_not_sent",
                 FollowupAlert::EntryCancelled => "copier_followup_entry_cancelled",
+                FollowupAlert::EntryStopChanged => "copier_followup_entry_stop_changed",
                 FollowupAlert::LateClose(_) => "copier_followup_late_close",
                 FollowupAlert::LateCloseFailed(_) => "copier_followup_late_close_failed",
                 FollowupAlert::Versions => "copier_followup_versions",
@@ -366,6 +370,9 @@ impl NotifyEvent {
                         }
                         FollowupAlert::EntryCancelled => {
                             "An entry was edited into a cancellation. Its orders that still wait are being cancelled. A position that is already open stays, with its stop-loss."
+                        }
+                        FollowupAlert::EntryStopChanged => {
+                            "The stop-loss of an entry was changed before it was filled. Its waiting orders are being cancelled, and no new order was placed. Check the trade."
                         }
                         // Above, with the minutes.
                         FollowupAlert::LateClose(_) | FollowupAlert::LateCloseFailed(_) => "",

@@ -963,6 +963,32 @@ Check the result in the app or on WEEX.
 Nothing on the Home Node lifts a halt: an owner device must sign the resume in
 the app.
 
+### Take the WEEX key away from the signal copier
+
+Without a usable key the broker sends nothing: every new trade and follow-up is
+refused with `credentials_missing`, and the status shows that. But the broker
+reads the key once, when it starts. **Removing the key files does not stop a
+running broker**, which keeps trading with the key it has. Do it in this order:
+
+1. Halt with `sudo jarvis copier halt --flatten`, and wait until the app or WEEX
+   shows no copied trade. Without a key the broker no longer watches or closes
+   an open trade. Its orders on WEEX stay: the stop-loss, the take-profits and
+   entry orders that still wait. **Such an entry can still fill.**
+2. Remove the files in `/etc/jarvis/secrets/weex-sim` (or `weex-live`), but keep
+   the directory: without it the broker does not start.
+3. `sudo systemctl restart jarvis-copier-broker.service`
+4. Check that the status shows `credentials_missing`.
+
+If you withdraw the key on WEEX instead, new trades stop without a restart:
+they are refused with `credentials_refused`, and the status shows that within
+about a minute. The broker then also loses its access to open trades
+(`trade_needs_attention`), so do step 1 first.
+
+An instruction to close the whole trade that arrives without a working key is
+not lost. Core waits, alerts you once, and sends it when the broker has a key
+again. Until then, close the position on WEEX yourself if it cannot wait. Other
+instructions end as failed.
+
 ### A copied trade that does not end
 
 The issue `order_unresolved` on a trade that still has waiting entries
@@ -987,7 +1013,9 @@ Until it ends:
 
 - the trade stays open, and no other trade can open on its symbol in that
   account;
-- the strategy is disabled again after every newly signed mandate;
+- the strategy stays disabled: a newly signed mandate enables it only until the
+  broker next looks at the order. After the trade has ended you must sign a new
+  mandate;
 - a flatten stays pending, so the halt of that account cannot be lifted.
 
 What you can do:
@@ -1001,11 +1029,54 @@ What you can do:
    removes them only when it finishes the trade, and they could act on a later
    position.
 
-If WEEX keeps the order working and never reports a final status, there is no safe way out today. No
-command ends the trade, and restarting the broker does not help. Do not edit or
-delete the files in `/var/lib/jarvis-copier-broker`: the broker would lose
-track of its other trades. Keep the strategy disabled, manage the position on
-WEEX yourself and have the broker fixed first.
+If WEEX keeps the order working and never reports a final status, restarting the
+broker does not help. In the simulation account you can then end the trade by
+hand, see below. In production there is no command for it yet: keep the strategy
+disabled, manage the position on WEEX yourself and have the broker fixed first.
+Do not edit or delete the files in `/var/lib/jarvis-copier-broker`: the broker
+would lose track of its other trades.
+
+### End a stuck trade by hand (simulation only)
+
+This changes the broker's own books only. It sends WEEX nothing, closes no
+position and cancels no order. Do steps 1 to 3 above first, then:
+
+```bash
+sudo jarvis copier halt --environment simulation
+sudo jarvis copier release-trade --environment simulation <strategy>:<message id>
+# after 30 seconds and within 10 minutes:
+sudo jarvis copier release-trade --environment simulation <strategy>:<message id> --confirm <code>
+```
+
+The first call changes nothing. It shows the trade, its orders, what WEEX has on
+the symbol and the loss that will be booked, and gives a code or the reasons for a
+refusal. The second call reads everything again, asks you to type the symbol, and
+ends the trade only when nothing changed. It is refused while the symbol has any
+position or order, also your own, and as long as no order of the trade has been
+overdue for 10 minutes.
+
+- **The broker has no WEEX key any more:** look on WEEX yourself and add
+  `--no-key` to both calls. The second then asks you to type that you did. The
+  broker cannot check it. Better: put the key back.
+- **The broker does not know the trade**, and the app says it is not known whether
+  an entry was opened: add `--symbol <contract> --side long|short` to both calls.
+
+Afterwards:
+
+- The trade is closed and marked as ended by you. The full budgeted risk counts as
+  a loss in the day and week limits, unless a larger loss was found. That amount
+  is assumed. For a trade the broker did not know, nothing is booked.
+- The halt stays until an owner device signs the resume. A disabled strategy needs
+  a new signed mandate.
+- While the closed trade is in its books (8 days), the broker looks once a minute
+  for the order or a position on that symbol and side. If one shows up, it
+  disables the strategy and the trade needs attention with
+  `appeared_after_release`. A position of your own there does the same. The
+  broker leaves it alone: close it on WEEX. You get no message, so check the
+  status. Such a trade stays listed there longer than 8 days: when one of its
+  orders filled, up to 89 days, also after you closed the position.
+- One exception: a stop-loss order that the broker placed itself and that WEEX
+  shows late is cancelled by the broker, 2 minutes or more after the trade closed.
 
 ## Home Node development without replacing production
 

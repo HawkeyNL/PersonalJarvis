@@ -53,8 +53,9 @@ pub(super) struct Fake {
     pub(super) fill: Decimal,
     /// Raised as soon as an entry order arrives.
     pub(super) halt_on_entry: Option<Arc<HaltSwitch>>,
-    /// Reads that answer 503.
+    /// Reads that answer with `fail_status`, which is 503.
     pub(super) fail: Vec<&'static str>,
+    pub(super) fail_status: u16,
     /// The stop of an entry is listed before the entry fills.
     pub(super) early_stops: bool,
     /// The open orders are behind and show none; the history lists them with
@@ -109,6 +110,7 @@ impl Fake {
             price: d("50000"),
             margin: "CROSSED".into(),
             separated: "COMBINED".into(),
+            fail_status: 503,
             leverage: 20,
             bracket: true,
             fill: Decimal::ONE,
@@ -319,7 +321,7 @@ impl Fake {
         let endpoint = path.strip_prefix("/capi/v3/").unwrap();
         self.balance_reads += u32::from(endpoint == "account/balance");
         if method == "GET" && self.fail.contains(&endpoint) {
-            return (503, String::new());
+            return (self.fail_status, String::new());
         }
         if method != "GET" {
             self.log.push(match endpoint {

@@ -27,12 +27,13 @@ use jarvis_weex::Client;
 
 use crate::{
     creds::Clients,
-    exec::{clock_ms, lock, pass_without_client, try_lock, Desk, Trader},
+    exec::{clock_ms, lock, pass_without_client, release, try_lock, Desk, Trader},
     ledger::{signal_key, CopiedTrade, LedgerStore},
     signed::PinnedKeys,
     state::{record_sha256, EnvStore, Store},
     BrokerError, BrokerRequest, EnvironmentStatus, HaltReply, HaltState, Issue, MandateReply,
-    MessageId, Reply, StatusReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    MessageId, ReleaseReply, ReleaseRequest, Reply, StatusReply, TradeReply, MAX_REPLY_BYTES,
+    MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -116,6 +117,7 @@ impl Running {
                 request.environment,
                 signal_key(&request.strategy_id, &request.target_message_id),
             ),
+            // Not a Release: it must see whether one of these runs.
             _ => return None,
         };
         lock(&broker.requests.running).push(signal.clone());
@@ -143,6 +145,29 @@ impl Broker {
         }
     }
 
+    fn is_running(&self, signal: &(Environment, String)) -> bool {
+        self.requests.reading.load(Ordering::SeqCst) > 0
+            || lock(&self.requests.running).contains(signal)
+    }
+
+    fn release(&self, request: &ReleaseRequest) -> Result<ReleaseReply, BrokerError> {
+        let environment = request.environment;
+        let (desk, client) = self.desk(environment);
+        let present = self.clients.present;
+        let key = signal_key(&request.strategy_id, &request.message_id);
+        let asked = release::Asked {
+            store: &self.store,
+            desk,
+            client,
+            has_key_files: match environment {
+                Environment::Simulation => present.simulation,
+                Environment::Production => present.production,
+            },
+            running: self.is_running(&(environment, key)),
+        };
+        tokio::runtime::Handle::current().block_on(asked.release(request))
+    }
+
     /// What became of a signal. The order matters: a request is counted as
     /// being read until it is listed as running, and is listed until the
     /// ledger has what it did.
@@ -152,9 +177,8 @@ impl Broker {
         key: String,
         followup_id: Option<&MessageId>,
     ) -> TradeReply {
-        let reading = self.requests.reading.load(Ordering::SeqCst) > 0;
         let signal = (environment, key);
-        let running = reading || lock(&self.requests.running).contains(&signal);
+        let running = self.is_running(&signal);
         let ledger = self.desk(environment).0.ledger();
         let trade = ledger.ledger().find(&signal.1);
         TradeReply {
@@ -212,6 +236,7 @@ impl Broker {
         // production mandate can never reach an order.
         let client = client.ok_or(match environment {
             Environment::Simulation => BrokerError::CredentialsMissing,
+            Environment::Production if self.live_enabled => BrokerError::CredentialsMissing,
             Environment::Production => BrokerError::EnvironmentNotEnabled,
         })?;
         Ok(Trader {
@@ -256,12 +281,18 @@ impl Broker {
         })
     }
 
-    fn status(&self) -> StatusReply {
+    pub(crate) fn status(&self) -> StatusReply {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let envs = [&store.simulation, &store.production];
         let mut issues = Vec::new();
-        if self.clients.simulation.is_none() {
+        if self.clients.simulation.is_none()
+            || (self.live_enabled && self.clients.production.is_none())
+        {
             issues.push(Issue::CredentialsMissing);
+        }
+        let refused = self.clients.key_refused();
+        if refused.simulation || refused.production {
+            issues.push(Issue::CredentialsRefused);
         }
         if self.keys.as_ref().is_none_or(PinnedKeys::is_empty) {
             issues.push(Issue::TrustedKeysMissing);
@@ -300,13 +331,16 @@ impl Broker {
             issues.push(Issue::StrategyAutoDisabled);
         }
         let available = self.clients.available();
-        // Without a client nobody watches an open trade.
+        // Nobody watches an open trade without a client or with a key that WEEX
+        // refuses.
         let attention = |ledger: &LedgerStore, watched: bool| {
             let mut trades = ledger.ledger().trades.iter();
-            trades.any(|trade| trade.is_open() && (trade.issue.is_some() || !watched))
+            trades.any(|trade| {
+                trade.has_appeared() || trade.is_open() && (trade.issue.is_some() || !watched)
+            })
         };
-        if attention(&ledgers[0], available.simulation)
-            || attention(&ledgers[1], available.production)
+        if attention(&ledgers[0], available.simulation && !refused.simulation)
+            || attention(&ledgers[1], available.production && !refused.production)
         {
             issues.push(Issue::TradeNeedsAttention);
         }
@@ -339,13 +373,16 @@ impl Broker {
 }
 
 /// Root (the `jarvis` CLI) may read the status and halt or resume the
-/// copier, even while Core is down; only Core may change mandates.
+/// copier, even while Core is down; only Core may change mandates. Only root
+/// may end a trade by hand.
 pub fn authorize(peer_uid: u32, core_uid: u32, request: &BrokerRequest) -> Result<(), BrokerError> {
     let root_allowed = matches!(
         request,
         BrokerRequest::Status {} | BrokerRequest::Halt { .. } | BrokerRequest::Resume { .. }
     );
-    if peer_uid == core_uid || (peer_uid == ROOT_UID && root_allowed) {
+    let root_only = matches!(request, BrokerRequest::Release { .. });
+    if (peer_uid == core_uid && !root_only) || (peer_uid == ROOT_UID && (root_allowed || root_only))
+    {
         Ok(())
     } else {
         Err(BrokerError::PeerNotAllowed)
@@ -620,6 +657,8 @@ async fn run(
         BrokerRequest::Open { .. } | BrokerRequest::Followup { .. } => {
             (ORDER_TIMEOUT, Some(exchange.orders))
         }
+        // It waits for a pass or an order, and reads WEEX.
+        BrokerRequest::Release { .. } => (ORDER_TIMEOUT, None),
         BrokerRequest::Symbols { .. } => (EXECUTE_TIMEOUT, Some(exchange.symbols)),
         _ => (EXECUTE_TIMEOUT, None),
     };
@@ -742,6 +781,7 @@ pub fn execute(
             let key = signal_key(&strategy_id, &message_id);
             encode(broker.trade(environment, key, followup_id.as_ref()))
         }
+        BrokerRequest::Release { request } => encode(broker.release(&request)?),
         BrokerRequest::Symbols { environment } => {
             let trader = broker.trader(environment)?;
             encode(tokio::runtime::Handle::current().block_on(trader.symbols())?)
@@ -864,6 +904,44 @@ mod tests {
     }
 
     #[test]
+    fn without_a_usable_key_nothing_is_sent_and_status_says_why() {
+        let followup = |environment: &str| -> BrokerRequest {
+            serde_json::from_value(serde_json::json!({"kind": "followup", "request": {
+                "strategy_id": "alpha", "environment": environment, "message_id": "2",
+                "posted_at_ms": 1, "link": "reply", "target_message_id": "1",
+                "actions": ["close_all"]}}))
+            .unwrap()
+        };
+        let missing: fn(&Path) = |secret| fs::remove_file(secret).unwrap();
+        let unreadable: fn(&Path) =
+            |secret| fs::set_permissions(secret, fs::Permissions::from_mode(0o644)).unwrap();
+        for spoil in [missing, unreadable] {
+            for (environment, name, other) in [
+                ("simulation", creds::SIMULATION_CREDENTIAL, "production"),
+                ("production", creds::PRODUCTION_CREDENTIAL, "simulation"),
+            ] {
+                let state = tempfile::tempdir().unwrap();
+                let keys = tempfile::tempdir().unwrap();
+                creds::tests::write_weex(keys.path(), creds::SIMULATION_CREDENTIAL);
+                creds::tests::write_weex(keys.path(), creds::PRODUCTION_CREDENTIAL);
+                spoil(&keys.path().join(format!("{name}_secret")));
+                let broker = broker(state.path(), Some(keys.path()), true, CORE);
+                for request in [open_request("alpha", environment), followup(environment)] {
+                    assert_eq!(
+                        run(&broker, request),
+                        serde_json::json!({"error": {"code": "credentials_missing"}})
+                    );
+                }
+                let status = run(&broker, BrokerRequest::Status {});
+                let issues = status["ok"]["issues"].as_array().unwrap();
+                assert!(issues.contains(&"credentials_missing".into()), "{issues:?}");
+                assert_eq!(status["ok"][environment]["available"], false);
+                assert_eq!(status["ok"][other]["available"], true);
+            }
+        }
+    }
+
+    #[test]
     fn peer_allowlist() {
         let status = BrokerRequest::Status {};
         let halt = BrokerRequest::Halt {
@@ -930,6 +1008,15 @@ mod tests {
                 "{}",
                 request.kind()
             );
+        }
+        let release: BrokerRequest = serde_json::from_value(serde_json::json!({
+            "kind": "release", "request": {"environment": "simulation", "strategy_id": "a",
+            "message_id": "1", "symbol": null, "side": null, "stated": false, "confirm": null}}))
+        .unwrap();
+        assert_eq!(authorize(ROOT_UID, CORE, &release), Ok(()));
+        for peer in [CORE, CORE + 1] {
+            let refused = Err(BrokerError::PeerNotAllowed);
+            assert_eq!(authorize(peer, CORE, &release), refused);
         }
         for request in [&disable, &tighten, &set, &open, &mandate, &symbols, &trade] {
             assert_eq!(

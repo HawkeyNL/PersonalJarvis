@@ -94,6 +94,12 @@ fn is_close(row: &Followup) -> bool {
     row.request.actions.contains(&Action::CloseAll)
 }
 
+/// The broker has no key that works. A close waits for one.
+fn waits_for_key(row: &Followup, error: BrokerError) -> bool {
+    use BrokerError::{CredentialsMissing, CredentialsRefused};
+    is_close(row) && matches!(error, CredentialsMissing | CredentialsRefused)
+}
+
 /// Whether it only takes risk away, which is worth trying for longer.
 fn is_urgent(row: &Followup) -> bool {
     is_close(row) || row.request.actions.contains(&Action::Cancel)
@@ -111,6 +117,14 @@ fn late_close(row: &Followup) -> Option<i64> {
 fn matters(left_out: &Skipped, trade: &TradeStatus) -> bool {
     left_out.reason != SkipReason::ClosingAll
         && left_out.action != Action::UpdateSl(trade.stop_loss)
+}
+
+fn left_out_alert(left_out: &[Skipped]) -> Option<FollowupAlert> {
+    let cancelled = |left: &Skipped| left.reason == SkipReason::EntryCancelled;
+    if left_out.iter().any(cancelled) {
+        return Some(FollowupAlert::EntryStopChanged);
+    }
+    (!left_out.is_empty()).then_some(FollowupAlert::LeftOut)
 }
 
 /// What the trade says went wrong with an action. WEEX can refuse one that the
@@ -393,7 +407,9 @@ impl Sender {
                 | BrokerFailure::Unknown
                 | BrokerFailure::Refused(BrokerError::StateUnavailable),
             ) => return Ok(true),
-            Err(BrokerFailure::Refused(error)) if !is_passing(BrokerFailure::Refused(error)) => {
+            Err(BrokerFailure::Refused(error))
+                if !(is_passing(BrokerFailure::Refused(error)) || waits_for_key(row, error)) =>
+            {
                 ("failed", Some(code(error)))
             }
             Err(BrokerFailure::Unreachable | BrokerFailure::Refused(_)) => {
@@ -524,8 +540,11 @@ impl Sender {
                 (!all_sure).then_some(Alert::Unconfirmed)
             }
             ("applied", _) => {
-                let all_done = row.left_out.as_deref() == Some("[]");
-                (!all_done).then_some(Alert::LeftOut)
+                let left_out = row.left_out.as_deref().unwrap_or_default();
+                match serde_json::from_str::<Vec<Skipped>>(left_out) {
+                    Ok(left_out) => left_out_alert(&left_out),
+                    Err(_) => Some(Alert::LeftOut),
+                }
             }
             ("duplicate", _) | ("skipped", "already_sent") => {
                 let texts = store::followups_of(&self.desk.db, &row.request.message_id);
@@ -604,6 +623,13 @@ mod tests {
         assert_eq!(made.posted_at_ms, 1_800_000_000_000);
         assert_eq!(made.actions, [Action::MoveSlToEntry]);
         assert_eq!(request(&asked, at(601)).err(), Some("late"));
+        for error in [
+            BrokerError::CredentialsMissing,
+            BrokerError::CredentialsRefused,
+        ] {
+            assert!(waits_for_key(&close, error) && !waits_for_key(&asked, error));
+        }
+        assert!(!waits_for_key(&close, BrokerError::UnknownStrategy));
         asked.t_first_sent = Some(at(1));
         assert_eq!(request(&asked, at(601)).err(), Some("gave_up"));
         asked.request.target_message_id = None;
@@ -711,5 +737,21 @@ mod tests {
         assert!(left_out(Action::UpdateSl(2390.into()), no_position));
         assert!(!left_out(Action::UpdateSl(2400.into()), no_position));
         assert!(!left_out(Action::MoveSlToEntry, SkipReason::ClosingAll));
+    }
+
+    #[test]
+    fn a_cancelled_entry_has_its_own_text() {
+        let left = |reason| Skipped {
+            action: Action::UpdateSl(2390.into()),
+            reason,
+        };
+        let (other, cancelled) = (
+            left(SkipReason::NoPosition),
+            left(SkipReason::EntryCancelled),
+        );
+        assert_eq!(left_out_alert(&[]), None);
+        assert_eq!(left_out_alert(&[other]), Some(FollowupAlert::LeftOut));
+        let changed = Some(FollowupAlert::EntryStopChanged);
+        assert_eq!(left_out_alert(&[other, cancelled]), changed);
     }
 }

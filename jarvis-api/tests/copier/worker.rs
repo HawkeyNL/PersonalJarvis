@@ -1892,6 +1892,43 @@ async fn the_owner_hears_what_was_not_carried_out() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// A close is never too late, so it waits until the broker has a key again.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_close_waits_for_a_key() -> Result<(), Box<dyn std::error::Error>> {
+    const FAILED: &str = "could not be carried out";
+    const UNCONFIRMED: &str = "not confirmed that an instruction";
+    let rig = Rig::new().await?;
+    rig.start(worker::Limits {
+        unconfirmed: std::time::Duration::from_secs(4),
+        ..LATER
+    });
+    rig.post(520);
+    rig.becomes("520", "accepted", "").await;
+    for id in ["521", "522", "523"] {
+        rig.ledger()
+            .refusing
+            .insert(id.into(), "credentials_missing");
+    }
+    rig.say(521, "sl 2410", Some(520));
+    rig.ends("521", "failed credentials_missing").await;
+    rig.is_told(FAILED).await;
+    rig.post(522);
+    rig.becomes("522", "failed", "credentials_missing").await;
+
+    rig.say(523, "close all", Some(520));
+    rig.arrives("523").await;
+    rig.is_told(UNCONFIRMED).await;
+    pause(3).await;
+    rig.ends("523", "pending").await;
+    assert_eq!(rig.ledger().trades["520"]["phase"], "open");
+    rig.ledger().refusing.clear();
+    rig.ends("523", "applied").await;
+    assert_eq!(rig.ledger().trades["520"]["phase"], "closed");
+    assert_eq!((rig.told(UNCONFIRMED), rig.told(FAILED)), (1, 1));
+    Ok(())
+}
+
 /// The first text of a message can come after its edit: when that was fetched
 /// first, or when both are live. It is never sent then.
 #[tokio::test]
@@ -2506,6 +2543,32 @@ async fn an_entry_edited_into_a_cancel_is_cancelled() -> Result<(), Box<dyn std:
         assert_eq!(rig.row(&again).await, None);
     }
     assert_eq!(rig.opened().len(), before);
+    Ok(())
+}
+
+/// The broker cancels it. The owner hears why, and nothing opens it again.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_entry_with_another_stop_before_its_fill_is_cancelled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    const CANCELLED: &str = "The stop-loss of an entry was changed before it was filled";
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(840);
+    rig.becomes("840", "accepted", "").await;
+    let edited = rig.edit(840, "buy gold sl 2410 tp 2500", None);
+    let left_out = json!([{"action": {"update_sl": "2410"}, "reason": "entry_cancelled"}]);
+    rig.ledger().left_out.insert(edited.clone(), left_out);
+    rig.ends(&edited, "applied").await;
+    rig.is_told(CANCELLED).await;
+
+    rig.ledger().trades.get_mut("840").unwrap()["phase"] = "closed".into();
+    rig.edit(840, "buy gold sl 2405 tp 2500", None);
+    rig.say(841, "sl 2406", Some(840));
+    pause(3).await;
+    assert_eq!(rig.opened(), ["840"]);
+    assert_eq!(rig.told(CANCELLED), 1);
+    assert_eq!(rig.told("only in part, or not at all"), 0);
     Ok(())
 }
 
