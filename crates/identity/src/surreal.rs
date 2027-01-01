@@ -1138,6 +1138,35 @@ pub async fn verify_device_signature(
     verify_signature(&public_key, message, signature)
 }
 
+/// Whether the signature is a good one of an approver device that was revoked
+/// since. It gives no permission: it only tells that apart from a signature
+/// that was never good.
+pub async fn is_signed_by_revoked_device(
+    db: &Database,
+    user_id: Uuid,
+    device_id: Uuid,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<bool, IdentityError> {
+    let Some(device) = get_device(db, device_id).await? else {
+        return Ok(false);
+    };
+    if device.user_id != user_id
+        || device.status != "revoked"
+        || !APPROVER_PLATFORMS.contains(&device.platform.as_str())
+    {
+        return Ok(false);
+    }
+    let key: Option<KeyRow> = one(
+        db,
+        "SELECT public_key, created_at FROM device_keys WHERE device_id = $device_id \
+         ORDER BY created_at DESC LIMIT 1",
+        json!({ "device_id": device_id.to_string() }),
+    )
+    .await?;
+    Ok(key.is_some_and(|key| verify_signature(&key.public_key, message, signature).is_ok()))
+}
+
 /// The current signing key of an active device owned by `user_id`: the key
 /// [`verify_device_signature`] checks signatures against.
 pub async fn active_device_public_key(

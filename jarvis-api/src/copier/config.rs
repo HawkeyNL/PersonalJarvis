@@ -166,6 +166,9 @@ pub enum ApprovalError {
     Expired,
     /// The signature does not fit, or the device may not approve (any more).
     Denied,
+    /// The signature is good, and its device was revoked since. It counts as
+    /// little as [`Self::Denied`].
+    Revoked,
     /// The stored version no longer passes the checks.
     Config,
     /// The device key could not be read.
@@ -240,12 +243,22 @@ async fn verify(
     }
     let message = signed.message()?;
     let signature = hex::decode(&signed.signature_hex).map_err(|_| ApprovalError::Invalid)?;
-    identity::verify_device_signature(db, signed.user_id, signed.device_id, &message, &signature)
-        .await
-        .map_err(|error| match error {
-            IdentityError::DatabaseSurreal | IdentityError::Busy => ApprovalError::Unavailable,
-            _ => ApprovalError::Denied,
-        })?;
+    let (user, device) = (signed.user_id, signed.device_id);
+    let unavailable =
+        |error: &_| matches!(error, IdentityError::DatabaseSurreal | IdentityError::Busy);
+    match identity::verify_device_signature(db, user, device, &message, &signature).await {
+        Ok(()) => {}
+        Err(error) if unavailable(&error) => return Err(ApprovalError::Unavailable),
+        Err(_) => {
+            let revoked =
+                identity::is_signed_by_revoked_device(db, user, device, &message, &signature);
+            return Err(match revoked.await {
+                Ok(true) => ApprovalError::Revoked,
+                Ok(false) => ApprovalError::Denied,
+                Err(_) => ApprovalError::Unavailable,
+            });
+        }
+    }
     Config::parse(&stored.config).map_err(|_| ApprovalError::Config)
 }
 
@@ -338,6 +351,9 @@ impl ExitConfig {
             };
             match verified {
                 Ok(config) => return Ok(Self { version, config }),
+                Err(ApprovalError::Revoked) => refused = ApprovalError::Revoked,
+                Err(ApprovalError::Invalid | ApprovalError::Denied)
+                    if matches!(refused, ApprovalError::Revoked) => {}
                 Err(error @ (ApprovalError::Invalid | ApprovalError::Denied)) => refused = error,
                 Err(error) => return Err(error),
             }

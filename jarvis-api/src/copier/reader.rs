@@ -79,6 +79,8 @@ struct Reader {
     // ponytail: in memory, so an old text that comes only after a restart of
     // Core still counts.
     unread_edits: BTreeMap<String, i64>,
+    /// Whether a gap from just before the start was looked for.
+    looked_back: bool,
 }
 
 const MAX_UNREAD_EDITS: usize = 1000;
@@ -92,6 +94,7 @@ pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
         failed: (Uuid::nil(), 0, 0),
         unapplied: None,
         unread_edits: BTreeMap::new(),
+        looked_back: false,
     };
     tokio::spawn(reader.run())
 }
@@ -165,6 +168,15 @@ impl Reader {
     /// Follow the stream until something fails.
     async fn follow(&mut self) -> Result<std::convert::Infallible, ReadError> {
         let copier = self.copier.clone();
+        if !self.looked_back {
+            // Core may have stopped before the owner heard of it. At worst the
+            // owner hears it twice, or of an approval.
+            let gap = bounded(store::last_gap_at(&self.db)).await?;
+            if gap.is_some_and(|at| OffsetDateTime::now_utc() - at < worker::MAX_AGE) {
+                copier.messages_missed();
+            }
+            self.looked_back = true;
+        }
         // A list that cannot be set does not stop the channels already in it.
         self.try_sync().await;
         let mut sync_at = Instant::now() + SYNC_RETRY;
