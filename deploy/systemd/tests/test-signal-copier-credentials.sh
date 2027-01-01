@@ -5,6 +5,7 @@ set -euo pipefail
 trap 'echo "signal copier credential assertion failed at line $LINENO" >&2' ERR
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
 source "$repo/deploy/systemd/jarvis-credentials.sh"
 weex_sim_dir=$fixture/secrets/weex-sim
 discord_token_dir=$fixture/secrets

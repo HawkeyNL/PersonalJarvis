@@ -46,7 +46,9 @@ account=true
 
 # Running and healthy: a real socket with its real modes; only the owner, which
 # needs root to set, comes from the fixture.
-copier_run=$(mktemp -d)
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+copier_run=$fixture
 mkdir "$copier_run/jarvis-copier-fixture"
 chmod 2750 "$copier_run/jarvis-copier-fixture"
 socket=$copier_run/jarvis-copier-fixture/fixture.sock
