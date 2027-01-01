@@ -54,6 +54,7 @@ fn broker_failure(failure: BrokerFailure, what: &str) -> Failure {
         | BrokerError::StateChanged
         | BrokerError::EnvironmentNotEnabled
         | BrokerError::CredentialsMissing
+        | BrokerError::CredentialsRefused
         | BrokerError::FlattenPending
         | BrokerError::TooManyStrategies => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,

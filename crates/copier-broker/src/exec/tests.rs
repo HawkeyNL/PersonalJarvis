@@ -2715,6 +2715,29 @@ async fn the_account_counts_losses_and_open_risk() {
 }
 
 #[tokio::test]
+async fn a_key_that_weex_refuses_opens_nothing() {
+    let rig = Rig::new(|_| {}).await;
+    for (read, status, expected) in [
+        (
+            "account/position/allPosition",
+            401,
+            BrokerError::CredentialsRefused,
+        ),
+        ("account/balance", 403, BrokerError::CredentialsRefused),
+        ("account/balance", 503, BrokerError::ExchangeUnavailable),
+        // Needs no key, so this says nothing about it.
+        ("market/time", 403, BrokerError::ExchangeUnavailable),
+    ] {
+        rig.fake().fail = vec![read];
+        rig.fake().fail_status = status;
+        let reply = rig.open(&market("1")).await;
+        assert_eq!(reply, Err(expected), "{read} {status}");
+    }
+    assert!(rig.fake().log.is_empty(), "nothing was sent");
+    assert!(rig.desk.ledger().ledger().trades.is_empty());
+}
+
+#[tokio::test]
 async fn a_failing_balance_read_is_not_repeated_at_once() {
     let mut rig = Rig::new(|_| {}).await;
     (rig.store, rig.desk) = load(rig.dir.path());
@@ -2792,6 +2815,31 @@ async fn the_service_reads_the_balance_until_it_stops() {
     assert_eq!(broker.simulation.balance().unwrap().equity, d("10000"));
     // No client, so nothing to read.
     assert_eq!(broker.production.balance(), None);
+
+    // WEEX refuses the key, and takes it again.
+    for (status, refused) in [(401, true), (503, false), (403, true), (200, false)] {
+        {
+            let mut fake = fake.lock().unwrap();
+            fake.fail = vec!["account/balance"];
+            fake.fail_status = status;
+            if status == 200 {
+                fake.fail.clear();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let shown = || {
+                broker
+                    .status()
+                    .issues
+                    .contains(&crate::Issue::CredentialsRefused)
+            };
+            while shown() != refused {
+                tokio::time::sleep(TIMING.poll).await;
+            }
+        })
+        .await
+        .expect("Status does not follow the key");
+    }
 
     // A read in flight does not hold up the stop.
     fake.lock().unwrap().slow = Some("account/balance");

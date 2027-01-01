@@ -421,6 +421,11 @@ impl Client {
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok());
+        // A refused change keeps its own error: what that proves is decided
+        // from its answer.
+        if endpoint.signed() && !mutates && matches!(status, 401 | 403) {
+            return Err(WeexError::KeyRefused(status));
+        }
         let body = read_capped(response).await;
         interpret(mutates, status, retry_after_secs, body)
     }

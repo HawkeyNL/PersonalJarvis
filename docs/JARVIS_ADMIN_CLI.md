@@ -963,6 +963,26 @@ Check the result in the app or on WEEX.
 Nothing on the Home Node lifts a halt: an owner device must sign the resume in
 the app.
 
+### Take the WEEX key away from the signal copier
+
+Without a usable key the broker sends nothing: every new trade and follow-up is
+refused with `credentials_missing`, and the status shows that. But the broker
+reads the key once, when it starts. **Removing the key files does not stop a
+running broker**, which keeps trading with the key it has. Do it in this order:
+
+1. Halt with `sudo jarvis copier halt --flatten`, and wait until the app or WEEX
+   shows no copied trade. Without a key the broker no longer watches or closes
+   an open trade; only the stop-loss on WEEX stays.
+2. Remove the files in `/etc/jarvis/secrets/weex-sim` (or `weex-live`), but keep
+   the directory: without it the broker does not start.
+3. `sudo systemctl restart jarvis-copier-broker.service`
+4. Check that the status shows `credentials_missing`.
+
+If you withdraw the key on WEEX instead, new trades stop without a restart:
+they are refused with `credentials_refused`, and the status shows that within
+about a minute. The broker then also loses its access to open trades, so do
+step 1 first.
+
 ### A copied trade that does not end
 
 The issue `order_unresolved` on a trade that still has waiting entries
