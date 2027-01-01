@@ -1,20 +1,25 @@
-//! Emergency halt of the signal copier, straight to its broker's socket: it
-//! needs neither Core nor the database. The broker allows root this request.
+//! Emergency halt of the signal copier, and the end of a trade that is stuck,
+//! straight to its broker's socket: they need neither Core nor the database.
+//! The broker allows root these requests.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Error, Result};
 use clap::{Subcommand, ValueEnum};
 use jarvis_copier_protocol::{
-    BrokerRequest, Environment, HaltReply, HaltState, Reply, DEFAULT_SOCKET, MAX_REPLY_BYTES,
+    BrokerRequest, Environment, HaltReply, HaltState, PositionSide, ReleaseProof, ReleaseRefusal,
+    ReleaseReply, ReleaseRequest, Reply, DEFAULT_SOCKET, MAX_REPLY_BYTES,
 };
+use serde::de::DeserializeOwned;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Above the 10 s the broker gives a halt, so it answers first.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
+/// Above the 45 s the broker gives a request that reads WEEX.
+const RELEASE_LIMIT: Duration = Duration::from_secs(50);
 
 #[derive(Debug, Subcommand)]
 pub enum CopierCommand {
@@ -29,6 +34,32 @@ pub enum CopierCommand {
         #[arg(long)]
         flatten: bool,
     },
+    /// End a stuck trade in the broker's books. Sends WEEX nothing. The first
+    /// call only shows the trade and gives a code; repeat it with `--confirm`.
+    /// Simulation only. See docs/JARVIS_ADMIN_CLI.md first.
+    ReleaseTrade {
+        #[arg(long)]
+        environment: Account,
+        /// `<strategy>:<message id>`, as the status shows them.
+        trade: String,
+        /// For a trade the broker does not know: its contract, such as BTCUSDT.
+        #[arg(long, requires = "side")]
+        symbol: Option<String>,
+        #[arg(long, requires = "symbol")]
+        side: Option<TradeSide>,
+        /// The broker has no WEEX key, and you looked on WEEX yourself.
+        #[arg(long)]
+        no_key: bool,
+        /// The code from the first call.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TradeSide {
+    Long,
+    Short,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -37,49 +68,83 @@ pub enum Account {
     Production,
 }
 
+impl From<Account> for Environment {
+    fn from(account: Account) -> Self {
+        match account {
+            Account::Simulation => Self::Simulation,
+            Account::Production => Self::Production,
+        }
+    }
+}
+
 pub fn run(command: CopierCommand, json: bool) -> Result<()> {
     if json {
         bail!("--json is not supported for the copier");
     }
-    let CopierCommand::Halt {
-        environment,
-        flatten,
-    } = command;
-    let environment = environment.map(|account| match account {
-        Account::Simulation => Environment::Simulation,
-        Account::Production => Environment::Production,
-    });
     let account = unsafe { libc::getpwnam(c"jarvis-copier".as_ptr()) };
     ensure!(
         !account.is_null(),
         "the copier broker's service account does not exist; the broker is not installed"
     );
     let uid = unsafe { (*account).pw_uid };
-    let reply = halt(Path::new(DEFAULT_SOCKET), uid, environment, flatten).context(
+    let socket = Path::new(DEFAULT_SOCKET);
+    let (environment, flatten) = match command {
+        CopierCommand::Halt {
+            environment,
+            flatten,
+        } => (environment.map(Environment::from), flatten),
+        CopierCommand::ReleaseTrade {
+            environment,
+            trade,
+            symbol,
+            side,
+            no_key,
+            confirm,
+        } => {
+            let mut request = release_request(environment, &trade, symbol, side)?;
+            request.stated = no_key;
+            request.confirm = confirm;
+            if request.confirm.is_some() {
+                ask_again(&mut request, typed)?;
+            }
+            return report_release(&release(socket, uid, request)?, &trade);
+        }
+    };
+    let reply = halt(socket, uid, environment, flatten).context(
         "the halt is NOT confirmed; repeat it, or stop the broker with \
          `sudo systemctl stop jarvis-copier-broker.service` (positions and orders on WEEX then stay as they are)",
     )?;
     report(&reply, environment, flatten)
 }
 
-/// `uid` is the broker's: a socket served by anyone else gets nothing.
 fn halt(
     socket: &Path,
     uid: u32,
     environment: Option<Environment>,
     flatten: bool,
 ) -> Result<HaltReply> {
+    let request = BrokerRequest::Halt {
+        flatten,
+        environment,
+    };
+    ask(socket, uid, &request, ANSWER_LIMIT)
+}
+
+/// `uid` is the broker's: a socket served by anyone else gets nothing.
+fn ask<T: DeserializeOwned>(
+    socket: &Path,
+    uid: u32,
+    request: &BrokerRequest,
+    limit: Duration,
+) -> Result<T> {
     let mut stream = UnixStream::connect(socket).context("the copier broker cannot be reached")?;
     ensure!(
         crate::local_devices::peer_uid(&stream)? == uid,
         "the copier socket is not served by the broker's account"
     );
-    stream.set_read_timeout(Some(ANSWER_LIMIT))?;
+    stream.set_read_timeout(Some(limit))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = serde_json::to_vec(&BrokerRequest::Halt {
-        flatten,
-        environment,
-    })?;
+    let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     // A busy broker may answer and close before it reads the request.
     let _ = stream.write_all(&line);
@@ -90,6 +155,201 @@ fn halt(
     match serde_json::from_slice(&answer).context("the copier broker gave no usable answer")? {
         Reply::Ok(reply) => Ok(reply),
         Reply::Error(error) => bail!("the copier broker refused: {error}"),
+    }
+}
+
+fn release_request(
+    environment: Account,
+    trade: &str,
+    symbol: Option<String>,
+    side: Option<TradeSide>,
+) -> Result<ReleaseRequest> {
+    let (strategy, message) = trade
+        .split_once(':')
+        .context("name the trade as <strategy>:<message id>")?;
+    Ok(ReleaseRequest {
+        environment: environment.into(),
+        strategy_id: strategy.to_string().try_into().map_err(Error::msg)?,
+        message_id: message.to_string().try_into().map_err(Error::msg)?,
+        symbol,
+        side: side.map(|side| match side {
+            TradeSide::Long => PositionSide::Long,
+            TradeSide::Short => PositionSide::Short,
+        }),
+        stated: false,
+        confirm: None,
+    })
+}
+
+/// What the owner types before the trade ends. The broker checks that the
+/// symbol is that of the trade.
+fn ask_again(
+    request: &mut ReleaseRequest,
+    mut typed: impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    let symbol = typed("Type the symbol of the trade, such as BTCUSDT: ")?;
+    ensure!(!symbol.is_empty(), "no symbol typed; nothing changed");
+    if let Some(named) = &request.symbol {
+        ensure!(*named == symbol, "another symbol typed; nothing changed");
+    }
+    if request.stated {
+        let account = name(request.environment);
+        let statement =
+            format!("I looked on WEEX: {symbol} has no position and no open orders in {account}");
+        println!("The broker cannot check this. If it is true, type this sentence exactly:");
+        let answer = typed(&format!("{statement}\n> "))?;
+        ensure!(
+            answer == statement,
+            "not the same sentence; nothing changed"
+        );
+    }
+    request.symbol = Some(symbol);
+    Ok(())
+}
+
+fn typed(prompt: &str) -> Result<String> {
+    ensure!(std::io::stdin().is_terminal(), "this needs a terminal");
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
+}
+
+fn release(socket: &Path, uid: u32, request: ReleaseRequest) -> Result<ReleaseReply> {
+    let request = BrokerRequest::Release {
+        request: Box::new(request),
+    };
+    ask(socket, uid, &request, RELEASE_LIMIT).context(
+        "the broker did not confirm that the trade ended; repeat the command without --confirm \
+         to see how it stands",
+    )
+}
+
+/// Print what is known; an error when the trade cannot be ended.
+fn report_release(reply: &ReleaseReply, name: &str) -> Result<()> {
+    print!("{}", describe_release(reply, name));
+    ensure!(reply.refusals.is_empty(), "nothing changed");
+    Ok(())
+}
+
+fn describe_release(reply: &ReleaseReply, name: &str) -> String {
+    let mut lines = vec![format!("{name}, {}", reply.symbol)];
+    match &reply.trade {
+        Some(trade) => lines.push(format!(
+            "Trade: {:?}, {:?}, filled {}, still open {}, issue {:?}, opened {} min ago",
+            trade.side,
+            trade.phase,
+            trade.filled,
+            trade.remaining,
+            trade.issue,
+            minutes_since(trade.opened_at_ms)
+        )),
+        None => lines.push("Trade: the broker has none for this message".into()),
+    }
+    for order in &reply.orders {
+        let kind = if order.reduces {
+            "partial close"
+        } else {
+            "entry"
+        };
+        let id = order.order_id.map_or("no id".into(), |id| id.to_string());
+        let mut line = format!(
+            "Order {id} ({}): {kind}, {}, filled {} of {}",
+            order.client_order_id, order.state, order.filled, order.quantity
+        );
+        if let Some(since) = order.unresolved_since_ms {
+            line += &format!(", overdue for {} min", minutes_since(since));
+        }
+        lines.push(line);
+    }
+    match &reply.seen {
+        Some(seen) => {
+            let positions = seen.positions.iter();
+            let positions: Vec<String> = positions
+                .map(|(side, size)| format!("{side:?} {size}"))
+                .collect();
+            lines.push(format!(
+                "On WEEX now: positions {positions:?}, open orders {:?}, conditional orders {}",
+                seen.orders, seen.conditional_orders
+            ));
+        }
+        None => lines.push("On WEEX now: NOT checked".into()),
+    }
+    if !reply.released {
+        lines.push(match reply.assumed_loss {
+            Some(loss) => {
+                format!("Ending it books a loss of at least {loss} USDT. That is assumed, not read")
+            }
+            None => "Ending it books no loss: the budget of this trade is not known".into(),
+        });
+    }
+    for refusal in &reply.refusals {
+        lines.push(format!("Refused: {}", reason(*refusal)));
+    }
+    if let Some(code) = &reply.code {
+        lines.push(format!(
+            "Nothing changed yet. To end it, repeat this command with --confirm {code}, after 30 \
+             seconds and within 10 minutes"
+        ));
+    }
+    if reply.released {
+        lines.push(
+            "Ended. The halt stays until an owner device signs the resume, and a disabled \
+             strategy needs a new mandate"
+                .into(),
+        );
+        if reply.proof == ReleaseProof::OwnerStated {
+            lines.push("This rests on your word only: WEEX was not checked".into());
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+fn reason(refusal: ReleaseRefusal) -> &'static str {
+    match refusal {
+        ReleaseRefusal::SimulationOnly => "this works for the simulation account only",
+        ReleaseRefusal::NotHalted => {
+            "the account is not halted, or the halt is not saved; run `sudo jarvis copier halt`"
+        }
+        ReleaseRefusal::RequestRunning => "a request for this trade may be running; try again",
+        ReleaseRefusal::OtherSymbol => "the trade is on another symbol",
+        ReleaseRefusal::AlreadyClosed => "the trade is closed already",
+        ReleaseRefusal::Unreadable => "WEEX gave no complete answer",
+        ReleaseRefusal::PositionOpen => {
+            "there is a position on the symbol, yours or the copier's; close it first"
+        }
+        ReleaseRefusal::OrderOpen => {
+            "there are open or conditional orders on the symbol; cancel them on WEEX first"
+        }
+        ReleaseRefusal::NotStuck => {
+            "no order of it has been overdue for 10 minutes, so it may still end by itself"
+        }
+        ReleaseRefusal::KeyConfigured => {
+            "there are WEEX key files that do not work; repair them, or remove them and restart \
+             the broker"
+        }
+        ReleaseRefusal::NotStated => {
+            "the broker has no WEEX key; look on WEEX yourself and add --no-key"
+        }
+        ReleaseRefusal::CodeNotValid => {
+            "the code is wrong or too old, or something changed since; start again without --confirm"
+        }
+        ReleaseRefusal::TooSoon => "wait until 30 seconds after the first call",
+    }
+}
+
+fn minutes_since(at_ms: u64) -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| {
+        (now.as_millis() as u64).saturating_sub(at_ms) / 60_000
+    })
+}
+
+fn name(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Simulation => "simulation",
+        Environment::Production => "production",
     }
 }
 
@@ -265,5 +525,92 @@ mod tests {
         }
         assert_eq!(describe(state(true, false), true), "halted, NOT saved yet");
         assert_eq!(describe(state(false, true), true), "NOT halted");
+    }
+
+    #[test]
+    fn a_release_needs_a_trade_and_a_symbol_goes_with_a_side() {
+        let parse = |args: &[&str]| {
+            let start = ["jarvis", "copier", "release-trade", "--environment"];
+            crate::Cli::try_parse_from(start.iter().chain(args))
+        };
+        assert!(parse(&["simulation", "alpha:1"]).is_ok());
+        assert!(parse(&["simulation", "alpha:1", "--confirm", "0a1b2c3d"]).is_ok());
+        assert!(parse(&["simulation", "alpha:1", "--symbol", "BTCUSDT"]).is_err());
+        assert!(parse(&["simulation", "alpha:1", "alpha:2"]).is_err());
+        assert!(parse(&["simulation"]).is_err());
+        assert!(release_request(Account::Simulation, "alpha", None, None).is_err());
+        assert!(release_request(Account::Simulation, "alpha:*", None, None).is_err());
+        let request = release_request(Account::Simulation, "alpha:12-e5", None, None).unwrap();
+        assert_eq!(request.message_id.as_str(), "12-e5");
+    }
+
+    #[test]
+    fn a_release_is_sent_only_with_what_the_owner_typed() {
+        let statement =
+            "I looked on WEEX: BTCUSDT has no position and no open orders in simulation";
+        let ask = |no_key, named: Option<&str>, answers: [&str; 2]| {
+            let mut request =
+                release_request(Account::Simulation, "alpha:1", named.map(Into::into), None)?;
+            request.stated = no_key;
+            let mut answers = answers.into_iter();
+            ask_again(&mut request, |_| Ok(answers.next().unwrap().into()))?;
+            anyhow::Ok((request.symbol.unwrap(), answers.count()))
+        };
+        let symbol = "BTCUSDT".to_string();
+        assert_eq!(
+            ask(false, None, ["BTCUSDT", ""]).unwrap(),
+            (symbol.clone(), 1)
+        );
+        assert_eq!(
+            ask(true, None, ["BTCUSDT", statement]).unwrap(),
+            (symbol, 0)
+        );
+        assert!(ask(true, None, ["BTCUSDT", "yes"]).is_err());
+        assert!(ask(true, None, ["ETHUSDT", statement]).is_err());
+        assert!(ask(false, Some("ETHUSDT"), ["BTCUSDT", ""]).is_err());
+        assert!(ask(false, None, ["", ""]).is_err());
+    }
+
+    #[test]
+    fn a_release_says_what_is_known_and_fails_when_refused() {
+        let reply = |changes: serde_json::Value| -> ReleaseReply {
+            let mut reply = serde_json::json!({
+                "trade": null, "symbol": "BTCUSDT", "orders": [{"order_id": 7,
+                "client_order_id": "jc1", "reduces": false, "quantity": "2", "filled": "1",
+                "state": "live", "unresolved_since_ms": 1}], "seen": null,
+                "proof": "owner_stated", "assumed_loss": "10", "refusals": [], "code": null,
+                "released": false});
+            for (key, value) in changes.as_object().unwrap() {
+                reply[key] = value.clone();
+            }
+            serde_json::from_value(reply).unwrap()
+        };
+        let offer = reply(serde_json::json!({"code": "0a1b2c3d"}));
+        let text = describe_release(&offer, "alpha:1");
+        for part in [
+            "filled 1 of 2",
+            "NOT checked",
+            "at least 10 USDT",
+            "--confirm 0a1b2c3d",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(report_release(&offer, "alpha:1").is_ok());
+
+        let refused = reply(serde_json::json!({
+            "refusals": ["position_open"],
+            "seen": {"positions": [["LONG", "1"]], "orders": [], "conditional_orders": 0}}));
+        let text = describe_release(&refused, "alpha:1");
+        assert!(
+            text.contains("Long 1") && text.contains("close it first"),
+            "{text}"
+        );
+        assert!(report_release(&refused, "alpha:1").is_err());
+
+        let done = describe_release(&reply(serde_json::json!({"released": true})), "alpha:1");
+        assert!(
+            done.contains("Ended.") && done.contains("your word only"),
+            "{done}"
+        );
     }
 }
