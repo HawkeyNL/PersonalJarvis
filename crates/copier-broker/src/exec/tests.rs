@@ -60,6 +60,11 @@ struct Fake {
     fail: Vec<&'static str>,
     /// The stop of an entry is listed before the entry fills.
     early_stops: bool,
+    /// The open orders are behind and show none; the history lists them with
+    /// this status.
+    open_in_history: Option<&'static str>,
+    /// Status that a read by order id gives an open order.
+    status_by_id: Option<&'static str>,
     /// The position list is behind and shows none.
     hide_positions: bool,
     /// Stops at another trigger than the signal's are not listed yet.
@@ -345,13 +350,20 @@ impl Fake {
                 (200, json!(list).to_string())
             }
             ("GET", "account/symbolConfig") => (200, config.to_string()),
+            ("GET", "openOrders") if self.open_in_history.is_some() => (200, "[]".into()),
             ("GET", "openOrders") => of_symbol(&self.orders, true),
             ("GET", "order/history") => {
                 let closed: Vec<Value> = self
                     .orders
                     .iter()
-                    .filter(|o| !Self::is_open(o))
+                    .filter(|o| !Self::is_open(o) || self.open_in_history.is_some())
                     .cloned()
+                    .map(|mut o| {
+                        if Self::is_open(&o) {
+                            o["status"] = json!(self.open_in_history);
+                        }
+                        o
+                    })
                     .collect();
                 of_symbol(&closed, false)
             }
@@ -378,7 +390,13 @@ impl Fake {
                 .iter()
                 .find(|o| o["orderId"].as_u64() == order_id)
             {
-                Some(order) => (200, order.to_string()),
+                Some(order) => {
+                    let mut order = order.clone();
+                    if let Some(status) = self.status_by_id.filter(|_| Self::is_open(&order)) {
+                        order["status"] = json!(status);
+                    }
+                    (200, order.to_string())
+                }
                 _ => (400, REJECTED.into()),
             },
             ("POST", "account/marginType") => {
@@ -1815,6 +1833,47 @@ async fn a_position_without_a_findable_order_is_protected_and_reported() {
     let trade = rig.until_closed().await;
     assert!(rig.fake().positions.is_empty() && rig.fake().algos.is_empty());
     assert_eq!(trade.realized_pnl, Some(-trade.risk));
+    // The estimated result does not hide the order that was written off.
+    assert_eq!(trade.issue, Some(TradeIssue::OrderUnresolved));
+}
+
+#[tokio::test]
+async fn a_working_order_missing_from_the_open_orders_is_not_final() {
+    for status in [
+        "NEW",
+        "PENDING",
+        "UNTRIGGERED",
+        "UNACTIVATED",
+        "PARTIALLY_FILLED",
+        "CANCELING",
+    ] {
+        for by_id in [None, Some("CANCELING"), Some("SOMETHING_NEW")] {
+            let case = format!("{status}, by id {by_id:?}");
+            let rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            let first = rig.trade().legs[0].quantity;
+            rig.fake().fill_order(0, first);
+            rig.passes(2).await;
+            rig.fake().open_in_history = Some(status);
+            rig.fake().status_by_id = by_id;
+            if by_id.is_none() {
+                rig.fake().fail = vec!["order"];
+            }
+            rig.passes(1).await;
+            let trade = rig.trade();
+            assert_eq!(trade.legs[1].state, LegState::Live, "{case}");
+            assert!(trade.status().entries_resting, "{case}");
+            assert_eq!(trade.filled(), first, "{case}");
+            // It is still cancelled, and the flatten ends after that.
+            rig.halt(true);
+            rig.passes(1).await;
+            assert!(!rig.fake().orders.iter().any(Fake::is_open), "{case}");
+            let trade = rig.until_closed().await;
+            assert_eq!(trade.filled(), first, "{case}");
+            assert!(!trade.status().entries_resting, "{case}");
+            assert!(rig.resume().is_ok(), "{case}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -3163,6 +3222,101 @@ async fn an_unreadable_contract_does_not_hide_the_others() {
 }
 
 #[test]
+fn only_final_entries_are_not_resting() {
+    let mut trade = trade_of();
+    trade.read_since_start = true;
+    trade.legs.push(trade.legs[0].clone());
+    trade.legs[0].state = LegState::Done;
+    for (state, resting) in [
+        (LegState::Planned, true),
+        (LegState::Sent, true),
+        (LegState::Live, true),
+        (LegState::Done, false),
+        (LegState::NotPlaced, false),
+    ] {
+        trade.legs[1].state = state;
+        assert_eq!(trade.status().entries_resting, resting, "{state:?}");
+    }
+    // After a restart an open trade must be read first, a closed one not.
+    trade.read_since_start = false;
+    assert!(trade.status().entries_resting);
+    trade.phase = TradePhase::Closed;
+    assert!(!trade.status().entries_resting);
+}
+
+#[tokio::test]
+async fn a_cancel_removes_the_resting_entry_and_keeps_the_position() {
+    let rig = Rig::new(|_| {}).await;
+    let resting = || rig.trade().status().entries_resting;
+    assert!(rig.accepted(&range("1")).await.entries_resting);
+    let first = d(rig.fake().orders[0]["origQty"].as_str().unwrap());
+    rig.fake().fill_order(0, first);
+    rig.passes(2).await;
+    let before = rig.trade();
+    assert!(before.status().protected && resting());
+    let stops = rig.fake().stops();
+    let log = rig.fake().log.len();
+
+    // WEEX refuses the cancel at first.
+    rig.fake().cancel_limits = 1_000;
+    let _ = rig.follow(&reply("2", Action::Cancel)).await;
+    assert!(rig.trade().cancel_entries && resting());
+    assert!(Fake::is_open(&rig.fake().orders[1]));
+    // Then it takes one, but the order cannot be read after it.
+    rig.fake().cancel_limits = 0;
+    rig.fake().fail = vec!["order", "openOrders"];
+    rig.passes(2).await;
+    assert!(!Fake::is_open(&rig.fake().orders[1]));
+    assert!(resting());
+    rig.fake().fail.clear();
+    rig.passes(2).await;
+    assert!(!resting());
+
+    // Nothing else changed, now and later.
+    rig.passes(3).await;
+    let after = rig.trade();
+    assert_eq!((after.phase, after.issue), (TradePhase::Open, None));
+    assert_eq!(after.remaining, first);
+    assert_eq!(after.stop_loss, before.stop_loss);
+    assert!(after.status().protected && rig.enabled());
+    assert_eq!(rig.fake().stops(), stops);
+    assert_eq!(rig.fake().positions[0].2, first);
+    assert!(rig.fake().log[log..]
+        .iter()
+        .all(|call| call == "DELETE order"));
+}
+
+#[tokio::test]
+async fn entries_count_as_resting_until_they_are_read_after_a_restart() {
+    let mut rig = Rig::new(|_| {}).await;
+    assert!(!rig.accepted(&market("1")).await.entries_resting);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let resting = |rig: &Rig| rig.trade().status().entries_resting;
+    assert!(resting(&rig));
+    rig.fake().fail = vec!["account/position/allPosition"];
+    rig.passes(2).await;
+    assert!(resting(&rig));
+    rig.fake().fail.clear();
+    rig.passes(1).await;
+    assert!(!resting(&rig));
+}
+
+#[tokio::test]
+async fn a_lost_entry_counts_as_resting_until_it_is_written_off() {
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().place.push_back(Place::LoseOrder);
+    assert!(rig.accepted(&market("1")).await.entries_resting);
+    let closed = rig.until_closed().await;
+    assert_eq!(closed.legs[0].state, LegState::NotPlaced);
+    assert!(!closed.status().entries_resting);
+
+    // A refused one never rests.
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().place.push_back(Place::Reject);
+    assert!(!rig.accepted(&market("1")).await.entries_resting);
+}
+
+#[test]
 fn a_status_with_full_ledgers_fits_in_a_reply() {
     let mut trade = trade_of();
     trade.strategy_id = "s".repeat(64).try_into().unwrap();
@@ -3209,6 +3363,7 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     assert!(!rig.desk.halted.load(Ordering::SeqCst) && !rig.desk.ledger().was_reset());
     let loaded = CopiedTrade {
         leverage: before.leverage,
+        read_since_start: true,
         ..rig.trade()
     };
     assert_eq!(loaded, before);
