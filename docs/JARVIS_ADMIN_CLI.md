@@ -953,6 +953,22 @@ The release holds both services, but they stay off until you do this. There is n
 command for a live WEEX key, and nothing here turns live trading on. Read the
 risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first.
 
+You need the Jarvis app on a Mac with Touch ID. Core accepts an approval from an
+iOS, Android or macOS device and refuses one from Windows or Linux, but only the
+desktop app has the screens of the copier.
+
+0. **The release.** The first release with the copier changes the database, and you
+   cannot roll back to the release before it. Make a backup first
+   ([Home Node backup and restore](BACKUP_AND_RESTORE.md)). Then:
+
+   ```bash
+   sudo jarvis update --migrate vX.Y.Z
+   sudo /opt/jarvis/current/verify-home-node
+   ```
+
+   See [Schema-changing releases](#schema-changing-releases). Later releases
+   without a database change use the normal update.
+
 1. **The WEEX key.** Make a key for simulated trading on WEEX, without the right
    to withdraw. Then:
 
@@ -978,9 +994,16 @@ risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first
    Home Node was set up, updates do not refresh it, and an older one does not know
    these names. `sudo jarvis credentials` is for model providers only.
 
-3. **Your device keys.** The broker accepts limits only when a pinned device
-   signed them, and does not start without the key file:
-   `sudo jarvis devices trust <device-uuid>`, see
+3. **Your device key.** The broker accepts limits and a resume only when a pinned
+   device signed them, and does not start without the key file. Find the UUID of
+   the Mac you sign with, and pin it:
+
+   ```bash
+   sudo jarvis devices list
+   sudo jarvis devices trust <device-uuid>
+   ```
+
+   Check the fingerprint before you confirm, see
    [Trusted device keys](#trusted-device-keys-for-privileged-changes).
 
 4. **Outgoing traffic.** If your firewall limits it, both accounts need TCP 443.
@@ -989,7 +1012,11 @@ risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first
    ```bash
    sudo runuser -u jarvis-copier -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://api-sim.weex.com/
    sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://discord.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://gateway.discord.gg/
    ```
+
+   Discord can also send the ingest to another host below `discord.gg`, so a
+   firewall that works with names must allow `*.discord.gg`.
 
    Nothing needs an incoming port.
 
@@ -999,7 +1026,7 @@ risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first
    sudo systemctl enable --now jarvis-copier-broker.service jarvis-signal-ingest.service
    ```
 
-6. **Let Core use them.** Set both lines in `core.env` and restart Core with
+6. **Let Core use them.** Set both lines in `/etc/jarvis/core.env` and restart Core with
    `sudo systemctl restart jarvis-core.service`:
 
    ```text
@@ -1008,8 +1035,29 @@ risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first
    ```
 
 7. **Check:** `sudo /opt/jarvis/current/verify-home-node`. The broker starts
-   halted, with `state_reset` and `ledger_reset`: it has no files yet. It trades
-   only after you signed the limits of a channel and the resume.
+   halted, with `state_reset` and `ledger_reset`: it has no files yet. The app
+   then says that the saved state and the trade record were damaged. At the first
+   start that is expected.
+
+8. **The first channel**, in the app on the Mac, under **Trading**, **Copy trading**:
+
+   1. **Add channel**. Choose the server and the channel, then **Read messages**.
+      Under **Whose messages count**, choose the people to follow.
+   2. **Let Jarvis propose a template** sends the messages of those people to the AI
+      model once. **Start from an example** does not.
+   3. On the tab **Template**, check the rules. Under **Names and WEEX contracts**,
+      fill in only the column **Simulation**. Then **Save as a new draft**.
+   4. Under **Test on past messages**, choose **Test**, and check what the rules read
+      in each message. This places no orders.
+   5. **Approve version N**, and sign with Touch ID.
+   6. On the tab **Settings**, check every limit in the card **Simulation**. Then
+      **Sign simulation limits**.
+   7. Back on **Copy trading**, **Resume simulation** in the card **Simulation**.
+   8. Check the status: the card **Simulation** says **Trading**, and the top of the
+      page says **Reading Discord**. **Live** stays **Off**.
+
+   Only messages posted after the approval can open a trade. The first one appears
+   under **Open trades**; compare it with the simulated account on WEEX.
 
 To see which values are saved, without showing them:
 
@@ -1022,10 +1070,38 @@ A missing or malformed value does not stop a service: it runs, does nothing and
 reports `credentials_missing` or `no_credentials`. A missing file or directory does
 stop it from starting.
 
-**A new WEEX key** is refused while the broker runs, because a key of another
-account would then manage the trades that are open. Halt with `--flatten`, wait
-until no copied trade is open, stop the broker, set the key and start the broker
-again. **A new Discord token** restarts a running ingest at once. Messages posted
+**A new WEEX key** is refused while the broker runs, because it decides whose
+trades the broker manages. Which steps you need depends on the account:
+
+- **A new key of the same account**, for example because the old one expired or was
+  withdrawn. Do not use `--flatten` and do not wait: without a working key the
+  broker cannot close anything, so that never ends.
+
+  ```bash
+  sudo jarvis copier halt
+  sudo systemctl stop jarvis-copier-broker.service
+  sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+  sudo systemctl start jarvis-copier-broker.service
+  ```
+
+  The broker then follows the same open trades again. Until then, open positions
+  have only the orders that are on WEEX.
+- **A key of another account.** Run `sudo jarvis copier halt --flatten` and wait
+  until no copied trade is open. Then stop the broker, set the key and start it, as
+  above. Does the old key no longer work? Then first make a new key of the OLD
+  account and set it, as in the first case, so that the broker can close its
+  trades. Is that not possible either? Then close the positions and cancel the
+  orders on WEEX yourself, do steps 2 to 4 of
+  [Take the WEEX key away](#take-the-weex-key-away-from-the-signal-copier), and
+  [end each trade by hand](#end-a-stuck-trade-by-hand-simulation-only) with
+  `--no-key`.
+
+**The halt stays in both cases.** Sign the resume in the app afterwards.
+
+A broker that is stopped or failed can also still have open trades. The command
+then only warns, because it cannot see them.
+
+**A new Discord token** restarts a running ingest at once. Messages posted
 during the restart are not copied.
 
 ### Emergency halt of the signal copier
@@ -1259,7 +1335,9 @@ overdue for 10 minutes.
 - **The broker has no WEEX key any more:** look on WEEX yourself and add
   `--no-key` to both calls. The second then asks you to type that you did. The
   broker cannot check it, and as long as it has no key it does not look afterwards
-  whether the trade shows up after all. Better: put the key back.
+  whether the trade shows up after all. Better: set a new key of the same
+  account, see "A new WEEX key" in
+  [Set up the signal copier](#set-up-the-signal-copier-simulation-only).
 - **The broker does not know the trade**, and the app says it is not known whether
   an entry was opened: add `--symbol <contract> --side long|short` to both calls.
 

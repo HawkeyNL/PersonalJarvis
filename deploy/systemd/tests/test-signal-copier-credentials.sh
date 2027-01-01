@@ -13,15 +13,24 @@ ibkr_root_uid=$(id -u)
 mkdir -m 0750 "$fixture/secrets"
 : > "$fixture/identity"
 : > "$fixture/service-calls"
-broker_state=inactive restart_works=true
+broker_state=inactive broker_starts=false restart_works=true
 require_tty() { :; }
 chown() { :; }
-getent() { grep -Eq " $2\$" "$fixture/identity"; }
-useradd() { printf '%s\n' "$*" >> "$fixture/identity"; }
+: > "$fixture/passwd"
+getent() { grep -E "^$2:" "$fixture/passwd"; }
+useradd() {
+    printf '%s\n' "$*" >> "$fixture/identity"
+    echo "${*: -1}:x:990:990::/nonexistent:/usr/sbin/nologin" >> "$fixture/passwd"
+}
 systemctl() {
     printf '%s\n' "$*" >> "$fixture/service-calls"
     case $1 in
-        is-active) echo "$broker_state"; [[ $broker_state == active ]] ;;
+        is-active)
+            # Running from the second question on, when the test asks for that.
+            if [[ $broker_starts == true && $(grep -c '^is-active' "$fixture/service-calls") -ge 2 ]]; then
+                echo active; return 0
+            fi
+            echo "$broker_state"; [[ $broker_state == active ]] ;;
         *) $restart_works ;;
     esac
 }
@@ -51,6 +60,8 @@ for broker_state in active activating deactivating reloading ''; do
     answers "$fx_key" "$fx_secret" "$fx_pass"
     refused 'sudo jarvis copier halt --flatten' set_weex_sim
     [[ $(wc -l < "$fixture/answers") == 3 ]]
+    grep -Fq 'A new key of the SAME WEEX account: run `sudo jarvis copier halt`, then' "$fixture/refusal"
+    grep -Fq 'sign the resume in the app' "$fixture/refusal"
 done
 broker_state=inactive
 
@@ -68,6 +79,34 @@ for bad in '' too-short "$long" 'Bot fixture-token-00001' 'quoted"fixture-token-
 done
 [[ ! -e $weex_sim_dir && ! -e $discord_token_dir/discord-token && ! -s $fixture/identity ]]
 
+# An account of that name that is not a system account without login is refused.
+for entry in 1000:1000::/home/x:/usr/sbin/nologin 990:990::/nonexistent:/bin/bash 0:0::/root:/usr/sbin/nologin; do
+    printf 'jarvis-copier:x:%s\njarvis-ingest:x:%s\n' "$entry" "$entry" > "$fixture/passwd"
+    answers "$fx_key" "$fx_secret" "$fx_pass"
+    refused 'the account jarvis-copier exists but is not a system account' set_weex_sim
+    answers "$fx_token"
+    refused 'the account jarvis-ingest exists but is not a system account' set_discord_token
+done
+: > "$fixture/passwd"
+
+# A broker that starts while the owner types stops the save.
+: > "$fixture/service-calls"
+broker_starts=true
+answers "$fx_key" "$fx_secret" "$fx_pass"
+refused 'the copier broker runs; nothing was changed' set_weex_sim
+[[ ! -s $fixture/answers && ! -e $weex_sim_dir/key && ! -e $discord_token_dir/discord-token ]]
+broker_starts=false
+: > "$fixture/passwd"
+: > "$fixture/identity"
+: > "$fixture/service-calls"
+
+# Exported variables of the same names must not reach another program.
+export key=outer secret=outer passphrase=outer token=outer
+chown() { env >> "$fixture/environment"; }
+
+# A signal during the save does not stop it halfway.
+mv() { kill -TERM "$BASHPID"; kill -INT "$BASHPID"; kill -HUP "$BASHPID"; command mv "$@"; }
+
 # Saved exactly as typed, root-only; each service gets its own account.
 answers "$fx_key" "$fx_secret" "$fx_pass"
 set_weex_sim >> "$fixture/output" 2>&1
@@ -80,6 +119,9 @@ for file in "$weex_sim_dir"/{key,secret,passphrase} "$discord_token_dir/discord-
     [[ $(stat -c %a "$file") == 400 ]]
 done
 [[ -z $(find "$fixture/secrets" -name '.*' -print -quit) ]]
+unset -f mv
+unset key secret passphrase token
+grep -Fq 'WARNING a stopped broker can still have open trades' "$fixture/output"
 [[ $(awk '{ print $NF }' "$fixture/identity" | tr '\n' ' ') == 'jarvis-copier jarvis-ingest ' ]]
 [[ $(grep -c -- '--system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin' "$fixture/identity") == 2 ]]
 
@@ -124,7 +166,7 @@ if grep -Eq 'weex-(live|prod)' "$repo/deploy/systemd/jarvis-credentials.sh"; the
     echo 'the helper names a live WEEX key' >&2; exit 1
 fi
 for leaked in "$fx_key" "$fx_secret" "$fx_pass" "$fx_token"; do
-    if grep -Fq -- "$leaked" "$fixture/output" "$fixture/status" "$fixture/service-calls" "$fixture/identity"; then
+    if grep -Fq -- "$leaked" "$fixture/output" "$fixture/status" "$fixture/service-calls" "$fixture/identity" "$fixture/environment"; then
         echo 'credential material leaked into output' >&2; exit 1
     fi
 done

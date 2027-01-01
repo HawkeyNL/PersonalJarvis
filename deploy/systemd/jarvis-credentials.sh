@@ -151,6 +151,19 @@ ibkr_oauth_status() { root_only_status "$ibkr_oauth_dir" "${ibkr_oauth_items[@]}
 weex_sim_dir=$secret_dir/weex-sim
 discord_token_dir=$secret_dir
 
+# The same, but an account of that name that can log in, or that is root or an
+# ordinary user, is refused: the service would share its secret with it.
+ensure_copier_identity() {
+    local entry uid shell
+    if entry=$(getent passwd "$1"); then
+        IFS=: read -r _ _ uid _ _ _ shell <<< "$entry"
+        [[ $uid =~ ^[1-9][0-9]{0,2}$ && $shell =~ ^(/usr)?(/sbin/nologin|/bin/false)$ ]] ||
+            fail "the account $1 exists but is not a system account without login; nothing was changed"
+        return 0
+    fi
+    ensure_service_identity "$1" || fail "could not create the $1 service identity"
+}
+
 # Anything but a clear "not running" counts as running.
 copier_broker_stopped() {
     case $(systemctl is-active jarvis-copier-broker.service 2>/dev/null) in
@@ -161,12 +174,26 @@ copier_broker_stopped() {
 
 # The broker reads the key when it starts, and systemd may restart it at any
 # moment. A key of another account would then manage the open trades of this one,
-# so the owner stops the broker first.
+# so the owner stops the broker first. Waiting for a flatten never ends when the
+# old key no longer works, so a new key of the same account does not need that.
+require_stopped_copier_broker() {
+    copier_broker_stopped || fail 'the copier broker runs; nothing was changed.
+  A new key of the SAME WEEX account: run `sudo jarvis copier halt`, then
+  `sudo systemctl stop jarvis-copier-broker.service`, and try again. The broker follows
+  its open trades again after it starts with the new key.
+  A key of ANOTHER account: run `sudo jarvis copier halt --flatten` and wait until no
+  copied trade is open, before you stop the broker and try again.
+  The halt stays in both cases: sign the resume in the app afterwards.'
+}
+
 set_weex_sim() (
-    local key='' secret='' passphrase='' name saved=0
+    # An exported variable of the caller would export these to other programs.
+    unset key secret passphrase
+    local +x key='' secret='' passphrase=''
+    local name saved=0
     require_tty
-    copier_broker_stopped ||
-        fail 'the copier broker runs. Run `sudo jarvis copier halt --flatten`, wait until no copied trade is open, run `sudo systemctl stop jarvis-copier-broker.service`, then try again; nothing was changed'
+    require_stopped_copier_broker
+    echo 'jarvis-credentials: WARNING a stopped broker can still have open trades. Enter a key of ANOTHER account only when no copied trade is open on WEEX.' >&2
     trap 'unset key secret passphrase' EXIT
     umask 077
     key=$(market_read_hidden 'WEEX SIMULATION API key') || fail "could not read the API key"
@@ -182,17 +209,23 @@ set_weex_sim() (
     fi
     [[ -d $weex_sim_dir ]] && ibkr_private_ok "$weex_sim_dir" ||
         fail "$weex_sim_dir must be a root-only directory; nothing was changed"
-    ensure_service_identity jarvis-copier || fail "could not create the jarvis-copier service identity"
+    ensure_copier_identity jarvis-copier
+    # It may have started while the owner typed.
+    require_stopped_copier_broker
+    # From here a signal must not leave parts of two keys.
+    trap '' HUP INT TERM
     install_root_only_values "$weex_sim_dir" key "$key" secret "$secret" passphrase "$passphrase" || saved=$?
     ((saved != 2)) || fail "the WEEX key is only partially saved; rerun set before starting the broker"
     ((saved == 0)) || fail "could not save the WEEX key; nothing was changed"
-    echo "jarvis-credentials: WEEX simulation key saved, not checked with WEEX. Start the broker with: sudo systemctl enable --now jarvis-copier-broker.service"
+    echo "jarvis-credentials: WEEX simulation key saved, not checked with WEEX. Start the broker with: sudo systemctl enable --now jarvis-copier-broker.service. A halt stays: sign the resume in the app"
 )
 
 weex_sim_status() { root_only_status "$weex_sim_dir" key secret passphrase; }
 
 set_discord_token() (
-    local token='' metadata
+    unset token
+    local +x token=''
+    local metadata
     require_tty
     trap 'unset token' EXIT
     umask 077
@@ -204,7 +237,8 @@ set_discord_token() (
     [[ -d $discord_token_dir && ! -L $discord_token_dir ]] && metadata=$(stat -c '%u:%a' "$discord_token_dir") &&
         [[ ${metadata%%:*} == "$ibkr_root_uid" ]] && (( (8#${metadata#*:} & 022) == 0 )) ||
         fail "$discord_token_dir must be a root-owned directory that only root can write; nothing was changed"
-    ensure_service_identity jarvis-ingest || fail "could not create the jarvis-ingest service identity"
+    ensure_copier_identity jarvis-ingest
+    trap '' HUP INT TERM
     install_root_only_values "$discord_token_dir" discord-token "$token" ||
         fail "could not save the Discord token; nothing was changed"
     echo "jarvis-credentials: Discord token saved, not checked with Discord."

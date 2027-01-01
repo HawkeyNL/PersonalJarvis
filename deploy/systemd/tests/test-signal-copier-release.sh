@@ -95,7 +95,7 @@ for name in jarvis-copier-broker jarvis-signal-ingest; do
     verification=$(systemd-analyze verify "$fixture/$name.service" 2>&1) || verified=false
     # An ignored directive is only a warning with exit code 0, so any output
     # fails, except two lines of a local sandbox and the one directive that
-    # systemd before 257 (the CI runner) does not know; the Home Node has 259.
+    # systemd before 257 (the CI runner) does not know.
     residual=$(sed \
         -e "/^[^ ]*\/$name\.service:[0-9]*: Unknown key name 'PrivatePIDs' in section 'Service', ignoring\.\$/d" \
         -e '/^Failed to turn off SO_PASSRIGHTS on user lookup socket, ignoring: Operation not permitted$/d' \
