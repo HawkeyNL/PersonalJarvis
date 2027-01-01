@@ -139,15 +139,13 @@ impl Client {
     pub async fn risk_limits(&self, symbol: &Symbol) -> Result<RiskLimits, WeexError> {
         let query = [("symbol", symbol.to_string())];
         let limits: Vec<RiskLimits> = self.call(Endpoint::RiskLimits, &query, None).await?;
-        let mut limits = limits.into_iter();
-        match (limits.next(), limits.next()) {
-            (Some(limits), None) if limits.symbol == symbol.as_str() && limits.is_complete() => {
-                Ok(limits)
-            }
-            _ => Err(WeexError::InvalidInput(
+        limits
+            .into_iter()
+            .find(|limits| limits.symbol == symbol.as_str())
+            .filter(RiskLimits::is_complete)
+            .ok_or(WeexError::InvalidInput(
                 "risk limits are missing or not as documented",
-            )),
-        }
+            ))
     }
 
     pub async fn book_ticker(&self, symbol: &Symbol) -> Result<BookTicker, WeexError> {

@@ -81,8 +81,9 @@ const MAX_RATE_WAITS: u32 = 3;
 const MAX_LOGGED_NAMES: usize = 20;
 /// Longest pause of the entry cancels, whatever WEEX asks for.
 const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(60);
-/// Longest wait for the risk limits before an entry.
-const MAX_RISK_LIMITS_WAIT: Duration = Duration::from_secs(2);
+/// Maintenance margin in percent while WEEX does not give its own. Most of its
+/// tiers ask less.
+const UNKNOWN_MAINTENANCE_PCT: Decimal = Decimal::TEN;
 /// Automatic moves of the stop to the entry after TP1 before giving up.
 const MAX_TP1_MOVES: u32 = 5;
 
@@ -114,6 +115,8 @@ pub struct Timing {
     /// Shortest and longest time between the two requests that end it.
     pub release_gap: Duration,
     pub release_valid: Duration,
+    /// Longest wait for the risk limits before an entry.
+    pub risk_limits: Duration,
 }
 
 impl Default for Timing {
@@ -130,6 +133,7 @@ impl Default for Timing {
             release_stuck: Duration::from_secs(600),
             release_gap: Duration::from_secs(30),
             release_valid: Duration::from_secs(600),
+            risk_limits: Duration::from_secs(2),
         }
     }
 }
@@ -527,7 +531,7 @@ impl Trader<'_> {
         let rules = self.rules(&symbol).await?;
         let (equity, available) = self.equity().await?;
         let taker_fee = rules.taker_fee;
-        let maintenance = self.maintenance(&mandate, &rules, available).await;
+        let maintenance = self.maintenance(&mandate, &rules, available).await?;
         let plan = self
             .prepare(
                 request,
@@ -535,7 +539,7 @@ impl Trader<'_> {
                 &signal,
                 &symbol,
                 rules,
-                maintenance,
+                maintenance.unwrap_or(UNKNOWN_MAINTENANCE_PCT),
                 equity,
                 available,
             )
@@ -729,20 +733,24 @@ impl Trader<'_> {
     }
 
     /// The maintenance margin WEEX asks for the largest position that the free
-    /// balance and the allowed leverage permit, in percent. `None` when WEEX
-    /// does not give it in time and as documented: an entry does not wait for
-    /// it, as the mandate's rate always counts.
+    /// balance and the allowed leverage permit, in percent. A short grows in
+    /// value up to its stop, so the widest stop is added. `None` when WEEX does
+    /// not give it in time and as documented: the entry then counts with
+    /// [`UNKNOWN_MAINTENANCE_PCT`]. In production it is refused instead.
     async fn maintenance(
         &self,
         mandate: &Mandate,
         rules: &SymbolRules,
         available: Decimal,
-    ) -> Option<Decimal> {
+    ) -> Result<Option<Decimal>, Refused> {
         let leverage = mandate.max_leverage.min(rules.max_leverage);
-        let largest = available.checked_mul(Decimal::from(leverage))?;
+        let grown = Decimal::ONE + mandate.sl_max_distance_pct / Decimal::ONE_HUNDRED;
+        let largest = grown
+            .checked_mul(Decimal::from(leverage))
+            .and_then(|times| available.checked_mul(times));
         let read = self.client.risk_limits(&rules.symbol);
-        match tokio::time::timeout(MAX_RISK_LIMITS_WAIT, read).await {
-            Ok(Ok(limits)) => limits.maintenance_pct(largest),
+        let known = match tokio::time::timeout(self.desk.timing.risk_limits, read).await {
+            Ok(Ok(limits)) => largest.and_then(|largest| limits.maintenance_pct(largest)),
             Ok(Err(error)) => {
                 tracing::warn!(%error, "maintenance margin not read");
                 None
@@ -751,7 +759,11 @@ impl Trader<'_> {
                 tracing::warn!("maintenance margin not read in time");
                 None
             }
+        };
+        if known.is_none() && self.desk.environment == Environment::Production {
+            return Err(BrokerError::ExchangeUnavailable.into());
         }
+        Ok(known)
     }
 
     /// Evaluate the signal and set isolated margin and leverage. Setting them
@@ -765,7 +777,7 @@ impl Trader<'_> {
         signal: &Signal,
         symbol: &Symbol,
         rules: SymbolRules,
-        maintenance: Option<Decimal>,
+        maintenance: Decimal,
         equity: Decimal,
         available: Decimal,
     ) -> Result<EntryPlan, Refused> {
@@ -785,7 +797,7 @@ impl Trader<'_> {
                 },
                 taker_fee: rules.taker_fee,
                 rules: Some(rules.clone()),
-                maintenance_margin_pct: maintenance,
+                maintenance_margin_pct: Some(maintenance),
             };
             let now = clock_ms();
             let state = self.risk_state(equity, available, now)?;
