@@ -149,8 +149,6 @@ pub struct Desk {
     /// The last one with a USDT row. For Status only: every order is sized
     /// on a balance read for it.
     balance: Mutex<Option<AccountBalance>>,
-    /// WEEX refused the key at the last balance read.
-    key_refused: AtomicBool,
     offer: Mutex<Option<release::Offer>>,
     /// When trades the owner ended were last looked for.
     released_read_ms: AtomicU64,
@@ -188,7 +186,6 @@ impl Desk {
             wake: Notify::new(),
             wake_entries: Notify::new(),
             balance: Mutex::new(None),
-            key_refused: AtomicBool::new(false),
             offer: Mutex::new(None),
             released_read_ms: AtomicU64::new(0),
             timing: Timing::default(),
@@ -202,10 +199,6 @@ impl Desk {
     /// The balance as last read.
     pub fn balance(&self) -> Option<AccountBalance> {
         *self.balance.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn is_key_refused(&self) -> bool {
-        self.key_refused.load(Ordering::SeqCst)
     }
 
     pub fn is_reconciled(&self) -> bool {
@@ -659,10 +652,7 @@ impl Trader<'_> {
 
     /// Equity (an unrealised loss counts, a gain does not) and free balance.
     async fn equity(&self) -> Result<(Decimal, Decimal), WeexError> {
-        let balances = self.client.balances().await;
-        let refused = matches!(balances, Err(WeexError::KeyRefused(_)));
-        self.desk.key_refused.store(refused, Ordering::SeqCst);
-        let balances = balances?;
+        let balances = self.client.balances().await?;
         let usdt = balances.iter().find(|b| b.asset == "USDT").and_then(|b| {
             let unrealized = b.unrealize_pnl.unwrap_or_default().min(Decimal::ZERO);
             Some((b.balance.checked_add(unrealized)?, b.available_balance))
