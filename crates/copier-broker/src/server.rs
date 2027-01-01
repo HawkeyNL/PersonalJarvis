@@ -176,19 +176,22 @@ impl Broker {
         environment: Environment,
         key: String,
         followup_id: Option<&MessageId>,
-    ) -> TradeReply {
+    ) -> Result<TradeReply, BrokerError> {
+        if self.desk(environment).0.ledger_too_new {
+            return Err(BrokerError::LedgerTooNew);
+        }
         let signal = (environment, key);
         let running = self.is_running(&signal);
         let ledger = self.desk(environment).0.ledger();
         let trade = ledger.ledger().find(&signal.1);
-        TradeReply {
+        Ok(TradeReply {
             trade: trade.map(CopiedTrade::status),
             running,
             ledger_since_ms: ledger.ledger().complete_since_ms(),
             followup_handled: trade
                 .zip(followup_id)
                 .is_some_and(|(trade, id)| trade.followups.contains(id)),
-        }
+        })
     }
 
     fn asked(&self, environment: Option<Environment>) -> impl Iterator<Item = &Desk> {
@@ -207,13 +210,19 @@ impl Broker {
         }
     }
 
+    fn halts(&self, mut reply: HaltReply) -> HaltReply {
+        reply.simulation.ledger_too_new = self.simulation.ledger_too_new;
+        reply.production.ledger_too_new = self.production.ledger_too_new;
+        reply
+    }
+
     /// The answer to a halt that was raised but not carried out as a request
     /// (yet). Never waits. While the state is in use, `persisted` is false
     /// for both environments and a flatten from an earlier halt is not shown.
     fn raised_halt(&self, environment: Option<Environment>, flatten: bool) -> HaltReply {
         tracing::warn!("copier halt raised, but not carried out as a request in time");
         if let Some(store) = try_lock(&self.store) {
-            return store.halt_reply();
+            return self.halts(store.halt_reply());
         }
         let state = |desk: &Desk| {
             let asked = environment.is_none_or(|asked| asked == desk.environment);
@@ -224,14 +233,17 @@ impl Broker {
                 ..raised
             }
         };
-        HaltReply {
+        self.halts(HaltReply {
             simulation: state(&self.simulation),
             production: state(&self.production),
-        }
+        })
     }
 
     fn trader(&self, environment: Environment) -> Result<Trader<'_>, BrokerError> {
         let (desk, client) = self.desk(environment);
+        if desk.ledger_too_new {
+            return Err(BrokerError::LedgerTooNew);
+        }
         // Without the live gate there is no production client, so a stored
         // production mandate can never reach an order.
         let client = client.ok_or(match environment {
@@ -249,7 +261,10 @@ impl Broker {
     /// See [`Trader::cancel_unwanted_entries`]; on a blocking thread because
     /// it waits for locks that are held during file writes. Then saves a
     /// raised halt: a pass may be busy for long.
-    async fn cancel_unwanted(self: &Arc<Self>, environment: Environment) -> Option<Duration> {
+    pub(crate) async fn cancel_unwanted(
+        self: &Arc<Self>,
+        environment: Environment,
+    ) -> Option<Duration> {
         let broker = self.clone();
         let done = tokio::task::spawn_blocking(move || {
             let limited = broker.trader(environment).ok().and_then(|trader| {
@@ -268,7 +283,7 @@ impl Broker {
     }
 
     /// One watchdog pass; runs on a blocking thread like every sequence.
-    async fn pass(self: &Arc<Self>, environment: Environment) -> bool {
+    pub(crate) async fn pass(self: &Arc<Self>, environment: Environment) -> bool {
         let broker = self.clone();
         tokio::task::spawn_blocking(move || match broker.trader(environment) {
             Ok(trader) => tokio::runtime::Handle::current().block_on(trader.pass()),
@@ -313,6 +328,12 @@ impl Broker {
         if ledgers.iter().any(|ledger| ledger.was_reset()) {
             issues.push(Issue::LedgerReset);
         }
+        if desks.iter().any(|desk| desk.ledger_too_new) {
+            issues.push(Issue::LedgerTooNew);
+        }
+        if ledgers.iter().any(|ledger| ledger.had_newer_fields()) {
+            issues.push(Issue::LedgerNewerFields);
+        }
         if ledgers.iter().any(|ledger| !ledger.is_persisted()) {
             issues.push(Issue::LedgerNotPersisted);
         }
@@ -349,12 +370,13 @@ impl Broker {
             let env = envs[i];
             let halt = env.halt_state();
             EnvironmentStatus {
-                available,
+                available: available && !desks[i].ledger_too_new,
                 credentials,
                 halted: halt.halted,
                 flatten_pending: halt.flatten_pending,
                 halt_persisted: halt.persisted,
                 reset: env.was_reset(),
+                ledger_too_new: desks[i].ledger_too_new,
                 halt_sha256: hex::encode(env.state().halt_sha256()),
                 reconciled: desks[i].is_reconciled(),
                 account: ledgers[i].ledger().account(desks[i].balance(), clock_ms()),
@@ -706,9 +728,12 @@ pub fn execute(
         } => {
             let reply = store().halt(environment, flatten, now);
             broker.asked(environment).for_each(Desk::wake);
-            encode(reply)
+            encode(broker.halts(reply))
         }
         BrokerRequest::Resume { signed } => {
+            if broker.desk(signed.operation.environment).0.ledger_too_new {
+                return Err(BrokerError::LedgerTooNew);
+            }
             if signed.operation.environment == Environment::Production {
                 broker.trader(Environment::Production)?;
             }
@@ -716,7 +741,7 @@ pub fn execute(
             store
                 .env_mut(signed.operation.environment)
                 .resume(&signed, keys, now)?;
-            encode(store.halt_reply())
+            encode(broker.halts(store.halt_reply()))
         }
         BrokerRequest::SetMandate { signed } => {
             // The live gate: a production mandate needs the production
@@ -779,7 +804,7 @@ pub fn execute(
             followup_id,
         } => {
             let key = signal_key(&strategy_id, &message_id);
-            encode(broker.trade(environment, key, followup_id.as_ref()))
+            encode(broker.trade(environment, key, followup_id.as_ref())?)
         }
         BrokerRequest::Release { request } => encode(broker.release(&request)?),
         BrokerRequest::Symbols { environment } => {

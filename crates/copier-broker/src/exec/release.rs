@@ -33,6 +33,9 @@ pub struct Asked<'a> {
 impl Asked<'_> {
     pub async fn release(&self, request: &ReleaseRequest) -> Result<ReleaseReply, BrokerError> {
         let desk = self.desk;
+        if desk.ledger_too_new {
+            return Err(BrokerError::LedgerTooNew);
+        }
         // No pass and no order sequence runs meanwhile.
         let _sequence = desk.sequence.lock().await;
         let key = signal_key(&request.strategy_id, &request.message_id);

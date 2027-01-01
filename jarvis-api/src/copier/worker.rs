@@ -237,6 +237,7 @@ pub(super) fn is_passing(failure: BrokerFailure) -> bool {
                 | BrokerError::NotReconciled
                 | BrokerError::ExchangeUnavailable
                 | BrokerError::StateUnavailable
+                | BrokerError::LedgerTooNew
         ),
         _ => true,
     }
@@ -626,7 +627,8 @@ impl Keeper {
         let mut answered = true;
         for row in &open {
             match self.follow(row, left.contains(&row.id)).await? {
-                None => {}
+                // That is an answer: the halt has its own alert.
+                None | Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => {}
                 // The next ones would take as long.
                 Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
                     answered = false;
@@ -850,6 +852,8 @@ impl Keeper {
             Some(account)
                 if account.halted
                     && (account.flatten_pending
+                        // Then it does not know what is open or rests.
+                        || account.ledger_too_new
                         || open_trades(account).any(|t| t.entries_resting)) =>
             {
                 since.get_or_insert_with(Instant::now);
@@ -1007,11 +1011,14 @@ pub(super) mod tests {
         };
         let mut keeper = Keeper::new(desk(), Limits::default());
         let soon = Duration::from_secs(100);
+        let mut too_new = account(true, false, false);
+        (too_new.ledger_too_new, too_new.trades) = (true, Vec::new());
         for (status, unfinished) in [
             (account(true, false, true), true),
             (account(true, true, false), true),
             (account(true, false, false), false),
             (account(false, true, true), false),
+            (too_new, true),
         ] {
             keeper.check_halt(1, Environment::Production, Some(&status));
             tokio::time::advance(soon).await;
