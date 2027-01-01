@@ -23,6 +23,9 @@ use jarvis_api::{
     build_router, build_tcp_router, AppState, AuthLimits, RateLimiter, JARVIS_SYSTEM_FALLBACK,
 };
 
+#[path = "audit_errors/mod.rs"]
+mod audit_errors;
+
 #[path = "realtime/mod.rs"]
 mod realtime;
 
