@@ -88,6 +88,8 @@ struct Fake {
     rate_limits: u32,
     /// Next entry cancels answered with a rate limit.
     cancel_limits: u32,
+    /// Entry cancels answered with a server error.
+    broken_cancels: bool,
     /// Stop-loss orders cancelled while their side had a position.
     stops_lost: u32,
     /// A stop was cancelled while the others did not cover the position.
@@ -441,6 +443,7 @@ impl Fake {
                 self.cancel_limits -= 1;
                 (429, String::new())
             }
+            ("DELETE", "order") if self.broken_cancels => (503, String::new()),
             ("DELETE", "order") => {
                 let by_client = param("origClientOrderId");
                 let found = self
@@ -803,7 +806,7 @@ fn trade_of() -> CopiedTrade {
         created_ms: 0,
         final_since_ms: None,
         unread_since_ms: None,
-        unwanted_since_ms: None,
+        cancel_answered_ms: None,
         order_id: Some(1),
         filled: Decimal::ZERO,
         avg_price: None,
@@ -1882,7 +1885,7 @@ async fn an_entry_that_keeps_working_after_its_cancel_is_reported() {
     for status in ["CANCELING", "PARTIALLY_FILLED"] {
         for stopped_by in ["cancel", "flatten", "disable", "exit"] {
             let case = format!("{status}, {stopped_by}");
-            let rig = Rig::new(|_| {}).await;
+            let mut rig = Rig::new(|_| {}).await;
             rig.accepted(&range("1")).await;
             let first = rig.trade().legs[0].quantity;
             rig.fake().fill_order(0, first);
@@ -1905,8 +1908,12 @@ async fn an_entry_that_keeps_working_after_its_cancel_is_reported() {
             }
             rig.passes(2).await;
             assert_eq!(rig.trade().issue, None, "{case}");
-            tokio::time::sleep(TIMING.unresolved).await;
+            // Neither more tries nor a restart start the clock again.
+            tokio::time::sleep(TIMING.unresolved / 2).await;
             rig.passes(2).await;
+            (rig.store, rig.desk) = load(rig.dir.path());
+            tokio::time::sleep(TIMING.unresolved / 2).await;
+            rig.passes(1).await;
             let trade = rig.trade();
             assert_eq!(trade.issue, Some(TradeIssue::OrderUnresolved), "{case}");
             assert!(!rig.enabled(), "{case}");
@@ -1932,6 +1939,72 @@ async fn an_entry_that_keeps_working_after_its_cancel_is_reported() {
             if stopped_by == "flatten" {
                 assert!(rig.resume().is_ok(), "{case}");
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_outage_during_a_cancel_is_not_held_against_the_entry() {
+    for outage in [
+        "rate limit",
+        "no answer to cancels",
+        "WEEX unreachable",
+        "broker off",
+        "refused, then broker off",
+    ] {
+        for stopped_by in ["cancel", "halt"] {
+            let case = format!("{outage}, {stopped_by}");
+            let mut rig = Rig::new(|_| {}).await;
+            rig.accepted(&range("1")).await;
+            let first = rig.trade().legs[0].quantity;
+            rig.fake().fill_order(0, first);
+            rig.passes(2).await;
+            let refused = outage.starts_with("refused");
+            if refused {
+                rig.fake().orders[1]["status"] = json!("CANCELING");
+            } else if outage == "no answer to cancels" {
+                rig.fake().broken_cancels = true;
+            } else {
+                rig.fake().cancel_limits = 100_000;
+            }
+            if stopped_by == "cancel" {
+                rig.applied(&reply("2", Action::Cancel)).await;
+            } else {
+                rig.halt(false);
+            }
+            rig.passes(1).await;
+            let answered = rig.trade().legs[1].cancel_answered_ms.is_some();
+            assert_eq!(answered, refused, "{case}");
+            if outage == "WEEX unreachable" {
+                rig.fake().fail = vec![
+                    "account/position/allPosition",
+                    "order",
+                    "openOrders",
+                    "order/history",
+                ];
+            }
+            if outage.ends_with("broker off") {
+                tokio::time::sleep(TIMING.unresolved).await;
+                (rig.store, rig.desk) = load(rig.dir.path());
+            } else {
+                for _ in 0..6 {
+                    rig.passes(1).await;
+                    tokio::time::sleep(TIMING.unresolved / 5).await;
+                }
+            }
+            assert_eq!(rig.trade().issue, None, "{case}");
+            if refused {
+                rig.fake().orders[1]["status"] = json!("NEW");
+            }
+            rig.fake().fail.clear();
+            rig.fake().cancel_limits = 0;
+            rig.fake().broken_cancels = false;
+            rig.passes(2).await;
+            let trade = rig.trade();
+            assert_eq!(trade.issue, None, "{case}");
+            assert!(rig.enabled(), "{case}");
+            assert!(!trade.status().entries_resting, "{case}");
+            assert!(trade.status().protected, "{case}");
         }
     }
 }

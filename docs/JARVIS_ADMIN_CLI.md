@@ -966,11 +966,24 @@ the app.
 ### A copied trade that does not end
 
 The issue `order_unresolved` on a trade that still has waiting entries
-(`entries_resting`) means that WEEX keeps listing an entry order as working
-for more than two minutes after it should have ended, for example as
-`CANCELING`. The broker has disabled the strategy and keeps trying to cancel
-the order. It does not give the order up, because it could still fill. Until
-WEEX reports a final status:
+(`entries_resting`) means that the broker could not establish for more than two
+minutes what became of an order. It has disabled the strategy and keeps
+trying. It does not give the order up, because it could still fill. Look for
+the order on WEEX, in the right account, under open orders and in the order
+history of the symbol, from the time the trade opened:
+
+| On WEEX | What it is | What ends it |
+|---|---|---|
+| The order is there, with a status that is not final, such as `CANCELING` or partly filled, long after the broker cancelled it or it should have ended | WEEX keeps it working | A final status on WEEX; see the steps below |
+| The order is not there at all, and the trade also shows `reconciling` | A lost order: WEEX never confirmed it and the broker cannot find it. While there is a position the broker does not write it off | It ends by itself after the position is closed: the broker then cancels the order by name and writes it off |
+| The order is there and looks normal: open, filled or cancelled | The broker cannot read it, for example during an outage of WEEX | The broker continues once it can read the order. Its log then stops showing `order not readable by id` |
+
+The log is in `sudo journalctl -u jarvis-copier-broker.service`. An order that
+is there under another client order id than the broker's also counts as lost:
+if you find an order that nobody else placed, treat it as the trade's order
+and cancel it on WEEX if it is still open.
+
+Until it ends:
 
 - the trade stays open, and no other trade can open on its symbol in that
   account;
@@ -979,8 +992,7 @@ WEEX reports a final status:
 
 What you can do:
 
-1. Look up the order on WEEX, under open orders and in the order history of the
-   right account. Cancel it there if it is still open. Once WEEX reports it as
+1. If the order is still open on WEEX, cancel it there. Once WEEX reports it as
    cancelled or filled, the broker finishes the trade by itself.
 2. Check the position on that symbol and side. While there is one, leave its
    stop-loss alone.
@@ -989,7 +1001,7 @@ What you can do:
    removes them only when it finishes the trade, and they could act on a later
    position.
 
-If WEEX never reports a final status, there is no safe way out today. No
+If WEEX keeps the order working and never reports a final status, there is no safe way out today. No
 command ends the trade, and restarting the broker does not help. Do not edit or
 delete the files in `/var/lib/jarvis-copier-broker`: the broker would lose
 track of its other trades. Keep the strategy disabled, manage the position on
