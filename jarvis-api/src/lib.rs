@@ -455,7 +455,8 @@ async fn livez() -> Json<Value> {
 
 /// Readiness probe: confirms the database is reachable.
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    match state.db.query("RETURN 1").await {
+    let answer = state.db.query("RETURN 1").await;
+    match answer.and_then(|response| response.check()) {
         Ok(_) => (
             StatusCode::OK,
             // These probes are intentionally safe to publish through Caddy.

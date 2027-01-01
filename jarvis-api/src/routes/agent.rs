@@ -201,9 +201,11 @@ pub(crate) async fn agent_action(
                 preview: preview.clone(),
                 nonce: nonce.to_vec(),
             })
-            .await;
-        if let Err(e) = res {
-            tracing::warn!(error = %e, "failed to create pending action");
+            .await
+            .and_then(|response| response.check());
+        if let Err(error) = res {
+            // Only the kind: the message can quote the refused action.
+            tracing::warn!(kind = error.kind_str(), "failed to create pending action");
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "internal error" })),
