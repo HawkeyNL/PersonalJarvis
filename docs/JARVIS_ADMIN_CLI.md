@@ -1090,7 +1090,8 @@ overdue for 10 minutes.
 
 - **The broker has no WEEX key any more:** look on WEEX yourself and add
   `--no-key` to both calls. The second then asks you to type that you did. The
-  broker cannot check it. Better: put the key back.
+  broker cannot check it, and as long as it has no key it does not look afterwards
+  whether the trade shows up after all. Better: put the key back.
 - **The broker does not know the trade**, and the app says it is not known whether
   an entry was opened: add `--symbol <contract> --side long|short` to both calls.
 

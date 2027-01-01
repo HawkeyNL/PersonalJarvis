@@ -2267,7 +2267,8 @@ async fn an_entry_cancelled_by_another_stop_is_never_opened_again() {
 
 #[tokio::test]
 async fn what_fills_before_that_cancel_gets_the_tighter_stop() {
-    for (stop, expected) in [("49500", "49500"), ("48500", "49000")] {
+    // The last one is past the entries.
+    for (stop, expected) in [("49500", "49500"), ("48500", "49000"), ("50500", "49000")] {
         let rig = Rig::new(|_| {}).await;
         rig.accepted(&range("1")).await;
         // WEEX takes no cancel, and the first entry fills meanwhile.

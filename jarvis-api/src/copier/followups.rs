@@ -113,10 +113,14 @@ fn late_close(row: &Followup) -> Option<i64> {
 }
 
 /// Whether the owner has to know that this was left out of an applied
-/// follow-up: not when the trade closes, or has that stop already.
+/// follow-up: not when the trade closes, or has that stop already. A cancelled
+/// entry always matters, also when what filled before that took the stop.
 fn matters(left_out: &Skipped, trade: &TradeStatus) -> bool {
-    left_out.reason != SkipReason::ClosingAll
-        && left_out.action != Action::UpdateSl(trade.stop_loss)
+    match left_out.reason {
+        SkipReason::EntryCancelled => true,
+        SkipReason::ClosingAll => false,
+        _ => left_out.action != Action::UpdateSl(trade.stop_loss),
+    }
 }
 
 fn left_out_alert(left_out: &[Skipped]) -> Option<FollowupAlert> {
@@ -736,6 +740,8 @@ mod tests {
         assert!(left_out(Action::MoveSlToEntry, no_position));
         assert!(left_out(Action::UpdateSl(2390.into()), no_position));
         assert!(!left_out(Action::UpdateSl(2400.into()), no_position));
+        let cancelled = SkipReason::EntryCancelled;
+        assert!(left_out(Action::UpdateSl(2400.into()), cancelled));
         assert!(!left_out(Action::MoveSlToEntry, SkipReason::ClosingAll));
     }
 
