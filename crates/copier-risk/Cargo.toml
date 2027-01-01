@@ -6,9 +6,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+jarvis-copier-protocol = { path = "../copier-protocol" }
 jarvis-signal-template = { path = "../signal-template" }
 jarvis-weex = { path = "../weex" }
 rust_decimal.workspace = true
-serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
-thiserror.workspace = true

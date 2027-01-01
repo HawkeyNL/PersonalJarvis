@@ -60,6 +60,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Core does not link the WEEX client
+        run: |
+          # Only the copier broker may: it is the one that holds the keys.
+          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-protocol --all-features -e no-dev --prefix none)
+          ! grep -E '^jarvis-(weex|copier-risk|copier-broker) ' <<<"$tree"
       - name: Tests
         run: cargo test --all
       - name: Root broker policy transaction fixture

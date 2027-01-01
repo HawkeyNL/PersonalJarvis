@@ -4,6 +4,15 @@
 //! recorded before it is sent, so after a crash the broker knows every order
 //! that may exist. A missing or corrupt ledger starts empty with that
 //! environment halted.
+//!
+//! For the owner:
+//! - Flatten before going back to an older broker. It refuses a ledger with
+//!   fields it does not know, sets it aside and starts empty and halted, so
+//!   it does not watch the trades that were open.
+//! - After restoring a ledger from a backup, remove `complete_since_ms` from
+//!   the file before the start, and compare WEEX with Status by hand. The
+//!   backup lacks what happened after it, and its `complete_since_ms` would
+//!   claim otherwise.
 
 use std::{
     collections::BTreeMap,
@@ -19,6 +28,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    exec::clock_ms,
+    position_side,
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
     AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
     TradePhase, TradeStatus,
@@ -41,6 +52,11 @@ const STATUS_CLOSED: usize = 10;
 #[serde(deny_unknown_fields)]
 pub struct Ledger {
     schema_version: u32,
+    /// Every trade of a signal sent after this is in `trades`. Moves forward
+    /// when a trade goes to the archive. A ledger from before this field
+    /// cannot tell whether it was ever reset, so it starts now.
+    #[serde(default = "clock_ms")]
+    complete_since_ms: u64,
     /// Oldest first.
     pub trades: Vec<CopiedTrade>,
     /// Why the broker disabled a strategy, until a new mandate is signed.
@@ -365,7 +381,7 @@ impl CopiedTrade {
             strategy_id: self.strategy_id.clone(),
             message_id: self.message_id.clone(),
             symbol: self.symbol.clone(),
-            side: self.side,
+            side: position_side(self.side),
             phase: self.phase,
             reconciling: self
                 .legs
@@ -469,6 +485,7 @@ impl Ledger {
     fn empty() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            complete_since_ms: clock_ms(),
             trades: Vec::new(),
             disabled: BTreeMap::new(),
         }
@@ -483,6 +500,10 @@ impl Ledger {
                 .iter()
                 .enumerate()
                 .all(|(i, t)| self.trades[..i].iter().all(|other| other.key() != t.key()))
+    }
+
+    pub fn complete_since_ms(&self) -> u64 {
+        self.complete_since_ms
     }
 
     pub fn find(&self, key: &str) -> Option<&CopiedTrade> {
@@ -691,7 +712,16 @@ impl LedgerStore {
         // loses it.
         match self.append_archive(&lines) {
             Ok(()) => {
-                let _ = self.update(|ledger| ledger.trades.retain(|trade| !old(trade)));
+                let _ = self.update(|ledger| {
+                    let gone = ledger.trades.iter().filter(|trade| old(trade));
+                    // Opened later than closed when the clock was set back.
+                    let latest = gone
+                        .flat_map(|trade| [Some(trade.opened_at_ms), trade.closed_at_ms])
+                        .flatten()
+                        .max();
+                    ledger.complete_since_ms = ledger.complete_since_ms.max(latest.unwrap_or(0));
+                    ledger.trades.retain(|trade| !old(trade));
+                });
             }
             Err(error) => tracing::error!(%error, "copier broker archive write failed"),
         }

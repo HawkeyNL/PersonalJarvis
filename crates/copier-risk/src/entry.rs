@@ -14,7 +14,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::{
-    distance_pct, loss, pct_of, weekly_limit_reached, EntryMode, Mandate, Market, Reject,
+    distance_pct, is_venue, loss, pct_of, weekly_limit_reached, EntryMode, Mandate, Market, Reject,
     RiskState, Signal, Strategy, MAX_TP_LEVELS,
 };
 
@@ -224,7 +224,7 @@ pub fn evaluate_entry(
     if now_ms >= mandate.expires_at_ms {
         return Err(Reject::Expired);
     }
-    if !mandate.environment.is(market.environment) {
+    if !is_venue(mandate.environment, market.environment) {
         return Err(Reject::EnvironmentMismatch);
     }
     if state.equity <= Decimal::ZERO {

@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+jarvis-copier-protocol = { path = "../copier-protocol" }
 jarvis-copier-risk = { path = "../copier-risk" }
 jarvis-signal-template = { path = "../signal-template" }
 jarvis-weex = { path = "../weex" }
@@ -13,7 +14,6 @@ jarvis-client-core.workspace = true
 jarvis-observability.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
