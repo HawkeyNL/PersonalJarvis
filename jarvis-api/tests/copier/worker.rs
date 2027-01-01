@@ -2546,6 +2546,32 @@ async fn an_entry_edited_into_a_cancel_is_cancelled() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// The broker cancels it. The owner hears why, and nothing opens it again.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn an_entry_with_another_stop_before_its_fill_is_cancelled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    const CANCELLED: &str = "The stop-loss of an entry was changed before it was filled";
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(840);
+    rig.becomes("840", "accepted", "").await;
+    let edited = rig.edit(840, "buy gold sl 2410 tp 2500", None);
+    let left_out = json!([{"action": {"update_sl": "2410"}, "reason": "entry_cancelled"}]);
+    rig.ledger().left_out.insert(edited.clone(), left_out);
+    rig.ends(&edited, "applied").await;
+    rig.is_told(CANCELLED).await;
+
+    rig.ledger().trades.get_mut("840").unwrap()["phase"] = "closed".into();
+    rig.edit(840, "buy gold sl 2405 tp 2500", None);
+    rig.say(841, "sl 2406", Some(840));
+    pause(3).await;
+    assert_eq!(rig.opened(), ["840"]);
+    assert_eq!(rig.told(CANCELLED), 1);
+    assert_eq!(rig.told("only in part, or not at all"), 0);
+    Ok(())
+}
+
 /// An edit that cannot be read still says that the text before it is old.
 #[tokio::test]
 #[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]

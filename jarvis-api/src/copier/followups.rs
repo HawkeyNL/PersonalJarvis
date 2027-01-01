@@ -119,6 +119,14 @@ fn matters(left_out: &Skipped, trade: &TradeStatus) -> bool {
         && left_out.action != Action::UpdateSl(trade.stop_loss)
 }
 
+fn left_out_alert(left_out: &[Skipped]) -> Option<FollowupAlert> {
+    let cancelled = |left: &Skipped| left.reason == SkipReason::EntryCancelled;
+    if left_out.iter().any(cancelled) {
+        return Some(FollowupAlert::EntryStopChanged);
+    }
+    (!left_out.is_empty()).then_some(FollowupAlert::LeftOut)
+}
+
 /// What the trade says went wrong with an action. WEEX can refuse one that the
 /// broker took, which is not in the list of what it left out.
 // ponytail: an issue from before this follow-up counts too, which is at worst
@@ -532,8 +540,11 @@ impl Sender {
                 (!all_sure).then_some(Alert::Unconfirmed)
             }
             ("applied", _) => {
-                let all_done = row.left_out.as_deref() == Some("[]");
-                (!all_done).then_some(Alert::LeftOut)
+                let left_out = row.left_out.as_deref().unwrap_or_default();
+                match serde_json::from_str::<Vec<Skipped>>(left_out) {
+                    Ok(left_out) => left_out_alert(&left_out),
+                    Err(_) => Some(Alert::LeftOut),
+                }
             }
             ("duplicate", _) | ("skipped", "already_sent") => {
                 let texts = store::followups_of(&self.desk.db, &row.request.message_id);
@@ -726,5 +737,21 @@ mod tests {
         assert!(left_out(Action::UpdateSl(2390.into()), no_position));
         assert!(!left_out(Action::UpdateSl(2400.into()), no_position));
         assert!(!left_out(Action::MoveSlToEntry, SkipReason::ClosingAll));
+    }
+
+    #[test]
+    fn a_cancelled_entry_has_its_own_text() {
+        let left = |reason| Skipped {
+            action: Action::UpdateSl(2390.into()),
+            reason,
+        };
+        let (other, cancelled) = (
+            left(SkipReason::NoPosition),
+            left(SkipReason::EntryCancelled),
+        );
+        assert_eq!(left_out_alert(&[]), None);
+        assert_eq!(left_out_alert(&[other]), Some(FollowupAlert::LeftOut));
+        let changed = Some(FollowupAlert::EntryStopChanged);
+        assert_eq!(left_out_alert(&[other, cancelled]), changed);
     }
 }
