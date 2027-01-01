@@ -2233,6 +2233,36 @@ async fn another_stop_before_the_fill_cancels_every_waiting_entry() {
     }
 }
 
+/// A Core that missed the answer may keep asking.
+#[tokio::test]
+async fn an_entry_cancelled_by_another_stop_is_never_opened_again() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let change = followup("1-e1", Link::Edit, &[Action::UpdateSl(d("49500"))]);
+    let mut edited = range("1");
+    edited.edited_at_ms = Some(edited.posted_at_ms + 1);
+    edited.intent.sl = d("49500");
+    rig.fake().broken_cancels = true;
+    rig.applied(&change).await;
+    // While the cancel is not confirmed, after it, and after a restart.
+    for state in ["cancelling", "closed", "restarted"] {
+        for open in [range("1"), edited.clone(), range("1")] {
+            let again = rig.open(&open).await.unwrap();
+            assert!(matches!(again, OpenReply::Duplicate { .. }), "{state}");
+        }
+        let again = rig.follow(&change).await.unwrap();
+        assert_eq!(again, FollowupReply::Duplicate, "{state}");
+        rig.fake().broken_cancels = false;
+        rig.until_closed().await;
+        if state == "closed" {
+            (rig.store, rig.desk) = load(rig.dir.path());
+            rig.passes(1).await;
+        }
+    }
+    assert_eq!((rig.count("POST order"), rig.trade().filled()), (2, d("0")));
+    assert!(!rig.fake().orders.iter().any(Fake::is_open));
+}
+
 #[tokio::test]
 async fn what_fills_before_that_cancel_gets_the_tighter_stop() {
     for (stop, expected) in [("49500", "49500"), ("48500", "49000")] {
