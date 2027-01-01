@@ -1229,6 +1229,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         &copier_signal,
         dispatch,
         followup,
+        "UPDATE copier_followups SET notified_at = time::now();",
         &cursor,
         &gap,
     ] {
@@ -1273,6 +1274,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_signal.replace("outcome = '{}', ", ""),
         other_dispatch.replace("simulation:22", "live:22"),
         other_dispatch.replace("simulation:22", "simulation:22-x1"),
+        other_dispatch.replace("simulation:22", "simulation:22-d"),
         other_dispatch.replace("'opened'", "'It was opened'"),
         other_dispatch.replace("intent = '{}', ", ""),
         other_dispatch.replace("config_version = 2, ", ""),
@@ -1280,6 +1282,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_followup.replace("simulation:24", "simulation:24-x1"),
         other_followup.replace("target_message_id = '21', ", ""),
         other_followup.replace("'reply'", "'guess'"),
+        other_followup.replace("link =", "notified_at = 'yes', link ="),
         other_followup.replace("'pending'", "'Close gold now!'"),
         other_followup.replace("'[]'", &format!("'{}'", "x".repeat(1025))),
         other_followup.replace("link =", "text = 'Close gold now!', link ="),

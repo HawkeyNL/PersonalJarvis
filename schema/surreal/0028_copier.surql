@@ -78,7 +78,7 @@ DEFINE INDEX IF NOT EXISTS copier_signals_posted ON copier_signals FIELDS posted
 -- typed entry as JSON and `config_version` the version that read it. `trade`
 -- is the broker's typed trade status as JSON.
 DEFINE TABLE IF NOT EXISTS copier_dispatches SCHEMAFULL PERMISSIONS NONE;
-DEFINE FIELD id ON copier_dispatches TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
+DEFINE FIELD id ON copier_dispatches TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16})?$/;
 DEFINE FIELD message_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
 DEFINE FIELD channel_id ON copier_dispatches TYPE string ASSERT $value = /^[0-9]{1,20}$/;
 DEFINE FIELD environment ON copier_dispatches TYPE string ASSERT $value IN ['simulation', 'production'];
@@ -98,6 +98,7 @@ DEFINE INDEX IF NOT EXISTS copier_dispatches_result ON copier_dispatches FIELDS 
 -- One follow-up of an entry, keyed like a dispatch, with `-d` for a deletion
 -- of the entry. Also one that is not sent. `actions` is exactly what the
 -- broker is asked, and `left_out` what it did not do, both typed JSON.
+-- `notified_at` is when the owner was told of an outcome that needs it.
 DEFINE TABLE IF NOT EXISTS copier_followups SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_followups TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
 DEFINE FIELD message_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
@@ -115,6 +116,7 @@ DEFINE FIELD edited_at ON copier_followups TYPE option<datetime>;
 DEFINE FIELD t_added ON copier_followups TYPE datetime;
 DEFINE FIELD t_sent ON copier_followups TYPE option<datetime>;
 DEFINE FIELD t_reply ON copier_followups TYPE option<datetime>;
+DEFINE FIELD notified_at ON copier_followups TYPE option<datetime>;
 DEFINE FIELD updated_at ON copier_followups TYPE datetime;
 DEFINE INDEX IF NOT EXISTS copier_followups_id ON copier_followups FIELDS id UNIQUE;
 DEFINE INDEX IF NOT EXISTS copier_followups_message ON copier_followups FIELDS message_id;

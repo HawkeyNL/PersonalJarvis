@@ -841,7 +841,8 @@ pub async fn signals(
 ///
 /// None is added either once a follow-up of this message exists, sent or not:
 /// it was given up then, and an edit must not bring it back. Nor when the
-/// message was sent as a follow-up itself.
+/// message was sent as a follow-up itself. This and [`add_followup`] rely on
+/// the one reader that calls both, one message after the other.
 pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
     let intent = serde_json::to_string(&entry.intent).map_err(|_| CopierStoreError::InvalidData)?;
     let mut response = db
@@ -1092,10 +1093,13 @@ pub async fn dispatches(db: &Database, message_ids: &[String]) -> Result<Vec<Dis
 /// For a message of its own (a reply, or about the last signal)
 /// - its entry is given up when it did not leave, also when this follow-up is
 ///   not sent. One that is on its way is not sent again;
-/// - an edit takes the place of a text that did not leave. After one that did,
-///   it is skipped as `already_sent`.
+/// - an edit takes the place of a text without a known outcome, which is not
+///   sent again. If the broker did handle that text, it answers `duplicate` to
+///   the edit. After a known outcome the edit is skipped as `already_sent`.
 ///
-/// An edit of the entry replaces an earlier edit of it that did not leave.
+/// An edit of the entry takes the place of an earlier edit of it likewise. Call
+/// [`skip_followups`] before adding the deletion of an entry, not after: that
+/// row has the same message id.
 pub async fn add_followup(
     db: &Database,
     followup: &NewFollowup,
@@ -1108,13 +1112,16 @@ pub async fn add_followup(
              LET $own = $f.link IN ['reply', 'last_signal']; \
              LET $sent = $own AND array::len((SELECT VALUE result FROM copier_followups \
                WHERE message_id = $f.message_id AND environment = $f.environment \
-               AND result NOT IN ['pending', 'skipped'] LIMIT 1)) > 0; \
+               AND result NOT IN ['pending', 'outcome_unknown', 'skipped'] LIMIT 1)) > 0; \
              LET $why = $reason ?? (IF $sent THEN 'already_sent' ELSE NONE END); \
              IF $known = NONE {{ \
                UPDATE copier_followups SET result = 'skipped', reason = 'superseded', \
                  updated_at = time::now() WHERE message_id = $f.message_id \
                  AND environment = $f.environment AND link = $f.link \
                  AND result = 'pending' RETURN NONE; \
+               UPDATE copier_followups SET reason = 'superseded', updated_at = time::now() \
+                 WHERE message_id = $f.message_id AND environment = $f.environment \
+                 AND link = $f.link AND result = 'outcome_unknown' RETURN NONE; \
                IF $own {{ \
                  UPDATE copier_dispatches SET result = 'skipped', reason = 'followed_up', \
                    updated_at = time::now() WHERE message_id = $f.target_message_id \
@@ -1155,15 +1162,15 @@ pub async fn add_followup(
 }
 
 /// The last step before a follow-up leaves. Also for a repeat, whatever became
-/// of the attempt before it: the broker carries out an id once. When this
-/// returns false nothing may be sent.
+/// of the attempt before it: the broker carries out an id once. Not once it was
+/// given up. When this returns false nothing may be sent.
 pub async fn mark_followup_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bool> {
     change_in(
         db,
         "copier_followups",
         id,
         "result = 'outcome_unknown', t_sent = <datetime>$at",
-        "result IN ['pending', 'outcome_unknown']",
+        "result IN ['pending', 'outcome_unknown'] AND reason = NONE",
         json!({"at": rfc3339(at)?}),
     )
     .await
@@ -1198,7 +1205,8 @@ pub async fn skip_followups(db: &Database, message_id: &str, reason: &str) -> Re
     Ok(())
 }
 
-/// What became of a follow-up, sent or not. The first outcome counts.
+/// What became of a follow-up that left. The first outcome counts. One that
+/// never left is skipped, with the reason.
 pub async fn settle_followup(
     db: &Database,
     id: &str,
@@ -1213,7 +1221,7 @@ pub async fn settle_followup(
         "copier_followups",
         id,
         "result = $result, reason = $reason, left_out = $left_out, t_reply = <datetime>$at",
-        "result IN ['pending', 'outcome_unknown']",
+        "result = 'outcome_unknown'",
         json!({"result": result, "reason": reason, "left_out": left_out, "at": rfc3339(at)?}),
     )
     .await
@@ -2320,7 +2328,7 @@ mod tests {
         assert_eq!(open, [edited]);
 
         // Sent, and known to have done nothing: it waits again. Lost: it is
-        // sent again, and an edit comes too late.
+        // sent again.
         let id = "simulation:2-e5";
         assert!(mark_followup_sent(&db, id, now).await?);
         let other = now - Duration::seconds(1);
@@ -2333,9 +2341,20 @@ mod tests {
         let sent = open_followups(&db).await?;
         assert_eq!(sent[0].t_sent, Some(later));
         assert_eq!(sent[0].request, edit);
-        let too_late = add_followup(&db, &reply("2-e6", "1", now), None).await?;
-        assert_eq!(state(&too_late), is("skipped", "already_sent"));
-        // Such a message is no entry either.
+        // Edited before it is known what became of that: the old text is never
+        // sent again, also when it did nothing.
+        let newer = add_followup(&db, &reply("2-e6", "1", now), None).await?;
+        assert_eq!(state(&newer), is(PENDING, ""));
+        let old = &open_followups(&db).await?[0];
+        assert_eq!(old.request.id, id);
+        assert_eq!(state(old), is(OUTCOME_UNKNOWN, "superseded"));
+        assert!(!mark_followup_sent(&db, id, later).await?);
+        assert!(mark_followup_unsent(&db, id, later).await?);
+        assert_eq!(open_followups(&db).await?, [newer]);
+        // Such a message is no entry either. What did not leave has no outcome.
+        let id = "simulation:2-e6";
+        assert!(!settle_followup(&db, id, "applied", None, &[], later).await?);
+        assert!(mark_followup_sent(&db, id, later).await?);
         assert!(!add_entry(&db, &entry("2-e7")).await?);
 
         // The first outcome stays.
@@ -2346,6 +2365,9 @@ mod tests {
         assert!(settle_followup(&db, id, "applied", None, &left_out, later).await?);
         assert!(!settle_followup(&db, id, "duplicate", None, &[], later).await?);
         assert!(!mark_followup_sent(&db, id, later).await?);
+        // Only now an edit comes too late.
+        let too_late = add_followup(&db, &reply("2-e8", "1", now), None).await?;
+        assert_eq!(state(&too_late), is("skipped", "already_sent"));
         assert!(open_followups(&db).await?.is_empty());
         let stored: Vec<String> = db
             .query("SELECT VALUE left_out FROM copier_followups WHERE result = 'applied'")
@@ -2355,10 +2377,15 @@ mod tests {
         let stored: Vec<Skipped> = serde_json::from_str(&stored[0])?;
         assert_eq!(stored, left_out);
 
-        // Deleted before it left.
+        // Deleted before it left, and after: that one can still be settled.
         add_followup(&db, &reply("5", "1", now), None).await?;
         skip_followups(&db, "5", "deleted").await?;
         assert!(!mark_followup_sent(&db, "simulation:5", now).await?);
+        add_followup(&db, &reply("7", "1", now), None).await?;
+        assert!(mark_followup_sent(&db, "simulation:7", now).await?);
+        skip_followups(&db, "7", "deleted").await?;
+        assert!(!mark_followup_sent(&db, "simulation:7", now).await?);
+        assert!(settle_followup(&db, "simulation:7", "duplicate", None, &[], now).await?);
 
         // Changes of an entry each count, and leave its own row alone. Only an
         // earlier edit that did not leave is replaced.
