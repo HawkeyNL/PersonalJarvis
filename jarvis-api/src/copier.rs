@@ -7,6 +7,7 @@
 
 pub mod broker;
 pub mod config;
+pub mod gate;
 pub mod ingest;
 pub mod link;
 pub mod preview;
@@ -46,6 +47,7 @@ pub struct Copier {
     /// One history scan at a time: each may hold several megabytes and uses
     /// the owner's Discord rate limit.
     scans: Arc<Semaphore>,
+    pub gate: gate::Gate,
     /// Wakes the reader when a channel may have started or stopped.
     changed: Notify,
 }
@@ -98,6 +100,7 @@ impl Copier {
         Self {
             ingest,
             scans: Arc::new(Semaphore::new(1)),
+            gate: gate::Gate::default(),
             changed: Notify::new(),
         }
     }

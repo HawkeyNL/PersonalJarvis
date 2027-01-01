@@ -229,15 +229,15 @@ pub(crate) async fn approve(
         return Err(unauthorized());
     }
     let signature = hex::decode(req.signature).map_err(|_| unauthorized())?;
-    let approved = match account::approve_action(
-        &state.db,
-        id,
-        auth.user.id,
-        auth.device.id,
-        &signature,
-    )
-    .await
-    {
+    let approved = {
+        // It may revoke the device that approved a copier config.
+        let _gate = match &state.copier {
+            Some(copier) => copier.gate.enter().await,
+            None => None,
+        };
+        account::approve_action(&state.db, id, auth.user.id, auth.device.id, &signature).await
+    };
+    let approved = match approved {
         Ok(approved) => approved,
         Err(error) => {
             let last = matches!(error, IdentityError::LastApprover);

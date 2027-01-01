@@ -153,12 +153,19 @@ async fn execute(
         DeviceRequest::Deny { request_id } => local_devices::deny(&state.db, peer, request_id)
             .await
             .map(|()| ("local.device.deny", json!({"status":"denied"}))),
-        DeviceRequest::Revoke { device_id } => local_devices::revoke(&state.db, peer, device_id)
-            .await
-            .map(|owner| {
-                state.realtime.disconnect_owner(owner.id, Some(device_id));
-                ("local.device.revoke", json!({"status":"revoked"}))
-            }),
+        DeviceRequest::Revoke { device_id } => {
+            // It may have approved a copier config.
+            let _gate = match &state.copier {
+                Some(copier) => copier.gate.enter().await,
+                None => None,
+            };
+            local_devices::revoke(&state.db, peer, device_id)
+                .await
+                .map(|owner| {
+                    state.realtime.disconnect_owner(owner.id, Some(device_id));
+                    ("local.device.revoke", json!({"status":"revoked"}))
+                })
+        }
         DeviceRequest::RecoveryStatus {} => {
             return Ok(
                 json!({"requests": local_devices::pending_recoveries(&state.db, peer).await?}),

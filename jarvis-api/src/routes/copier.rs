@@ -21,7 +21,7 @@ use crate::audit::record_security_event;
 use crate::copier::config::{self, ApprovalError, ApprovedConfig, Config, SignedApproval};
 use crate::copier::ingest::{is_id, History, HistoryMessage, IngestError, Named};
 use crate::copier::preview::PreviewRow;
-use crate::copier::store::{self, Author, CopierStoreError};
+use crate::copier::store::{self, Author, CopierStoreError, StopState};
 use crate::copier::Copier;
 use crate::error::bad_request;
 use crate::rate_limit::allow_authenticated_device;
@@ -472,6 +472,18 @@ pub(crate) async fn approve(
     let copier = enabled(&state)?;
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
+    let gate = copier.gate.enter().await.ok_or_else(unavailable)?;
+    // Only with a broker: without one Core cannot send an entry.
+    if state.copier_broker.is_some() && !stop_is_done(&state, &copier, &id).await? {
+        drop(gate);
+        let (event, version) = ("copier.config.approve", req.version());
+        audit(&state, &authed, event, "stop_pending", &id, version).await;
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the last stop is not finished: the broker has not confirmed that every entry order \
+             of this channel is gone. Try again when the status no longer lists the stop",
+        ));
+    }
     let approved = config::approve(
         &state.db,
         authed.user.id,
@@ -481,7 +493,12 @@ pub(crate) async fn approve(
         OffsetDateTime::now_utc(),
     );
     let approved = tokio::time::timeout(DB_TIMEOUT, approved).await;
-    // Also after a timeout, which may have been stored.
+    // After a timeout it may have been stored. A channel that was stopped then
+    // stays so in memory, until an approval that is surely stored.
+    if matches!(approved, Ok(Ok(()))) {
+        copier.gate.allow(&id);
+    }
+    drop(gate);
     copier.channels_changed();
     let outcome = match &approved {
         Ok(Ok(())) => "approved",
@@ -508,8 +525,39 @@ pub(crate) async fn approve(
     })))
 }
 
+const ENVIRONMENTS: [store::Environment; 2] = [
+    store::Environment::Simulation,
+    store::Environment::Production,
+];
+
+/// Whether a stopped channel has nothing left that could still open or rest.
+/// One that is active was not stopped.
+async fn stop_is_done(state: &AppState, copier: &Copier, id: &str) -> Result<bool, Failure> {
+    let active = find_channel(state, id)
+        .await?
+        .is_some_and(|channel| channel.active_version.is_some());
+    if active && !copier.gate.is_stopped(id) {
+        return Ok(true);
+    }
+    let open = bounded(store::open_dispatches(&state.db, Some(id)), store_failure).await?;
+    Ok(ENVIRONMENTS
+        .iter()
+        .all(|&environment| StopState::of(&open, environment).resting_entries_cancelled))
+}
+
+/// How far the stop of a channel has got, per environment. `None`: it cannot
+/// be told.
+fn stop_report(open: Option<&[store::Dispatch]>) -> Value {
+    let [simulation, production] = ENVIRONMENTS.map(|environment| match open {
+        Some(open) => json!(StopState::of(open, environment)),
+        None => Value::Null,
+    });
+    json!({ "simulation": simulation, "production": production })
+}
+
 /// Stop new entries from a channel. No signature: it only reduces risk. Its
-/// versions stay, and activating one again needs a new approval.
+/// versions stay, and activating one again needs a new approval. It never
+/// waits for the broker: the answer says what may still open or rest.
 pub(crate) async fn deactivate(
     authed: Authed,
     State(state): State<AppState>,
@@ -519,7 +567,21 @@ pub(crate) async fn deactivate(
     discord_id(&id)?;
     throttle(&state, &authed, "copier-write", WRITES_PER_MIN)?;
     let device = authed.device.id.to_string();
-    let stopped = bounded(store::deactivate(&state.db, &id, &device), store_failure).await;
+    let gate = copier.gate.stop(&id).await;
+    let write = store::deactivate(&state.db, &id, &device);
+    let stopped = match tokio::time::timeout(DB_TIMEOUT, write).await {
+        Ok(Ok(())) if gate.is_some() => Ok(()),
+        Ok(Err(CopierStoreError::NotFound)) => {
+            copier.gate.allow(&id);
+            Err(store_failure(CopierStoreError::NotFound))
+        }
+        _ => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the stop could not be confirmed. Core sends no new entries of this channel until it \
+             restarts: stop again, or halt the copier",
+        )),
+    };
+    drop(gate);
     copier.channels_changed();
     record_security_event(
         &state,
@@ -534,5 +596,9 @@ pub(crate) async fn deactivate(
     )
     .await;
     stopped?;
-    Ok(Json(json!({ "status": "inactive", "channel_id": id })))
+    let open = bounded(store::open_dispatches(&state.db, Some(&id)), store_failure).await;
+    let mut report = stop_report(open.ok().as_deref());
+    report["status"] = "inactive".into();
+    report["channel_id"] = id.into();
+    Ok(Json(report))
 }

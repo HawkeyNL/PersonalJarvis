@@ -221,8 +221,15 @@ pub(crate) async fn status(_authed: Authed, State(state): State<AppState>) -> Ap
     let broker = broker(&state)?;
     // Before the reads, so the report never looks newer than it is.
     let as_of_ms = ms(OffsetDateTime::now_utc());
-    let (answer, (reader, reader_issue)) = tokio::join!(broker.status(), reader_part(&state));
+    let (answer, (reader, reader_issue), stops) = tokio::join!(
+        broker.status(),
+        reader_part(&state),
+        unfinished_stops(&state)
+    );
     let mut issues: Vec<Value> = reader_issue.into_iter().map(Value::from).collect();
+    if stops.is_err() {
+        issues.push("stops_unknown".into());
+    }
     let mut live_enabled = false;
     let mut parts = [None, None];
     match answer {
@@ -252,7 +259,30 @@ pub(crate) async fn status(_authed: Authed, State(state): State<AppState>) -> Ap
         "enabled": true, "as_of_ms": as_of_ms, "live_enabled": live_enabled,
         "issues": issues, "reader": reader,
         "simulation": simulation, "production": production,
+        "stops": stops.ok(),
     })))
+}
+
+/// The stopped channels of which an entry may still open or rest, or of which
+/// the broker gave up on an order.
+async fn unfinished_stops(state: &AppState) -> Result<Vec<Value>, Failure> {
+    let channels = bounded(store::channels(&state.db), store_failure).await?;
+    let open = bounded(store::open_dispatches(&state.db, None), store_failure).await?;
+    let mut stops = Vec::new();
+    for channel in channels.iter().filter(|c| c.active_version.is_none()) {
+        let open = open.iter().filter(|row| row.channel_id == channel.id);
+        let open: Vec<_> = open.cloned().collect();
+        let done = ENVIRONMENTS.iter().all(|&environment| {
+            let stop = StopState::of(&open, environment);
+            stop.resting_entries_cancelled && !stop.order_unresolved
+        });
+        if !done {
+            let mut stop = stop_report(Some(&open));
+            stop["channel_id"] = channel.id.as_str().into();
+            stops.push(stop);
+        }
+    }
+    Ok(stops)
 }
 
 fn environment_part(status: &EnvironmentStatus) -> Value {
