@@ -243,6 +243,9 @@ pub struct AppState {
     /// Signal copier setup; `None` (its routes answer 501) unless
     /// `JARVIS_SIGNAL_INGEST_SOCKET` is set and the ingest's account exists.
     pub copier: Option<Arc<crate::copier::Copier>>,
+    /// The copier broker; `None` (its routes answer 501) unless
+    /// `JARVIS_COPIER_BROKER_SOCKET` is set and the broker's account exists.
+    pub copier_broker: Option<Arc<crate::copier::broker::BrokerClient>>,
     /// Reads the one page a chat turn links to; `None` unless
     /// `JARVIS_WEB_FETCH_ENABLED=true` and the reader's account exists.
     pub page_reader: Option<Arc<crate::page_read::PageReader>>,

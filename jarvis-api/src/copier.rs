@@ -5,6 +5,7 @@
 //! Message text is third-party data. It passes through to the owner's preview
 //! and is never stored, logged or put in an error.
 
+pub mod broker;
 pub mod config;
 pub mod ingest;
 pub mod link;
@@ -13,18 +14,21 @@ pub mod reader;
 pub mod store;
 
 use std::ffi::CStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, Semaphore};
 
+use broker::BrokerClient;
 use config::Config;
 use ingest::{History, IngestClient, IngestError};
 use preview::PreviewRow;
 
 /// The ingest's service account (`User=` of `jarvis-signal-ingest.service`).
 const INGEST_USER: &CStr = c"jarvis-ingest";
+/// The broker's service account (`User=` of `jarvis-copier-broker.service`).
+const BROKER_USER: &CStr = c"jarvis-copier";
 
 /// For the parsing of one replay, which cannot be cancelled. With the history
 /// before it, it stays below the app's 60 s.
@@ -46,7 +50,7 @@ pub struct Copier {
     changed: Notify,
 }
 
-/// Why the copier stays off although a socket is configured.
+/// Why a part stays off although its socket is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     SocketPathInvalid,
@@ -57,11 +61,36 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::SocketPathInvalid => "the signal ingest socket path is not absolute",
-            Self::AccountMissing => "signal ingest account jarvis-ingest is missing",
-            Self::AccountUnsafe => "signal ingest account must not be root or Core's own user",
+            Self::SocketPathInvalid => "the socket path is not absolute",
+            Self::AccountMissing => "its service account is missing",
+            Self::AccountUnsafe => "its service account must not be root or Core's own user",
         })
     }
+}
+
+/// A local service's socket and uid; `None` when no socket is configured.
+/// Refuses an account that is root or Core's own user: then any Core-owned
+/// socket would pass the uid check.
+fn service(socket: &str, user: &CStr) -> Result<Option<(PathBuf, u32)>, Refused> {
+    let socket = socket.trim();
+    if socket.is_empty() {
+        return Ok(None);
+    }
+    if !Path::new(socket).is_absolute() {
+        return Err(Refused::SocketPathInvalid);
+    }
+    let (uid, _) = crate::peer::lookup_user(user).ok_or(Refused::AccountMissing)?;
+    // SAFETY: geteuid has no preconditions.
+    if uid == 0 || uid == unsafe { libc::geteuid() } {
+        return Err(Refused::AccountUnsafe);
+    }
+    Ok(Some((socket.into(), uid)))
+}
+
+/// The broker client, off without a socket. Works without the ingest: a halt
+/// must not depend on Discord.
+pub fn configured_broker(socket: &str) -> Result<Option<BrokerClient>, Refused> {
+    Ok(service(socket, BROKER_USER)?.map(|(socket, uid)| BrokerClient::new(socket, uid)))
 }
 
 impl Copier {
@@ -79,23 +108,10 @@ impl Copier {
         self.changed.notify_one();
     }
 
-    /// `None` when no socket is configured. Refuses an ingest account that is
-    /// root or Core's own user: then any Core-owned socket would pass the uid
-    /// check.
+    /// `None` when no socket is configured.
     pub fn configured(socket: &str) -> Result<Option<Self>, Refused> {
-        let socket = socket.trim();
-        if socket.is_empty() {
-            return Ok(None);
-        }
-        if !Path::new(socket).is_absolute() {
-            return Err(Refused::SocketPathInvalid);
-        }
-        let (uid, _) = crate::peer::lookup_user(INGEST_USER).ok_or(Refused::AccountMissing)?;
-        // SAFETY: geteuid has no preconditions.
-        if uid == 0 || uid == unsafe { libc::geteuid() } {
-            return Err(Refused::AccountUnsafe);
-        }
-        Ok(Some(Self::new(IngestClient::new(socket, uid))))
+        let ingest = service(socket, INGEST_USER)?;
+        Ok(ingest.map(|(socket, uid)| Self::new(IngestClient::new(socket, uid))))
     }
 
     /// The channel's messages of the last `days` days, newest first.

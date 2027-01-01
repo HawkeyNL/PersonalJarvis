@@ -1842,6 +1842,7 @@ dependencies = [
  "jarvis-client-core",
  "jarvis-codex",
  "jarvis-config",
+ "jarvis-copier-protocol",
  "jarvis-core",
  "jarvis-ibkr",
  "jarvis-identity",
