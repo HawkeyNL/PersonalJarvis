@@ -447,6 +447,7 @@ mod tests {
             halted: true,
             flatten_pending: false,
             persisted: true,
+            ledger_too_new: false,
         };
         json!({"ok": HaltReply { simulation: state, production: state }})
     }
@@ -670,6 +671,7 @@ mod tests {
             halted,
             flatten_pending,
             persisted: true,
+            ledger_too_new: false,
         };
         let halts = |simulation, production| {
             answer(json!(HaltReply {

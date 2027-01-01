@@ -486,6 +486,16 @@ impl Rig {
         pushes.iter().filter(|push| push.contains(text)).count()
     }
 
+    /// Nothing is left to tell of this follow-up.
+    async fn is_told_all(&self, id: &str) {
+        eventually(&format!("all of {id} is told"), || async {
+            let untold = store::untold_followups(&self.db).await.ok()?;
+            let is_left = untold.iter().any(|row| row.request.message_id == id);
+            (!is_left).then_some(())
+        })
+        .await
+    }
+
     async fn is_told(&self, text: &str) {
         eventually(text, || async { (self.told(text) > 0).then_some(()) }).await
     }
@@ -1826,6 +1836,9 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
             "411 410 reply [close_all]",
         ]
     );
+    // Also the one whose answer was lost.
+    rig.is_told("carried out 21 minutes late").await;
+    rig.is_told_all("413").await;
     Ok(())
 }
 
@@ -2408,13 +2421,21 @@ async fn a_close_waits_for_a_broker_that_is_away() -> Result<(), Box<dyn std::er
     rig.ends("854", "skipped deleted").await;
     let taken_back = rig.times("854");
 
-    // The broker is back.
-    rig.ledger().refusing.clear();
-    rig.ends("853", "applied").await;
+    // The broker is back, and its answer is lost.
+    {
+        let mut ledger = rig.ledger();
+        ledger.lost.insert("853".into());
+        ledger.refusing.clear();
+    }
+    rig.ends("853", "handled").await;
     assert_eq!(rig.ledger().trades["850"]["phase"], "closed");
     assert_eq!(rig.ledger().trades["851"]["phase"], "open");
     assert_eq!(rig.times("854"), taken_back);
+    // Once, although the owner heard already that it was not confirmed.
     rig.is_told("carried out 6").await;
+    rig.is_told_all("853").await;
+    pause(3).await;
+    assert_eq!(rig.told("carried out 6"), 1);
     Ok(())
 }
 

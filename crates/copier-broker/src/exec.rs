@@ -136,6 +136,9 @@ impl Default for Timing {
 
 /// One environment's trading state.
 pub struct Desk {
+    /// See [`crate::Issue::LedgerTooNew`]. Fixed at start; here as well, so a
+    /// halt needs no lock to know it.
+    pub ledger_too_new: bool,
     pub environment: Environment,
     pub ledger: Mutex<LedgerStore>,
     /// Shared with the store, readable without its lock.
@@ -160,8 +163,8 @@ pub struct Desk {
 }
 
 impl Desk {
-    /// Halts the environment in `store` before its ledger is reset; fails
-    /// when that halt cannot be written.
+    /// Halts the environment in `store` before its ledger is reset or set
+    /// apart as too new; fails when that halt cannot be written.
     pub fn open(
         dir: &Path,
         owner_uid: u32,
@@ -182,6 +185,7 @@ impl Desk {
         })?;
         Ok(Self {
             environment,
+            ledger_too_new: ledger.is_too_new(),
             ledger: Mutex::new(ledger),
             halted: env.halt_switch(),
             stopping: AtomicBool::new(false),
@@ -316,7 +320,7 @@ pub struct Trader<'a> {
 /// with nothing to close.
 pub fn pass_without_client(store: &Mutex<Store>, desk: &Desk) -> bool {
     let flatten = flatten_since(store, desk);
-    if desk.ledger().ledger().open_keys().is_empty() {
+    if !desk.ledger_too_new && desk.ledger().ledger().open_keys().is_empty() {
         desk.reconciled.store(true, Ordering::SeqCst);
         finish_flatten(store, desk, flatten);
     }

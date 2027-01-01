@@ -237,6 +237,7 @@ pub(super) fn is_passing(failure: BrokerFailure) -> bool {
                 | BrokerError::NotReconciled
                 | BrokerError::ExchangeUnavailable
                 | BrokerError::StateUnavailable
+                | BrokerError::LedgerTooNew
         ),
         _ => true,
     }

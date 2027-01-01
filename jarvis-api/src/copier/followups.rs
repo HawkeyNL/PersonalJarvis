@@ -518,7 +518,11 @@ impl Sender {
                 Some(Alert::Unconfirmed)
             }
             ("applied" | "handled", issue) if !issue.is_empty() => Some(Alert::LeftOut),
-            ("applied" | "handled", _) if cancels && row.request.link == Link::Edit => {
+            ("applied" | "handled", _)
+                if cancels
+                    && row.request.link == Link::Edit
+                    && matches!(row.left_out.as_deref(), None | Some("[]")) =>
+            {
                 Some(Alert::EntryCancelled)
             }
             ("handled", _) => {
@@ -665,6 +669,26 @@ mod tests {
             ended(&rows),
             [is("131", "queue_full"), is("201", "queue_full")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_was_left_out_is_not_told_as_done() {
+        let sender = Sender::new(super::super::worker::tests::desk(), Limits::default());
+        let mut edited = row("1-e5", "1", &[Action::Cancel], OffsetDateTime::now_utc());
+        edited.request.link = Link::Edit;
+        edited.result = "applied".into();
+        for (left_out, alert) in [
+            (None, FollowupAlert::EntryCancelled),
+            (Some("[]"), FollowupAlert::EntryCancelled),
+            (
+                Some(r#"[{"action":"cancel","reason":"not_allowed_for_link"}]"#),
+                FollowupAlert::LeftOut,
+            ),
+        ] {
+            edited.left_out = left_out.map(Into::into);
+            let told = sender.alert_for(&edited, true).await;
+            assert_eq!(told.unwrap(), Some(alert));
+        }
     }
 
     #[test]

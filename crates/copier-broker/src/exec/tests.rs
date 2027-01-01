@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::{fake::*, *};
 use crate::{
     creds::{self, Clients},
-    ledger::ledger_file,
+    ledger::{ledger_file, ENDED_BY_OWNER},
     server::{self, Broker},
     signed::tests::{device, mandate_grant, sign, NO_STATE},
     signed::ResumeGrant,
@@ -3304,6 +3304,204 @@ async fn a_corrupt_or_missing_ledger_starts_halted() {
     assert!(!load(rig.dir.path()).1.ledger().was_reset());
 }
 
+/// Newer writes, older starts, newer starts again.
+#[tokio::test]
+async fn a_ledger_that_is_too_new_is_kept_for_the_newer_broker() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.passes(2).await;
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let ours = fs::read(&path).unwrap();
+    let mut newer: Value = serde_json::from_slice(&ours).unwrap();
+    assert_eq!(newer["requires"], json!([]));
+    newer["requires"] = json!(["hedges"]);
+    newer["trades"][0]["hedge"] = json!({"quantity": "0.01"});
+    let newer = newer.to_string();
+    fs::write(&path, &newer).unwrap();
+    let held = rig.fake().positions.clone();
+    let calls = rig.fake().log.len();
+
+    let uid = unsafe { libc::geteuid() };
+    let (store, desk) = load(rig.dir.path());
+    let mut state = store.into_inner().unwrap();
+    let env = Environment::Production;
+    let production = Desk::open(rig.dir.path(), uid, env, &mut state, whole_now()).unwrap();
+    let broker = Arc::new(Broker {
+        store: Mutex::new(state),
+        keys: Some(device().2),
+        clients: Clients {
+            simulation: Some(rig.client),
+            ..creds::build_clients(None, false)
+        },
+        live_enabled: false,
+        core_uid: uid,
+        simulation: desk,
+        production,
+        requests: Default::default(),
+    });
+    let ask = async |request: BrokerRequest| -> Value {
+        let broker = broker.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            server::execute(&broker, request, OffsetDateTime::now_utc())
+        });
+        let line = answer.await.unwrap().unwrap_or_else(server::error_line);
+        serde_json::from_slice(&line).unwrap()
+    };
+    let status = ask(BrokerRequest::Status {}).await["ok"].clone();
+    let issues = status["issues"].as_array().unwrap();
+    assert!(issues.contains(&"ledger_too_new".into()), "{issues:?}");
+    assert!(!broker.simulation.ledger().was_reset());
+    let simulation = &status["simulation"];
+    for (field, value) in [
+        ("ledger_too_new", true),
+        ("halted", true),
+        ("available", false),
+        ("reconciled", false),
+    ] {
+        assert_eq!(simulation[field], value, "{field}");
+    }
+    assert!(status["production"].get("ledger_too_new").is_none());
+
+    let (key, device_id, _) = device();
+    let resume = ResumeGrant {
+        environment: Environment::Simulation,
+        expected_state_sha256: simulation["halt_sha256"].as_str().unwrap().into(),
+    };
+    for request in [
+        BrokerRequest::Open {
+            request: Box::new(market("2")),
+        },
+        BrokerRequest::Followup {
+            request: Box::new(reply("3", Action::CloseAll)),
+        },
+        BrokerRequest::Release {
+            request: Box::new(release_request(None)),
+        },
+        BrokerRequest::Resume {
+            signed: sign(&key, device_id, resume, whole_now()),
+        },
+        BrokerRequest::Trade {
+            strategy_id: strategy(),
+            environment: Environment::Simulation,
+            message_id: "1".to_string().try_into().unwrap(),
+            followup_id: None,
+        },
+    ] {
+        let kind = request.kind();
+        let refused = json!({"error": {"code": "ledger_too_new"}});
+        assert_eq!(ask(request).await, refused, "{kind}");
+    }
+    let halt = BrokerRequest::Halt {
+        flatten: true,
+        environment: Some(Environment::Simulation),
+    };
+    let halted = ask(halt).await["ok"]["simulation"].clone();
+    let expected =
+        json!({"halted": true, "flatten_pending": true, "persisted": true, "ledger_too_new": true});
+    assert_eq!(halted, expected);
+    for _ in 0..3 {
+        broker.pass(Environment::Simulation).await;
+        broker.cancel_unwanted(Environment::Simulation).await;
+    }
+    let status = ask(BrokerRequest::Status {}).await["ok"]["simulation"].clone();
+    assert_eq!(
+        (&status["flatten_pending"], &status["reconciled"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    {
+        let fake = rig.fake.lock().unwrap();
+        assert_eq!((&fake.positions, fake.log.len()), (&held, calls));
+    }
+
+    // The newer one knows what `hedges` means; here that is this one again.
+    fs::write(&path, &ours).unwrap();
+    let broker = Arc::into_inner(broker).unwrap();
+    rig.client = broker.clients.simulation.unwrap();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!rig.desk.ledger_too_new && rig.desk.halted.is_up());
+    assert!(rig.trade().is_open() && rig.trade().status().protected);
+    // The flatten that the older one could not carry out.
+    let trade = rig.until_closed().await;
+    assert_eq!(trade.message_id.as_str(), "1");
+    assert!(rig.fake().positions.is_empty());
+}
+
+#[tokio::test]
+async fn fields_of_a_newer_broker_that_only_inform_are_left_out() {
+    let mut rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let read = |path: &Path| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    let mut newer = read(&path);
+    newer["trades"][0]["colour"] = "red".into();
+    newer["trades"][0]["legs"][0]["venue"] = "x".into();
+    fs::write(&path, newer.to_string()).unwrap();
+
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(rig.desk.ledger().had_newer_fields() && !rig.desk.halted.is_up());
+    assert_eq!(read(&path.with_extension("json.newer")), newer);
+    rig.passes(1).await;
+    assert!(rig.trade().status().protected);
+    let close = reply("2", Action::CloseAll);
+    assert_eq!(rig.applied(&close).await, []);
+    rig.until_closed().await;
+    assert!(read(&path)["trades"][0].get("colour").is_none());
+    assert!(!load(rig.dir.path()).1.ledger().had_newer_fields());
+    assert_eq!(read(&path.with_extension("json.newer")), newer);
+}
+
+/// Only what says so itself is too new: the rest starts empty.
+#[tokio::test]
+async fn a_damaged_ledger_does_not_count_as_too_new() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (place, value, too_new) in [
+        ("/schema_version", json!(2), true),
+        ("/schema_version", json!(0), false),
+        ("/schema_version", json!("2"), false),
+        ("/requires", json!(["hedges"]), true),
+        ("/requires", json!([ENDED_BY_OWNER, "hedges"]), true),
+        ("/requires", json!("hedges"), false),
+        ("/requires", json!([""]), false),
+        ("/requires", json!([7]), false),
+        ("/trades/0/phase", json!("hedging"), true),
+        ("/trades/0/phase", json!(""), false),
+        ("/trades/0/phase", json!("op\u{0}n"), false),
+        ("/trades/0/phase", Value::Null, false),
+        ("/trades/0/legs/0/state", json!("parked"), true),
+        ("/trades/0/legs/0/state", json!(3), false),
+        ("/trades/0/issue", json!("hedge_failed"), true),
+        ("/trades/0/remaining", json!("-1"), false),
+        ("/trades/0/stop_loss", json!("low"), false),
+        ("/trades/0/legs", json!([]), false),
+        ("/trades", json!({}), false),
+        ("/disabled", json!({"alpha": "hedge_failed"}), true),
+    ] {
+        let mut raw = good.clone();
+        *raw.pointer_mut(place).unwrap() = value.clone();
+        let written = raw.to_string();
+        fs::write(&path, &written).unwrap();
+        let (_, desk) = load(rig.dir.path());
+        let ledger = desk.ledger();
+        let what = format!("{place} {value}");
+        assert!(desk.halted.is_up(), "{what}");
+        assert_eq!(ledger.is_too_new(), too_new, "{what}");
+        assert_eq!(ledger.was_reset(), !too_new, "{what}");
+        let kept = fs::read_to_string(&path).unwrap() == written;
+        assert_eq!(kept, too_new, "{what}");
+    }
+    // Cut off halfway, or not JSON at all.
+    let text = good.to_string();
+    for raw in [&text[..text.len() / 2], "", "null", "[]"] {
+        fs::write(&path, raw).unwrap();
+        let (_, desk) = load(rig.dir.path());
+        assert!(desk.ledger().was_reset() && !desk.ledger_too_new, "{raw}");
+    }
+}
+
 #[tokio::test]
 async fn no_order_goes_out_when_the_ledger_cannot_be_written() {
     if unsafe { libc::geteuid() } == 0 {
@@ -3925,6 +4123,10 @@ async fn the_owner_ends_a_stuck_trade() {
     assert!(done.released && done.refusals.is_empty(), "{done:?}");
     assert_eq!(rig.fake().log.len(), sent, "only reads");
 
+    // An older broker would misread it.
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let written: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(written["requires"], json!([ENDED_BY_OWNER]));
     // Also after a restart.
     (rig.store, rig.desk) = load(rig.dir.path());
     let trade = rig.trade();

@@ -326,6 +326,9 @@ pub enum BrokerError {
     CredentialsMissing,
     #[error("the exchange refused the API key for this environment")]
     CredentialsRefused,
+    /// See [`Issue::LedgerTooNew`].
+    #[error("the ledger of copied trades is from a newer broker; install that version again")]
+    LedgerTooNew,
     #[error("strategy is disabled")]
     StrategyDisabled,
     #[error("open trades are not reconciled with the exchange yet")]
@@ -375,6 +378,15 @@ pub enum Issue {
     /// empty and halted. Positions opened before are unknown to the broker
     /// and need the owner.
     LedgerReset,
+    /// An environment's ledger was written by a newer broker and has things
+    /// this one would misunderstand. The file is kept as it is. That
+    /// environment is halted and not `available`: nothing is opened, followed
+    /// or closed, and its trades are not listed. Open positions have only
+    /// their orders on WEEX until the newer version runs again.
+    LedgerTooNew,
+    /// An environment's ledger had fields of a newer broker that could be
+    /// left out. A copy of the file is next to it.
+    LedgerNewerFields,
     /// The last ledger write failed; that environment is halted.
     LedgerNotPersisted,
     /// The broker disabled a strategy itself: see
@@ -652,6 +664,10 @@ pub struct EnvironmentStatus {
     pub halt_persisted: bool,
     /// This environment's state was reset at start (see [`Issue::StateReset`]).
     pub reset: bool,
+    /// See [`Issue::LedgerTooNew`]: `trades` and `account` are then not those
+    /// of the ledger, and say nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_too_new: bool,
     /// The `expected_state_sha256` a `Resume` approval for this environment
     /// must carry.
     pub halt_sha256: String,
@@ -779,6 +795,10 @@ pub struct HaltState {
     /// may be unhalted. While it waits, a flatten that was already pending
     /// before this halt may be missing from `flatten_pending`.
     pub persisted: bool,
+    /// See [`Issue::LedgerTooNew`]: a flatten closes and cancels nothing until
+    /// the newer broker runs again. The owner has to do it on WEEX.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_too_new: bool,
 }
 
 /// Answer to [`BrokerRequest::Followup`].
