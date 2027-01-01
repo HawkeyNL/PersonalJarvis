@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use jarvis_api::copier::{broker::BrokerClient, config::Config, reader, worker};
+use jarvis_client_core::copier::{CopierApproval, CopierOperation};
 use jarvis_identity::surreal::account;
 use jarvis_signal_ingest::{EventKind, Message, Snowflake};
 use jarvis_signal_template::Action;
 use time::Duration;
 
 use super::*;
+
+mod e2e;
 
 #[derive(Default)]
 struct Ledger {
@@ -188,6 +191,20 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (broker, ledger) = ledger_broker(dir.path());
+        let rig = Self::with(dir, broker, ledger, config("SXAUTUSDT")).await?;
+        rig.follow_channel().await;
+        Ok(rig)
+    }
+
+    /// Core with a broker, and a channel with a draft of this config.
+    async fn with(
+        dir: tempfile::TempDir,
+        broker: BrokerClient,
+        ledger: Shared,
+        mut document: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let db = Surreal::new::<Ws>(env::var("JARVIS_SURREAL_TEST_ENDPOINT")?).await?;
         db.signin(Root {
             username: env::var("JARVIS_SURREAL_TEST_USER")?,
@@ -197,9 +214,7 @@ impl Rig {
         let ns = format!("copier_worker_{}", Uuid::now_v7().simple());
         jarvis_store::testing::use_scratch(&db, ns, "core").await?;
         jarvis_store::apply_baseline_schema(&db).await?;
-        let dir = tempfile::tempdir()?;
         let (ingest, copier) = real_ingest(dir.path());
-        let (broker, ledger) = ledger_broker(dir.path());
         let (copier, broker) = (Arc::new(copier), Arc::new(broker));
         let mut on = state(db.clone(), None).await;
         on.copier = Some(copier.clone());
@@ -218,7 +233,6 @@ impl Rig {
         let (token, _) = enroll_login(&app, &signing).await;
 
         // The approved config has a contract in production too.
-        let mut document = config("SXAUTUSDT");
         document["symbols"]["production"] = json!({"XAUUSD": "XAUTUSDT"});
         // A follow-up is the whole message, so this one allows for an entry in
         // the words of another version.
@@ -249,7 +263,7 @@ impl Rig {
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())?;
         let me = json_body(app.clone().oneshot(me).await?).await;
-        let rig = Self {
+        Ok(Self {
             _dir: dir,
             db,
             app,
@@ -263,11 +277,14 @@ impl Rig {
             ingest,
             notifier,
             pushes,
-        };
-        assert_eq!(rig.approve().await.0, StatusCode::OK);
+        })
+    }
+
+    /// Approve the draft.
+    async fn follow_channel(&self) {
+        assert_eq!(self.approve().await.0, StatusCode::OK);
         // A message counts only when it was surely posted after the approval.
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-        Ok(rig)
     }
 
     async fn approve(&self) -> (StatusCode, Value) {
@@ -276,28 +293,33 @@ impl Rig {
 
     /// Approve a version, seen while `active` was the active document.
     async fn approve_as(&self, version: u32, document: &str, active: &[u8]) -> (StatusCode, Value) {
+        let signed = self.signed(ConfigOperation::new(
+            "11".into(),
+            version,
+            document.as_bytes(),
+            hex::encode(sha2::Sha256::digest(active)),
+        ));
+        self.call(("POST", "/channels/11/approve"), Some(signed))
+            .await
+    }
+
+    /// An operation as the owner's device approves it.
+    fn signed<O: CopierOperation>(&self, operation: O) -> Value {
         let id = |key: &str| -> Uuid { self.me[key].as_str().unwrap().parse().unwrap() };
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let approval = CopierConfigApproval {
+        let approval = CopierApproval {
             request_id: Uuid::now_v7(),
             nonce_hex: hex::encode(rand::random::<[u8; 32]>()),
             user_id: id("user_id"),
             device_id: id("device_id"),
             issued_at: now,
             expires_at: now + 120,
-            operation: ConfigOperation::new(
-                "11".into(),
-                version,
-                document.as_bytes(),
-                hex::encode(sha2::Sha256::digest(active)),
-            ),
+            operation,
         };
         let signature = self.signing.sign(&approval.message().unwrap());
-        let signed = approval
+        approval
             .signed_request(&hex::encode(signature.to_bytes()))
-            .unwrap();
-        self.call(("POST", "/channels/11/approve"), Some(signed))
-            .await
+            .unwrap()
     }
 
     async fn stop(&self) -> (StatusCode, Value) {

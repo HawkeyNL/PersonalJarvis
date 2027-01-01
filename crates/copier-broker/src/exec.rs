@@ -2199,4 +2199,6 @@ fn covered(trade: &CopiedTrade, orders: &[AlgoOrder], trigger: Decimal) -> Decim
 }
 
 #[cfg(test)]
+mod fake;
+#[cfg(test)]
 mod tests;
