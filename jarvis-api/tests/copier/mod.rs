@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 mod broker;
+mod worker;
 
 const BASE: &str = "/v1/trading/copier";
 const SECRET_TEXT: &str = "buy gold sl 2400 tp 2500";

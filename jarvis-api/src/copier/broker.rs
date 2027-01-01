@@ -1,17 +1,20 @@
 //! Client for the local `jarvis-copier-broker`, which holds the WEEX keys and
 //! the limits. One connection per request over its peer-uid checked socket.
 //!
-//! [`Request`] is everything Core can send: reads, a halt, and the two
-//! requests an owner device signs. There is no order and no follow-up in it.
+//! [`Request`] is everything Core can send: reads, a halt, the two requests an
+//! owner device signs, an entry, which only the worker makes, and one
+//! follow-up: the cancel of resting entries after a stop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use jarvis_copier_protocol::{
-    BrokerError, Environment, HaltReply, HaltState, MandateGrant, MandateReply, Reply, ResumeGrant,
-    StatusReply, StrategyId, StrategyStatus, SymbolsReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    BrokerError, Environment, FollowupReply, FollowupRequest, HaltReply, HaltState, Link,
+    MandateGrant, MandateReply, MessageId, OpenReply, OpenRequest, Reply, ResumeGrant, StatusReply,
+    StrategyId, StrategyStatus, SymbolsReply, TradeReply, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
 };
+use jarvis_signal_template::Action;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -22,9 +25,15 @@ use tokio::time::{sleep, timeout, Instant};
 
 /// Above the 10 s the broker gives each request here, so it answers first.
 const ANSWER_LIMIT: Duration = Duration::from_secs(12);
+/// Above the 45 s the broker gives an order or a follow-up.
+const ORDER_ANSWER_LIMIT: Duration = Duration::from_secs(50);
+/// To connect and hand over an order.
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(1);
 /// For a free slot; nothing is sent without one.
 const SLOT_WAIT: Duration = Duration::from_secs(5);
-/// Connections for everything but a halt, of the 8 the broker gives Core.
+/// Connections for reads and signed requests, of the 8 the broker gives Core.
+/// Halts take none of these, nor do orders and follow-ups: the worker has at
+/// most one of each at a time.
 const SLOTS: usize = 2;
 /// A request that timed out may still hold its connection slot in the broker,
 /// so ours stays taken too.
@@ -66,6 +75,48 @@ enum Request<'a> {
     Symbols {
         environment: Environment,
     },
+    Trade {
+        strategy_id: &'a StrategyId,
+        environment: Environment,
+        message_id: &'a MessageId,
+    },
+    Open {
+        request: &'a OpenRequest,
+    },
+    Followup {
+        request: &'a FollowupRequest,
+    },
+}
+
+/// The one follow-up Core sends. `Link::Delete` lets the broker carry out
+/// nothing but a cancel, which leaves the position and its exits alone.
+fn stop_cancel(
+    strategy_id: StrategyId,
+    environment: Environment,
+    target_message_id: MessageId,
+    id: MessageId,
+    posted_at_ms: u64,
+) -> FollowupRequest {
+    FollowupRequest {
+        strategy_id,
+        environment,
+        message_id: id,
+        posted_at_ms,
+        target_message_id,
+        link: Link::Delete,
+        actions: vec![Action::Cancel],
+    }
+}
+
+/// The answer to an order that was handed over.
+pub struct OpenAnswer(UnixStream);
+
+impl OpenAnswer {
+    pub async fn wait(self) -> Result<OpenReply, BrokerFailure> {
+        timeout(ORDER_ANSWER_LIMIT, receive(self.0))
+            .await
+            .unwrap_or(Err(BrokerFailure::TimedOut))
+    }
 }
 
 type Listed = Option<(Instant, Vec<String>)>;
@@ -159,17 +210,60 @@ impl BrokerClient {
         Ok(symbols)
     }
 
+    /// What became of an entry, from the broker's ledger.
+    pub async fn trade(
+        &self,
+        strategy_id: &StrategyId,
+        environment: Environment,
+        message_id: &MessageId,
+    ) -> Result<TradeReply, BrokerFailure> {
+        self.call(&Request::Trade {
+            strategy_id,
+            environment,
+            message_id,
+        })
+        .await
+    }
+
+    /// Hand over an order. Short, because the caller holds the gate; the
+    /// answer is waited for without it. Only after
+    /// [`BrokerFailure::Unreachable`] was surely nothing sent.
+    pub async fn open(&self, request: &OpenRequest) -> Result<OpenAnswer, BrokerFailure> {
+        // Simulation only, also if a caller forgets.
+        if request.environment != Environment::Simulation {
+            return Err(BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled));
+        }
+        let line = to_line(&Request::Open { request })?;
+        timeout(HAND_OVER_LIMIT, send(&self.socket, self.uid, &line))
+            .await
+            .unwrap_or(Err(BrokerFailure::Unknown))
+            .map(OpenAnswer)
+    }
+
+    /// Cancel the resting entries of one trade, after a stop. Safe to repeat
+    /// with the same `id`.
+    pub async fn cancel_entries(
+        &self,
+        strategy_id: StrategyId,
+        environment: Environment,
+        target: MessageId,
+        id: MessageId,
+        posted_at_ms: u64,
+    ) -> Result<FollowupReply, BrokerFailure> {
+        let request = stop_cancel(strategy_id, environment, target, id, posted_at_ms);
+        let line = to_line(&Request::Followup { request: &request })?;
+        timeout(ORDER_ANSWER_LIMIT, async {
+            receive(send(&self.socket, self.uid, &line).await?).await
+        })
+        .await
+        .unwrap_or(Err(BrokerFailure::TimedOut))
+    }
+
     async fn call<T>(&self, request: &Request<'_>) -> Result<T, BrokerFailure>
     where
         T: DeserializeOwned + Send + 'static,
     {
-        let invalid = BrokerFailure::Refused(BrokerError::InvalidRequest);
-        let mut line = serde_json::to_vec(request).map_err(|_| invalid)?;
-        // A relayed request could hold a line break between its fields.
-        if line.contains(&b'\n') || line.len() >= MAX_REQUEST_BYTES {
-            return Err(invalid);
-        }
-        line.push(b'\n');
+        let line = to_line(request)?;
         let slot = match request {
             Request::Halt { .. } => None,
             _ => match timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await {
@@ -182,7 +276,8 @@ impl BrokerClient {
         // Goes on when the caller is gone: a halt must arrive, and the slot is
         // in use until the broker is done.
         tokio::spawn(async move {
-            let result = timeout(ANSWER_LIMIT, exchange(socket, uid, line))
+            let exchange = async { receive(send(&socket, uid, &line).await?).await };
+            let result = timeout(ANSWER_LIMIT, exchange)
                 .await
                 .unwrap_or(Err(BrokerFailure::TimedOut));
             let stuck = result.as_ref().err() == Some(&BrokerFailure::TimedOut);
@@ -219,18 +314,29 @@ fn confirm<T>(confirmed: bool, reply: T) -> Result<T, BrokerFailure> {
     }
 }
 
-async fn exchange<T: DeserializeOwned>(
-    socket: PathBuf,
-    uid: u32,
-    line: Vec<u8>,
-) -> Result<T, BrokerFailure> {
+fn to_line(request: &Request<'_>) -> Result<Vec<u8>, BrokerFailure> {
+    let invalid = BrokerFailure::Refused(BrokerError::InvalidRequest);
+    let mut line = serde_json::to_vec(request).map_err(|_| invalid)?;
+    // A relayed request could hold a line break between its fields.
+    if line.contains(&b'\n') || line.len() >= MAX_REQUEST_BYTES {
+        return Err(invalid);
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+async fn send(socket: &Path, uid: u32, line: &[u8]) -> Result<UnixStream, BrokerFailure> {
     let unreachable = |_| BrokerFailure::Unreachable;
     let mut stream = UnixStream::connect(socket).await.map_err(unreachable)?;
     if stream.peer_cred().map_err(unreachable)?.uid() != uid {
         return Err(BrokerFailure::Unreachable);
     }
     // A busy broker may answer and close before it reads the request.
-    let _ = stream.write_all(&line).await;
+    let _ = stream.write_all(line).await;
+    Ok(stream)
+}
+
+async fn receive<T: DeserializeOwned>(stream: UnixStream) -> Result<T, BrokerFailure> {
     let mut reply = Vec::new();
     BufReader::new(stream.take(MAX_REPLY_BYTES as u64))
         .read_until(b'\n', &mut reply)
@@ -302,10 +408,10 @@ mod tests {
         (Arc::new(BrokerClient::new(socket, own_uid())), received)
     }
 
-    /// Every request Core can make is one the broker knows, and none of them
-    /// places or manages an order. A new one has to be added here.
+    /// Every request Core can make is one the broker knows, and the only
+    /// follow-up is a cancel. A new one has to be added here.
     #[test]
-    fn no_request_opens_or_follows_up() {
+    fn every_request_is_known_and_the_only_followup_cancels() {
         let signed = |operation: Value| {
             serde_json::value::to_raw_value(&json!({
                 "request_id": uuid::Uuid::nil(), "nonce_hex": "ab",
@@ -324,7 +430,25 @@ mod tests {
             ),
         }));
         let strategy_id = &StrategyId::try_from("dc-11".to_string()).unwrap();
+        let message = |id: &str| MessageId::try_from(id.to_string()).unwrap();
+        let (message_id, strategy) = (&message("21"), strategy_id.clone());
+        let order = serde_json::from_value(json!({
+            "strategy_id": "dc-11", "environment": environment, "message_id": "21",
+            "posted_at_ms": 1, "intent": {
+                "instrument": "XAUTUSDT", "side": "buy", "entry": "market",
+                "sl": "2400", "tps": ["2500"],
+            },
+        }));
+        let order: OpenRequest = order.unwrap();
+        let cancel = stop_cancel(strategy, environment, message("21"), message("stop_1"), 2);
         let requests = [
+            Request::Trade {
+                strategy_id,
+                environment,
+                message_id,
+            },
+            Request::Open { request: &order },
+            Request::Followup { request: &cancel },
             Request::Status {},
             Request::Halt {
                 flatten: true,
@@ -346,14 +470,17 @@ mod tests {
                 Request::SetMandate { .. } => "set_mandate",
                 Request::Mandate { .. } => "mandate",
                 Request::Symbols { .. } => "symbols",
+                Request::Trade { .. } => "trade",
+                Request::Open { .. } => "open",
+                Request::Followup { .. } => "followup",
             };
             let line = serde_json::to_string(request).unwrap();
             let read: BrokerRequest = serde_json::from_str(&line).unwrap();
             assert_eq!(read.kind(), kind);
-            assert!(!matches!(
-                read,
-                BrokerRequest::Open { .. } | BrokerRequest::Followup { .. }
-            ));
+            if let BrokerRequest::Followup { request } = read {
+                assert_eq!(request.actions, [Action::Cancel]);
+                assert_eq!(request.link, Link::Delete);
+            }
         }
     }
 
@@ -410,6 +537,28 @@ mod tests {
         let failure = other.halt(None, true).await.unwrap_err();
         assert_eq!(failure, BrokerFailure::Unreachable);
         assert_eq!(received.recv().await.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_order_for_production_never_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut received) = broker(dir.path());
+        let order = |environment: &str| -> OpenRequest {
+            serde_json::from_value(json!({
+                "strategy_id": "dc-11", "environment": environment, "message_id": "21",
+                "posted_at_ms": 1, "intent": {
+                    "instrument": "XAUTUSDT", "side": "buy", "entry": "market",
+                    "sl": "2400", "tps": ["2500"],
+                },
+            }))
+            .unwrap()
+        };
+        let refused = client.open(&order("production")).await.err();
+        let off = BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled);
+        assert_eq!(refused, Some(off));
+        assert!(client.open(&order("simulation")).await.is_ok());
+        // The first thing that arrives is the second order.
+        assert!(received.recv().await.unwrap().contains("simulation"));
     }
 
     #[tokio::test]

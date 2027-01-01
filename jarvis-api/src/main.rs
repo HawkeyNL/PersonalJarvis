@@ -821,6 +821,14 @@ async fn main() -> anyhow::Result<()> {
             state.ibkr_status.clone(),
         );
     }
+    if let (Some(copier), Some(broker)) = (&state.copier, &state.copier_broker) {
+        jarvis_api::copier::worker::start(
+            state.db.clone(),
+            copier.clone(),
+            broker.clone(),
+            state.notifier.clone(),
+        );
+    }
     if let Some(copier) = &state.copier {
         jarvis_api::copier::reader::start(state.db.clone(), copier.clone());
     }

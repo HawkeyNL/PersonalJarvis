@@ -1,6 +1,6 @@
 //! The one reader of the ingest stream. It keeps the ingest's channel list
-//! equal to the active channels and records what each message was read as. It
-//! sends nothing anywhere: no order follows from a recorded signal here.
+//! equal to the active channels, records what each message was read as, and
+//! queues its entry for the worker, if there is one.
 //!
 //! The cursor moves only after an event is recorded. On any failure the reader
 //! reconnects from the saved cursor, so an event can come twice but is never
@@ -21,7 +21,8 @@ use uuid::Uuid;
 
 use super::config::{ApprovalError, ApprovedConfig};
 use super::ingest::{Event, EventKind, Followed, IngestError, Streamed, WireGap};
-use super::store::{self, CopierStoreError, Cursor, Gap, Signal};
+use super::store::{self, CopierStoreError, Cursor, Gap, Signal, Waiting};
+use super::worker::{self, Entry};
 use super::{link, Copier};
 
 /// For the database work of one step.
@@ -37,7 +38,7 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 const MAX_FAILURES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ReadError {
+pub(super) enum ReadError {
     Ingest(IngestError),
     /// The kind of error, never a value.
     Database(String),
@@ -80,7 +81,7 @@ pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(reader.run())
 }
 
-async fn bounded<T, E: Into<ReadError>>(
+pub(super) async fn bounded<T, E: Into<ReadError>>(
     work: impl Future<Output = Result<T, E>>,
 ) -> Result<T, ReadError> {
     match timeout(DB_TIMEOUT, work).await {
@@ -90,7 +91,9 @@ async fn bounded<T, E: Into<ReadError>>(
 }
 
 /// A panic is a failure like any other, so the reader goes on after it.
-async fn caught<T>(work: impl Future<Output = Result<T, ReadError>>) -> Result<T, ReadError> {
+pub(super) async fn caught<T>(
+    work: impl Future<Output = Result<T, ReadError>>,
+) -> Result<T, ReadError> {
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|cx| {
         let poll = AssertUnwindSafe(|| work.as_mut().poll(cx));
@@ -100,7 +103,7 @@ async fn caught<T>(work: impl Future<Output = Result<T, ReadError>>) -> Result<T
 }
 
 /// Whether `error` differs from the one logged last, which it then is.
-fn is_news(logged: &mut Option<ReadError>, error: &ReadError) -> bool {
+pub(super) fn is_news(logged: &mut Option<ReadError>, error: &ReadError) -> bool {
     let news = logged.as_ref() != Some(error);
     *logged = Some(error.clone());
     news
@@ -125,6 +128,7 @@ impl Reader {
         loop {
             let started = Instant::now();
             let Err(error) = caught(self.follow()).await;
+            self.copier.set_caught_up(false);
             if started.elapsed() > MAX_WAIT {
                 wait = MIN_WAIT;
                 logged = None;
@@ -157,12 +161,14 @@ impl Reader {
                     last_gap_seq: 0,
                     last_gap_at: later(stored.as_ref()),
                 };
+                self.drop_waiting(Waiting::All, "gap").await?;
                 bounded(store::save_cursor(&self.db, &cursor)).await?;
                 cursor
             }
         };
         tracing::info!("the copier reads signals");
         loop {
+            copier.set_caught_up(cursor.seq + 1 >= stream.next_seq);
             tokio::select! {
                 line = stream.next() => match line? {
                     Streamed::Event(event) => self.event(&mut cursor, event).await?,
@@ -231,6 +237,7 @@ impl Reader {
         match gap.only_in() {
             Some(channel) => self.channel_gap(cursor, channel, gap.seq).await?,
             None => {
+                self.drop_waiting(Waiting::All, "gap").await?;
                 cursor.last_gap_seq = gap.seq;
                 cursor.last_gap_at = later(Some(cursor));
             }
@@ -245,12 +252,19 @@ impl Reader {
         channel_id: &str,
         seq: u64,
     ) -> Result<(), ReadError> {
+        let waiting = Waiting::Channel(channel_id);
+        self.drop_waiting(waiting, "gap").await?;
         let gap = Gap {
             instance_id: cursor.instance_id,
             seq,
             at: OffsetDateTime::now_utc(),
         };
         bounded(store::save_gap(&self.db, channel_id, &gap)).await
+    }
+
+    /// Give up entries that were not sent yet: a newer message may say so.
+    async fn drop_waiting(&self, which: Waiting<'_>, reason: &str) -> Result<(), ReadError> {
+        bounded(store::skip_waiting(&self.db, which, reason)).await
     }
 
     async fn event(&mut self, cursor: &mut Cursor, event: Event) -> Result<(), ReadError> {
@@ -279,17 +293,41 @@ impl Reader {
         bounded(store::save_cursor(&self.db, cursor)).await
     }
 
-    /// Record what the message says. One that should have been read but was
-    /// not leaves a gap in its channel.
+    /// Record what the message says, and queue its entry. A change of a
+    /// message takes the place of what was queued for it.
     async fn record(&self, cursor: &Cursor, event: Event) -> Result<(), ReadError> {
+        let message_id = event.message.message_id.clone();
+        let (kind, backfilled) = (event.kind, event.backfilled);
+        let entry = self.read(cursor, event).await?;
+        match entry {
+            // Fetched later, so an edit or a deletion before it may be missing.
+            Some(entry) if !backfilled => Ok(worker::queue(&self.db, &self.copier, entry).await?),
+            _ if kind == EventKind::Create && !backfilled => Ok(()),
+            _ => {
+                let reason = match kind {
+                    EventKind::Delete => "deleted",
+                    _ => "superseded",
+                };
+                let waiting = Waiting::Message(&message_id);
+                self.drop_waiting(waiting, reason).await
+            }
+        }
+    }
+
+    /// Store the signal in a message, and return it when it is an entry. One
+    /// that should have been read but was not leaves a gap in its channel.
+    async fn read(&self, cursor: &Cursor, event: Event) -> Result<Option<Entry>, ReadError> {
         // A signal stays the last one after it is deleted: a follow-up then
         // finds a trade that is gone, not an older one.
         if event.kind == EventKind::Delete {
-            return Ok(());
+            return Ok(None);
         }
         let mut message = event.message;
         let channel_id = message.channel_id.clone();
-        let unread = || self.channel_gap(cursor, &channel_id, event.seq);
+        let unread = || async {
+            let saved = self.channel_gap(cursor, &channel_id, event.seq);
+            saved.await.map(|()| None)
+        };
         // ponytail: verified and compiled again for every message, a few
         // milliseconds. A cache may only ever hold the compiled template,
         // never the check.
@@ -305,7 +343,7 @@ impl Reader {
             // A partial edit. An allowed author's message is stored already,
             // or it is from before a gap.
             let known = store::signal(&self.db, &message.message_id).await?;
-            let Some(known) = known else { return Ok(()) };
+            let Some(known) = known else { return Ok(None) };
             message.author_id = Some(known.signal.author_id);
         }
         let Some(mut message) = message.checked() else {
@@ -313,7 +351,7 @@ impl Reader {
         };
         let outcome = link::read(config.config().template(), &mut message);
         if outcome == Outcome::Skipped(SkipReason::AuthorNotAllowed) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(posted_at) = from_ms(message.created_at_ms) else {
             return unread().await;
@@ -334,6 +372,18 @@ impl Reader {
                 Err(none) => reason = Some(none.code().to_owned()),
             }
         }
+        let edited_at = message.edited_at_ms.and_then(from_ms);
+        let entry = match &outcome {
+            Outcome::Entry(intent) => Some(Entry {
+                message_id: message.message_id.clone(),
+                channel_id: channel_id.clone(),
+                posted_at,
+                edited_at,
+                config_version: config.version(),
+                intent: intent.clone(),
+            }),
+            _ => None,
+        };
         let signal = Signal {
             id: message.message_id,
             channel_id,
@@ -341,7 +391,7 @@ impl Reader {
             seq: event.seq,
             instance_id: cursor.instance_id,
             posted_at,
-            edited_at: message.edited_at_ms.and_then(from_ms),
+            edited_at,
             received_at: OffsetDateTime::now_utc(),
             backfilled: event.backfilled,
             signal_like: link::is_signal_like(&outcome),
@@ -350,7 +400,8 @@ impl Reader {
             target_message_id: target,
             config_version: config.version(),
         };
-        Ok(store::record_signal(&self.db, &signal).await?)
+        store::record_signal(&self.db, &signal).await?;
+        Ok(entry)
     }
 }
 

@@ -65,6 +65,24 @@ pub enum NotifyEvent {
     UnlockRequested(DeviceInfo),
     /// A scheduled job has something for the owner.
     JobResult(JobResult),
+    /// Something about a copied trade the owner has to look at.
+    Copier(CopierAlert),
+}
+
+/// Fixed texts without a name, amount or message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CopierAlert {
+    /// The broker does not confirm that the entry orders of a stopped channel
+    /// are gone.
+    StopUnconfirmed,
+    /// A trade is no longer in the broker's ledger.
+    TradeGone,
+    /// It cannot be found out what became of an entry.
+    OutcomeLost,
+    /// The broker has a trade that Core did not send.
+    UnknownTrade,
+    /// The broker does not answer while trades are open.
+    BrokerSilent,
 }
 
 /// What a scheduled job's push says (docs/SCHEDULED_JOBS.md).
@@ -113,6 +131,12 @@ impl NotifyEvent {
             Self::JobResult(JobResult::Disk(_)) => "disk",
             Self::JobResult(JobResult::Created { .. }) => "job_created",
             Self::JobResult(JobResult::HealthUrgent(_)) => "health",
+            // Each on its own, so one never hides another.
+            Self::Copier(CopierAlert::StopUnconfirmed) => "copier_stop",
+            Self::Copier(CopierAlert::TradeGone) => "copier_gone",
+            Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
+            Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
+            Self::Copier(CopierAlert::BrokerSilent) => "copier_silent",
         }
     }
 
@@ -207,6 +231,27 @@ impl NotifyEvent {
                     clean(schedule, MAX_REMINDER_CHARS, "")
                 ),
             ),
+            Self::Copier(alert) => (
+                "Signal copier needs you",
+                match alert {
+                    CopierAlert::StopUnconfirmed => {
+                        "A channel was stopped, but it is not confirmed that its entry orders are gone. Check them on the exchange."
+                    }
+                    CopierAlert::TradeGone => {
+                        "The broker no longer knows a copied trade. Check on the exchange whether it is still open."
+                    }
+                    CopierAlert::OutcomeLost => {
+                        "It is not known whether an entry was opened. Check the exchange for a position."
+                    }
+                    CopierAlert::UnknownTrade => {
+                        "The broker has a copied trade that Jarvis does not know. Check it on the exchange."
+                    }
+                    CopierAlert::BrokerSilent => {
+                        "The copier broker has not answered for 5 minutes while copied trades may be open."
+                    }
+                }
+                .to_string(),
+            ),
             Self::JobResult(JobResult::HealthUrgent(count)) => (
                 "Jarvis",
                 format!(
@@ -220,7 +265,10 @@ impl NotifyEvent {
     fn priority(&self) -> &'static str {
         match self {
             Self::BudgetNinetyPercent | Self::JobResult(_) => "default",
-            Self::PairingRequested(_) | Self::PairingAgain | Self::UnlockRequested(_) => "high",
+            Self::PairingRequested(_)
+            | Self::PairingAgain
+            | Self::UnlockRequested(_)
+            | Self::Copier(_) => "high",
         }
     }
 
@@ -232,7 +280,7 @@ impl NotifyEvent {
             Self::JobResult(JobResult::Prompt | JobResult::Created { .. }) => "mag",
             Self::JobResult(JobResult::Reminder { .. }) => "bell",
             Self::JobResult(JobResult::Disk(_)) => "floppy_disk",
-            Self::JobResult(JobResult::HealthUrgent(_)) => "warning",
+            Self::JobResult(JobResult::HealthUrgent(_)) | Self::Copier(_) => "warning",
         }
     }
 
@@ -243,6 +291,8 @@ impl NotifyEvent {
             Self::PairingRequested(_) | Self::PairingAgain => "jarvis://approvals/pairing",
             Self::UnlockRequested(_) => "jarvis://approvals/unlock",
             Self::JobResult(_) => "jarvis://jobs",
+            // ponytail: no page yet. Point it at the copier's once the app has one.
+            Self::Copier(_) => "jarvis://jobs",
         }
     }
 }
