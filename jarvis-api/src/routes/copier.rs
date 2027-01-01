@@ -479,11 +479,14 @@ pub(crate) async fn approve(
         drop(gate);
         let (event, version) = ("copier.config.approve", req.version());
         audit(&state, &authed, event, "stop_pending", &id, version).await;
-        return Err(error(
+        let (status, Json(mut body)) = error(
             StatusCode::CONFLICT,
             "the last stop is not finished: the broker has not confirmed that every entry order \
              of this channel is gone. Try again when the status no longer lists the stop",
-        ));
+        );
+        // The app tells it from the other refusals by this.
+        body["code"] = "stop_pending".into();
+        return Err((status, Json(body)));
     }
     let approved = config::approve(
         &state.db,

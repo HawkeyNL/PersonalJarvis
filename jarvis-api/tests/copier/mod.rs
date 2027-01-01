@@ -375,7 +375,10 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     let restart = || call(&trading, &token, approve, Some(again.clone()));
     let (status, body) = restart().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("last stop"));
+    // The app knows it by the code, and before that by how the text starts.
+    assert_eq!(body["code"], "stop_pending");
+    let text = body["error"].as_str().unwrap();
+    assert!(text.starts_with("the last stop is not finished"), "{text}");
     let (_, stopped) = call(&trading, &token, stop, None).await;
     assert_eq!(stopped["status"], "inactive");
     assert_eq!(

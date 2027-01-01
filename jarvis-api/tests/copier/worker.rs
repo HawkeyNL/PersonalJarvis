@@ -702,6 +702,7 @@ async fn a_stop_and_a_revocation_confirm_only_what_is_true(
         }
     );
     assert_eq!(approved.0, StatusCode::CONFLICT, "{}", approved.1);
+    assert_eq!(approved.1["code"], Value::Null);
     assert_eq!(stopped.0, StatusCode::OK);
     assert_eq!(active().await, None);
 
