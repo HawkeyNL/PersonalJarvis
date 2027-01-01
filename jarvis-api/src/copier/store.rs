@@ -766,7 +766,7 @@ pub async fn signals(
 ///
 /// A new row replaces what is still pending of an earlier text of the message.
 /// None is added when an earlier text was sent: a message opens at most one
-/// trade.
+/// trade. That text is then not sent again, see [`mark_unsent`].
 pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
     let mut response = db
         .query(
@@ -776,6 +776,9 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                UPDATE copier_dispatches SET result = 'skipped', reason = 'superseded', \
                  updated_at = time::now() WHERE message_id = $d.message_id \
                  AND environment = $d.environment AND result = 'pending' RETURN NONE; \
+               UPDATE copier_dispatches SET reason = 'superseded', updated_at = time::now() \
+                 WHERE message_id = $d.message_id AND environment = $d.environment \
+                 AND result = 'outcome_unknown' RETURN NONE; \
                IF array::len((SELECT VALUE result FROM copier_dispatches \
                  WHERE message_id = $d.message_id AND environment = $d.environment \
                  AND result != 'skipped' LIMIT 1)) = 0 { \
@@ -833,10 +836,11 @@ pub async fn mark_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bo
 }
 
 /// The attempt is known to have ended without a trade, so the entry may be
-/// sent again.
+/// sent again, unless it was given up meanwhile.
 pub async fn mark_unsent(db: &Database, id: &str) -> Result<bool> {
     let unknown = "result = 'outcome_unknown'";
-    change(db, id, "result = 'pending'", unknown, json!({})).await
+    let set = "result = IF reason = NONE THEN 'pending' ELSE 'skipped' END";
+    change(db, id, set, unknown, json!({})).await
 }
 
 /// Give up an entry that did not leave.
@@ -861,7 +865,8 @@ pub enum Waiting<'a> {
     All,
 }
 
-/// Give up entries that did not leave.
+/// Give up entries that did not leave. One that is on its way may still open,
+/// but is not sent again.
 pub async fn skip_waiting(db: &Database, which: Waiting<'_>, reason: &str) -> Result<()> {
     let (condition, value) = match which {
         Waiting::Message(id) => ("message_id = $value", json!(id)),
@@ -873,7 +878,9 @@ pub async fn skip_waiting(db: &Database, which: Waiting<'_>, reason: &str) -> Re
         db,
         &format!(
             "UPDATE copier_dispatches SET result = 'skipped', reason = $reason, \
-             updated_at = time::now() WHERE result = 'pending' AND {condition} RETURN NONE"
+             updated_at = time::now() WHERE result = 'pending' AND {condition} RETURN NONE; \
+             UPDATE copier_dispatches SET reason = $reason, updated_at = time::now() \
+             WHERE result = 'outcome_unknown' AND {condition} RETURN NONE"
         ),
         json!({"value": value, "reason": reason}),
     )
@@ -1876,9 +1883,17 @@ mod tests {
         skip_waiting(&db, Waiting::Message("1"), "deleted").await?;
         assert!(!add_entry(&db, &add("1-e6")).await?);
         assert_eq!(state("1-e6").await, None);
-        assert_eq!(state("1-e5").await, is(OUTCOME_UNKNOWN, ""));
-        // The broker was busy, so it may be sent again.
+        // That one is on its way, and is not sent again when it opens nothing.
+        assert_eq!(state("1-e5").await, is(OUTCOME_UNKNOWN, "superseded"));
         assert!(mark_unsent(&db, id).await?);
+        assert_eq!(state("1-e5").await, is("skipped", "superseded"));
+        assert!(!mark_sent(&db, id, now).await?);
+        // Without a change it may be, after the broker was busy.
+        let id = "simulation:1-e7";
+        assert!(add_entry(&db, &add("1-e7")).await?);
+        assert!(mark_sent(&db, id, now).await?);
+        assert!(mark_unsent(&db, id).await?);
+        assert_eq!(state("1-e7").await, is(PENDING, ""));
         assert!(mark_sent(&db, id, now).await?);
 
         // The first outcome stays.
