@@ -1281,7 +1281,7 @@ async fn account_migration_preserves_legacy_state_and_rejects_unknown_schema(
         other_dispatch.replace("config_version = 2, ", ""),
         followup.into(),
         other_followup.replace("simulation:24", "simulation:24-x1"),
-        other_followup.replace("target_message_id = '21', ", ""),
+        other_followup.replace("target_message_id = '21'", "target_message_id = 'gold'"),
         other_followup.replace("'reply'", "'guess'"),
         other_followup.replace("link =", "notified_at = 'yes', link ="),
         other_followup.replace("'pending'", "'Close gold now!'"),

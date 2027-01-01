@@ -89,6 +89,32 @@ pub enum CopierAlert {
     UnknownTrade,
     /// The broker does not answer while trades are open.
     BrokerSilent,
+    /// An instruction about a trade was not carried out, or not surely.
+    Followup(FollowupAlert),
+}
+
+/// Why, in fixed texts like those of [`CopierAlert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FollowupAlert {
+    Late,
+    /// It is not known which trade it is about, or that one is not open.
+    NoTrade,
+    /// An entry was edited into an instruction.
+    EditedEntry,
+    /// Two versions of the channel's settings read it differently.
+    Versions,
+    /// The settings its trade was opened with do not count any more.
+    SettingsRefused,
+    /// Not a reply, while the channel has more than one open trade.
+    NotUnique,
+    /// The broker left a part out.
+    LeftOut,
+    /// It was edited after the first text was carried out.
+    EditIgnored,
+    Unconfirmed,
+    Failed,
+    /// Not seen at all, perhaps.
+    Missed,
 }
 
 /// What a scheduled job's push says (docs/SCHEDULED_JOBS.md).
@@ -146,6 +172,19 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
             Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
             Self::Copier(CopierAlert::BrokerSilent) => "copier_silent",
+            Self::Copier(CopierAlert::Followup(alert)) => match alert {
+                FollowupAlert::Late => "copier_followup_late",
+                FollowupAlert::NoTrade => "copier_followup_no_trade",
+                FollowupAlert::EditedEntry => "copier_followup_entry",
+                FollowupAlert::Versions => "copier_followup_versions",
+                FollowupAlert::SettingsRefused => "copier_followup_settings",
+                FollowupAlert::NotUnique => "copier_followup_not_unique",
+                FollowupAlert::LeftOut => "copier_followup_left_out",
+                FollowupAlert::EditIgnored => "copier_followup_edit",
+                FollowupAlert::Unconfirmed => "copier_followup_unconfirmed",
+                FollowupAlert::Failed => "copier_followup_failed",
+                FollowupAlert::Missed => "copier_followup_missed",
+            },
         }
     }
 
@@ -267,6 +306,41 @@ impl NotifyEvent {
                     CopierAlert::BrokerSilent => {
                         "The copier broker has not answered for 5 minutes while copied trades may be open."
                     }
+                    CopierAlert::Followup(alert) => match alert {
+                        FollowupAlert::Late => {
+                            "An instruction about a copied trade came in too late and was not carried out. Check the open trades."
+                        }
+                        FollowupAlert::NoTrade => {
+                            "An instruction was not carried out, because it is not clear which open trade it is about. Check the open trades."
+                        }
+                        FollowupAlert::EditedEntry => {
+                            "An entry was edited into something else. That was not followed. Check the open trades."
+                        }
+                        FollowupAlert::Versions => {
+                            "An instruction was not carried out, because the settings of its channel have changed since the trade was opened. Check the open trades."
+                        }
+                        FollowupAlert::SettingsRefused => {
+                            "An instruction was not carried out, because the approval its trade was opened with no longer counts. Check the open trades."
+                        }
+                        FollowupAlert::NotUnique => {
+                            "An instruction was not carried out, because its channel has more than one open trade. Check the open trades."
+                        }
+                        FollowupAlert::LeftOut => {
+                            "The broker carried out an instruction about a copied trade only in part, or not at all. Check the trade."
+                        }
+                        FollowupAlert::EditIgnored => {
+                            "An instruction was edited after it was sent. The edit was not followed. Check the trade."
+                        }
+                        FollowupAlert::Unconfirmed => {
+                            "It is not confirmed that an instruction about a copied trade was carried out. Check the trade."
+                        }
+                        FollowupAlert::Failed => {
+                            "An instruction about a copied trade could not be carried out. Check the trade."
+                        }
+                        FollowupAlert::Missed => {
+                            "Messages of a copied channel may have been missed while a copied trade is open. Check the channel and the trade."
+                        }
+                    },
                 }
                 .to_string(),
             ),

@@ -101,11 +101,12 @@ DEFINE INDEX IF NOT EXISTS copier_dispatches_result ON copier_dispatches FIELDS 
 -- One follow-up of an entry, keyed like a dispatch, with `-d` for a deletion
 -- of the entry. Also one that is not sent. `actions` is exactly what the
 -- broker is asked, and `left_out` what it did not do, both typed JSON.
--- `notified_at` is when the owner was told of an outcome that needs it.
+-- A row without a target is never sent: it is not known which trade is meant.
+-- `notified_at` is when the owner was told of it, or needed not to be.
 DEFINE TABLE IF NOT EXISTS copier_followups SCHEMAFULL PERMISSIONS NONE;
 DEFINE FIELD id ON copier_followups TYPE string ASSERT record::id($value) = /^(simulation|production):[0-9]{1,20}(-e[0-9]{1,16}|-d)?$/;
 DEFINE FIELD message_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
-DEFINE FIELD target_message_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
+DEFINE FIELD target_message_id ON copier_followups TYPE option<string> ASSERT $value = NONE OR $value = /^[0-9]{1,20}$/;
 DEFINE FIELD channel_id ON copier_followups TYPE string ASSERT $value = /^[0-9]{1,20}$/;
 DEFINE FIELD environment ON copier_followups TYPE string ASSERT $value IN ['simulation', 'production'];
 DEFINE FIELD link ON copier_followups TYPE string ASSERT $value IN ['reply', 'last_signal', 'edit', 'delete'];
@@ -117,6 +118,7 @@ DEFINE FIELD left_out ON copier_followups TYPE option<string> ASSERT $value = NO
 DEFINE FIELD posted_at ON copier_followups TYPE datetime;
 DEFINE FIELD edited_at ON copier_followups TYPE option<datetime>;
 DEFINE FIELD t_added ON copier_followups TYPE datetime;
+DEFINE FIELD t_first_sent ON copier_followups TYPE option<datetime>;
 DEFINE FIELD t_sent ON copier_followups TYPE option<datetime>;
 DEFINE FIELD t_reply ON copier_followups TYPE option<datetime>;
 DEFINE FIELD notified_at ON copier_followups TYPE option<datetime>;
