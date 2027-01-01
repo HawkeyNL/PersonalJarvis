@@ -111,7 +111,7 @@ pub(super) struct WireMessage {
     reply_to: Option<String>,
     forwarded: bool,
     created_at_ms: i64,
-    edited_at_ms: Option<i64>,
+    pub(super) edited_at_ms: Option<i64>,
     has_attachments: Option<bool>,
 }
 
