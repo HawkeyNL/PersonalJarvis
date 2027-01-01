@@ -541,8 +541,14 @@ pub struct AccountBalance {
 /// Answer to [`BrokerRequest::Mandate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MandateReply {
-    /// `None` when the strategy has none in this environment.
+    /// `None` when the strategy has none in this environment. An expired or
+    /// disabled one is still returned; Status tells which it is.
     pub mandate: Option<Mandate>,
+    /// The `expected_state_sha256` that the next `SetMandate` approval for
+    /// this strategy must carry, from the same read as `mandate`. Without a
+    /// mandate it is the SHA-256 of nothing. It also changes when the
+    /// strategy is disabled, so it is not a hash of `mandate` alone.
+    pub mandate_sha256: String,
 }
 
 /// Answer to [`BrokerRequest::Trade`].
@@ -670,8 +676,8 @@ pub enum SkipReason {
 pub struct MandateGrant {
     pub strategy_id: StrategyId,
     pub mandate: Mandate,
-    /// The strategy's `mandate_sha256` from Status, or SHA-256 of nothing
-    /// for a new strategy.
+    /// The strategy's `mandate_sha256` from Status or [`MandateReply`], or
+    /// SHA-256 of nothing for a new strategy.
     pub expected_state_sha256: String,
 }
 
