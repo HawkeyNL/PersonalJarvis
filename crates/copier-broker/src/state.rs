@@ -396,6 +396,10 @@ impl EnvStore {
         }
     }
 
+    pub fn are_signers_unknown(&self) -> bool {
+        self.signers_unknown
+    }
+
     /// See [`Self::signers_unknown`].
     pub fn set_signers_unknown(&mut self) {
         self.signers_unknown = true;

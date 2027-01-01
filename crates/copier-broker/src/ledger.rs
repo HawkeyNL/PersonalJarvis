@@ -306,6 +306,16 @@ impl CopiedTrade {
             .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
     }
 
+    /// Whether the next pass has to read orders: one can still change, or the
+    /// position is gone and its exits are looked up.
+    pub fn needs_orders(&self) -> bool {
+        self.has_pending()
+            || self.exit_pending()
+            || self.phase == TradePhase::Closing
+            || self.absent_since_ms.is_some()
+            || !self.read_since_start
+    }
+
     fn closed_partly(&self) -> Decimal {
         self.exits.iter().map(|leg| leg.filled).sum()
     }

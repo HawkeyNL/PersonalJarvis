@@ -362,13 +362,17 @@ impl Broker {
         // Nobody watches an open trade without a client or with a key that WEEX
         // refuses for it.
         let watched = self.clients.any(|client| !client.is_watch_refused());
-        let attention = |ledger: &LedgerStore, watched: bool| {
+        // A trade that waits for no order is watched without them.
+        let orders = self.clients.any(|client| !client.is_order_read_refused());
+        let attention = |ledger: &LedgerStore, watched: bool, orders: bool| {
             let mut trades = ledger.ledger().trades.iter();
             trades.any(|trade| {
-                trade.has_appeared() || trade.is_open() && (trade.issue.is_some() || !watched)
+                let unwatched = !watched || !orders && trade.needs_orders();
+                trade.has_appeared() || trade.is_open() && (trade.issue.is_some() || unwatched)
             })
         };
-        if attention(&ledgers[0], watched.simulation) || attention(&ledgers[1], watched.production)
+        if attention(&ledgers[0], watched.simulation, orders.simulation)
+            || attention(&ledgers[1], watched.production, orders.production)
         {
             issues.push(Issue::TradeNeedsAttention);
         }

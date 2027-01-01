@@ -864,7 +864,7 @@ trades keep their stop-loss and are still followed. The status shows
 `signer_not_trusted` and you get one alert. Sign the limits again and resume
 with a trusted device to go on. When the list of keys is empty or cannot be read
 (`trusted_keys_missing`), the broker opens nothing and cancels waiting entries,
-but disables nothing. If only the restart
+but disables nothing. You get one alert when there are signed limits. If only the restart
 fails, the CLI says that the key change itself succeeded and prints
 systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
 Adding a key (`trust`, `approve`) does not restart it; the key is used

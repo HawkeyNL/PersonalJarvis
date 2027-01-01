@@ -290,6 +290,7 @@ fn error_codes() {
         CredentialsMissing = "credentials_missing",
         LedgerTooNew = "ledger_too_new",
         CredentialsRefused = "credentials_refused",
+        TrustedKeysMissing = "trusted_keys_missing",
         StrategyDisabled = "strategy_disabled",
         NotReconciled = "not_reconciled",
         ExchangeUnavailable = "exchange_unavailable",

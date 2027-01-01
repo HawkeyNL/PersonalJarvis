@@ -525,9 +525,15 @@ impl Trader<'_> {
     }
 
     async fn open_new(&self, request: &OpenRequest, key: &str) -> Result<CopiedTrade, Refused> {
-        let mandate = self
-            .mandate(&request.strategy_id)
-            .ok_or(BrokerError::StrategyDisabled)?;
+        let Some(mandate) = self.mandate(&request.strategy_id) else {
+            let mut store = lock(self.store);
+            let env = store.env_mut(self.desk.environment);
+            return Err(match env.are_signers_unknown() {
+                true => BrokerError::TrustedKeysMissing,
+                false => BrokerError::StrategyDisabled,
+            }
+            .into());
+        };
         if !self.desk.is_reconciled() {
             return Err(BrokerError::NotReconciled.into());
         }

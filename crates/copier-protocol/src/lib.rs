@@ -329,6 +329,9 @@ pub enum BrokerError {
     /// See [`Issue::LedgerTooNew`].
     #[error("the ledger of copied trades is from a newer broker; install that version again")]
     LedgerTooNew,
+    /// See [`Issue::TrustedKeysMissing`].
+    #[error("the broker has no usable list of trusted devices; nothing new is opened")]
+    TrustedKeysMissing,
     #[error("strategy is disabled")]
     StrategyDisabled,
     #[error("open trades are not reconciled with the exchange yet")]

@@ -96,6 +96,9 @@ pub enum CopierAlert {
     /// The limits of a channel or the last resume were signed by a device that
     /// the broker no longer trusts.
     SignerNotTrusted,
+    /// The broker has limits signed by the owner and no list of devices to
+    /// check them with.
+    TrustedKeysMissing,
     /// The broker could not use its state at its start, and is halted.
     StateReset,
     /// The exchange shows something of a trade that the owner ended by hand.
@@ -202,6 +205,7 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
             Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
             Self::Copier(CopierAlert::SignerNotTrusted) => "copier_signer",
+            Self::Copier(CopierAlert::TrustedKeysMissing) => "copier_keys",
             Self::Copier(CopierAlert::StateReset) => "copier_reset",
             Self::Copier(CopierAlert::AppearedAfterRelease) => "copier_appeared",
             Self::Copier(CopierAlert::CloseFailed) => "copier_close",
@@ -361,6 +365,9 @@ impl NotifyEvent {
                     }
                     CopierAlert::SignerNotTrusted => {
                         "A device that signed trading limits or a resume is no longer trusted. The copier opens nothing new on its signature. Open trades keep their stop-loss and are still followed. To go on, sign the limits again and resume."
+                    }
+                    CopierAlert::TrustedKeysMissing => {
+                        "The copier cannot read which devices are trusted, or none is. It opens nothing new. Open trades keep their stop-loss and are still followed. Trust your device on the Home Node and restart the copier broker."
                     }
                     CopierAlert::StateReset => {
                         "The copier was reset and is halted. A request to close everything may be lost. Check the open trades. To copy again, sign the limits and resume."
