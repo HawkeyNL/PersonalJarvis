@@ -331,8 +331,8 @@ impl Sender {
         };
         match timeout(WRITE_LIMIT, store::mark_followup_sent(db, id, now)).await {
             Ok(Ok(true)) => {}
-            // An edit or a deletion took its place.
-            Ok(Ok(false)) => return Ok(true),
+            // An edit or a deletion took its place, or is about to.
+            Ok(Ok(false)) => return Ok(false),
             // It may be written. Nothing was sent, which the broker confirms.
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Err(ReadError::Database("timeout".into())),

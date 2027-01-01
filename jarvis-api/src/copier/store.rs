@@ -1202,7 +1202,8 @@ pub async fn followup_target(db: &Database, message_id: &str) -> Result<Option<S
 
 /// The last step before a follow-up leaves. Also for a repeat, whatever became
 /// of the attempt before it: the broker carries out an id once. Not once it was
-/// given up. When this returns false nothing may be sent.
+/// given up, nor while the signal has a newer text. When this returns false
+/// nothing may be sent.
 pub async fn mark_followup_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bool> {
     change_in(
         db,
@@ -1210,7 +1211,9 @@ pub async fn mark_followup_sent(db: &Database, id: &str, at: OffsetDateTime) -> 
         id,
         "result = 'outcome_unknown', t_sent = <datetime>$at, \
          t_first_sent = t_first_sent ?? <datetime>$at",
-        "result IN ['pending', 'outcome_unknown'] AND reason = NONE AND target_message_id != NONE",
+        "result IN ['pending', 'outcome_unknown'] AND reason = NONE AND target_message_id != NONE \
+         AND (link = 'delete' OR type::record('copier_signals', message_id).edited_at \
+           IN [NONE, edited_at])",
         json!({"at": rfc3339(at)?}),
     )
     .await
@@ -2472,6 +2475,17 @@ mod tests {
         let mut open = open_followups(&db).await?;
         open.retain(|row| row.request.message_id == "13");
         assert_eq!(open, [edited]);
+        // Not sent any more once a newer text is known, also before that one
+        // has its own row.
+        let id = "simulation:13-e5";
+        assert!(mark_followup_sent(&db, id, now).await?);
+        assert!(mark_followup_unsent(&db, id, now).await?);
+        let newer = Signal {
+            edited_at: Some(now + Duration::seconds(1)),
+            ..fetched
+        };
+        record_signal(&db, &newer).await?;
+        assert!(!mark_followup_sent(&db, id, now).await?);
         skip_followups(&db, "13", "deleted").await?;
         // A deletion has no time, and is never the older text.
         let deletion = NewFollowup {
