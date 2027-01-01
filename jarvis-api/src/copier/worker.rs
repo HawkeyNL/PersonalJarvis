@@ -210,7 +210,10 @@ fn is_passing(failure: BrokerFailure) -> bool {
     match failure {
         BrokerFailure::Refused(error) => matches!(
             error,
-            BrokerError::Busy | BrokerError::NotReconciled | BrokerError::ExchangeUnavailable
+            BrokerError::Busy
+                | BrokerError::NotReconciled
+                | BrokerError::ExchangeUnavailable
+                | BrokerError::StateUnavailable
         ),
         _ => true,
     }
@@ -271,7 +274,7 @@ impl Desk {
                 Ok(Look::Running) | Err(_) => return Ok(false),
                 Ok(Look::Found(trade)) => self.found(row, &trade, asked).await?,
                 Ok(Look::NotOpened) if row.id == own => {
-                    bounded(store::mark_unsent(&self.db, own)).await?;
+                    bounded(store::mark_unsent(&self.db, own, row.t_sent)).await?;
                 }
                 // The keeper's, which also tells the owner.
                 Ok(Look::NotOpened | Look::Lost) => {}
@@ -331,10 +334,15 @@ impl Desk {
             Ok(OpenReply::Accepted { trade }) => ("accepted", None, Some(trade)),
             Ok(OpenReply::Duplicate { trade }) => ("duplicate", None, Some(trade)),
             Ok(OpenReply::Rejected { reason }) => ("rejected", Some(code(reason)), None),
-            // The broker may be at it. It is asked before the next try.
-            Err(BrokerFailure::TimedOut | BrokerFailure::Unknown) => return Next::Again,
+            // The broker may be at it, or failed halfway with orders sent. It
+            // is asked before the next try.
+            Err(
+                BrokerFailure::TimedOut
+                | BrokerFailure::Unknown
+                | BrokerFailure::Refused(BrokerError::StateUnavailable),
+            ) => return Next::Again,
             Err(failure) if is_passing(failure) => {
-                let _ = bounded(store::mark_unsent(&self.db, &id)).await;
+                let _ = bounded(store::mark_unsent(&self.db, &id, now)).await;
                 return Next::Again;
             }
             Err(BrokerFailure::Refused(error)) => ("failed", Some(code(error)), None),

@@ -836,11 +836,17 @@ pub async fn mark_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bo
 }
 
 /// The attempt is known to have ended without a trade, so the entry may be
-/// sent again, unless it was given up meanwhile.
-pub async fn mark_unsent(db: &Database, id: &str) -> Result<bool> {
-    let unknown = "result = 'outcome_unknown'";
-    let set = "result = IF reason = NONE THEN 'pending' ELSE 'skipped' END";
-    change(db, id, set, unknown, json!({})).await
+/// sent again, unless it was given up meanwhile. `sent` names the attempt:
+/// what is known about one says nothing about a later one.
+pub async fn mark_unsent(db: &Database, id: &str, sent: OffsetDateTime) -> Result<bool> {
+    change(
+        db,
+        id,
+        "result = IF reason = NONE THEN 'pending' ELSE 'skipped' END",
+        "result = 'outcome_unknown' AND t_sent = <datetime>$sent",
+        json!({"sent": rfc3339(sent)?}),
+    )
+    .await
 }
 
 /// Give up an entry that did not leave.
@@ -1886,14 +1892,16 @@ mod tests {
         assert_eq!(state("1-e6").await, None);
         // That one is on its way, and is not sent again when it opens nothing.
         assert_eq!(state("1-e5").await, is(OUTCOME_UNKNOWN, "superseded"));
-        assert!(mark_unsent(&db, id).await?);
+        assert!(mark_unsent(&db, id, now).await?);
         assert_eq!(state("1-e5").await, is("skipped", "superseded"));
         assert!(!mark_sent(&db, id, now).await?);
         // Without a change it may be, after the broker was busy.
         let id = "simulation:1-e7";
         assert!(add_entry(&db, &add("1-e7")).await?);
         assert!(mark_sent(&db, id, now).await?);
-        assert!(mark_unsent(&db, id).await?);
+        let other = now - Duration::seconds(1);
+        assert!(!mark_unsent(&db, id, other).await?);
+        assert!(mark_unsent(&db, id, now).await?);
         assert_eq!(state("1-e7").await, is(PENDING, ""));
         assert!(mark_sent(&db, id, now).await?);
 
@@ -1912,7 +1920,7 @@ mod tests {
             trade: None,
         };
         assert!(!settle(&db, id, &failed, replied).await?);
-        assert!(!mark_unsent(&db, id).await?);
+        assert!(!mark_unsent(&db, id, now).await?);
         assert!(!mark_sent(&db, id, now).await?);
         // An answer asked for before the reply came in is old news.
         let earlier = replied - Duration::seconds(1);

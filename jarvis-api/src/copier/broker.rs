@@ -229,6 +229,10 @@ impl BrokerClient {
     /// answer is waited for without it. Only after
     /// [`BrokerFailure::Unreachable`] was surely nothing sent.
     pub async fn open(&self, request: &OpenRequest) -> Result<OpenAnswer, BrokerFailure> {
+        // Simulation only, also if a caller forgets.
+        if request.environment != Environment::Simulation {
+            return Err(BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled));
+        }
         let line = to_line(&Request::Open { request })?;
         timeout(HAND_OVER_LIMIT, send(&self.socket, self.uid, &line))
             .await
@@ -533,6 +537,28 @@ mod tests {
         let failure = other.halt(None, true).await.unwrap_err();
         assert_eq!(failure, BrokerFailure::Unreachable);
         assert_eq!(received.recv().await.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_order_for_production_never_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut received) = broker(dir.path());
+        let order = |environment: &str| -> OpenRequest {
+            serde_json::from_value(json!({
+                "strategy_id": "dc-11", "environment": environment, "message_id": "21",
+                "posted_at_ms": 1, "intent": {
+                    "instrument": "XAUTUSDT", "side": "buy", "entry": "market",
+                    "sl": "2400", "tps": ["2500"],
+                },
+            }))
+            .unwrap()
+        };
+        let refused = client.open(&order("production")).await.err();
+        let off = BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled);
+        assert_eq!(refused, Some(off));
+        assert!(client.open(&order("simulation")).await.is_ok());
+        // The first thing that arrives is the second order.
+        assert!(received.recv().await.unwrap().contains("simulation"));
     }
 
     #[tokio::test]

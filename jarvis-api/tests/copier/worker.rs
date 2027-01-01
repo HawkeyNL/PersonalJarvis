@@ -22,6 +22,8 @@ struct Ledger {
     failing: BTreeMap<String, &'static str>,
     /// Opens that go on after their error.
     running: BTreeSet<String>,
+    /// From when on the ledger is complete.
+    since_ms: u64,
 }
 
 type Shared = Arc<Mutex<Ledger>>;
@@ -73,7 +75,7 @@ async fn answer(ledger: Shared, request: Value) -> Value {
         "trade" => {
             let (ledger, id) = (ledger.lock().unwrap(), id(&request));
             json!({"ok": {
-                "trade": ledger.trades.get(&id), "ledger_since_ms": 0, "followup_handled": false,
+                "trade": ledger.trades.get(&id), "ledger_since_ms": ledger.since_ms, "followup_handled": false,
                 "running": ledger.held.contains(&id) || ledger.running.contains(&id),
             }})
         }
@@ -128,7 +130,14 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     let mut on = state(db.clone(), None).await;
     on.copier = Some(copier.clone());
     on.copier_broker = Some(broker.clone());
-    let notifier = on.notifier.clone();
+    let (notifier, mut publishes) = crate::account::ntfy_mock().await?;
+    let pushes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let keep = pushes.clone();
+    tokio::spawn(async move {
+        while let Some(push) = publishes.recv().await {
+            keep.lock().unwrap().push(push);
+        }
+    });
     let app = build_router(on);
     let signing = SigningKey::from_bytes(&rand::random());
     let (token, _) = enroll_login(&app, &signing).await;
@@ -294,6 +303,20 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     assert_eq!(edited["intent"]["sl"], "2410");
     assert_eq!(edited["edited_at_ms"], edited_at);
 
+    // An error after the orders were sent, and a timeout of an order that never
+    // opened. Only the second one is sent again, once.
+    {
+        let mut ledger = ledger.lock().unwrap();
+        ledger.failing.insert("51".into(), "state_unavailable");
+        ledger.trades.insert("51".into(), trade("51"));
+        ledger.failing.insert("52".into(), "timeout");
+    }
+    post(51);
+    becomes("51", "accepted", "").await;
+    post(52);
+    becomes("52", "accepted", "").await;
+    assert_eq!(opened()[3..], ["51", "52", "52"]);
+
     // A busy broker gets it again. One whose answer was lost is asked first,
     // and the trade it opened after all is found.
     {
@@ -309,7 +332,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     post(47);
     becomes("47", "pending", "").await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    assert_eq!(opened(), ["41", "42", "43", "45", "45", "46"]);
+    assert_eq!(opened()[6..], ["45", "45", "46"]);
     hold("47");
     {
         let mut ledger = ledger.lock().unwrap();
@@ -350,7 +373,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
             .map(|r| r["target_message_id"].as_str().unwrap().to_owned())
             .collect()
     };
-    let open = ["36", "41", "42", "43", "45", "46"].map(String::from);
+    let open = ["36", "41", "42", "43", "45", "46", "51", "52"].map(String::from);
     eventually("the open trades are cancelled", || async {
         (targets() == BTreeSet::from(open.clone())).then_some(())
     })
@@ -364,7 +387,7 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     becomes("48", "skipped", "stopped").await;
     let sent = cancels();
     let ids: BTreeSet<_> = sent.iter().map(|r| r["message_id"].to_string()).collect();
-    assert_eq!((sent.len(), ids.len()), (7, 7));
+    assert_eq!((sent.len(), ids.len()), (9, 9));
     for cancel in &sent {
         assert_eq!(cancel["link"], "delete");
         assert_eq!(cancel["actions"], json!(["cancel"]));
@@ -380,6 +403,36 @@ async fn entries_are_sent_once_and_a_stop_cancels_what_rests(
     ledger.lock().unwrap().trades.remove("41");
     copier.channels_changed();
     becomes("41", "gone_from_ledger", "").await;
+
+    // The answer is lost, and the ledger was started again after the order left.
+    // It may have opened, so it is not sent again and the owner has to look.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    ledger
+        .lock()
+        .unwrap()
+        .failing
+        .insert("53".into(), "timeout");
+    ledger.lock().unwrap().since_ms = u64::MAX;
+    post(53);
+    const LOST: &str = "It is not known whether an entry was opened";
+    let told = || {
+        let pushes = pushes.lock().unwrap();
+        pushes.iter().filter(|text| text.contains(LOST)).count()
+    };
+    eventually("the owner hears of the lost entry", || async {
+        (told() == 1).then_some(())
+    })
+    .await;
+    for _ in 0..3 {
+        copier.channels_changed();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert_eq!(told(), 1);
+    assert_eq!(opened().iter().filter(|id| *id == "53").count(), 1);
+    becomes("53", "outcome_unknown", "").await;
+    let (_, stopped) = call(&app, &token, ("DELETE", "/channels/11"), None).await;
+    assert_eq!(stopped["simulation"]["entries_in_flight"], 1);
+    assert_eq!(approve().await.0, StatusCode::CONFLICT);
 
     // Nothing was ever sent for production, and no text was stored.
     let sent = ledger.lock().unwrap().sent.clone();
