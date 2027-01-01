@@ -929,6 +929,40 @@ approval used in the five minutes before the upgrade (or before a rollback to
 an earlier release) could be replayed once. That is not a regression: Core
 could already reset the old directory.
 
+### Emergency halt of the signal copier
+
+Use the app first. When Core or its database is down, halt the copier on the
+Home Node itself:
+
+```bash
+sudo jarvis copier halt                            # both accounts
+sudo jarvis copier halt --environment production   # only this one
+sudo jarvis copier halt --flatten                  # also close the positions
+```
+
+The command sends the halt straight to the copier broker's local socket, so it
+needs neither Core nor the database. From then on the broker sends no new
+entries and cancels the entry orders that still wait. Open positions keep their
+stop-loss. Only `--flatten` closes the copied positions, at the market price;
+positions you opened yourself stay open.
+
+It exits with 0 only when every account you asked for is halted and the halt is
+saved. Otherwise it says that the halt is not confirmed:
+
+- `NOT saved yet`: the broker has stopped trading but could not write the halt.
+  Run the command again, and do not restart the broker before it succeeds: a
+  restart could load the state from before the halt.
+- The broker cannot be reached, is busy or does not answer: run the command
+  again. If that keeps failing, stop the broker with
+  `sudo systemctl stop jarvis-copier-broker.service`. Nothing is copied then,
+  but orders and positions stay on WEEX as they are: check them there.
+
+With `--flatten` the command does not wait until the positions are closed.
+Check the result in the app or on WEEX.
+
+Nothing on the Home Node lifts a halt: an owner device must sign the resume in
+the app.
+
 ## Home Node development without replacing production
 
 Clone and build as the normal owner, never through `sudo cargo` or `sudo cargo

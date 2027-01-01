@@ -38,6 +38,7 @@ mod account_activation;
 mod admin_helpers;
 mod agent_tree;
 mod ai_accounts;
+mod copier;
 mod core_env;
 mod credential_setup;
 mod laya;
@@ -148,6 +149,11 @@ enum Commands {
     Memecoin {
         #[command(subcommand)]
         command: memecoin_profile::MemecoinCommand,
+    },
+    /// Signal copier: emergency halt without Core; see docs/JARVIS_ADMIN_CLI.md.
+    Copier {
+        #[command(subcommand)]
+        command: copier::CopierCommand,
     },
     /// Deterministic disk housekeeping; see docs/HOUSEKEEPING.md.
     Housekeeping {
@@ -631,6 +637,7 @@ fn run() -> Result<()> {
             }
             memecoin_profile::run(command)
         }
+        Commands::Copier { command } => copier::run(command, cli.json),
         Commands::Housekeeping { command } => {
             let mut helper = trusted_admin_helper_command(AdminHelper::Housekeeping)?;
             helper.args(housekeeping_arguments(&command, cli.json));
