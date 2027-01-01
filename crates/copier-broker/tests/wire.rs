@@ -208,6 +208,9 @@ fn replies() {
     same::<Reply<HaltReply>>(
         r#"{"ok":{"simulation":{"halted":true,"flatten_pending":true,"persisted":true},"production":{"halted":false,"flatten_pending":false,"persisted":false}}}"#,
     );
+    same::<HaltReply>(
+        r#"{"simulation":{"halted":true,"flatten_pending":true,"persisted":true,"ledger_too_new":true},"production":{"halted":true,"flatten_pending":false,"persisted":true}}"#,
+    );
     for json in [
         format!(r#"{{"result":"accepted","trade":{OPEN_TRADE}}}"#),
         format!(r#"{{"result":"duplicate","trade":{CLOSED_TRADE}}}"#),
@@ -285,6 +288,7 @@ fn error_codes() {
         StateUnavailable = "state_unavailable",
         FlattenPending = "flatten_pending",
         CredentialsMissing = "credentials_missing",
+        LedgerTooNew = "ledger_too_new",
         CredentialsRefused = "credentials_refused",
         StrategyDisabled = "strategy_disabled",
         NotReconciled = "not_reconciled",
@@ -356,6 +360,8 @@ fn other_codes() {
         HaltNotPersisted = "halt_not_persisted",
         ProductionMandatesWhileLiveDisabled = "production_mandates_while_live_disabled",
         LedgerReset = "ledger_reset",
+        LedgerTooNew = "ledger_too_new",
+        LedgerNewerFields = "ledger_newer_fields",
         LedgerNotPersisted = "ledger_not_persisted",
         StrategyAutoDisabled = "strategy_auto_disabled",
         TradeNeedsAttention = "trade_needs_attention",

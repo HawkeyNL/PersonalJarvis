@@ -306,7 +306,7 @@ fn environment_part(status: &EnvironmentStatus) -> Value {
     json!({
         "available": status.available, "credentials": status.credentials,
         "halted": status.halted, "flatten_pending": status.flatten_pending,
-        "halt_persisted": status.halt_persisted, "halt_sha256": status.halt_sha256,
+        "ledger_too_new": status.ledger_too_new, "halt_persisted": status.halt_persisted, "halt_sha256": status.halt_sha256,
         "reconciled": status.reconciled, "strategies": strategies,
         // Every open one comes first.
         "trades": status.trades.iter().take(TRADES_LISTED).collect::<Vec<_>>(),

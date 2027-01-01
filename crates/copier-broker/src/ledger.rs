@@ -25,7 +25,8 @@ use std::{
 use jarvis_copier_risk::{Environment, RiskState, Strategy, Trade};
 use jarvis_weex::{AlgoOrder, ClientOrderId, Order, OrderStatus, PositionSide, Side, Symbol};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     exec::clock_ms,
@@ -36,6 +37,8 @@ use crate::{
 };
 
 const SCHEMA_VERSION: u32 = 1;
+/// See [`Ledger::requires`]: such a trade may have no orders and no budget.
+pub(crate) const ENDED_BY_OWNER: &str = "ended_by_owner";
 const DAY_MS: u64 = 86_400_000;
 const WEEK_MS: u64 = 7 * DAY_MS;
 /// Closed trades stay in the ledger for the weekly limit and the longest
@@ -49,9 +52,16 @@ const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
 const STATUS_CLOSED: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Ledger {
+    /// Raised only when an older broker cannot even read `requires`.
     schema_version: u32,
+    /// Names of what this ledger has that an older broker would misunderstand:
+    /// one that does not know a name leaves the file alone. An unknown field
+    /// without a name is left out by an older broker. So a new field that is
+    /// not merely information needs a name in [`Self::required`], and so does
+    /// a new setting in `Strategy` or any other new form of an existing field.
+    #[serde(default)]
+    requires: Vec<String>,
     /// Every trade of a signal sent after this is in `trades`. Moves forward
     /// when a trade goes to the archive. A ledger from before this field
     /// cannot tell whether it was ever reset, so it starts now.
@@ -64,7 +74,6 @@ pub struct Ledger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CopiedTrade {
     pub strategy_id: StrategyId,
     pub message_id: MessageId,
@@ -170,7 +179,6 @@ pub enum Tp1 {
 
 /// One entry order or partial close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Leg {
     pub client_order_id: String,
     pub price: Decimal,
@@ -207,7 +215,6 @@ pub enum LegState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TakeProfit {
     pub client_algo_id: String,
     pub trigger_price: Decimal,
@@ -630,10 +637,20 @@ impl Ledger {
     fn empty() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            requires: Vec::new(),
             complete_since_ms: clock_ms(),
             trades: Vec::new(),
             disabled: BTreeMap::new(),
         }
+    }
+
+    /// The names for what is in it now.
+    fn required(&self) -> Vec<String> {
+        let ended = self.trades.iter().any(|t| t.ended_by_owner.is_some());
+        ended
+            .then(|| ENDED_BY_OWNER.to_owned())
+            .into_iter()
+            .collect()
     }
 
     fn is_valid(&self) -> bool {
@@ -757,11 +774,88 @@ impl Ledger {
     }
 }
 
+/// What a ledger file turned out to be.
+enum Found {
+    /// The flag: it had more than this broker knows, which was left out.
+    Known(Ledger, bool),
+    TooNew,
+    Damaged,
+}
+
+/// Too new is only what says so in a form that this broker knows: a higher
+/// version, a name in `requires`, or a new word where a fixed set is used.
+/// Everything else that cannot be read is damaged.
+fn read(raw: &Value) -> Found {
+    let Some(version) = raw["schema_version"].as_u64() else {
+        return Found::Damaged;
+    };
+    if version > SCHEMA_VERSION.into() {
+        return Found::TooNew;
+    }
+    let requires = raw.get("requires").map_or(&[][..], |names| {
+        names.as_array().map_or(&[Value::Null][..], Vec::as_slice)
+    });
+    if !requires.iter().all(is_word) {
+        return Found::Damaged;
+    }
+    if requires.iter().any(|name| name != ENDED_BY_OWNER) || has_new_word(raw) {
+        return Found::TooNew;
+    }
+    let ledger = Ledger::deserialize(raw).ok().filter(Ledger::is_valid);
+    match ledger.and_then(|ledger| Some((serde_json::to_value(&ledger).ok()?, ledger))) {
+        Some((known, ledger)) => Found::Known(ledger, has_more(raw, &known)),
+        None => Found::Damaged,
+    }
+}
+
+fn is_word(value: &Value) -> bool {
+    value.as_str().is_some_and(|word| {
+        let snake = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        !word.is_empty() && word.bytes().all(snake)
+    })
+}
+
+fn has_new_word(raw: &Value) -> bool {
+    fn is_new<T: DeserializeOwned>(value: &Value) -> bool {
+        is_word(value) && T::deserialize(value).is_err()
+    }
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let disabled = raw["disabled"].as_object();
+    disabled.is_some_and(|all| all.values().any(is_new::<AutoDisable>))
+        || list(&raw["trades"]).iter().any(|trade| {
+            is_new::<TradePhase>(&trade["phase"])
+                || is_new::<TradeIssue>(&trade["issue"])
+                || is_new::<Tp1>(&trade["tp1"])
+                || is_new::<ReleaseProof>(&trade["ended_by_owner"])
+                || ["legs", "exits"].iter().any(|legs| {
+                    let legs = list(&trade[legs]);
+                    legs.iter().any(|leg| is_new::<LegState>(&leg["state"]))
+                })
+        })
+}
+
+/// Whether `raw` has a field that `known`, read from it, lacks.
+fn has_more(raw: &Value, known: &Value) -> bool {
+    match (raw, known) {
+        (Value::Object(raw), Value::Object(known)) => raw.iter().any(|(name, value)| {
+            let known = known.get(name);
+            known.is_none_or(|known| has_more(value, known))
+        }),
+        (Value::Array(raw), Value::Array(known)) => raw
+            .iter()
+            .zip(known)
+            .any(|(raw, known)| has_more(raw, known)),
+        _ => false,
+    }
+}
+
 pub struct LedgerStore {
     dir: PathBuf,
     environment: Environment,
     ledger: Ledger,
     reset: bool,
+    too_new: bool,
+    newer_fields: bool,
     unpersisted: bool,
 }
 
@@ -770,9 +864,10 @@ pub fn ledger_file(environment: Environment) -> String {
 }
 
 impl LedgerStore {
-    /// A missing or corrupt ledger is replaced by an empty one, but only
+    /// A missing or damaged ledger is replaced by an empty one, but only
     /// after `halt` succeeded: an empty ledger next to an environment that is
-    /// not halted would hide the open trades.
+    /// not halted would hide the open trades. One that is too new stays as it
+    /// is, also after `halt`, and is never written.
     pub fn open(
         dir: &Path,
         owner_uid: u32,
@@ -780,11 +875,24 @@ impl LedgerStore {
         halt: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Self> {
         let name = ledger_file(environment);
-        let loaded = load::<Ledger>(dir, &name, owner_uid).filter(Ledger::is_valid);
-        let reset = loaded.is_none();
-        let ledger = match loaded {
-            Some(ledger) => ledger,
-            None => {
+        let raw = load::<Value>(dir, &name, owner_uid);
+        let found = raw.as_ref().map_or(Found::Damaged, read);
+        let too_new = matches!(found, Found::TooNew);
+        let newer_fields = matches!(found, Found::Known(_, true));
+        let reset = matches!(found, Found::Damaged);
+        if newer_fields {
+            // The next write leaves them out.
+            tracing::warn!(file = name, "the ledger has fields of a newer broker");
+            write_atomic(dir, &format!("{name}.newer"), &serde_json::to_vec(&raw)?)?;
+        }
+        let ledger = match found {
+            Found::Known(ledger, _) => ledger,
+            Found::TooNew => {
+                tracing::error!(file = name, "the ledger is from a newer broker; halted");
+                halt()?;
+                Ledger::empty()
+            }
+            Found::Damaged => {
                 halt()?;
                 set_aside(dir, &name);
                 let empty = Ledger::empty();
@@ -797,6 +905,8 @@ impl LedgerStore {
             environment,
             ledger,
             reset,
+            too_new,
+            newer_fields,
             unpersisted: false,
         })
     }
@@ -807,6 +917,16 @@ impl LedgerStore {
 
     pub fn was_reset(&self) -> bool {
         self.reset
+    }
+
+    /// The file is from a newer broker. [`Self::ledger`] is then empty, which
+    /// says nothing about the trades.
+    pub fn is_too_new(&self) -> bool {
+        self.too_new
+    }
+
+    pub fn had_newer_fields(&self) -> bool {
+        self.newer_fields
     }
 
     pub fn is_persisted(&self) -> bool {
@@ -826,7 +946,11 @@ impl LedgerStore {
     /// Change the ledger and write it. The change holds in memory even when
     /// the write fails: it describes orders that may exist.
     pub fn update<R>(&mut self, change: impl FnOnce(&mut Ledger) -> R) -> Result<R, BrokerError> {
+        if self.too_new {
+            return Err(BrokerError::LedgerTooNew);
+        }
         let result = change(&mut self.ledger);
+        self.ledger.requires = self.ledger.required();
         let written = serde_json::to_vec(&self.ledger)
             .map_err(io::Error::other)
             .and_then(|bytes| {

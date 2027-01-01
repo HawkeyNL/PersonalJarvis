@@ -249,6 +249,7 @@ impl HaltSwitch {
             halted: bits & Self::UP != 0,
             flatten_pending: bits & Self::FLATTEN != 0,
             persisted: bits & Self::UNSAVED == 0,
+            ledger_too_new: false,
         }
     }
 
@@ -506,6 +507,7 @@ impl EnvStore {
             halted: self.state.halt.halted || raised.halted,
             flatten_pending: self.state.halt.flatten_pending || raised.flatten_pending,
             persisted: !self.halt_unpersisted && raised.persisted,
+            ledger_too_new: false,
         }
     }
 
@@ -1046,6 +1048,7 @@ mod tests {
             halted: true,
             flatten_pending: true,
             persisted: false,
+            ledger_too_new: false,
         };
         assert_eq!(store.halt_state(), unsaved);
         // Also when the halt comes during the write of the Resume.
@@ -1085,7 +1088,8 @@ mod tests {
             HaltState {
                 halted: true,
                 flatten_pending: false,
-                persisted: false
+                persisted: false,
+                ledger_too_new: false,
             }
         );
         assert!(store.state().halt.halted);
