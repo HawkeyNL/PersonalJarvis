@@ -67,6 +67,11 @@ struct Fake {
     /// The stop triggers just before the conditional orders are next read,
     /// and WEEX then refuses another one.
     stop_out: bool,
+    /// With `stop_out`: only half the position is sold, and WEEX refuses one
+    /// stop.
+    half_out: bool,
+    /// The conditional orders cannot be read once a stop was sent.
+    blind_after_stop: bool,
     /// Balance rows instead of 10000 USDT, and how often they were read.
     balance: Option<Value>,
     balance_reads: u32,
@@ -353,7 +358,11 @@ impl Fake {
             ("GET", "openAlgoOrders") => {
                 if std::mem::take(&mut self.stop_out) {
                     self.algos.retain(|o| o["orderType"] != "STOP_MARKET");
-                    self.exit(self.positions[0].0, d("49000"));
+                    if self.half_out {
+                        self.reduce(self.positions[0].2 / d("2"), "");
+                    } else {
+                        self.exit(self.positions[0].0, d("49000"));
+                    }
                     self.reject_stops = true;
                 }
                 let shown = |o: &&Value| {
@@ -387,11 +396,15 @@ impl Fake {
             ("POST", "order") => self.place(body),
             ("POST", "placeTpSlOrder") => {
                 if self.reject_stops && body["planType"] == "STOP_LOSS" {
+                    self.reject_stops = !self.half_out;
                     return (400, REJECTED.into());
                 }
                 if self.rate_limits > 0 && body["planType"] == "STOP_LOSS" {
                     self.rate_limits -= 1;
                     return (429, String::new());
+                }
+                if self.blind_after_stop && body["planType"] == "STOP_LOSS" {
+                    self.fail.push("openAlgoOrders");
                 }
                 self.conditionals.push(body.clone());
                 let quantity = d(body["quantity"].as_str().unwrap());
@@ -2597,6 +2610,92 @@ async fn a_stop_that_triggers_between_two_reads_is_not_missing() {
 }
 
 #[tokio::test]
+async fn what_a_stop_leaves_between_two_reads_gets_one_at_once() {
+    let rig = Rig::new(|_| {}).await;
+    let opened = rig.accepted(&market("1")).await.remaining;
+    (rig.fake().stop_out, rig.fake().half_out) = (true, true);
+    rig.passes(1).await;
+    let trade = rig.trade();
+    assert!(trade.remaining < opened && trade.issue.is_none());
+    assert_eq!(rig.fake().stops(), [(d("49000"), trade.remaining)]);
+    assert_eq!(rig.fake().positions[0].2, trade.remaining);
+    assert!(trade.status().protected && rig.enabled());
+    assert_eq!(rig.count("POST closePositions"), 0);
+}
+
+#[tokio::test]
+async fn a_stop_that_was_sent_is_looked_for_until_it_is_seen() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    let stop = |sl: &str| Action::UpdateSl(d(sl));
+    assert_eq!(rig.applied(&reply("2", stop("49400"))).await, []);
+    assert!(rig.trade().stop_loss == d("49400") && !rig.trade().late_stop);
+
+    // Sent, and then the list cannot be read before the trade is closed.
+    rig.fake().blind_after_stop = true;
+    let _ = rig.follow(&reply("3", stop("49500"))).await;
+    assert!(rig.trade().late_stop);
+    rig.fake().hide_moved_stops = true;
+    rig.fake().fail.clear();
+    rig.halt(true);
+    rig.until_closed().await;
+    rig.fake().hide_moved_stops = false;
+    assert!(!rig.fake().algos.is_empty());
+    tokio::time::sleep(TIMING.gone).await;
+    rig.passes(2).await;
+    assert!(rig.fake().algos.is_empty() && !rig.trade().late_stop);
+}
+
+#[tokio::test]
+async fn a_halted_partial_close_does_not_hold_up_a_stop_move() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&market("1")).await;
+    rig.fake().price = d("50400");
+    rig.fake().fail = vec!["order/history"];
+    rig.halt(false);
+    let half = Action::ClosePartial(d("50"));
+    let both = followup("2", Link::Reply, &[half, Action::MoveSlToEntry]);
+    let halted = SkipReason::Risk(Reject::Halted);
+    assert_eq!(rig.applied(&both).await, [(half, halted)]);
+    assert!(rig.trade().stop_loss > d("49000"));
+}
+
+#[tokio::test]
+async fn an_empty_ledger_does_not_claim_that_nothing_opened() {
+    let mut rig = Rig::new(|_| {}).await;
+    let since = |rig: &Rig| rig.desk.ledger().ledger().complete_since_ms();
+    let first = since(&rig);
+    let opened = rig.accepted(&market("1")).await.opened_at_ms;
+    assert!(first <= opened);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert_eq!(since(&rig), first);
+
+    // From before the field: it may have been reset at any time.
+    let path = rig.dir.path().join(ledger_file(Environment::Simulation));
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored.as_object_mut().unwrap().remove("complete_since_ms");
+    fs::write(&path, stored.to_string()).unwrap();
+    let before = clock_ms();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(since(&rig) >= before && !rig.desk.ledger().was_reset());
+    assert_eq!(rig.trade().key(), "alpha:1");
+
+    // Lost, with the position still there. A later restart knows nothing of
+    // the reset, but the time stays.
+    fs::write(&path, "{").unwrap();
+    let before = clock_ms();
+    (rig.store, rig.desk) = load(rig.dir.path());
+    let reset = since(&rig);
+    assert!(rig.desk.ledger().was_reset() && reset >= before && reset > opened);
+    (rig.store, rig.desk) = load(rig.dir.path());
+    assert!(!rig.desk.ledger().was_reset());
+    assert_eq!(since(&rig), reset);
+    assert!(rig.desk.ledger().ledger().trades.is_empty());
+    assert_eq!(rig.fake().positions.len(), 1);
+}
+
+#[tokio::test]
 async fn close_all_reports_what_it_makes_pointless() {
     let rig = Rig::new(|_| {}).await;
     rig.accepted(&market("1")).await;
@@ -2758,6 +2857,7 @@ async fn what_became_of_a_signal_can_be_asked() {
     let nothing = TradeReply {
         trade: None,
         running: false,
+        ledger_since_ms: broker.simulation.ledger().ledger().complete_since_ms(),
         followup_handled: false,
     };
     assert_eq!(ask("1", None).await, nothing);
@@ -2782,7 +2882,7 @@ async fn what_became_of_a_signal_can_be_asked() {
     // Only for that message, and only there.
     assert_eq!(settled("2", None).await, nothing);
     let live = ask_in(Environment::Production, "1", None).await;
-    assert_eq!(live, nothing);
+    assert!(live.trade.is_none() && !live.running);
     assert!(ask("1", None).await.running);
     drop(busy);
     let opened = settled("1", None).await.trade.expect("it did open");
@@ -3231,10 +3331,16 @@ async fn old_closed_trades_move_to_the_archive() {
     rig.fake().place.push_back(Place::Reject);
     rig.accepted(&market("1")).await;
     let mut ledger = rig.desk.ledger();
+    let since = ledger.ledger().complete_since_ms();
     ledger.archive(clock_ms() + 7 * 86_400_000);
     assert_eq!(ledger.ledger().trades.len(), 1);
+    assert_eq!(ledger.ledger().complete_since_ms(), since);
+    let closed = ledger.ledger().trades[0].closed_at_ms.unwrap();
     ledger.archive(clock_ms() + 9 * 86_400_000);
     assert!(ledger.ledger().trades.is_empty());
+    // Its absence does not say that it never opened.
+    assert!(closed > since);
+    assert_eq!(ledger.ledger().complete_since_ms(), closed);
     let archive = rig.dir.path().join("archive-simulation.jsonl");
     let lines = fs::read_to_string(archive).unwrap();
     assert_eq!(lines.lines().count(), 1);
@@ -3344,8 +3450,11 @@ async fn open_and_flatten_over_the_socket() {
     assert_eq!(known["running"], false);
     assert_eq!(known["trade"]["phase"], "open");
     // The other environment knows nothing of it, and needs no client.
-    let unknown = json!({"trade": null, "running": false, "followup_handled": false});
-    assert_eq!(ask(trade("production")).await, unknown);
+    let mut unknown = ask(trade("production")).await;
+    assert!(unknown["ledger_since_ms"].take().as_u64().unwrap() <= clock_ms());
+    let nothing = json!({"trade": null, "running": false, "ledger_since_ms": null,
+        "followup_handled": false});
+    assert_eq!(unknown, nothing);
 
     // A slow list keeps out only another list, however many ask for it.
     fake.lock().unwrap().slow = Some("exchangeInfo");
