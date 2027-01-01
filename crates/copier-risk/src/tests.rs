@@ -1670,3 +1670,30 @@ fn flatten_closes_each_position_by_id_and_clears_its_orders() {
     assert_eq!(flatten(&[long_trade(), eth, pending]), expected);
     assert!(flatten(&[]).is_empty());
 }
+
+/// The protocol crate has its own copy of the symbol rule.
+#[test]
+fn mandates_allow_exactly_the_symbols_weex_has() {
+    let symbols = [
+        "BTCUSDT",
+        "1000PEPEUSDT",
+        "",
+        "btcusdt",
+        "BTC-USDT",
+        "BTC USDT",
+        "ÄUSDT",
+    ];
+    let longest = "A".repeat(32);
+    let too_long = "A".repeat(33);
+    for symbol in symbols
+        .into_iter()
+        .chain([longest.as_str(), too_long.as_str()])
+    {
+        let mandate = Mandate::with_defaults(Environment::Simulation, 1, vec![symbol.into()]);
+        assert_eq!(
+            mandate.validate().is_ok(),
+            Symbol::new(symbol).is_ok(),
+            "{symbol}"
+        );
+    }
+}

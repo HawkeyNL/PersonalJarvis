@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     exec::clock_ms,
+    position_side,
     state::{env_name, load, set_aside, write_atomic, MAX_STATE_BYTES},
     AccountBalance, AccountStatus, AutoDisable, BrokerError, MessageId, StrategyId, TradeIssue,
     TradePhase, TradeStatus,
@@ -371,7 +372,7 @@ impl CopiedTrade {
             strategy_id: self.strategy_id.clone(),
             message_id: self.message_id.clone(),
             symbol: self.symbol.clone(),
-            side: self.side,
+            side: position_side(self.side),
             phase: self.phase,
             reconciling: self
                 .legs

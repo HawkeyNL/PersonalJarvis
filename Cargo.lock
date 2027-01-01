@@ -1969,6 +1969,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "jarvis-client-core",
+ "jarvis-copier-protocol",
  "jarvis-copier-risk",
  "jarvis-observability",
  "jarvis-privileged",
@@ -1980,7 +1981,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 1.0.69",
  "time",
  "tokio",
  "tracing",
@@ -1989,15 +1989,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "jarvis-copier-risk"
+name = "jarvis-copier-protocol"
 version = "0.1.0"
 dependencies = [
  "jarvis-signal-template",
- "jarvis-weex",
  "rust_decimal",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-copier-risk"
+version = "0.1.0"
+dependencies = [
+ "jarvis-copier-protocol",
+ "jarvis-signal-template",
+ "jarvis-weex",
+ "rust_decimal",
+ "serde_json",
 ]
 
 [[package]]

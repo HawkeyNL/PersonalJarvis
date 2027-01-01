@@ -29,6 +29,7 @@ members = [
     "crates/market-data",
     "crates/signal-template",
     "crates/weex",
+    "crates/copier-protocol",
     "crates/copier-risk",
     "crates/copier-broker",
     "crates/signal-ingest",
