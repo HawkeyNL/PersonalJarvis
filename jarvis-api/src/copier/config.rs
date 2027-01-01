@@ -166,6 +166,9 @@ pub enum ApprovalError {
     Expired,
     /// The signature does not fit, or the device may not approve (any more).
     Denied,
+    /// The signature is good, and its device was revoked since. No entry may
+    /// leave on it. See [`ExitConfig`] for what still may.
+    Revoked,
     /// The stored version no longer passes the checks.
     Config,
     /// The device key could not be read.
@@ -223,13 +226,25 @@ impl SignedApproval {
 }
 
 /// The config of a stored version, when `signed` is the owner's approval of
-/// its exact bytes by a device that may still approve. It hashes the document
-/// itself and trusts no hash or flag from the database.
+/// its exact bytes by a device that may still approve.
 async fn verify(
     db: &Database,
     stored: &store::Config,
     signed: &SignedApproval,
 ) -> Result<Config, ApprovalError> {
+    match check(db, stored, signed).await? {
+        (config, None) => Ok(config),
+        (_, Some(_)) => Err(ApprovalError::Revoked),
+    }
+}
+
+/// The same, also of a device that was revoked since, with the time of that.
+/// It hashes the document itself and trusts no hash or flag from the database.
+async fn check(
+    db: &Database,
+    stored: &store::Config,
+    signed: &SignedApproval,
+) -> Result<(Config, Option<OffsetDateTime>), ApprovalError> {
     let operation = &signed.operation;
     let hash = hex::encode(Sha256::digest(stored.config.as_bytes()));
     if operation.channel_id != stored.channel_id
@@ -240,13 +255,21 @@ async fn verify(
     }
     let message = signed.message()?;
     let signature = hex::decode(&signed.signature_hex).map_err(|_| ApprovalError::Invalid)?;
-    identity::verify_device_signature(db, signed.user_id, signed.device_id, &message, &signature)
-        .await
-        .map_err(|error| match error {
-            IdentityError::DatabaseSurreal | IdentityError::Busy => ApprovalError::Unavailable,
-            _ => ApprovalError::Denied,
-        })?;
-    Config::parse(&stored.config).map_err(|_| ApprovalError::Config)
+    let (user, device) = (signed.user_id, signed.device_id);
+    let unavailable =
+        |error: &_| matches!(error, IdentityError::DatabaseSurreal | IdentityError::Busy);
+    let revoked_at =
+        match identity::verify_device_signature(db, user, device, &message, &signature).await {
+            Ok(()) => None,
+            Err(error) if unavailable(&error) => return Err(ApprovalError::Unavailable),
+            Err(_) => {
+                let revoked = identity::revoked_signer(db, user, device, &message, &signature);
+                let revoked = revoked.await.map_err(|_| ApprovalError::Unavailable)?;
+                Some(revoked.ok_or(ApprovalError::Denied)?)
+            }
+        };
+    let config = Config::parse(&stored.config).map_err(|_| ApprovalError::Config)?;
+    Ok((config, revoked_at))
 }
 
 fn parse_signed(stored: &store::StoredApproval) -> Result<SignedApproval, ApprovalError> {
@@ -317,11 +340,10 @@ pub struct ExitConfig {
 }
 
 impl ExitConfig {
-    /// Any approval of the version that still verifies will do.
-    ///
-    /// Whether follow-ups still count after the signing device was revoked is
-    /// the owner's choice, and [`verify`] here is the one place that decides
-    /// it: they do not. The trade then keeps its stop-loss and take-profits.
+    /// Any approval of the version that still verifies will do. So does one of
+    /// a device that was revoked later: the owner chose that follow-ups of open
+    /// trades go on then. It has to be from before that, by the time Core
+    /// stored it too, because the signer chooses the time in the approval.
     pub async fn load(
         db: &Database,
         channel_id: &str,
@@ -333,7 +355,14 @@ impl ExitConfig {
         let mut refused = ApprovalError::Invalid;
         for approval in store::approvals(db, &stored, store::MAX_LIST).await? {
             let verified = match parse_signed(&approval) {
-                Ok(signed) => verify(db, &stored, &signed).await,
+                Ok(signed) => match check(db, &stored, &signed).await {
+                    Ok((_, Some(revoked_at)))
+                        if signed.issued_at.max(approval.approved_at) >= revoked_at =>
+                    {
+                        Err(ApprovalError::Denied)
+                    }
+                    checked => checked.map(|(config, _)| config),
+                },
                 Err(error) => Err(error),
             };
             match verified {

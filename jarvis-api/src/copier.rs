@@ -63,7 +63,7 @@ pub struct Copier {
     /// Wakes the one that sends follow-ups.
     followups: Notify,
     /// Messages may be missing, and that one has not seen it yet.
-    // ponytail: in memory, so a crash right after a gap loses the notice.
+    /// The reader sets it again when Core starts soon after a gap.
     missed: AtomicBool,
     /// The owner asked for a halt and that worker has not seen it yet.
     /// 1: asked, 2: and the broker said that it halted.

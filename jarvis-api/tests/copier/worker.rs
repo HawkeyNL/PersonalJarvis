@@ -905,8 +905,17 @@ async fn a_stop_and_a_revocation_confirm_only_what_is_true(
         )
         .await?
         .check()?;
+    let unconfirmed = || async {
+        let get = |path| call(&rig.app, &rig.token, ("GET", path), None);
+        let (list, detail) = (get("/channels").await.1, get("/channels/11").await.1);
+        let listed = list["channels"][0]["stop_unconfirmed"].clone();
+        assert_eq!(listed, detail["channel"]["stop_unconfirmed"]);
+        listed
+    };
+    assert_eq!(unconfirmed().await, false);
     assert_eq!(rig.stop().await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(active().await, Some(1));
+    assert_eq!(unconfirmed().await, true);
     rig.post(81);
     rig.becomes("81", "skipped", "stopped").await;
     assert_eq!(rig.opened(), Vec::<String>::new());
@@ -1193,15 +1202,14 @@ async fn follow_ups_are_recorded_with_what_they_are_about() -> Result<(), Box<dy
     assert_eq!(rig.row("130").await, None);
     assert!(store::signal(&rig.db, "130").await?.is_some());
 
-    // The device that approved both versions is revoked: nothing is read.
+    // The device that approved both versions is revoked: still read for the
+    // trades that are open.
     let (_, key, token) = rig.device().await;
     let approver: Uuid = rig.me["device_id"].as_str().ok_or("device")?.parse()?;
     let revoked = rig.revoke(approver, &key, &token).await;
     assert_eq!(revoked.status(), StatusCode::OK);
     post(133, MOVE, Some(101));
-    tokio::time::sleep(seconds(2)).await;
-    assert_eq!(row("133".into()).await, None);
-    assert_eq!(store::signal(&rig.db, "133").await?, None);
+    is("133", "101 reply v1 pending").await;
 
     // The channel is followed until its last trade has ended.
     for trade in rig.ledger().trades.values_mut() {
@@ -1775,6 +1783,8 @@ async fn follow_ups_go_on_after_a_restart() -> Result<(), Box<dyn std::error::Er
     store::skip_followups(db, "408", "deleted").await?;
 
     rig.start(LATER);
+    // The channel was approved just before, which counts as a gap.
+    rig.is_told("may have been missed").await;
     rig.ends("403", "skipped late").await;
     rig.is_told("came in too late").await;
     pause(3).await;
@@ -1955,10 +1965,12 @@ async fn what_the_exchange_refused_is_told_once() -> Result<(), Box<dyn std::err
 
 #[tokio::test]
 #[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
-async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn follow_ups_go_on_after_a_revocation() -> Result<(), Box<dyn std::error::Error>> {
     let rig = Rig::new().await?;
-    rig.start(LATER);
+    rig.start(worker::Limits {
+        compare: std::time::Duration::ZERO,
+        ..LATER
+    });
     after_the_first_gap().await;
     for id in [701, 702] {
         rig.post(id);
@@ -2001,12 +2013,92 @@ async fn a_revocation_ends_follow_ups_that_did_not_leave() -> Result<(), Box<dyn
     let revoked = rig.revoke(approver, &key, &token).await;
     assert_eq!(revoked.status(), StatusCode::OK);
     rig.ledger().running.clear();
-    for (id, times) in [("705", 1), ("706", 0)] {
-        rig.ends(id, "skipped config_refused").await;
+    for (id, times) in [("705", 2), ("706", 1)] {
+        rig.ends(id, "applied").await;
         assert_eq!(rig.times(id), times, "{id}");
     }
+    const REVOKED: &str = "The device that approved a copied channel was revoked";
+    rig.is_told(REVOKED).await;
+    // Also one from after it. A new entry is read, and does not leave.
+    rig.say(707, "sl 2407", Some(701));
+    rig.ends("707", "applied").await;
+    rig.post(708);
+    pause(1).await;
+    rig.say(709, "sl 2409", None);
+    rig.ends("709", "skipped target_not_traded").await;
+    assert_eq!(rig.row("708").await, None);
+    assert_eq!(rig.opened(), ["701", "702"]);
+
+    // A close that fails only after the broker answered.
+    rig.ledger().trades.get_mut("701").ok_or("trade")?["issue"] = "close_failed".into();
+    rig.is_told(NOT_CLOSED).await;
+    assert_eq!(rig.told(REVOKED), 1);
+    const INVALID: &str = "its approval does not verify";
+    assert_eq!(rig.told(INVALID), 0);
+
+    // Without a good signature nothing leaves, and nothing is read.
+    rig.ledger().no_cancel = Some("busy");
+    rig.say(710, "sl 2410", Some(702));
+    rig.arrives("710").await;
+    rig.db
+        .query("UPDATE copier_approvals SET signed = '{}'")
+        .await?
+        .check()?;
+    rig.ends("710", "skipped config_refused").await;
+    rig.say(711, "sl 2411", Some(702));
     rig.is_told("approval its trade was opened with no longer counts")
         .await;
+    rig.is_told(INVALID).await;
+    assert_eq!(rig.followup("711").await, None);
+    assert_eq!(rig.told(REVOKED), 1);
+    Ok(())
+}
+
+const NOT_CLOSED: &str = "has not been able to close a copied trade";
+
+/// The broker can fail to close a position without saying so.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn a_position_that_does_not_close_is_told_once() -> Result<(), Box<dyn std::error::Error>> {
+    let rig = Rig::new().await?;
+    rig.start(worker::Limits {
+        unconfirmed: std::time::Duration::from_secs(2),
+        ..LATER
+    });
+    rig.post(720);
+    rig.becomes("720", "accepted", "").await;
+    let becomes = |remaining: &str, issue: Value| {
+        let mut ledger = rig.ledger();
+        let trade = ledger.trades.get_mut("720").unwrap();
+        trade["phase"] = "closing".into();
+        trade["remaining"] = remaining.into();
+        trade["issue"] = issue;
+    };
+    let rounds = |seconds| {
+        let rig = &rig;
+        async move {
+            for _ in 0..seconds {
+                rig.copier.channels_changed();
+                pause(1).await;
+            }
+        }
+    };
+    // Closed on the exchange, only not tidied up yet.
+    becomes("0", Value::Null);
+    rounds(6).await;
+    assert_eq!(rig.told(NOT_CLOSED), 0);
+
+    becomes("3", Value::Null);
+    rounds(6).await;
+    rig.is_told(NOT_CLOSED).await;
+    // The notifier itself lets one through each minute.
+    for _ in 0..8 {
+        becomes("3", "close_failed".into());
+        rounds(4).await;
+        becomes("3", "order_unresolved".into());
+        rounds(4).await;
+    }
+    assert_eq!(rig.told(NOT_CLOSED), 1);
     Ok(())
 }
 

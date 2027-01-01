@@ -79,6 +79,8 @@ struct Reader {
     // ponytail: in memory, so an old text that comes only after a restart of
     // Core still counts.
     unread_edits: BTreeMap<String, i64>,
+    /// Whether a gap from just before the start was looked for.
+    looked_back: bool,
 }
 
 const MAX_UNREAD_EDITS: usize = 1000;
@@ -92,6 +94,7 @@ pub fn start(db: Database, copier: Arc<Copier>) -> tokio::task::JoinHandle<()> {
         failed: (Uuid::nil(), 0, 0),
         unapplied: None,
         unread_edits: BTreeMap::new(),
+        looked_back: false,
     };
     tokio::spawn(reader.run())
 }
@@ -165,6 +168,15 @@ impl Reader {
     /// Follow the stream until something fails.
     async fn follow(&mut self) -> Result<std::convert::Infallible, ReadError> {
         let copier = self.copier.clone();
+        if !self.looked_back {
+            // Core may have stopped before the owner heard of it. At worst the
+            // owner hears it twice, or of an approval.
+            let gap = bounded(store::last_gap_at(&self.db)).await?;
+            if gap.is_some_and(|at| OffsetDateTime::now_utc() - at < worker::MAX_AGE) {
+                copier.messages_missed();
+            }
+            self.looked_back = true;
+        }
         // A list that cannot be set does not stop the channels already in it.
         self.try_sync().await;
         let mut sync_at = Instant::now() + SYNC_RETRY;
@@ -475,8 +487,9 @@ impl Reader {
         // ponytail: verified and compiled again for every message, a few
         // milliseconds for each version. A cache may only ever hold the
         // compiled template, never the check.
-        let active = match ApprovedConfig::load(&self.db, &channel_id).await {
-            Ok(active) => active,
+        let (active, is_revoked) = match ApprovedConfig::load(&self.db, &channel_id).await {
+            Ok(active) => (active, false),
+            Err(ApprovalError::Revoked) => (None, true),
             Err(error) => {
                 refused(error)?;
                 // Whom it allows is not known, so nobody is.
@@ -485,10 +498,34 @@ impl Reader {
         };
         let mut open = store::open_dispatches(&self.db, Some(&channel_id)).await?;
         open.retain(|row| row.environment == Environment::Simulation);
+        // Its device was revoked: no entry leaves, but what the version reads
+        // still counts for the trades that are open, also those of another one.
+        let revoked = if is_revoked && !open.is_empty() {
+            let Some(channel) = store::channel(&self.db, &channel_id).await? else {
+                return unread().await;
+            };
+            match channel.active_version {
+                // Stopped just now.
+                None => None,
+                Some(version) => match ExitConfig::load(&self.db, &channel_id, version).await {
+                    Ok(config) => Some(config),
+                    Err(error) => {
+                        refused(error)?;
+                        return unread().await;
+                    }
+                },
+            }
+        } else {
+            None
+        };
+        let active_template = match (&active, &revoked) {
+            (Some(active), _) => Some((active.version(), active.config().template())),
+            (None, revoked) => revoked.as_ref().map(|r| (r.version(), r.template())),
+        };
         let mut trades = BTreeMap::new();
         for row in &open {
             let version = row.config_version;
-            let is_active = active.as_ref().is_some_and(|a| a.version() == version);
+            let is_active = active_template.is_some_and(|(active, _)| active == version);
             if is_active || trades.contains_key(&version) {
                 continue;
             }
@@ -498,7 +535,7 @@ impl Reader {
             };
             trades.insert(version, config);
         }
-        if active.is_none() && trades.values().all(Option::is_none) {
+        if active_template.is_none() && trades.values().all(Option::is_none) {
             return unread().await;
         }
 
@@ -523,9 +560,8 @@ impl Reader {
             return unread().await;
         };
         let readings = Readings {
-            active: active
-                .as_ref()
-                .map(|a| (a.version(), link::read(a.config().template(), &mut message))),
+            active: active_template
+                .map(|(version, template)| (version, link::read(template, &mut message))),
             trades: trades
                 .iter()
                 .map(|(version, config)| {
@@ -623,7 +659,7 @@ impl Reader {
             };
             followup = Some((request, reason));
         }
-        // Only ever from the active version.
+        // Only ever from the active version, with an approval that counts.
         let entry = match (&active, &readings.active) {
             (Some(config), Some((_, Outcome::Entry(intent)))) if !disagree => Some(Entry {
                 message_id: message.message_id.clone(),

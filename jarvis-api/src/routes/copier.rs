@@ -150,7 +150,7 @@ fn approval_failure(failure: ApprovalError) -> Failure {
             StatusCode::CONFLICT,
             "the approval has expired; approve again",
         ),
-        ApprovalError::Denied => error(
+        ApprovalError::Denied | ApprovalError::Revoked => error(
             StatusCode::FORBIDDEN,
             "the signature was refused, or this device cannot approve",
         ),
@@ -216,8 +216,14 @@ pub(crate) async fn guild_channels(
 }
 
 /// `approval_valid` is checked again on every call: hash and signature,
-/// against the device's current key.
-async fn channel_row(state: &AppState, channel: &store::Channel) -> Result<Value, Failure> {
+/// against the device's current key. `stop_unconfirmed`: the owner stopped the
+/// channel and that could not be stored. Core sends no entry of it until it
+/// restarts, so the owner has to stop it again.
+async fn channel_row(
+    state: &AppState,
+    copier: &Copier,
+    channel: &store::Channel,
+) -> Result<Value, Failure> {
     let latest = bounded(
         store::versions(&state.db, &channel.id, None, 1),
         store_failure,
@@ -246,6 +252,7 @@ async fn channel_row(state: &AppState, channel: &store::Channel) -> Result<Value
         "active_version": channel.active_version,
         "latest_version": latest.first().map(|v| v.version),
         "approval_valid": valid,
+        "stop_unconfirmed": channel.active_version.is_some() && copier.gate.is_stopped(&channel.id),
     }))
 }
 
@@ -254,10 +261,10 @@ async fn find_channel(state: &AppState, id: &str) -> Result<Option<store::Channe
 }
 
 pub(crate) async fn channels(_authed: Authed, State(state): State<AppState>) -> ApiResult {
-    enabled(&state)?;
+    let copier = enabled(&state)?;
     let mut rows = Vec::new();
     for channel in bounded(store::channels(&state.db), store_failure).await? {
-        rows.push(channel_row(&state, &channel).await?);
+        rows.push(channel_row(&state, &copier, &channel).await?);
     }
     Ok(Json(json!({ "channels": rows })))
 }
@@ -286,7 +293,7 @@ pub(crate) async fn channel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<ChannelDetail> {
-    enabled(&state)?;
+    let copier = enabled(&state)?;
     discord_id(&id)?;
     let channel = find_channel(&state, &id)
         .await?
@@ -326,7 +333,7 @@ pub(crate) async fn channel(
         });
     }
     Ok(Json(ChannelDetail {
-        channel: channel_row(&state, &channel).await?,
+        channel: channel_row(&state, &copier, &channel).await?,
         versions,
     }))
 }
@@ -523,7 +530,7 @@ async fn approve_to_the_end(
     let outcome = match &approved {
         Ok(Ok(())) if overtaken => "stopped_meanwhile",
         Ok(Ok(())) => "approved",
-        Ok(Err(ApprovalError::Denied)) => "denied",
+        Ok(Err(ApprovalError::Denied | ApprovalError::Revoked)) => "denied",
         Ok(Err(ApprovalError::Unavailable | ApprovalError::Store(_))) => "not_stored",
         Ok(Err(_)) => "refused",
         Err(_) => "timeout",
