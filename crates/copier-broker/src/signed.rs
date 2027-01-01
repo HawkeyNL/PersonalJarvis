@@ -390,12 +390,14 @@ pub(crate) mod tests {
     /// Fixed vector for the app clients that will build these approvals.
     #[test]
     fn fixed_mandate_vector() {
-        let grant = mandate_grant(
+        let mut grant = mandate_grant(
             "alpha",
             Environment::Simulation,
             1_800_000_000_000,
             NO_STATE,
         );
+        // The vector is older than the default of 10.
+        grant.mandate.weekly_loss_pct = rust_decimal::Decimal::from(8);
         let payload = serde_json::to_string(&grant).unwrap();
         assert_eq!(
             payload,

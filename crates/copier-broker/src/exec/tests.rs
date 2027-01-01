@@ -2075,6 +2075,48 @@ async fn an_edited_or_deleted_signal_only_lowers_risk() {
 }
 
 #[tokio::test]
+async fn an_edit_of_the_signal_can_cancel_what_still_waits() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let filled = rig.trade().legs[0].quantity;
+    rig.fake().fill_order(0, filled);
+    rig.passes(2).await;
+    rig.fake().price = d("50400");
+    // An earlier edit was handled. This is another change of the message.
+    let stop = [Action::UpdateSl(d("48000"))];
+    let looser = SkipReason::Risk(Reject::RiskIncreasing);
+    assert_eq!(
+        rig.applied(&followup("1-e1", Link::Edit, &stop)).await,
+        [(stop[0], looser)]
+    );
+    assert!(rig.fake().orders.iter().any(Fake::is_open));
+    let stops = rig.fake().stops();
+
+    let close = [Action::Cancel, Action::CloseAll];
+    let cancelled = followup("1-e2", Link::Edit, &close);
+    assert_eq!(
+        rig.applied(&cancelled).await,
+        [(Action::CloseAll, SkipReason::NotAllowedForLink)]
+    );
+    assert!(!rig.fake().orders.iter().any(Fake::is_open));
+    assert_eq!(rig.fake().positions[0].2, filled);
+    assert_eq!(rig.fake().stops(), stops);
+    assert_eq!(rig.trade().phase, TradePhase::Open);
+    assert_eq!(rig.follow(&cancelled).await, Ok(FollowupReply::Duplicate));
+    rig.assert_covered();
+}
+
+#[tokio::test]
+async fn an_edit_cancels_a_trade_that_has_nothing_yet() {
+    let rig = Rig::new(|_| {}).await;
+    rig.accepted(&range("1")).await;
+    let request = followup("1-e1", Link::Edit, &[Action::Cancel]);
+    assert_eq!(rig.applied(&request).await, []);
+    rig.until_closed().await;
+    assert_eq!((rig.count("DELETE order"), rig.count("POST order")), (2, 2));
+}
+
+#[tokio::test]
 async fn a_followup_before_the_fill_can_only_cancel() {
     let rig = Rig::new(|_| {}).await;
     rig.accepted(&range("1")).await;

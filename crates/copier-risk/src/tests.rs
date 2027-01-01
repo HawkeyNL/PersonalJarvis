@@ -226,7 +226,7 @@ fn mandate_json_refuses_unknown_and_missing_fields() {
 
 #[test]
 fn mandate_ranges_are_enforced() {
-    let cases: [fn(&mut Mandate); 26] = [
+    let cases: [fn(&mut Mandate); 28] = [
         |m| m.expires_at_ms = 0,
         |m| m.instruments.clear(),
         |m| m.instruments.push("btc-usdt".into()),
@@ -236,6 +236,12 @@ fn mandate_ranges_are_enforced() {
         |m| m.daily_loss_pct = d("0.5"),
         |m| m.daily_loss_pct = d("21"),
         |m| m.weekly_loss_pct = d("2"),
+        |m| m.weekly_loss_pct = d("100.01"),
+        |m| {
+            m.risk_per_trade_pct = d("0.5");
+            m.daily_loss_pct = d("0.5");
+            m.weekly_loss_pct = d("0.99");
+        },
         |m| m.max_open_positions = 0,
         |m| m.max_trades_per_day = 101,
         |m| m.max_leverage = 21,
@@ -330,13 +336,13 @@ fn every_reject_reason_is_reachable() {
         ),
         (
             Reject::WeeklyLimit,
-            Box::new(|i| i.state.realized_pnl_week = d("-800")),
+            Box::new(|i| i.state.realized_pnl_week = d("-1000")),
         ),
         (
             Reject::InvalidState,
             Box::new(|i| {
                 i.state.equity = Decimal::ZERO;
-                i.state.realized_pnl_week = d("-800");
+                i.state.realized_pnl_week = d("-1000");
             }),
         ),
         (
@@ -488,7 +494,7 @@ fn every_reject_reason_is_reachable() {
         ),
         (
             Reject::WeeklyBudget,
-            Box::new(|i| i.state.realized_pnl_week = d("-750")),
+            Box::new(|i| i.state.realized_pnl_week = d("-950")),
         ),
     ];
     for (expected, mutate) in cases {
@@ -520,24 +526,59 @@ fn halt_wins_over_every_later_check() {
 #[test]
 fn weekly_breach_disables_even_when_today_is_over_budget_too() {
     let err = run(|i| {
-        i.state.realized_pnl_today = d("-900");
-        i.state.realized_pnl_week = d("-900");
+        i.state.realized_pnl_today = d("-1100");
+        i.state.realized_pnl_week = d("-1100");
     })
     .unwrap_err();
     assert_eq!(err, Reject::WeeklyLimit);
     assert!(err.auto_disable());
     assert!(weekly_limit_reached(&mandate(), &{
         let mut s = state();
-        s.realized_pnl_week = d("-800");
+        s.realized_pnl_week = d("-1000");
         s
     }));
     // A bad equity read is not a breach.
     assert!(!weekly_limit_reached(&mandate(), &{
         let mut s = state();
         s.equity = Decimal::ZERO;
-        s.realized_pnl_week = d("-800");
+        s.realized_pnl_week = d("-1000");
         s
     }));
+}
+
+#[test]
+fn a_weekly_limit_of_100_leaves_the_others_in_place() {
+    let whole = |i: &mut Inputs| i.mandate.weekly_loss_pct = Decimal::ONE_HUNDRED;
+    assert!(run(|i| {
+        whole(i);
+        i.state.realized_pnl_week = d("-5000");
+    })
+    .is_ok());
+    let refused = |change: fn(&mut Inputs)| {
+        run(|i| {
+            whole(i);
+            change(i);
+        })
+        .unwrap_err()
+    };
+    // Every day keeps its own limit, and a week ends at the whole equity.
+    assert_eq!(
+        refused(|i| i.state.realized_pnl_today = d("-250")),
+        Reject::DailyBudget
+    );
+    assert_eq!(
+        refused(|i| i.state.realized_pnl_week = d("-9950")),
+        Reject::WeeklyBudget
+    );
+    assert_eq!(
+        refused(|i| i.state.realized_pnl_week = d("-10000")),
+        Reject::WeeklyLimit
+    );
+    // A limit that cannot be calculated counts as reached.
+    assert_eq!(
+        refused(|i| i.state.equity = Decimal::MAX),
+        Reject::WeeklyLimit
+    );
 }
 
 #[test]
