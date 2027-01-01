@@ -3959,6 +3959,94 @@ async fn what_appears_after_a_release_needs_the_owner() {
 }
 
 #[tokio::test]
+async fn a_request_that_is_read_does_not_void_the_code() {
+    let rig = Rig::stuck().await;
+    let code = rig.release(&release_request(None)).await.code;
+    tokio::time::sleep(TIMING.release_gap).await;
+    let confirm = release_request(code);
+    let busy = release::Asked {
+        running: true,
+        ..rig.asked()
+    };
+    assert!(!busy.release(&confirm).await.unwrap().released);
+    assert!(rig.release(&confirm).await.released);
+}
+
+#[tokio::test]
+async fn a_position_after_a_release_is_seen_without_the_order_history() {
+    for status in [503, 429] {
+        let rig = Rig::stuck().await;
+        assert!(rig.released().await.released);
+        // A second one behind it, on another symbol.
+        let mut request = release_request(None);
+        request.message_id = "9".to_string().try_into().unwrap();
+        request.symbol = Some("XYZUSDT".into());
+        request.side = Some(jarvis_copier_protocol::PositionSide::Long);
+        request.confirm = rig.release(&request).await.code;
+        tokio::time::sleep(TIMING.release_gap).await;
+        assert!(rig.release(&request).await.released);
+
+        let after = async |fail: &[&'static str], held: &[&str]| {
+            {
+                let mut fake = rig.fake();
+                (fake.fail, fake.fail_status) = (fail.to_vec(), status);
+                let held = held.iter().enumerate();
+                fake.positions = held
+                    .map(|(i, symbol)| (90 + i as u64, "LONG".into(), d("0.01"), (*symbol).into()))
+                    .collect();
+            }
+            tokio::time::sleep(TIMING.balance).await;
+            rig.passes(1).await;
+            let ledger = rig.desk.ledger();
+            let trades = ledger.ledger().trades.iter();
+            trades.map(CopiedTrade::has_appeared).collect::<Vec<_>>()
+        };
+        let history = ["order/history"];
+        assert_eq!(after(&history, &["XYZUSDT"]).await, [false, true]);
+        assert_eq!(after(&history, &["BTCUSDT"]).await, [true, true]);
+        // Nothing can be decided, so what is known stays.
+        assert_eq!(after(&history, &[]).await, [true, true]);
+        assert_eq!(after(&[], &[]).await, [false, false]);
+    }
+}
+
+#[tokio::test]
+async fn a_trade_that_appeared_stays_listed_and_in_the_ledger() {
+    let rig = Rig::new(|_| {}).await;
+    let mut ledger = rig.desk.ledger();
+    let closed = |id: u64, issue| {
+        let mut trade = trade_of();
+        trade.message_id = id.to_string().try_into().unwrap();
+        trade.phase = TradePhase::Closed;
+        (trade.closed_at_ms, trade.issue) = (Some(clock_ms()), issue);
+        trade
+    };
+    ledger
+        .update(|l| {
+            l.trades
+                .push(closed(1, Some(TradeIssue::AppearedAfterRelease)));
+            l.trades.extend((2..20).map(|id| closed(id, None)));
+        })
+        .unwrap();
+    let listed = ledger.ledger().status();
+    assert_eq!(listed.len(), 11);
+    assert_eq!(listed[0].message_id.as_str(), "1");
+
+    let later = clock_ms() + 9 * 86_400_000;
+    ledger.archive(later);
+    let left = |ledger: &LedgerStore| -> Vec<String> {
+        let trades = ledger.ledger().trades.iter();
+        trades.map(CopiedTrade::key).collect()
+    };
+    assert_eq!(left(&ledger), ["alpha:1"]);
+    ledger
+        .update(|l| l.trades[0].issue = Some(TradeIssue::OrderUnresolved))
+        .unwrap();
+    ledger.archive(later);
+    assert!(left(&ledger).is_empty());
+}
+
+#[tokio::test]
 async fn only_root_ends_a_trade_over_the_socket() {
     let served = Served::new(TIMING.tick).await;
     let request = BrokerRequest::Release {

@@ -32,8 +32,8 @@ use crate::{
     signed::PinnedKeys,
     state::{record_sha256, EnvStore, Store},
     BrokerError, BrokerRequest, EnvironmentStatus, HaltReply, HaltState, Issue, MandateReply,
-    MessageId, ReleaseReply, ReleaseRequest, Reply, StatusReply, TradeIssue, TradeReply,
-    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    MessageId, ReleaseReply, ReleaseRequest, Reply, StatusReply, TradeReply, MAX_REPLY_BYTES,
+    MAX_REQUEST_BYTES,
 };
 
 /// Audit log target: one line per connection, never a key, signature or
@@ -334,8 +334,7 @@ impl Broker {
         let attention = |ledger: &LedgerStore, watched: bool| {
             let mut trades = ledger.ledger().trades.iter();
             trades.any(|trade| {
-                trade.issue == Some(TradeIssue::AppearedAfterRelease)
-                    || trade.is_open() && (trade.issue.is_some() || !watched)
+                trade.has_appeared() || trade.is_open() && (trade.issue.is_some() || !watched)
             })
         };
         if attention(&ledgers[0], available.simulation)
