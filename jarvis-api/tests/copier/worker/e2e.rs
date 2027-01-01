@@ -43,6 +43,7 @@ fn clock_ms() -> u64 {
 const ENTRY: &str = "buy gold sl 49000 tp 51000";
 /// Below the price, so its orders wait.
 const RESTING: &str = "buy gold 49800-49900 sl 49000 tp 51000";
+const TWO_TARGETS: &str = "buy gold 49800-49900 sl 49000 tp 51000 / 52000";
 /// Too far from the price for the mandate.
 const REFUSED: &str = "buy gold sl 40000 tp 51000";
 
@@ -133,6 +134,10 @@ async fn pass_on(wire: Arc<Mutex<Wire>>, core: UnixStream, broker: PathBuf) -> O
         note(&format!("{}, answer lost", outcome(&answer)));
         return None;
     }
+    if answer.is_empty() {
+        note("no answer");
+        return None;
+    }
     note(&outcome(&answer));
     write.write_all(answer.as_bytes()).await.ok()
 }
@@ -187,12 +192,47 @@ fn start_broker(dir: &Path, port: u16, keys: &str) -> Running {
     }
 }
 
+const BROKER_PROCESS: &str = "JARVIS_TEST_COPIER_BROKER";
+
+/// Not a test: the broker as a process of its own, for a scenario that kills
+/// it. Without the variable, so in every normal run, it does nothing.
+#[tokio::test]
+#[ignore = "started by another test"]
+async fn e2e_broker_process() {
+    let Ok(text) = std::env::var(BROKER_PROCESS) else {
+        return;
+    };
+    let (dir, port, keys): (PathBuf, u16, String) = serde_json::from_str(&text).unwrap();
+    let running = start_broker(&dir, port, &keys);
+    running.served.await.unwrap().unwrap();
+}
+
+/// Core's workers on a runtime of their own, so that they can stop at once.
+struct Workers(Option<tokio::runtime::Runtime>);
+
+impl Workers {
+    fn start(start: impl FnOnce()) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let entered = runtime.enter();
+        start();
+        drop(entered);
+        Self(Some(runtime))
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.0.take().unwrap().shutdown_background();
+    }
+}
+
 /// Both sides, with the channel followed, a mandate, and trading resumed.
 struct Both {
     rig: Rig,
     fake: Arc<Mutex<Fake>>,
     wire: Arc<Mutex<Wire>>,
     running: Mutex<Option<Running>>,
+    workers: Cell<Option<Workers>>,
     port: u16,
     keys: String,
     /// Of the last message.
@@ -246,7 +286,7 @@ impl Both {
         let patterns = document["template"]["entry_patterns"].as_array_mut();
         patterns.unwrap().push(
             "(?P<side>buy|sell) (?P<instrument>gold) (?P<entry_low>[0-9.]+)-(?P<entry_high>[0-9.]+) \
-             sl (?P<sl>[0-9.]+) tp (?P<tp1>[0-9.]+)"
+             sl (?P<sl>[0-9.]+) tp (?P<tp1>[0-9.]+)(?: / (?P<tp2>[0-9.]+))?"
                 .into(),
         );
         let rig = Rig::with(dir, client, Shared::default(), document).await?;
@@ -259,6 +299,7 @@ impl Both {
         );
         Ok(Self {
             running: Mutex::new(Some(start_broker(rig._dir.path(), port, &keys))),
+            workers: Cell::new(None),
             rig,
             fake,
             wire,
@@ -275,7 +316,8 @@ impl Both {
         assert_eq!(status, StatusCode::OK, "{set}");
         self.resume().await;
         self.rig.follow_channel().await;
-        self.rig.start(limits);
+        let start = || drop(self.rig.start(limits));
+        self.workers.set(Some(Workers::start(start)));
         // A reader that starts may have missed something, and the owner hears
         // that when there is a trade by then.
         eventually("the reader has started", || async {
@@ -333,6 +375,16 @@ impl Both {
     }
 
     async fn restart_broker(&self) {
+        self.stop_broker().await;
+        self.run_broker();
+    }
+
+    fn run_broker(&self) {
+        let running = start_broker(self.rig._dir.path(), self.port, &self.keys);
+        *self.running.lock().unwrap() = Some(running);
+    }
+
+    async fn stop_broker(&self) {
         let Running {
             broker,
             stop,
@@ -341,8 +393,39 @@ impl Both {
         stop.send(()).unwrap();
         served.await.unwrap().unwrap();
         drop(broker);
-        let running = start_broker(self.rig._dir.path(), self.port, &self.keys);
-        *self.running.lock().unwrap() = Some(running);
+    }
+
+    /// The broker as a process that can be killed, instead of the one here.
+    async fn run_broker_process(&self) -> tokio::process::Child {
+        self.stop_broker().await;
+        let dir = self.rig._dir.path();
+        let settings = serde_json::to_string(&(dir, self.port, &self.keys)).unwrap();
+        let this = std::env::current_exe().unwrap();
+        let child = tokio::process::Command::new(this)
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg("copier::worker::e2e::e2e_broker_process")
+            .env(BROKER_PROCESS, settings)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        eventually("the broker process listens", || async {
+            UnixStream::connect(dir.join("broker.sock")).await.ok()
+        })
+        .await;
+        child
+    }
+
+    /// Until the exchange has a new order in hand that it did not execute yet.
+    /// That takes it 1.5 seconds.
+    async fn sends_an_order(&self, id: u64) {
+        let before = self.fake().slowed;
+        self.fake().slow = Some("/order");
+        self.say(id, ENTRY, None).await;
+        eventually("an order is on its way", || async {
+            (self.fake().slowed > before).then_some(())
+        })
+        .await;
+        self.fake().slow = None;
     }
 
     /// The simulation account in Core's status.
@@ -393,6 +476,15 @@ impl Both {
 
     /// The trade is open, filled, and its whole position has a stop-loss.
     async fn is_covered(&self, id: u64) {
+        self.has_stop(id).await;
+        eventually(&format!("{id} has no order that waits"), || async {
+            (!self.trade(id)?.entries_resting).then_some(())
+        })
+        .await;
+    }
+
+    /// The same, while the rest of the entry may still wait.
+    async fn has_stop(&self, id: u64) {
         eventually(&format!("{id} is open and covered"), || async {
             let trade = self.trade(id)?;
             let size = self.position();
@@ -401,8 +493,7 @@ impl Both {
                 && trade.protected
                 && trade.remaining == size
                 && size > Decimal::ZERO
-                && covered >= size
-                && !trade.entries_resting;
+                && covered >= size;
             complete.then_some(())
         })
         .await;
@@ -700,6 +791,175 @@ async fn e2e_follow_ups_are_carried_out_once() -> Result<(), Box<dyn std::error:
         both.is_closed(511).await;
         assert_eq!(both.entry_orders().len(), 2);
         both.owner_heard(&[EDIT, UNCONFIRMED]);
+    })
+    .await
+}
+
+/// What the filled orders of the exchange brought in, less the fee that it
+/// takes of every one.
+fn result_of(orders: &[Value]) -> Decimal {
+    let of = |order: &Value, key: &str| d(order[key].as_str().unwrap());
+    let worth = orders.iter().map(|order| {
+        let amount = of(order, "executedQty") * of(order, "avgPrice");
+        let signed = if order["side"] == "SELL" {
+            amount
+        } else {
+            -amount
+        };
+        signed - amount * d("0.0006")
+    });
+    worth.sum()
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_trade_that_the_exchange_ends() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(LATER, async |both: &Both| {
+        const CANCELLED: &str = "An entry was edited into a cancellation";
+        let rig = &both.rig;
+
+        both.step("an entry that waits is edited into a cancel");
+        both.say(1001, RESTING, None).await;
+        rig.becomes("1001", "accepted", "").await;
+        assert!(both.trade(1001).unwrap().entries_resting);
+        let edited = rig.edit(1001, "cancel", None);
+        rig.ends(&edited, "applied").await;
+        both.is_closed(1001).await;
+        let orders = both.entry_orders();
+        assert!(!orders.is_empty() && orders.iter().all(|o| o["status"] == "CANCELED"));
+        rig.is_told(CANCELLED).await;
+
+        both.step("an entry waits, without a position");
+        let before = both.fake().orders.len();
+        both.say(1011, TWO_TARGETS, None).await;
+        rig.becomes("1011", "accepted", "").await;
+        assert!(both.trade(1011).unwrap().entries_resting);
+        assert_eq!(both.position(), Decimal::ZERO);
+        let waiting: Vec<(usize, Value)> = {
+            let fake = both.fake();
+            let orders = fake.orders.iter().cloned().enumerate().skip(before);
+            orders.collect()
+        };
+        assert!(!waiting.is_empty() && waiting.iter().all(|(_, o)| o["status"] == "NEW"));
+
+        both.step("the entry fills in parts, and each part has a stop-loss");
+        for (i, order) in waiting {
+            let whole = d(order["origQty"].as_str().unwrap());
+            let part = (whole / d("2")).round_dp(4);
+            for quantity in [part, whole - part] {
+                {
+                    let mut fake = both.fake();
+                    fake.price = d(order["price"].as_str().unwrap());
+                    fake.fill_order(i, quantity);
+                }
+                both.has_stop(1011).await;
+            }
+        }
+        both.is_covered(1011).await;
+        let size = both.position();
+        eventually("both targets are set", || async {
+            let fake = both.fake();
+            let targets = fake.algos.iter();
+            let targets = targets.filter(|o| o["orderType"] == "TAKE_PROFIT_MARKET");
+            (targets.count() == 2).then_some(())
+        })
+        .await;
+
+        both.step("the first target is hit, and the stop-loss moves to the entry");
+        both.fake().hit_take_profit();
+        let sold = size - both.position();
+        assert!(sold > Decimal::ZERO && sold < size, "{sold} of {size}");
+        let entry = both.trade(1011).unwrap().entry;
+        eventually("the stop is at the entry", || async {
+            let trade = both.trade(1011)?;
+            let stops = both.fake().stops();
+            let at_entry = |price: Decimal| (price - entry).abs() <= d("0.1");
+            let moved = at_entry(trade.stop_loss)
+                && trade.moving_stop_to.is_none()
+                && stops.iter().all(|(trigger, _)| at_entry(*trigger));
+            moved.then_some(())
+        })
+        .await;
+        both.is_covered(1011).await;
+
+        both.step("the stop-loss ends the trade, and nobody asked for it");
+        {
+            let mut fake = both.fake();
+            let (stop, _) = fake.stops()[0];
+            fake.algos.retain(|o| o["orderType"] != "STOP_MARKET");
+            fake.price = stop;
+            let position = fake.positions[0].0;
+            fake.exit(position, stop);
+        }
+        both.is_closed(1011).await;
+        let expected = result_of(&both.fake().orders[before..]);
+        assert!(expected > Decimal::ZERO, "{expected}");
+        let account = both.account().await;
+        let trades = account["trades"].as_array().unwrap();
+        let shown = trades.iter().find(|t| t["message_id"] == "1011").unwrap();
+        assert_eq!(shown["phase"], "closed", "{shown}");
+        assert!(shown["closed_at_ms"].is_u64(), "{shown}");
+        for result in [&shown["realized_pnl"], &account["account"]["pnl_24h"]] {
+            let off = d(result.as_str().unwrap()) - expected;
+            assert!(off.abs() < d("0.0001"), "{result} instead of {expected}");
+        }
+        both.owner_heard(&[CANCELLED]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_hard_stop_while_an_order_is_sent() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(LATER, async |both: &Both| {
+        let rig = &both.rig;
+        let found = async |id: u64, orders: usize| {
+            rig.becomes(&id.to_string(), "accepted", "").await;
+            both.is_covered(id).await;
+            assert_eq!(both.entry_orders().len(), orders);
+        };
+
+        both.step("the broker is killed, and starts after the order was executed");
+        let mut process = both.run_broker_process().await;
+        both.sends_an_order(1101).await;
+        process.kill().await.unwrap();
+        eventually("the order is executed", || async {
+            (both.entry_orders().len() == 1).then_some(())
+        })
+        .await;
+        both.run_broker();
+        found(1101, 1).await;
+        both.close(1101).await;
+
+        both.step("the broker is killed, and starts before the order is executed");
+        let mut process = both.run_broker_process().await;
+        both.sends_an_order(1111).await;
+        process.kill().await.unwrap();
+        both.run_broker();
+        found(1111, 2).await;
+        both.close(1111).await;
+
+        both.step("Core stops at once, and starts again");
+        both.sends_an_order(1121).await;
+        both.workers.set(None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_ingest, copier) = real_ingest(dir.path());
+        let copier = Arc::new(copier);
+        both.workers.set(Some(Workers::start(|| {
+            let (db, broker, notifier) = (&rig.db, &rig.broker, &rig.notifier);
+            worker::start(
+                db.clone(),
+                copier.clone(),
+                broker.clone(),
+                notifier.clone(),
+                LATER,
+            );
+            reader::start(db.clone(), copier);
+        })));
+        found(1121, 3).await;
+        // Also after a few passes of both sides.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        found(1121, 3).await;
     })
     .await
 }

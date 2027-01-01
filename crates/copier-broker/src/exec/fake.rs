@@ -81,6 +81,8 @@ pub(super) struct Fake {
     pub(super) contracts: Option<Value>,
     /// Endpoint that answers after 1.5 s.
     pub(super) slow: Option<&'static str>,
+    /// Requests that are or were held up by `slow`.
+    pub(super) slowed: u32,
     /// Next stop-loss orders answered with a rate limit.
     pub(super) rate_limits: u32,
     /// Next entry cancels answered with a rate limit.
@@ -553,8 +555,13 @@ pub(super) async fn serve(fake: Arc<Mutex<Fake>>) -> u16 {
                 let (method, target) = (words.next().unwrap(), words.next().unwrap());
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 let body = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let slow = fake.lock().unwrap().slow;
-                if slow.is_some_and(|name| path.ends_with(name)) {
+                let slow = {
+                    let mut fake = fake.lock().unwrap();
+                    let slow = fake.slow.is_some_and(|name| path.ends_with(name));
+                    fake.slowed += u32::from(slow);
+                    slow
+                };
+                if slow {
                     tokio::time::sleep(Duration::from_millis(1_500)).await;
                 }
                 let (status, reply) = fake.lock().unwrap().handle(method, path, query, &body);
