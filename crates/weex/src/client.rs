@@ -10,7 +10,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::types::{
-    ClosePositionRequest, IsolatedLeverageRequest, MarginTypeRequest, OneOrMany, RawAck, ServerTime,
+    ClosePositionRequest, IsolatedLeverageRequest, MarginTypeRequest, OneOrMany, RawAck,
+    RiskLimits, ServerTime,
 };
 use crate::{
     sign, AlgoOrder, Balance, BookTicker, CancelTarget, CloseAck, Credentials, Endpoint,
@@ -119,6 +120,22 @@ impl Client {
         let query = symbol.map(|s| ("symbol", s.to_string()));
         self.call(Endpoint::ExchangeInfo, query.as_slice(), None)
             .await
+    }
+
+    /// The brackets of `symbol`. An error when the answer is not exactly as
+    /// documented, see [`RiskLimits::is_complete`].
+    pub async fn risk_limits(&self, symbol: &Symbol) -> Result<RiskLimits, WeexError> {
+        let query = [("symbol", symbol.to_string())];
+        let limits: Vec<RiskLimits> = self.call(Endpoint::RiskLimits, &query, None).await?;
+        let mut limits = limits.into_iter();
+        match (limits.next(), limits.next()) {
+            (Some(limits), None) if limits.symbol == symbol.as_str() && limits.is_complete() => {
+                Ok(limits)
+            }
+            _ => Err(WeexError::InvalidInput(
+                "risk limits are missing or not as documented",
+            )),
+        }
     }
 
     pub async fn book_ticker(&self, symbol: &Symbol) -> Result<BookTicker, WeexError> {

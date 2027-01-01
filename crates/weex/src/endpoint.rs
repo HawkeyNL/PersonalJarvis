@@ -65,6 +65,7 @@ macro_rules! endpoints {
 endpoints! {
     ServerTime => Get "/capi/v3/market/time", signed: false, mutates: false;
     ExchangeInfo => Get "/capi/v3/market/exchangeInfo", signed: false, mutates: false;
+    RiskLimits => Get "/capi/v3/market/riskLimits", signed: false, mutates: false;
     BookTicker => Get "/capi/v3/market/ticker/bookTicker", signed: false, mutates: false;
     Balance => Get "/capi/v3/account/balance", signed: true, mutates: false;
     Positions => Get "/capi/v3/account/position/allPosition", signed: true, mutates: false;

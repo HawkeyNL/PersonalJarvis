@@ -2774,6 +2774,44 @@ async fn the_account_counts_losses_and_open_risk() {
 }
 
 #[tokio::test]
+async fn the_higher_maintenance_margin_picks_the_leverage() {
+    // A stop 2 % away and 2.5 % from the mandate allow more than 5x.
+    let of = |ratios: [&str; 2], cap: &str| {
+        json!([{"symbol": "BTCUSDT", "brackets": [
+            {"notionalFloor": "0", "notionalCap": cap, "maintMarginRatio": ratios[0]},
+            {"notionalFloor": cap, "notionalCap": "9000000", "maintMarginRatio": ratios[1]},
+        ]}])
+    };
+    for (limits, known, leverage) in [
+        // Never lower than the mandate's.
+        (of(["0.0015", "0.002"], "100"), Some("0.2"), 5),
+        (of(["0.2", "0.3"], "2000000"), Some("20"), 4),
+        // The largest position here is worth 50000.
+        (of(["0.0015", "0.3"], "50001"), Some("0.15"), 5),
+        (of(["0.0015", "0.3"], "50000"), Some("30"), 2),
+        // Not as documented: only the mandate's counts, and it shows.
+        (of(["0.3", "1.5"], "100"), None, 5),
+        (of(["0.3", "0"], "100"), None, 5),
+        (of(["0.3", "x"], "100"), None, 5),
+        (of(["0.3", "0.3"], "0"), None, 5),
+        (json!([]), None, 5),
+        (json!([{"symbol": "ETHUSDT", "brackets": []}]), None, 5),
+        (json!([{"symbol": "BTCUSDT", "brackets": []}]), None, 5),
+        (json!({"data": of(["0.3", "0.3"], "100")}), None, 5),
+    ] {
+        let rig = Rig::new(|_| {}).await;
+        rig.fake().risk_limits = limits.clone();
+        let trade = rig.accepted(&market("1")).await;
+        assert_eq!(trade.weex_maintenance_margin_pct, known.map(d), "{limits}");
+        assert_eq!(trade.leverage, Some(leverage), "{limits}");
+    }
+    let rig = Rig::new(|_| {}).await;
+    rig.fake().fail = vec!["market/riskLimits"];
+    let trade = rig.accepted(&market("1")).await;
+    assert_eq!(trade.weex_maintenance_margin_pct, None);
+}
+
+#[tokio::test]
 async fn a_key_that_weex_refuses_opens_nothing() {
     let rig = Rig::new(|_| {}).await;
     for (read, status, expected) in [
@@ -3074,6 +3112,7 @@ fn a_status_with_full_ledgers_fits_in_a_reply() {
     (status.filled, status.remaining) = (number, number);
     (status.entry, status.stop_loss) = (number, number);
     (status.closed_at_ms, status.leverage) = (Some(u64::MAX), Some(u32::MAX));
+    status.weex_maintenance_margin_pct = Some(number);
     let size = serde_json::to_vec(&status).unwrap().len() + 1;
     assert!(2 * crate::ledger::MAX_TRADES * size < crate::MAX_REPLY_BYTES * 9 / 10);
 }
@@ -3106,6 +3145,7 @@ async fn a_ledger_of_the_first_version_keeps_its_open_trade() {
     assert!(!rig.desk.halted.is_up() && !rig.desk.ledger().was_reset());
     let loaded = CopiedTrade {
         leverage: before.leverage,
+        weex_maintenance_margin_pct: before.weex_maintenance_margin_pct,
         read_since_start: true,
         ..rig.trade()
     };

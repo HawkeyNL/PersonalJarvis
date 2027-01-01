@@ -490,6 +490,50 @@ pub struct BookTicker {
     pub time: u64,
 }
 
+/// Position tiers of one contract, lowest first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RiskLimits {
+    pub symbol: String,
+    pub brackets: Vec<RiskBracket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskBracket {
+    /// Position value in USDT where it starts and ends.
+    #[serde(deserialize_with = "de_decimal")]
+    pub notional_floor: Decimal,
+    #[serde(deserialize_with = "de_decimal")]
+    pub notional_cap: Decimal,
+    /// As a fraction: 0.0015 is 0.15 %.
+    #[serde(deserialize_with = "de_decimal")]
+    pub maint_margin_ratio: Decimal,
+}
+
+impl RiskLimits {
+    /// The brackets start at zero and follow each other, and every ratio is a
+    /// fraction. A list with a gap could miss the one that counts.
+    pub fn is_complete(&self) -> bool {
+        let mut from = Decimal::ZERO;
+        !self.brackets.is_empty()
+            && self.brackets.iter().all(|bracket| {
+                let follows = bracket.notional_floor == from && bracket.notional_cap > from;
+                from = bracket.notional_cap;
+                let ratio = bracket.maint_margin_ratio;
+                follows && ratio > Decimal::ZERO && ratio < Decimal::ONE
+            })
+    }
+
+    /// The highest maintenance margin, in percent, of any position worth up
+    /// to `notional`.
+    pub fn maintenance_pct(&self, notional: Decimal) -> Option<Decimal> {
+        let reached = |bracket: &&RiskBracket| bracket.notional_floor <= notional;
+        let brackets = self.brackets.iter().filter(reached);
+        let ratio = brackets.map(|bracket| bracket.maint_margin_ratio).max()?;
+        Some(ratio.checked_mul(Decimal::ONE_HUNDRED)?.normalize())
+    }
+}
+
 /// The docs show arrays even for a single symbol; accept either form.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]

@@ -78,6 +78,8 @@ pub(super) struct Fake {
     /// Balance rows instead of 10000 USDT, and how often they were read.
     pub(super) balance: Option<Value>,
     pub(super) balance_reads: u32,
+    /// Answer with the position tiers; by default as in the documentation.
+    pub(super) risk_limits: Value,
     /// Contracts instead of the usual ones.
     pub(super) contracts: Option<Value>,
     /// Endpoint that answers after 1.5 s.
@@ -109,6 +111,12 @@ impl Fake {
             margin: "CROSSED".into(),
             separated: "COMBINED".into(),
             fail_status: 503,
+            risk_limits: json!([{"symbol": "BTCUSDT", "brackets": [
+                {"bracket": 1, "notionalFloor": "0", "notionalCap": "2000000",
+                 "initialLeverage": 400, "maintMarginRatio": "0.0015"},
+                {"bracket": 2, "notionalFloor": "2000000", "notionalCap": "3500000",
+                 "initialLeverage": 300, "maintMarginRatio": "0.002"},
+            ]}]),
             leverage: 20,
             bracket: true,
             fill: Decimal::ONE,
@@ -340,6 +348,7 @@ impl Fake {
             ("GET", "market/exchangeInfo") if self.contracts.is_some() => {
                 (200, json!({"symbols": self.contracts}).to_string())
             }
+            ("GET", "market/riskLimits") => (200, self.risk_limits.to_string()),
             ("GET", "market/exchangeInfo") => (
                 200,
                 json!({"symbols": [{

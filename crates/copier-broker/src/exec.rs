@@ -81,6 +81,8 @@ const MAX_RATE_WAITS: u32 = 3;
 const MAX_LOGGED_NAMES: usize = 20;
 /// Longest pause of the entry cancels, whatever WEEX asks for.
 const MAX_CANCEL_PAUSE: Duration = Duration::from_secs(60);
+/// Longest wait for the risk limits before an entry.
+const MAX_RISK_LIMITS_WAIT: Duration = Duration::from_secs(2);
 /// Automatic moves of the stop to the entry after TP1 before giving up.
 const MAX_TP1_MOVES: u32 = 5;
 
@@ -528,9 +530,17 @@ impl Trader<'_> {
         let rules = self.rules(&symbol).await?;
         let (equity, available) = self.equity().await?;
         let taker_fee = rules.taker_fee;
+        let maintenance = self.maintenance(&mandate, &rules, available).await;
         let plan = self
             .prepare(
-                request, &mandate, &signal, &symbol, rules, equity, available,
+                request,
+                &mandate,
+                &signal,
+                &symbol,
+                rules,
+                maintenance,
+                equity,
+                available,
             )
             .await?;
 
@@ -574,6 +584,7 @@ impl Trader<'_> {
                 })
                 .collect(),
             leverage: Some(plan.leverage),
+            weex_maintenance_margin_pct: maintenance,
             cancel_entries: false,
             exits: Vec::new(),
             followups: Vec::new(),
@@ -721,6 +732,32 @@ impl Trader<'_> {
         }
     }
 
+    /// The maintenance margin WEEX asks for the largest position that the free
+    /// balance and the allowed leverage permit, in percent. `None` when WEEX
+    /// does not give it in time and as documented: an entry does not wait for
+    /// it, as the mandate's rate always counts.
+    async fn maintenance(
+        &self,
+        mandate: &Mandate,
+        rules: &SymbolRules,
+        available: Decimal,
+    ) -> Option<Decimal> {
+        let leverage = mandate.max_leverage.min(rules.max_leverage);
+        let largest = available.checked_mul(Decimal::from(leverage))?;
+        let read = self.client.risk_limits(&rules.symbol);
+        match tokio::time::timeout(MAX_RISK_LIMITS_WAIT, read).await {
+            Ok(Ok(limits)) => limits.maintenance_pct(largest),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "maintenance margin not read");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("maintenance margin not read in time");
+                None
+            }
+        }
+    }
+
     /// Evaluate the signal and set isolated margin and leverage. Setting them
     /// takes time, so the signal is evaluated again on a fresh quote after
     /// every change; the returned plan matches what WEEX has confirmed.
@@ -732,6 +769,7 @@ impl Trader<'_> {
         signal: &Signal,
         symbol: &Symbol,
         rules: SymbolRules,
+        maintenance: Option<Decimal>,
         equity: Decimal,
         available: Decimal,
     ) -> Result<EntryPlan, Refused> {
@@ -751,7 +789,7 @@ impl Trader<'_> {
                 },
                 taker_fee: rules.taker_fee,
                 rules: Some(rules.clone()),
-                maintenance_margin_pct: None,
+                maintenance_margin_pct: maintenance,
             };
             let now = clock_ms();
             let state = self.risk_state(equity, available, now)?;

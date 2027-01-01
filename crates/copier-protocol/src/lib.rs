@@ -488,6 +488,13 @@ pub struct TradeStatus {
     pub take_profits: Vec<Decimal>,
     /// Isolated leverage set for the trade; `None` when it was not recorded.
     pub leverage: Option<u32>,
+    /// Maintenance margin rate that WEEX gave for the contract when the
+    /// leverage was chosen, in percent. The higher of it and the mandate's
+    /// counted. `None`: WEEX gave none that could be used (or the trade is
+    /// older than this field), so only the
+    /// mandate's did.
+    #[serde(default)]
+    pub weex_maintenance_margin_pct: Option<Decimal>,
     pub opened_at_ms: u64,
     pub closed_at_ms: Option<u64>,
     /// Realised PnL in USDT after fees, once closed.
