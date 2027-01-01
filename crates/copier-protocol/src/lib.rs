@@ -152,8 +152,9 @@ pub enum Link {
     /// The target is its author's last signal. The target must then be the
     /// only open trade of the strategy.
     LastSignal,
-    /// The target itself was edited: only `update_sl` is carried out, and
-    /// only when that lowers risk.
+    /// The target itself was edited: only `update_sl` is carried out, when
+    /// that lowers risk, and `cancel`. Each edit has an id of its own, so an
+    /// earlier edit that was handled does not make a later one a duplicate.
     Edit,
     /// The target itself was deleted: only `cancel` is carried out.
     Delete,

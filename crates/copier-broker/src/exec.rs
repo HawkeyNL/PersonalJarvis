@@ -852,7 +852,7 @@ impl Trader<'_> {
         for &action in actions {
             let allowed = match request.link {
                 Link::Reply | Link::LastSignal => true,
-                Link::Edit => matches!(action, Action::UpdateSl(_)),
+                Link::Edit => matches!(action, Action::UpdateSl(_) | Action::Cancel),
                 Link::Delete => action == Action::Cancel,
             };
             let reason = if !allowed {

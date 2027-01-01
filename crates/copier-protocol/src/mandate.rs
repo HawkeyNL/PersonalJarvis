@@ -38,7 +38,9 @@ pub struct Mandate {
     /// not exceed this. At least `risk_per_trade_pct`, at most 20.
     pub daily_loss_pct: Decimal,
     /// Reaching it disables the mandate until a new one is signed. At least
-    /// `daily_loss_pct`, at most 50.
+    /// 1 and `daily_loss_pct`, at most 100. Like the other limits it is a
+    /// percentage of the equity at that moment, which a loss has lowered: 100
+    /// is reached when half of the earlier equity is lost.
     pub weekly_loss_pct: Decimal,
     /// Copied trades open or pending at once, over all channels (1-20). A
     /// channel never holds more than one trade per instrument.
@@ -144,7 +146,7 @@ pub enum MandateError {
 
 impl Mandate {
     /// A mandate with the default limits: 1 % risk per trade, 3 % daily and
-    /// 8 % weekly loss, 3 open trades, 10 trades a day, 5x isolated, stop
+    /// 10 % weekly loss, 3 open trades, 10 trades a day, 5x isolated, stop
     /// distance 0.2-10 %, take-profits within 50 %, 60 s signal age, 50 bps
     /// entry deviation, 30 bps entry slippage, 100 bps stop-fill slippage,
     /// 2.5 % assumed maintenance margin, a
@@ -160,7 +162,7 @@ impl Mandate {
             instruments,
             risk_per_trade_pct: Decimal::ONE,
             daily_loss_pct: Decimal::from(3),
-            weekly_loss_pct: Decimal::from(8),
+            weekly_loss_pct: Decimal::TEN,
             max_open_positions: 3,
             max_trades_per_day: 10,
             max_leverage: 5,
@@ -217,7 +219,9 @@ impl Mandate {
             "daily_loss_pct",
         )?;
         check(
-            pct(self.weekly_loss_pct, 50) && self.weekly_loss_pct >= self.daily_loss_pct,
+            pct(self.weekly_loss_pct, 100)
+                && self.weekly_loss_pct >= Decimal::ONE
+                && self.weekly_loss_pct >= self.daily_loss_pct,
             "weekly_loss_pct",
         )?;
         check(
