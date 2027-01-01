@@ -300,6 +300,9 @@ pub struct NewDispatch {
     pub environment: Environment,
     pub config_version: u32,
     pub intent: Intent,
+    /// Of this text. `None` when it is not an edit.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub edited_at: Option<OffsetDateTime>,
 }
 
 /// A follow-up to add.
@@ -843,6 +846,10 @@ pub async fn signals(
 /// None is added when an earlier text was sent: a message opens at most one
 /// trade. That text is then not sent again, see [`mark_unsent`].
 ///
+/// A text older than the one the signal has is never new work, as when the
+/// edited text was fetched first and the live copy of the first text comes
+/// after that. It is not queued, and nothing changes.
+///
 /// None is added either once a follow-up of this message exists, sent or not:
 /// it was given up then, and an edit must not bring it back. Nor when the
 /// message was sent as a follow-up itself. This and [`add_followup`] rely on
@@ -853,7 +860,10 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
         .query(
             "BEGIN TRANSACTION; \
              LET $known = (SELECT result FROM $rid)[0].result; \
-             IF $known = NONE { \
+             LET $edited = IF $d.edited_at = NONE THEN NONE ELSE <datetime>$d.edited_at END; \
+             LET $latest = (SELECT edited_at FROM $signal)[0].edited_at; \
+             LET $old = $latest != NONE AND ($edited = NONE OR $edited < $latest); \
+             IF $known = NONE AND !$old { \
                UPDATE copier_dispatches SET result = 'skipped', reason = 'superseded', \
                  updated_at = time::now() WHERE message_id = $d.message_id \
                  AND environment = $d.environment AND result = 'pending' RETURN NONE; \
@@ -870,12 +880,13 @@ pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
                  CREATE $rid SET id = $d.id, message_id = $d.message_id, \
                    channel_id = $d.channel_id, environment = $d.environment, \
                    config_version = $d.config_version, intent = $intent, \
+                   edited_at = $edited, \
                    result = 'pending', t_sent = time::now(), updated_at = time::now() \
                    RETURN NONE; \
                  UPDATE $signal SET dispatched = true RETURN NONE; \
                }; \
              }; \
-             SELECT result FROM $rid; \
+             SELECT result FROM $rid WHERE !$old; \
              COMMIT TRANSACTION;",
         )
         .bind_vars(json!({"d": entry, "intent": intent}))
@@ -920,13 +931,15 @@ async fn change_in(
 }
 
 /// The last step before an entry leaves: from here on its outcome is unknown,
-/// also after a crash. When this returns false nothing may be sent.
+/// also after a crash. Not while the signal has a newer text. When this returns
+/// false nothing may be sent.
 pub async fn mark_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bool> {
     change(
         db,
         id,
         "result = 'outcome_unknown', t_sent = <datetime>$at",
-        "result = 'pending'",
+        "result = 'pending' \
+         AND type::record('copier_signals', message_id).edited_at IN [NONE, edited_at]",
         json!({"at": rfc3339(at)?}),
     )
     .await
@@ -2195,6 +2208,7 @@ mod tests {
             environment: Environment::Simulation,
             config_version: 3,
             intent: intent(),
+            edited_at: None,
         };
         let state = |id: &str| {
             let (db, wanted) = (db.clone(), add(id));
@@ -2281,6 +2295,31 @@ mod tests {
         assert!(skip(&db, "simulation:2-e7", "too_old").await?);
         assert!(!mark_sent(&db, "simulation:2-e7", now).await?);
 
+        // The edited text was fetched first. The first text is never queued
+        // after that, and changes nothing. The live edit is.
+        let edited = |id: &str, seconds: i64| NewDispatch {
+            edited_at: Some(now + Duration::seconds(seconds)),
+            ..add(id)
+        };
+        let text = |seconds: i64| Signal {
+            edited_at: Some(now + Duration::seconds(seconds)),
+            ..signal_row("6", now)
+        };
+        record_signal(&db, &text(5)).await?;
+        assert!(!add_entry(&db, &add("6")).await?);
+        assert_eq!(state("6").await, None);
+        assert!(add_entry(&db, &edited("6-e5", 5)).await?);
+        assert!(!add_entry(&db, &add("6")).await?);
+        assert!(!add_entry(&db, &edited("6-e4", 4)).await?);
+        assert_eq!(state("6-e5").await, is(PENDING, ""));
+        // It is sent, but not once a newer text is known.
+        assert!(mark_sent(&db, "simulation:6-e5", now).await?);
+        assert!(mark_unsent(&db, "simulation:6-e5", now).await?);
+        record_signal(&db, &text(7)).await?;
+        assert!(!mark_sent(&db, "simulation:6-e5", now).await?);
+        assert!(!add_entry(&db, &edited("6-e5", 5)).await?);
+        skip_waiting(&db, Waiting::Message("6"), "deleted").await?;
+
         for (id, which) in [
             ("3", Waiting::Channel("11")),
             ("4", Waiting::Before(now + Duration::hours(1))),
@@ -2315,6 +2354,7 @@ mod tests {
             environment: Environment::Simulation,
             config_version: 3,
             intent: intent(),
+            edited_at: None,
         };
         let entry_state = |id: &'static str| {
             let db = db.clone();
