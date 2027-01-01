@@ -382,9 +382,18 @@ impl Client {
 
     /// WEEX refused the key at the last answer to some kind of signed read.
     /// Only that kind of read clears it, when it works again: a key can lack
-    /// one permission, and no answer says nothing about it.
+    /// one permission, and no answer says nothing about it. All reads of orders
+    /// are one kind.
     pub fn is_key_refused(&self) -> bool {
         self.refused_reads.load(Ordering::SeqCst) != 0
+    }
+
+    /// The same for the reads that an open trade is watched with: positions
+    /// and orders. The others are only needed for an entry, so after one wrong
+    /// refusal they can stay refused for long while every trade is watched.
+    pub fn is_watch_refused(&self) -> bool {
+        let others = 1 << Endpoint::Balance as u32 | 1 << Endpoint::SymbolConfig as u32;
+        self.refused_reads.load(Ordering::SeqCst) & !others != 0
     }
 
     async fn call<T: DeserializeOwned>(
@@ -405,7 +414,13 @@ impl Client {
                 }
             })
         });
-        let kind = 1 << endpoint as u32;
+        // The list and the history of orders are only read when an order is not
+        // readable by its id, so a working read by id clears their refusal too.
+        let kind = match endpoint {
+            Endpoint::OpenOrders | Endpoint::OrderHistory => Endpoint::OrderInfo,
+            other => other,
+        };
+        let kind = 1 << kind as u32;
         match &read {
             Err(WeexError::KeyRefused(_)) => self.refused_reads.fetch_or(kind, Ordering::SeqCst),
             Ok(_) => self.refused_reads.fetch_and(!kind, Ordering::SeqCst),
