@@ -37,6 +37,8 @@ struct Ledger {
     left_out: BTreeMap<String, Value>,
     /// The error that every follow-up and cancel gets, if any.
     no_cancel: Option<&'static str>,
+    /// Trades that are asked for and answered with this error.
+    hidden: BTreeMap<String, &'static str>,
     /// Answer `trade` with the trade of another message.
     mixed_up: bool,
     /// What `status` answers; busy without one.
@@ -55,6 +57,11 @@ fn trade(id: &str) -> Value {
         "moving_stop_to": null, "take_profits": ["2500"], "leverage": 5, "opened_at_ms": 1,
         "closed_at_ms": null, "realized_pnl": null, "issue": null,
     })
+}
+
+fn minutes_ago(minutes: i64) -> Value {
+    let at = OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+    json!(at.unix_timestamp_nanos() / 1_000_000)
 }
 
 async fn answer(ledger: Shared, request: Value) -> Value {
@@ -128,11 +135,21 @@ async fn answer(ledger: Shared, request: Value) -> Value {
         }
         "trade" => {
             let (ledger, id) = (ledger.lock().unwrap(), id(&request));
+            if let Some(code) = ledger.hidden.get(&id) {
+                return json!({"error": {"code": code}});
+            }
             let asked = request["followup_id"].as_str().unwrap_or_default();
             let handled = ledger.handled.contains(asked);
             let other = ledger.mixed_up.then(|| trade("99"));
+            let mut trade = other.or(ledger.trades.get(&id).cloned());
+            // Just read, unless the test says something else.
+            for time in ["stop_confirmed_at_ms", "read_at_ms"] {
+                if let Some(trade) = trade.as_mut().filter(|trade| trade.get(time).is_none()) {
+                    trade[time] = minutes_ago(0);
+                }
+            }
             json!({"ok": {
-                "trade": other.as_ref().or(ledger.trades.get(&id)), "ledger_since_ms": ledger.since_ms, "followup_handled": handled,
+                "trade": trade, "ledger_since_ms": ledger.since_ms, "followup_handled": handled,
                 "running": ledger.held.contains(&id) || ledger.running.contains(&id),
             }})
         }
@@ -524,6 +541,7 @@ fn message(id: u64) -> Message {
 
 const LATER: worker::Limits = worker::Limits {
     unconfirmed: std::time::Duration::from_secs(120),
+    unread: std::time::Duration::from_secs(120),
     silence: std::time::Duration::from_secs(300),
     compare: std::time::Duration::from_secs(60),
 };
@@ -785,6 +803,7 @@ async fn the_owner_hears_what_is_not_confirmed() -> Result<(), Box<dyn std::erro
         unconfirmed: seconds(2),
         silence: seconds(4),
         compare: std::time::Duration::ZERO,
+        ..LATER
     });
     const UNKNOWN: &str = "trades that Jarvis does not know";
     const HALT: &str = "The copier was halted, but it is not confirmed";
@@ -2225,6 +2244,106 @@ async fn a_position_that_does_not_close_is_told_once() -> Result<(), Box<dyn std
         rounds(4).await;
     }
     assert_eq!(rig.told(NOT_CLOSED), 1);
+    Ok(())
+}
+
+/// An outage of the exchange is one alert, however many trades are open.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn trades_that_are_not_confirmed_are_told_together() -> Result<(), Box<dyn std::error::Error>>
+{
+    const UNCONFIRMED: &str = "not been able to confirm one or more copied trades";
+    const AGAIN: &str = "are confirmed again";
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [730, 731, 732] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    // Two positions and a waiting entry, all changed at once.
+    let are = |times: [Value; 3]| {
+        let mut ledger = rig.ledger();
+        for ((id, filled), at) in [("730", "1"), ("731", "1"), ("732", "0")]
+            .into_iter()
+            .zip(times)
+        {
+            let trade = ledger.trades.get_mut(id).unwrap();
+            trade["filled"] = filled.into();
+            trade["remaining"] = filled.into();
+            trade["stop_confirmed_at_ms"] = if filled == "0" {
+                Value::Null
+            } else {
+                at.clone()
+            };
+            trade["read_at_ms"] = at;
+        }
+    };
+    async fn rounds(rig: &Rig) {
+        for _ in 0..4 {
+            rig.copier.channels_changed();
+            pause(1).await;
+        }
+    }
+    // A short gap, a broker that just started, and an entry without a fill.
+    are([minutes_ago(1), Value::Null, minutes_ago(0)]);
+    rounds(&rig).await;
+    assert_eq!(rig.told(UNCONFIRMED), 0);
+
+    are([minutes_ago(5), minutes_ago(9), minutes_ago(7)]);
+    rounds(&rig).await;
+    rig.is_told(UNCONFIRMED).await;
+    assert_eq!(rig.told("for at least 9 minutes"), 1);
+
+    // Not before the last one is confirmed.
+    are([minutes_ago(0), minutes_ago(0), minutes_ago(7)]);
+    rounds(&rig).await;
+    assert_eq!(rig.told(AGAIN), 0);
+    are([0, 0, 0].map(minutes_ago));
+    rounds(&rig).await;
+    rig.is_told(AGAIN).await;
+    rounds(&rig).await;
+    assert_eq!((rig.told(UNCONFIRMED), rig.told(AGAIN)), (1, 1));
+
+    // A trade that is gone is not confirmed again.
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(740);
+    rig.becomes("740", "accepted", "").await;
+    rig.ledger().trades.get_mut("740").ok_or("trade")?["read_at_ms"] = minutes_ago(5);
+    rounds(&rig).await;
+    rig.is_told(UNCONFIRMED).await;
+    rig.ledger().trades.remove("740");
+    rounds(&rig).await;
+    rig.is_told("no longer knows one or more copied trades")
+        .await;
+    rounds(&rig).await;
+    assert_eq!(rig.told(AGAIN), 0);
+
+    // The last late trade is confirmed while another gives an error, and then
+    // the broker cannot read its ledger: that says nothing about the other.
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [750, 751] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    rig.ledger().trades.get_mut("750").ok_or("trade")?["read_at_ms"] = minutes_ago(5);
+    rounds(&rig).await;
+    rig.is_told(UNCONFIRMED).await;
+    {
+        let mut ledger = rig.ledger();
+        ledger.trades.get_mut("750").ok_or("trade")?["read_at_ms"] = minutes_ago(0);
+        ledger.hidden.insert("751".into(), "exchange_unavailable");
+    }
+    rounds(&rig).await;
+    rig.ledger().hidden = ["750", "751"]
+        .map(|id| (id.to_owned(), "ledger_too_new"))
+        .into();
+    rounds(&rig).await;
+    assert_eq!(rig.told(AGAIN), 0);
+    rig.ledger().hidden.clear();
+    rounds(&rig).await;
+    rig.is_told(AGAIN).await;
     Ok(())
 }
 

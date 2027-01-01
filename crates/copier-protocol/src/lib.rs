@@ -394,7 +394,8 @@ pub enum Issue {
     /// [`StrategyStatus::disabled_reason`].
     StrategyAutoDisabled,
     /// An open trade carries a [`TradeIssue`], or is not watched because its
-    /// environment has no exchange client or WEEX refuses the key.
+    /// environment has no exchange client or WEEX refuses the key for
+    /// positions or orders.
     TradeNeedsAttention,
 }
 

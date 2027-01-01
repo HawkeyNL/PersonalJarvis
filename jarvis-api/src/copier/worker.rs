@@ -51,6 +51,11 @@ pub(super) const RETRY: Duration = Duration::from_secs(2);
 /// Between two rounds of the keeper, and right after a stop.
 pub(super) const ROUND: Duration = Duration::from_secs(15);
 const STOP_ROUND: Duration = Duration::from_secs(3);
+/// Between two alerts about trades that are not confirmed, in milliseconds.
+const UNCONFIRMED_AGAIN: u64 = 600_000;
+/// The broker reads its trades up to 30 seconds apart, so in one outage they
+/// were not all confirmed at the same moment. In milliseconds.
+const SAME_OUTAGE: u64 = 60_000;
 
 /// How patient the keeper is. The tests have less time.
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +63,9 @@ pub struct Limits {
     /// After this long the owner hears that a stop, a halt, a follow-up or a
     /// close is not confirmed.
     pub unconfirmed: Duration,
+    /// The same for the stop-loss of an open trade, or what its entries did.
+    /// The broker itself looks only every 5 to 30 seconds.
+    pub unread: Duration,
     /// After this long the owner hears that the broker does not answer.
     pub silence: Duration,
     /// Between two looks at the broker's own list of trades, and at the
@@ -69,6 +77,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             unconfirmed: Duration::from_secs(120),
+            unread: Duration::from_secs(120),
             silence: Duration::from_secs(300),
             compare: Duration::from_secs(60),
         }
@@ -500,6 +509,16 @@ struct Keeper {
     approvals_checked: Option<Instant>,
     /// Since when the broker is closing a position that is still there.
     closing_since: HashMap<String, Instant>,
+    /// Since when the broker has not confirmed a trade, in its milliseconds.
+    unconfirmed_since: HashMap<String, u64>,
+    /// When the owner was last told of them, and from which last confirmation
+    /// on a trade is not part of that. `None` once all are confirmed again.
+    // ponytail: in memory, so after a restart of Core they are told again, or
+    // not told to be confirmed again.
+    unconfirmed_told: Option<(u64, u64)>,
+    /// A trade was gone from the broker's ledger since then, so it is not true
+    /// that all are confirmed again.
+    gone_since_told: bool,
 }
 
 impl Keeper {
@@ -517,6 +536,9 @@ impl Keeper {
             compared: None,
             approvals_checked: None,
             closing_since: HashMap::new(),
+            unconfirmed_since: HashMap::new(),
+            unconfirmed_told: None,
+            gone_since_told: false,
         }
     }
 
@@ -588,6 +610,8 @@ impl Keeper {
         open.retain(|row| row.result != store::PENDING);
         self.closing_since
             .retain(|id, _| open.iter().any(|row| row.id == *id));
+        self.unconfirmed_since
+            .retain(|id, _| open.iter().any(|row| row.id == *id));
         let channels = bounded(store::channels(&desk.db)).await?;
         let active: BTreeSet<String> = channels
             .into_iter()
@@ -625,10 +649,14 @@ impl Keeper {
         // ponytail: one question at a time. Ask side by side if there are ever
         // so many open trades that a round takes long.
         let mut answered = true;
+        let mut all_known = true;
+        let mut late = Vec::new();
         for row in &open {
-            match self.follow(row, left.contains(&row.id)).await? {
-                // That is an answer: the halt has its own alert.
-                None | Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => {}
+            match self.follow(row, left.contains(&row.id), &mut late).await? {
+                None => {}
+                // That is an answer: the halt has its own alert. But it says
+                // nothing about the trade.
+                Some(BrokerFailure::Refused(BrokerError::LedgerTooNew)) => all_known = false,
                 // The next ones would take as long.
                 Some(BrokerFailure::Unreachable | BrokerFailure::TimedOut) => {
                     answered = false;
@@ -645,14 +673,18 @@ impl Keeper {
         {
             self.tell(CopierAlert::BrokerSilent, "");
         }
+        let now = ms(OffsetDateTime::now_utc());
+        self.tell_unconfirmed(&late, answered && all_known, now);
         Ok(())
     }
 
-    /// Bring one row up to date. Returns why the broker gave no answer.
+    /// Bring one row up to date. Returns why the broker gave no answer, and
+    /// adds to `late` since when the trade is not confirmed, if that is too long.
     async fn follow(
         &mut self,
         row: &Dispatch,
         stopped: bool,
+        late: &mut Vec<u64>,
     ) -> Result<Option<BrokerFailure>, ReadError> {
         let desk = self.desk.clone();
         let asked = OffsetDateTime::now_utc();
@@ -665,6 +697,9 @@ impl Keeper {
             Look::Found(trade) => {
                 desk.found(row, &trade, asked).await?;
                 self.check_close(row, &trade);
+                let now = ms(OffsetDateTime::now_utc());
+                let time = self.unconfirmed(&row.id, &trade, now);
+                late.extend(time.map(|time| now.saturating_sub(time)));
                 if stopped && trade.phase != TradePhase::Closed && trade.entries_resting {
                     self.cancel(row).await?;
                 }
@@ -672,6 +707,7 @@ impl Keeper {
             Look::NotOpened | Look::Lost if row.trade.is_some() => {
                 if bounded(store::mark_gone(&desk.db, &row.id, asked)).await? {
                     self.tell(CopierAlert::TradeGone, &row.id);
+                    self.gone_since_told = self.unconfirmed_told.is_some();
                 }
             }
             // Until then the sender may send it again.
@@ -706,6 +742,72 @@ impl Keeper {
             trade.issue == Some(TradeIssue::CloseFailed) && trade.phase != TradePhase::Closed;
         if is_late || has_failed {
             self.tell(CopierAlert::CloseFailed, &row.id);
+        }
+    }
+
+    /// For how many milliseconds the broker has not confirmed the stop-loss of
+    /// a position, or has not read whether a waiting entry was filled, if that
+    /// is longer than the limit. A position that is being closed is for
+    /// [`Self::check_close`], and stays unconfirmed until it is gone.
+    fn unconfirmed(&mut self, id: &str, trade: &TradeStatus, now: u64) -> Option<u64> {
+        let has_position = !trade.remaining.is_zero();
+        // What was filled and is gone may only not be listed yet.
+        let is_gone = trade.phase == TradePhase::Open && !trade.filled.is_zero();
+        let confirmed = match trade.phase {
+            TradePhase::Closing if has_position => return None,
+            TradePhase::Open if has_position => trade.stop_confirmed_at_ms,
+            TradePhase::Open | TradePhase::Closing if trade.entries_resting || is_gone => {
+                trade.read_at_ms
+            }
+            TradePhase::Open | TradePhase::Closing | TradePhase::Closed => {
+                self.unconfirmed_since.remove(id);
+                return None;
+            }
+        };
+        // Without a time the broker just started, or the trade is new.
+        let since = match confirmed {
+            Some(at) => at,
+            None => self.unconfirmed_since.get(id).copied().unwrap_or(now),
+        };
+        let time = now.saturating_sub(since);
+        let is_late = u128::from(time) > self.limits.unread.as_millis();
+        if is_late || confirmed.is_none() {
+            self.unconfirmed_since.insert(id.to_owned(), since);
+        } else {
+            self.unconfirmed_since.remove(id);
+        }
+        is_late.then_some(time)
+    }
+
+    /// One alert for all trades together, and one when all are confirmed again.
+    /// Meanwhile another only for a trade that was still confirmed when the
+    /// told ones no longer were. `late` is since when each is not confirmed, and
+    /// `all_known` whether the broker told about every trade.
+    fn tell_unconfirmed(&mut self, late: &[u64], all_known: bool, now: u64) {
+        let (may_tell, told_until) = match self.unconfirmed_told {
+            Some((at, until)) => (now.saturating_sub(at) >= UNCONFIRMED_AGAIN, until),
+            None => (true, 0),
+        };
+        let untold = late.iter().copied().filter(|since| *since > told_until);
+        if let Some(since) = untold.min().filter(|_| may_tell) {
+            let minutes = now.saturating_sub(since) / 60_000;
+            tracing::warn!(minutes, "copied trades are not confirmed");
+            let last = late.iter().copied().max().unwrap_or(since);
+            self.unconfirmed_told = Some((now, last + SAME_OUTAGE));
+            // Not beside an older one that could not leave yet.
+            self.due.retain(|alert| {
+                !matches!(
+                    alert,
+                    CopierAlert::Unconfirmed(_) | CopierAlert::ConfirmedAgain
+                )
+            });
+            self.due.insert(CopierAlert::Unconfirmed(minutes));
+        } else if all_known
+            && self.unconfirmed_since.is_empty()
+            && self.unconfirmed_told.take().is_some()
+            && !std::mem::take(&mut self.gone_since_told)
+        {
+            self.due.insert(CopierAlert::ConfirmedAgain);
         }
     }
 
@@ -968,6 +1070,131 @@ pub(super) mod tests {
         };
         assert_eq!(trade(json!(5)), trade(json!(6)));
         assert_eq!(trade(json!(5)), trade(Value::Null));
+    }
+
+    #[tokio::test]
+    async fn a_trade_is_late_when_it_is_not_confirmed_for_too_long() {
+        const MINUTE: u64 = 60_000;
+        let trade = |phase: &str, remaining: &str, resting: bool, at: Value| -> TradeStatus {
+            serde_json::from_value(json!({
+                "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT", "side": "LONG",
+                "phase": phase, "reconciling": false, "entries_resting": resting,
+                "protected": true, "filled": remaining, "remaining": remaining, "entry": "2450",
+                "stop_loss": "2400", "moving_stop_to": null, "take_profits": [], "leverage": 5,
+                "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,
+                // The other time never counts.
+                "stop_confirmed_at_ms": if remaining == "0" { json!(null) } else { at.clone() },
+                "read_at_ms": if remaining == "0" { at } else { json!(null) },
+            }))
+            .unwrap()
+        };
+        let none = Value::Null;
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        let now = 100 * MINUTE;
+
+        // A position, and an entry that may have been filled meanwhile.
+        for (remaining, resting) in [("1", false), ("1", true), ("0", true)] {
+            let open = |at: Value| trade("open", remaining, resting, at);
+            let short = open(json!(now - 2 * MINUTE));
+            assert_eq!(keeper.unconfirmed("a", &short, now), None);
+            assert!(keeper.unconfirmed_since.is_empty());
+            let long = open(json!(now - 3 * MINUTE));
+            assert_eq!(keeper.unconfirmed("a", &long, now), Some(3 * MINUTE));
+            // A restart of the broker confirms nothing.
+            let restarted = open(none.clone());
+            let later = now + MINUTE;
+            let time = keeper.unconfirmed("a", &restarted, later);
+            assert_eq!(time, Some(4 * MINUTE));
+            // Nor does a close. The position itself is for `check_close`, but
+            // not an entry that can still fill.
+            let closing = trade("closing", remaining, resting, none.clone());
+            let time = keeper.unconfirmed("a", &closing, later);
+            assert_eq!(time, (remaining == "0").then_some(4 * MINUTE));
+            assert!(!keeper.unconfirmed_since.is_empty());
+            let good = open(json!(later));
+            assert_eq!(keeper.unconfirmed("a", &good, later), None);
+            assert!(keeper.unconfirmed_since.is_empty());
+            // Without a time it counts from the first look.
+            assert_eq!(keeper.unconfirmed("a", &restarted, now), None);
+            let time = keeper.unconfirmed("a", &restarted, now + 2 * MINUTE);
+            assert_eq!(time, None);
+            let time = keeper.unconfirmed("a", &restarted, now + 3 * MINUTE);
+            assert_eq!(time, Some(3 * MINUTE));
+            let closed = trade("closed", "0", false, none.clone());
+            assert_eq!(keeper.unconfirmed("a", &closed, now), None);
+            assert!(keeper.unconfirmed_since.is_empty());
+        }
+        // While it is being closed, an entry that is read is no news, and one
+        // that is not is.
+        for (minutes, late) in [(2, None), (3, Some(3 * MINUTE))] {
+            let closing = trade("closing", "0", true, json!(now - minutes * MINUTE));
+            assert_eq!(keeper.unconfirmed("a", &closing, now), late);
+        }
+        // Nothing was filled, and nothing can be.
+        for phase in ["open", "closing"] {
+            let idle = trade(phase, "0", false, json!(1));
+            assert_eq!(keeper.unconfirmed("a", &idle, now), None);
+            assert!(keeper.unconfirmed_since.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_that_was_not_told_is_told_later() {
+        const SECOND: u64 = 1_000;
+        const MINUTE: u64 = 60 * SECOND;
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        // Since when the late trades are not confirmed, whether the broker told
+        // about all, the time, and what is then told.
+        let mut told = |late: &[u64], all_known: bool, now: u64| {
+            keeper.unconfirmed_since = late.iter().map(|at| (at.to_string(), *at)).collect();
+            keeper.tell_unconfirmed(late, all_known, now);
+            std::mem::take(&mut keeper.due)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let again = [CopierAlert::ConfirmedAgain];
+        let start = 100 * MINUTE;
+
+        // One outage is one alert, also for a trade that was read a little
+        // later than the first, and however long it lasts.
+        let (a, b) = (start, start + 30 * SECOND);
+        let now = start + 2 * MINUTE + SECOND;
+        assert_eq!(told(&[a], true, now), [CopierAlert::Unconfirmed(2)]);
+        for minutes in [1, 10, 300] {
+            assert_eq!(told(&[a, b], true, now + minutes * MINUTE), []);
+        }
+        // Another trade is told hours later, with its own time.
+        let c = start + 300 * MINUTE;
+        let now = c + 3 * MINUTE;
+        assert_eq!(told(&[a, b, c], true, now), [CopierAlert::Unconfirmed(3)]);
+        // But the next one not within 10 minutes of that.
+        let d = now + MINUTE;
+        for minutes in [4, 9] {
+            assert_eq!(told(&[a, c, d], true, now + minutes * MINUTE), []);
+        }
+        let now = now + 10 * MINUTE;
+        assert_eq!(told(&[a, c, d], true, now), [CopierAlert::Unconfirmed(9)]);
+        // One that was confirmed in between counts as another.
+        let b = now + 20 * MINUTE;
+        let now = b + 3 * MINUTE;
+        assert_eq!(told(&[a, b], true, now), [CopierAlert::Unconfirmed(3)]);
+
+        // Only when the broker told about all, and once.
+        assert_eq!(told(&[], false, now + MINUTE), []);
+        assert_eq!(told(&[], true, now + MINUTE), again);
+        assert_eq!(told(&[], true, now + 2 * MINUTE), []);
+        // After that an outage is told at once, for all trades with the
+        // longest time.
+        let now = now + 9 * MINUTE;
+        let late = [now - 3 * MINUTE, now - 7 * MINUTE];
+        assert_eq!(told(&late, true, now), [CopierAlert::Unconfirmed(7)]);
+
+        // One that could not leave makes room for the next.
+        keeper.due.insert(CopierAlert::Unconfirmed(7));
+        let now = now + 20 * MINUTE;
+        keeper.tell_unconfirmed(&[now - 3 * MINUTE], true, now);
+        let due: Vec<_> = keeper.due.iter().copied().collect();
+        assert_eq!(due, [CopierAlert::Unconfirmed(3)]);
     }
 
     #[tokio::test]

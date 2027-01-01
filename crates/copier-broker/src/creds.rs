@@ -46,12 +46,11 @@ impl Clients {
         }
     }
 
-    /// See [`Client::is_key_refused`].
-    pub fn key_refused(&self) -> PerEnvironment {
-        let refused = |client: &Option<Client>| client.as_ref().is_some_and(Client::is_key_refused);
+    /// Whether a client exists for which `is` holds.
+    pub fn any(&self, is: impl Fn(&Client) -> bool) -> PerEnvironment {
         PerEnvironment {
-            simulation: refused(&self.simulation),
-            production: refused(&self.production),
+            simulation: self.simulation.as_ref().is_some_and(&is),
+            production: self.production.as_ref().is_some_and(&is),
         }
     }
 }
