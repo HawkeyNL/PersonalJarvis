@@ -929,6 +929,84 @@ approval used in the five minutes before the upgrade (or before a rollback to
 an earlier release) could be replayed once. That is not a regression: Core
 could already reset the old directory.
 
+### Set up the signal copier (simulation only)
+
+The release holds both services, but they stay off until you do this. There is no
+command for a live WEEX key, and nothing here turns live trading on. Read the
+risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first.
+
+1. **The WEEX key.** Make a key for simulated trading on WEEX, without the right
+   to withdraw. Then:
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+   ```
+
+2. **The Discord token:**
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set discord-token
+   ```
+
+   Both ask for the values with hidden input. They take nothing from arguments or
+   standard input, so nothing ends up in your shell history. The files are for root
+   only; Core cannot read them. The commands check the form of a value, not whether
+   WEEX or Discord accepts it.
+
+   Use the full path. `/usr/local/sbin/jarvis-credentials` is from the day the
+   Home Node was set up, updates do not refresh it, and an older one does not know
+   these names. `sudo jarvis credentials` is for model providers only.
+
+3. **Your device keys.** The broker accepts limits only when a pinned device
+   signed them, and does not start without the key file:
+   `sudo jarvis devices trust <device-uuid>`, see
+   [Trusted device keys](#trusted-device-keys-for-privileged-changes).
+
+4. **Outgoing traffic.** If your firewall limits it, both accounts need TCP 443.
+   This sends no key; any three-digit code except `000` means that it works:
+
+   ```bash
+   sudo runuser -u jarvis-copier -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://api-sim.weex.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://discord.com/
+   ```
+
+   Nothing needs an incoming port.
+
+5. **Start the services:**
+
+   ```bash
+   sudo systemctl enable --now jarvis-copier-broker.service jarvis-signal-ingest.service
+   ```
+
+6. **Let Core use them.** Set both lines in `core.env` and restart Core with
+   `sudo systemctl restart jarvis-core.service`:
+
+   ```text
+   JARVIS_SIGNAL_INGEST_SOCKET=/run/jarvis-signal-ingest/ingest.sock
+   JARVIS_COPIER_BROKER_SOCKET=/run/jarvis-copier-broker/broker.sock
+   ```
+
+7. **Check:** `sudo /opt/jarvis/current/verify-home-node`. The broker starts
+   halted, with `state_reset` and `ledger_reset`: it has no files yet. It trades
+   only after you signed the limits of a channel and the resume.
+
+To see which values are saved, without showing them:
+
+```bash
+sudo /opt/jarvis/current/jarvis-credentials status weex-sim
+sudo /opt/jarvis/current/jarvis-credentials status discord-token
+```
+
+A missing or malformed value does not stop a service: it runs, does nothing and
+reports `credentials_missing` or `no_credentials`. A missing file or directory does
+stop it from starting.
+
+**A new WEEX key** is refused while the broker runs, because a key of another
+account would then manage the trades that are open. Halt with `--flatten`, wait
+until no copied trade is open, stop the broker, set the key and start the broker
+again. **A new Discord token** restarts a running ingest at once. Messages posted
+during the restart are not copied.
+
 ### Emergency halt of the signal copier
 
 Use the app first. When Core or its database is down, halt the copier on the

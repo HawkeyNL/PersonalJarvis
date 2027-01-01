@@ -36,6 +36,7 @@ bash deploy/systemd/tests/test-hourly-model-catalog.sh
 bash deploy/systemd/tests/test-credential-candidate.sh
 bash deploy/systemd/tests/test-ibkr-oauth-credentials.sh
 bash deploy/systemd/tests/test-market-data-credentials.sh
+bash deploy/systemd/tests/test-signal-copier-credentials.sh
 bash deploy/systemd/tests/test-huggingface-credential-probe.sh
 bash deploy/systemd/tests/test-jev-credential-probe.sh
 bash deploy/systemd/tests/test-openrouter-credential-probe.sh

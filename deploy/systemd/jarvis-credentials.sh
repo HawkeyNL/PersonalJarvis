@@ -15,12 +15,15 @@ fail() { echo "jarvis-credentials: $*" >&2; exit 1; }
 usage() {
     cat >&2 <<'EOF'
 Usage: sudo jarvis-credentials <set|list|test|remove> [provider]
-       sudo jarvis-credentials <set|status> <ibkr-oauth|market-data>
+       sudo jarvis-credentials <set|status> <ibkr-oauth|market-data|weex-sim|discord-token>
 
 Providers: anthropic, openai, deepseek, xai, zai, ollama-cloud, openrouter,
 huggingface, jev.
 Local Ollama has no credential; configure its loopback URL/model in core.env.
 ibkr-oauth: the read-only IBKR broker; never readable by Core.
+weex-sim: the WEEX simulation key of the signal copier; never readable by Core.
+discord-token: the Discord account token of the signal ingest; never readable
+by Core.
 market-data: two Solana RPC URLs and an optional Jupiter key for the memecoin
 PAPER trader; each RPC is probed read-only before anything is saved.
 EOF
@@ -68,26 +71,28 @@ ibkr_openssl_ok() {
     (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 2) ))
 }
 
-ensure_ibkr_identity() {
-    getent passwd jarvis-ibkr >/dev/null ||
-        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jarvis-ibkr
+# An update does not create the accounts of optional services on an existing Home Node.
+ensure_service_identity() {
+    getent passwd "$1" >/dev/null ||
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$1"
 }
 
-# NAME VALUE ...: stage every file root-only 0400, then rename all in place.
-# Exit 2 means some files were already replaced.
-ibkr_install_values() (
+# DIRECTORY NAME VALUE ...: stage every file root-only 0400, then rename all in
+# place. Exit 2 means some files were already replaced.
+install_root_only_values() (
     local -a names=() staged=()
-    local tmp index
+    local dir=$1 tmp index
+    shift
     trap 'rm -f -- "${staged[@]}"' EXIT
     while (($# >= 2)); do
-        tmp=$(mktemp "$ibkr_oauth_dir/.$1.XXXXXX") || return 1
+        tmp=$(mktemp "$dir/.$1.XXXXXX") || return 1
         staged+=("$tmp")
         names+=("$1")
         printf '%s\n' "$2" > "$tmp" && chown root:root "$tmp" && chmod 0400 "$tmp" || return 1
         shift 2
     done
     for index in "${!names[@]}"; do
-        mv -Tf -- "${staged[$index]}" "$ibkr_oauth_dir/${names[$index]}" || return $((index > 0 ? 2 : 1))
+        mv -Tf -- "${staged[$index]}" "$dir/${names[$index]}" || return $((index > 0 ? 2 : 1))
     done
 )
 
@@ -116,9 +121,9 @@ set_ibkr_oauth() (
     prepend=$(printf '%s' "$encrypted" | ibkr_decrypt_secret "$ibkr_oauth_dir/private_encryption.pem") &&
         [[ $prepend =~ ^[0-9a-f]+$ ]] ||
         fail "the access token secret does not decrypt with private_encryption.pem (wrong key or damaged text); nothing was changed"
-    ensure_ibkr_identity || fail "could not create the jarvis-ibkr service identity"
+    ensure_service_identity jarvis-ibkr || fail "could not create the jarvis-ibkr service identity"
     local saved=0
-    ibkr_install_values consumer_key "$consumer_key" access_token "$access_token" \
+    install_root_only_values "$ibkr_oauth_dir" consumer_key "$consumer_key" access_token "$access_token" \
         access_token_secret "$prepend" || saved=$?
     ((saved != 2)) || fail "IBKR credentials only partially saved; rerun set"
     ((saved == 0)) || fail "could not save the IBKR credentials; nothing was changed"
@@ -127,14 +132,89 @@ set_ibkr_oauth() (
     echo "jarvis-credentials: IBKR OAuth credentials saved. Enable the broker with: sudo systemctl enable --now jarvis-ibkr-broker.service"
 )
 
-ibkr_oauth_status() {
-    local item state
-    for item in "${ibkr_oauth_items[@]}"; do
+# DIRECTORY NAME ...: only set or empty; an unsafe or linked file is empty.
+root_only_status() {
+    local dir=$1 item state
+    shift
+    for item in "$@"; do
         state=empty
-        [[ -f $ibkr_oauth_dir/$item && -s $ibkr_oauth_dir/$item ]] && ibkr_private_ok "$ibkr_oauth_dir/$item" && state=set
+        [[ -f $dir/$item && -s $dir/$item ]] && ibkr_private_ok "$dir/$item" && state=set
         printf '%-24s %s\n' "$item" "$state"
     done
 }
+
+ibkr_oauth_status() { root_only_status "$ibkr_oauth_dir" "${ibkr_oauth_items[@]}"; }
+
+# Signal copier. systemd hands both secrets to their own service with
+# LoadCredential=; Core never reads them. Simulation only: there is no command
+# for a live key. Tests may point these elsewhere.
+weex_sim_dir=$secret_dir/weex-sim
+discord_token_dir=$secret_dir
+
+# Anything but a clear "not running" counts as running.
+copier_broker_stopped() {
+    case $(systemctl is-active jarvis-copier-broker.service 2>/dev/null) in
+        inactive|failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The broker reads the key when it starts, and systemd may restart it at any
+# moment. A key of another account would then manage the open trades of this one,
+# so the owner stops the broker first.
+set_weex_sim() (
+    local key='' secret='' passphrase='' name saved=0
+    require_tty
+    copier_broker_stopped ||
+        fail 'the copier broker runs. Run `sudo jarvis copier halt --flatten`, wait until no copied trade is open, run `sudo systemctl stop jarvis-copier-broker.service`, then try again; nothing was changed'
+    trap 'unset key secret passphrase' EXIT
+    umask 077
+    key=$(market_read_hidden 'WEEX SIMULATION API key') || fail "could not read the API key"
+    secret=$(market_read_hidden 'WEEX SIMULATION API secret') || fail "could not read the API secret"
+    passphrase=$(market_read_hidden 'WEEX SIMULATION API passphrase') || fail "could not read the API passphrase"
+    # The rule of the broker: 1-256 visible ASCII characters.
+    LC_ALL=C
+    for name in key secret passphrase; do
+        [[ ${!name} =~ ^[!-~]{1,256}$ ]] || fail "the API $name must be 1-256 visible characters without spaces; nothing was changed"
+    done
+    if [[ ! -e $weex_sim_dir && ! -L $weex_sim_dir ]]; then
+        mkdir -m 0700 -- "$weex_sim_dir" || fail "could not create $weex_sim_dir"
+    fi
+    [[ -d $weex_sim_dir ]] && ibkr_private_ok "$weex_sim_dir" ||
+        fail "$weex_sim_dir must be a root-only directory; nothing was changed"
+    ensure_service_identity jarvis-copier || fail "could not create the jarvis-copier service identity"
+    install_root_only_values "$weex_sim_dir" key "$key" secret "$secret" passphrase "$passphrase" || saved=$?
+    ((saved != 2)) || fail "the WEEX key is only partially saved; rerun set before starting the broker"
+    ((saved == 0)) || fail "could not save the WEEX key; nothing was changed"
+    echo "jarvis-credentials: WEEX simulation key saved, not checked with WEEX. Start the broker with: sudo systemctl enable --now jarvis-copier-broker.service"
+)
+
+weex_sim_status() { root_only_status "$weex_sim_dir" key secret passphrase; }
+
+set_discord_token() (
+    local token='' metadata
+    require_tty
+    trap 'unset token' EXIT
+    umask 077
+    LC_ALL=C
+    token=$(market_read_hidden 'Discord account token') || fail "could not read the token"
+    # The rule of the ingest.
+    [[ $token =~ ^[!-~]{20,256}$ && $token != *[\"\\]* ]] ||
+        fail "the token must be 20-256 visible characters without spaces, quotes or backslashes; nothing was changed"
+    [[ -d $discord_token_dir && ! -L $discord_token_dir ]] && metadata=$(stat -c '%u:%a' "$discord_token_dir") &&
+        [[ ${metadata%%:*} == "$ibkr_root_uid" ]] && (( (8#${metadata#*:} & 022) == 0 )) ||
+        fail "$discord_token_dir must be a root-owned directory that only root can write; nothing was changed"
+    ensure_service_identity jarvis-ingest || fail "could not create the jarvis-ingest service identity"
+    install_root_only_values "$discord_token_dir" discord-token "$token" ||
+        fail "could not save the Discord token; nothing was changed"
+    echo "jarvis-credentials: Discord token saved, not checked with Discord."
+    # A running ingest loads the new token; a stopped one stays stopped.
+    systemctl try-restart jarvis-signal-ingest.service >/dev/null 2>&1 ||
+        fail "the token is saved, but the running ingest did not restart; run: sudo systemctl restart jarvis-signal-ingest.service"
+    echo "jarvis-credentials: if the ingest does not run yet, start it with: sudo systemctl enable --now jarvis-signal-ingest.service"
+)
+
+discord_token_status() { root_only_status "$discord_token_dir" discord-token; }
 
 # Market data for the memecoin PAPER trader. Core loads the file as an
 # optional EnvironmentFile. Tests may point these elsewhere.
@@ -575,6 +655,8 @@ main() {
             case $2 in
                 ibkr-oauth) set_ibkr_oauth ;;
                 market-data) set_market_data ;;
+                weex-sim) set_weex_sim ;;
+                discord-token) set_discord_token ;;
                 *) set_credential "$2" ;;
             esac
             ;;
@@ -583,6 +665,8 @@ main() {
             case $2 in
                 ibkr-oauth) ibkr_oauth_status ;;
                 market-data) market_data_status ;;
+                weex-sim) weex_sim_status ;;
+                discord-token) discord_token_status ;;
                 *) usage ;;
             esac
             ;;
