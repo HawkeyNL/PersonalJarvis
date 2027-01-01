@@ -3547,11 +3547,14 @@ async fn a_ledger_that_is_too_new_is_kept_for_the_newer_broker() {
 }
 
 impl Rig {
-    /// The state file with a setting of a newer broker in the mandate.
+    /// The state file with what only a newer broker knows, in the mandate and
+    /// around the signers.
     fn with_newer_mandate(&self) {
         let path = self.dir.path().join("state-simulation.json");
         let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         state["strategies"]["alpha"]["mandate"]["trailing_stop_pct"] = json!("1");
+        state["strategies"]["alpha"]["countersigner"] = json!({});
+        state["halt"]["countersigner"] = json!({});
         fs::write(&path, state.to_string()).unwrap();
     }
 }
