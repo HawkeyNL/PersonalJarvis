@@ -12,7 +12,8 @@ fn environment(production: bool) -> Value {
     let trade = |id: usize| {
         json!({
             "strategy_id": "dc-11", "message_id": id.to_string(), "symbol": "XAUTUSDT",
-            "side": "LONG", "phase": "open", "reconciling": false, "protected": true,
+            "side": "LONG", "phase": "open", "reconciling": false,
+            "entries_resting": false, "protected": true,
             "filled": "1", "remaining": "1", "entry": "2450", "stop_loss": "2400",
             "moving_stop_to": null, "take_profits": ["2500"], "leverage": 5,
             "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,

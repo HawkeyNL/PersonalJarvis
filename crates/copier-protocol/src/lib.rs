@@ -388,7 +388,8 @@ pub enum AutoDisable {
 pub enum TradeIssue {
     /// WEEX refused an entry order.
     EntryRejected,
-    /// An entry order's outcome stayed unknown and it was never found.
+    /// An entry order's outcome stayed unknown and it was never found. The
+    /// result of the trade can then be an estimate, as with `PnlEstimated`.
     OrderUnresolved,
     /// A take-profit order was refused or not confirmed. The stop-loss still
     /// covers the position.
@@ -443,6 +444,13 @@ pub struct TradeStatus {
     pub phase: TradePhase,
     /// An entry order's outcome is unknown and being looked up.
     pub reconciling: bool,
+    /// An entry order can still fill on WEEX. False only when that is ruled
+    /// out: every entry was read as filled or cancelled, was refused or
+    /// never sent, or is lost and in no list after a last cancel. A cancel
+    /// that was sent counts only once the order is read as cancelled. Also
+    /// true for an open trade until it was read once since the broker
+    /// started.
+    pub entries_resting: bool,
     /// The whole position is covered by confirmed stop-loss orders.
     pub protected: bool,
     /// Entry quantity filled so far.

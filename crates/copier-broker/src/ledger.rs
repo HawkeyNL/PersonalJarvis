@@ -93,6 +93,10 @@ pub struct CopiedTrade {
     /// trade was closed.
     #[serde(default)]
     pub late_stop: bool,
+    /// The position and every entry order were read since the broker
+    /// started. Not written, so it is false again after a restart.
+    #[serde(skip)]
+    pub read_since_start: bool,
     /// Take-profit levels of the signal.
     pub tps: Vec<Decimal>,
     /// Worst-case loss budgeted at entry. Counted as open risk until closed.
@@ -260,6 +264,17 @@ impl CopiedTrade {
             .any(|leg| matches!(leg.state, LegState::Sent | LegState::Live))
     }
 
+    /// See [`TradeStatus::entries_resting`]. Planned counts too: an Open is
+    /// then still sending.
+    fn entries_resting(&self) -> bool {
+        let unread = self.is_open() && !self.read_since_start;
+        unread
+            || self
+                .legs
+                .iter()
+                .any(|leg| !matches!(leg.state, LegState::Done | LegState::NotPlaced))
+    }
+
     /// A partial close has no final outcome yet.
     pub fn exit_pending(&self) -> bool {
         self.exits
@@ -388,6 +403,7 @@ impl CopiedTrade {
                 .iter()
                 .chain(&self.exits)
                 .any(|leg| leg.state == LegState::Sent),
+            entries_resting: self.entries_resting(),
             protected: self.remaining > Decimal::ZERO && self.protected_qty >= self.remaining,
             filled: self.filled(),
             remaining: self.remaining,
@@ -452,7 +468,8 @@ impl CopiedTrade {
 impl Leg {
     /// Take over what WEEX reports. False when the report lacks the filled
     /// quantity: the leg then stays as it was. `ended`: the order is only in
-    /// the history, so it is final whatever its status says.
+    /// the history, so a status we do not know is final. One that still works
+    /// by its status is not: the open orders may be behind.
     pub fn update(&mut self, order: &Order, ended: bool, now_ms: u64) -> bool {
         let Some(executed) = order.executed_qty else {
             return false;
@@ -468,7 +485,7 @@ impl Leg {
             .or(self.avg_price);
         self.state = match order.status {
             OrderStatus::Filled | OrderStatus::Canceled => LegState::Done,
-            _ if ended => LegState::Done,
+            OrderStatus::Other if ended => LegState::Done,
             _ => LegState::Live,
         };
         if self.state != LegState::Done || self.filled != before {

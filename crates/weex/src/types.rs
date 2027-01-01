@@ -129,11 +129,19 @@ pub enum OrderStatus {
     Pending,
     Untriggered,
     Unactivated,
+    PartiallyFilled,
     Filled,
     Canceled,
     Canceling,
     #[serde(other)]
     Other,
+}
+
+impl OrderStatus {
+    /// The order can still fill.
+    pub fn is_working(self) -> bool {
+        !matches!(self, Self::Filled | Self::Canceled | Self::Other)
+    }
 }
 
 fn ser_decimal<S: Serializer>(value: &Decimal, s: S) -> Result<S::Ok, S::Error> {
@@ -809,6 +817,12 @@ mod tests {
         .unwrap();
         assert_eq!(orders[0].order_id, 702_345_678_901_234_600);
         assert_eq!(orders[0].status, OrderStatus::New);
+        for (text, status) in [
+            (r#""PARTIALLY_FILLED""#, OrderStatus::PartiallyFilled),
+            (r#""EXPIRED""#, OrderStatus::Other),
+        ] {
+            assert_eq!(serde_json::from_str::<OrderStatus>(text).unwrap(), status);
+        }
 
         let positions: Vec<Position> = serde_json::from_str(
             r#"[{"id":689987235755328154,"symbol":"BTCUSDT","side":"LONG","marginType":"CROSSED",
