@@ -2273,31 +2273,46 @@ async fn trades_that_are_not_confirmed_are_told_together() -> Result<(), Box<dyn
             trade["read_at_ms"] = at;
         }
     };
-    let rounds = || async {
+    async fn rounds(rig: &Rig) {
         for _ in 0..4 {
             rig.copier.channels_changed();
             pause(1).await;
         }
-    };
+    }
     // A short gap, a broker that just started, and an entry without a fill.
     are([minutes_ago(1), Value::Null, minutes_ago(0)]);
-    rounds().await;
+    rounds(&rig).await;
     assert_eq!(rig.told(UNCONFIRMED), 0);
 
     are([minutes_ago(5), minutes_ago(9), minutes_ago(7)]);
-    rounds().await;
+    rounds(&rig).await;
     rig.is_told(UNCONFIRMED).await;
     assert_eq!(rig.told("for at least 9 minutes"), 1);
 
     // Not before the last one is confirmed.
     are([minutes_ago(0), minutes_ago(0), minutes_ago(7)]);
-    rounds().await;
+    rounds(&rig).await;
     assert_eq!(rig.told(AGAIN), 0);
     are([0, 0, 0].map(minutes_ago));
-    rounds().await;
+    rounds(&rig).await;
     rig.is_told(AGAIN).await;
-    rounds().await;
+    rounds(&rig).await;
     assert_eq!((rig.told(UNCONFIRMED), rig.told(AGAIN)), (1, 1));
+
+    // A trade that is gone is not confirmed again.
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    rig.post(740);
+    rig.becomes("740", "accepted", "").await;
+    rig.ledger().trades.get_mut("740").ok_or("trade")?["read_at_ms"] = minutes_ago(5);
+    rounds(&rig).await;
+    rig.is_told(UNCONFIRMED).await;
+    rig.ledger().trades.remove("740");
+    rounds(&rig).await;
+    rig.is_told("no longer knows one or more copied trades")
+        .await;
+    rounds(&rig).await;
+    assert_eq!(rig.told(AGAIN), 0);
     Ok(())
 }
 

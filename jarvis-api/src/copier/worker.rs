@@ -515,6 +515,9 @@ struct Keeper {
     // ponytail: in memory, so after a restart of Core they are told again, or
     // not told to be confirmed again.
     unconfirmed_told: Option<(u64, u64)>,
+    /// A trade was gone from the broker's ledger since then, so it is not true
+    /// that all are confirmed again.
+    gone_since_told: bool,
 }
 
 impl Keeper {
@@ -534,6 +537,7 @@ impl Keeper {
             closing_since: HashMap::new(),
             unconfirmed_since: HashMap::new(),
             unconfirmed_told: None,
+            gone_since_told: false,
         }
     }
 
@@ -697,6 +701,7 @@ impl Keeper {
             Look::NotOpened | Look::Lost if row.trade.is_some() => {
                 if bounded(store::mark_gone(&desk.db, &row.id, asked)).await? {
                     self.tell(CopierAlert::TradeGone, &row.id);
+                    self.gone_since_told = self.unconfirmed_told.is_some();
                 }
             }
             // Until then the sender may send it again.
@@ -782,11 +787,18 @@ impl Keeper {
             tracing::warn!(minutes, "copied trades are not confirmed");
             let last = late.iter().copied().max().unwrap_or(since);
             self.unconfirmed_told = Some((now, last + SAME_OUTAGE));
-            self.due.remove(&CopierAlert::ConfirmedAgain);
+            // Not beside an older one that could not leave yet.
+            self.due.retain(|alert| {
+                !matches!(
+                    alert,
+                    CopierAlert::Unconfirmed(_) | CopierAlert::ConfirmedAgain
+                )
+            });
             self.due.insert(CopierAlert::Unconfirmed(minutes));
         } else if answered
             && self.unconfirmed_since.is_empty()
             && self.unconfirmed_told.take().is_some()
+            && !std::mem::take(&mut self.gone_since_told)
         {
             self.due.insert(CopierAlert::ConfirmedAgain);
         }
@@ -1167,6 +1179,13 @@ pub(super) mod tests {
         let now = now + 9 * MINUTE;
         let late = [now - 3 * MINUTE, now - 7 * MINUTE];
         assert_eq!(told(&late, true, now), [CopierAlert::Unconfirmed(7)]);
+
+        // One that could not leave makes room for the next.
+        keeper.due.insert(CopierAlert::Unconfirmed(7));
+        let now = now + 20 * MINUTE;
+        keeper.tell_unconfirmed(&[now - 3 * MINUTE], true, now);
+        let due: Vec<_> = keeper.due.iter().copied().collect();
+        assert_eq!(due, [CopierAlert::Unconfirmed(3)]);
     }
 
     #[tokio::test]
