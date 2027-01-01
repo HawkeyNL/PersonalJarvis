@@ -1101,7 +1101,7 @@ async fn follow_ups_are_recorded_with_what_they_are_about() -> Result<(), Box<dy
     eventually("110 waits", || rig.row("110")).await;
     tokio::time::sleep(seconds(1)).await;
     post(111, MOVE, None);
-    is("111", "110 last_signal v1 pending").await;
+    is("111", "110 last_signal v1 skipped target_not_traded").await;
     rig.becomes("110", "skipped", "followed_up").await;
     post(112, MOVE, Some(110));
     is("112", "110 reply v1 skipped target_not_traded").await;
