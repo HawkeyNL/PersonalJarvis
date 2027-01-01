@@ -28,7 +28,7 @@ use std::{
     future::Future,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant},
@@ -57,6 +57,8 @@ use crate::{
     MessageId, OpenReply, OpenRequest, SkipReason, Skipped, StrategyId, SymbolsReply, TradeIssue,
     TradePhase,
 };
+
+pub mod release;
 
 /// Largest accepted difference between the local and the WEEX clock.
 const MAX_SKEW_MS: u64 = 2_000;
@@ -102,8 +104,14 @@ pub struct Timing {
     /// Watchdog interval, doubled per failed pass up to `max_tick`.
     pub tick: Duration,
     pub max_tick: Duration,
-    /// Between two reads of the balance for Status.
+    /// Between two reads of the balance for Status, and between two looks
+    /// for trades the owner ended.
     pub balance: Duration,
+    /// How long an order must be overdue before the owner may end its trade.
+    pub release_stuck: Duration,
+    /// Shortest and longest time between the two requests that end it.
+    pub release_gap: Duration,
+    pub release_valid: Duration,
 }
 
 impl Default for Timing {
@@ -117,6 +125,9 @@ impl Default for Timing {
             tick: Duration::from_secs(5),
             max_tick: Duration::from_secs(30),
             balance: Duration::from_secs(60),
+            release_stuck: Duration::from_secs(600),
+            release_gap: Duration::from_secs(30),
+            release_valid: Duration::from_secs(600),
         }
     }
 }
@@ -140,6 +151,9 @@ pub struct Desk {
     balance: Mutex<Option<AccountBalance>>,
     /// WEEX refused the key at the last balance read.
     key_refused: AtomicBool,
+    offer: Mutex<Option<release::Offer>>,
+    /// When trades the owner ended were last looked for.
+    released_read_ms: AtomicU64,
     pub timing: Timing,
 }
 
@@ -175,6 +189,8 @@ impl Desk {
             wake_entries: Notify::new(),
             balance: Mutex::new(None),
             key_refused: AtomicBool::new(false),
+            offer: Mutex::new(None),
+            released_read_ms: AtomicU64::new(0),
             timing: Timing::default(),
         })
     }
@@ -578,6 +594,7 @@ impl Trader<'_> {
             closed_at_ms: None,
             realized_pnl: None,
             issue: None,
+            ended_by_owner: None,
         };
         self.place_legs(&mut trade, &plan, &mandate).await;
 
@@ -1122,6 +1139,9 @@ impl Trader<'_> {
         }
         if let Err(error) = self.cancel_late_stops().await {
             tracing::warn!(%error, "late stop-loss orders not checked");
+        }
+        if let Err(error) = self.watch_released().await {
+            tracing::warn!(%error, "trades ended by the owner not looked for");
         }
         self.desk.ledger().archive(clock_ms());
         ok
