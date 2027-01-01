@@ -13,13 +13,15 @@ pub mod link;
 pub mod preview;
 pub mod reader;
 pub mod store;
+pub mod worker;
 
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 use broker::BrokerClient;
 use config::Config;
@@ -50,6 +52,13 @@ pub struct Copier {
     pub gate: gate::Gate,
     /// Wakes the reader when a channel may have started or stopped.
     changed: Notify,
+    /// Where entries go to be sent. Set by [`worker::start`]; without it they
+    /// are only recorded.
+    entries: OnceLock<mpsc::Sender<worker::Entry>>,
+    /// Whether the reader has read all the ingest had when it connected.
+    caught_up: AtomicBool,
+    /// Wakes the worker that follows the trades.
+    attention: Notify,
 }
 
 /// Why a part stays off although its socket is configured.
@@ -102,13 +111,25 @@ impl Copier {
             scans: Arc::new(Semaphore::new(1)),
             gate: gate::Gate::default(),
             changed: Notify::new(),
+            entries: OnceLock::new(),
+            caught_up: AtomicBool::new(false),
+            attention: Notify::new(),
         }
+    }
+
+    fn is_caught_up(&self) -> bool {
+        self.caught_up.load(Ordering::Acquire)
+    }
+
+    fn set_caught_up(&self, caught_up: bool) {
+        self.caught_up.store(caught_up, Ordering::Release);
     }
 
     /// The active channels may have changed. Never waits: the reader brings
     /// the ingest's list up to date.
     pub fn channels_changed(&self) {
         self.changed.notify_one();
+        self.attention.notify_one();
     }
 
     /// `None` when no socket is configured.

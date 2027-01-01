@@ -212,11 +212,14 @@ struct SetReply {
 #[derive(Deserialize)]
 struct SubscribeReply {
     instance_id: Uuid,
+    next_seq: u64,
 }
 
 /// The live stream. Dropping it ends the subscription.
 pub(super) struct Subscription {
     pub instance_id: Uuid,
+    /// What the stream will have next, as of the subscription.
+    pub next_seq: u64,
     lines: Lines,
 }
 
@@ -310,6 +313,7 @@ impl IngestClient {
         let (lines, reply): (_, SubscribeReply) = self.open(request, DEADLINE).await?;
         Ok(Subscription {
             instance_id: reply.instance_id,
+            next_seq: reply.next_seq,
             lines,
         })
     }
@@ -685,7 +689,7 @@ mod tests {
             instance_id: Uuid::nil(),
             next_seq: 1,
         };
-        same_fields::<SubscribeReply>(reply, &["next_seq"]);
+        same_fields::<SubscribeReply>(reply, &[]);
         same_fields::<SetReply>(real::ChannelsReply { channels: vec![] }, &[]);
         let gap = |reason, channel_id| real::Gap {
             seq: 7,
@@ -913,6 +917,7 @@ mod tests {
     async fn a_cancelled_wait_keeps_half_a_line() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         let mut stream = Subscription {
+            next_seq: 1,
             instance_id: Uuid::nil(),
             lines: Lines {
                 reader: BufReader::new(ours.take(MAX_REPLY_BYTES)),

@@ -283,6 +283,16 @@ impl ApprovedConfig {
         }))
     }
 
+    /// For tests of what follows from one.
+    #[cfg(test)]
+    pub(super) fn fixture(version: u32, document: &Value, approved_at: OffsetDateTime) -> Self {
+        Self {
+            version,
+            config: Config::parse(&document.to_string()).unwrap(),
+            approved_at,
+        }
+    }
+
     pub fn version(&self) -> u32 {
         self.version
     }

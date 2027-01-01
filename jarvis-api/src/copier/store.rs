@@ -313,19 +313,34 @@ impl StopState {
             resting_entries_cancelled: true,
             order_unresolved: false,
         };
-        let sent = |row: &&Dispatch| row.environment == environment && row.result != PENDING;
-        for row in open.iter().filter(sent) {
-            if row.result == OUTCOME_UNKNOWN {
-                state.entries_in_flight += 1;
-                state.resting_entries_cancelled = false;
-                continue;
-            }
-            let trade = row.trade.as_deref().unwrap_or_default();
-            let trade: Value = serde_json::from_str(trade).unwrap_or_default();
-            state.resting_entries_cancelled &= trade["entries_resting"] == false;
-            state.order_unresolved |= trade["issue"] == "order_unresolved";
+        for row in open.iter().filter(|row| row.environment == environment) {
+            state.entries_in_flight += usize::from(row.result == OUTCOME_UNKNOWN);
+            state.resting_entries_cancelled &= !row.may_rest();
+            state.order_unresolved |= row.trade_json()["issue"] == "order_unresolved";
         }
         state
+    }
+}
+
+impl Dispatch {
+    fn trade_json(&self) -> Value {
+        let trade = self.trade.as_deref().unwrap_or_default();
+        serde_json::from_str(trade).unwrap_or_default()
+    }
+
+    /// Whether an entry order of it may still fill. Of one of
+    /// [`open_dispatches`] that was sent, only the broker can rule it out.
+    pub fn may_rest(&self) -> bool {
+        self.result != PENDING && self.trade_json()["entries_resting"] != false
+    }
+
+    /// Whether it accounts for an open trade at the broker.
+    pub fn may_be_open(&self) -> bool {
+        match self.result.as_str() {
+            PENDING | OUTCOME_UNKNOWN => true,
+            "gone_from_ledger" => false,
+            _ => self.trade.is_some(),
+        }
     }
 }
 
@@ -836,13 +851,31 @@ pub async fn skip(db: &Database, id: &str, reason: &str) -> Result<bool> {
     .await
 }
 
-/// Give up what has not left of a message.
-pub async fn skip_message(db: &Database, message_id: &str, reason: &str) -> Result<()> {
+/// Which entries that did not leave.
+#[derive(Debug, Clone, Copy)]
+pub enum Waiting<'a> {
+    Message(&'a str),
+    Channel(&'a str),
+    /// Added, or last tried, before this.
+    Before(OffsetDateTime),
+    All,
+}
+
+/// Give up entries that did not leave.
+pub async fn skip_waiting(db: &Database, which: Waiting<'_>, reason: &str) -> Result<()> {
+    let (condition, value) = match which {
+        Waiting::Message(id) => ("message_id = $value", json!(id)),
+        Waiting::Channel(id) => ("channel_id = $value", json!(id)),
+        Waiting::Before(at) => ("t_sent < <datetime>$value", json!(rfc3339(at)?)),
+        Waiting::All => ("true", Value::Null),
+    };
     rows::<Value>(
         db,
-        "UPDATE copier_dispatches SET result = 'skipped', reason = $reason, \
-         updated_at = time::now() WHERE message_id = $message AND result = 'pending' RETURN NONE",
-        json!({"message": message_id, "reason": reason}),
+        &format!(
+            "UPDATE copier_dispatches SET result = 'skipped', reason = $reason, \
+             updated_at = time::now() WHERE result = 'pending' AND {condition} RETURN NONE"
+        ),
+        json!({"value": value, "reason": reason}),
     )
     .await?;
     Ok(())
@@ -1058,6 +1091,7 @@ mod tests {
     use time::Duration;
 
     use super::*;
+    use jarvis_copier_protocol::{TradeIssue, TradePhase, TradeStatus};
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -1141,6 +1175,18 @@ mod tests {
             target_message_id: None,
             config_version: 1,
         }
+    }
+
+    /// What the broker sends, so the stored text is as it will be.
+    fn trade_status(phase: TradePhase) -> TradeStatus {
+        serde_json::from_value(json!({
+            "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT", "side": "LONG",
+            "phase": phase, "reconciling": false, "entries_resting": false, "protected": true,
+            "filled": "1", "remaining": "1", "entry": "2450", "stop_loss": "2400",
+            "moving_stop_to": null, "take_profits": ["2500"], "leverage": 5, "opened_at_ms": 1,
+            "closed_at_ms": null, "realized_pnl": null, "issue": null,
+        }))
+        .unwrap()
     }
 
     /// A row in any state.
@@ -1449,7 +1495,8 @@ mod tests {
             }
             record_signal(&db, &row).await?;
         }
-        let (open, closed) = (r#"{"phase":"open"}"#, r#"{"phase":"closed"}"#);
+        let trade = |phase| serde_json::to_string(&trade_status(phase)).unwrap();
+        let (open, closed) = (&trade(TradePhase::Open), &trade(TradePhase::Closed));
         for (id, days, result, trade) in [
             ("2", 40, "accepted", None),
             ("3", 400, "rejected", None),
@@ -1457,6 +1504,7 @@ mod tests {
             ("7", 400, "outcome_unknown", None),
             ("8", 400, "accepted", Some(open)),
             ("9", 400, "accepted", Some(closed)),
+            ("10", 400, "gone_from_ledger", Some(open)),
         ] {
             let dispatch = Dispatch {
                 result: result.into(),
@@ -1481,6 +1529,7 @@ mod tests {
             ("7", true),
             ("8", true),
             ("9", false),
+            ("10", false),
         ] {
             assert_eq!(signal(&db, id).await?.is_some(), kept, "{id}");
         }
@@ -1751,7 +1800,11 @@ mod tests {
         };
         let gone = r#"{"phase":"open","entries_resting":false}"#;
         let rests = r#"{"phase":"open","entries_resting":true}"#;
-        let lost = r#"{"phase":"open","entries_resting":false,"issue":"order_unresolved"}"#;
+        let lost = TradeStatus {
+            issue: Some(TradeIssue::OrderUnresolved),
+            ..trade_status(TradePhase::Open)
+        };
+        let lost = &serde_json::to_string(&lost).unwrap();
         for (rows, expected) in [
             (vec![], (0, true, false)),
             (vec![row(PENDING, "")], (0, true, false)),
@@ -1820,7 +1873,7 @@ mod tests {
         assert!(mark_sent(&db, id, now).await?);
         assert!(!mark_sent(&db, id, now).await?);
         assert!(!skip(&db, id, "too_old").await?);
-        skip_message(&db, "1", "deleted").await?;
+        skip_waiting(&db, Waiting::Message("1"), "deleted").await?;
         assert!(!add_entry(&db, &add("1-e6")).await?);
         assert_eq!(state("1-e6").await, None);
         assert_eq!(state("1-e5").await, is(OUTCOME_UNKNOWN, ""));
@@ -1860,11 +1913,31 @@ mod tests {
         // Given up before it left, and then replaced by a newer text.
         record_signal(&db, &signal_row("2", now)).await?;
         assert!(add_entry(&db, &add("2")).await?);
-        skip_message(&db, "2", "deleted").await?;
+        skip_waiting(&db, Waiting::Message("2"), "deleted").await?;
         assert_eq!(state("2").await, is("skipped", "deleted"));
         assert!(add_entry(&db, &add("2-e7")).await?);
         assert!(skip(&db, "simulation:2-e7", "too_old").await?);
         assert!(!mark_sent(&db, "simulation:2-e7", now).await?);
+
+        for (id, which) in [
+            ("3", Waiting::Channel("11")),
+            ("4", Waiting::Before(now + Duration::hours(1))),
+            ("5", Waiting::All),
+        ] {
+            record_signal(&db, &signal_row(id, now)).await?;
+            assert!(add_entry(&db, &add(id)).await?);
+            let others = [
+                Waiting::Channel("12"),
+                Waiting::Message("1"),
+                Waiting::Before(now - Duration::hours(1)),
+            ];
+            for other in others {
+                skip_waiting(&db, other, "gap").await?;
+            }
+            assert_eq!(state(id).await, is(PENDING, ""));
+            skip_waiting(&db, which, "gap").await?;
+            assert_eq!(state(id).await, is("skipped", "gap"));
+        }
         Ok(())
     }
 }

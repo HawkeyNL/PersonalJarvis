@@ -1,0 +1,745 @@
+//! Sends the entries the reader read to the broker, and keeps what is known
+//! about them up to date. Simulation only: [`open_request`], the one place
+//! that makes an order, refuses production.
+//!
+//! Two tasks. The sender hands over one entry at a time and waits for its
+//! outcome. The keeper asks the broker about everything that has not ended and
+//! cancels what a stopped channel left resting, also while the sender waits.
+//! A lost answer is never guessed: the broker is asked before anything is sent
+//! again.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use jarvis_copier_protocol::{
+    BrokerError, FollowupReply, MessageId, OpenReply, OpenRequest, StrategyId, TradePhase,
+    TradeReply, TradeStatus,
+};
+use jarvis_signal_template::Intent;
+use jarvis_store::Database;
+use serde::Serialize;
+use serde_json::Value;
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout, Instant};
+use uuid::Uuid;
+
+use super::broker::{BrokerClient, BrokerFailure};
+use super::config::ApprovedConfig;
+use super::reader::{bounded, caught, is_news, ReadError};
+use super::store::{self, CopierStoreError, Dispatch, Environment, NewDispatch, Settled, Waiting};
+use super::{Copier, CLOCK_DIFFERENCE};
+use crate::notify::{CopierAlert, Notifier, NotifyEvent};
+
+/// The age at which a message is no entry any more, also after an edit. The
+/// broker applies the limit of the mandate, which may be lower.
+const MAX_AGE: time::Duration = time::Duration::seconds(600);
+/// When an attempt is this old, its message is too old to be sent again.
+const ATTEMPT_OVER: time::Duration =
+    time::Duration::seconds(MAX_AGE.whole_seconds() + 2 * CLOCK_DIFFERENCE.whole_seconds());
+const QUEUE: usize = 32;
+/// For loading the config with the gate held.
+const LOAD_LIMIT: Duration = Duration::from_secs(2);
+/// For one write with the gate held.
+const WRITE_LIMIT: Duration = Duration::from_secs(1);
+/// Between two tries of one entry.
+const RETRY: Duration = Duration::from_secs(2);
+/// Between two rounds of the keeper, and while a stop is not finished.
+const ROUND: Duration = Duration::from_secs(15);
+const STOP_ROUND: Duration = Duration::from_secs(3);
+/// After this long the owner hears that a stop is not confirmed.
+const STOP_LIMIT: Duration = Duration::from_secs(120);
+/// After this long the owner hears that the broker does not answer.
+const SILENCE_LIMIT: Duration = Duration::from_secs(300);
+/// Between two looks for trades that Core does not know.
+const COMPARE: Duration = Duration::from_secs(60);
+
+/// An entry from a message that was just read. It is only ever made from the
+/// stream, never from the database.
+pub(super) struct Entry {
+    pub message_id: String,
+    pub channel_id: String,
+    pub posted_at: OffsetDateTime,
+    pub edited_at: Option<OffsetDateTime>,
+    /// The version that read it.
+    pub config_version: u32,
+    pub intent: Intent,
+}
+
+impl Entry {
+    fn row_id(&self) -> String {
+        let id = &self.message_id;
+        match self.edited_at {
+            Some(at) => format!("simulation:{id}-e{}", ms(at)),
+            None => format!("simulation:{id}"),
+        }
+    }
+}
+
+fn ms(at: OffsetDateTime) -> u64 {
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or_default()
+}
+
+fn strategy(channel_id: &str) -> Option<StrategyId> {
+    StrategyId::try_from(format!("dc-{channel_id}")).ok()
+}
+
+fn wire(environment: Environment) -> jarvis_copier_protocol::Environment {
+    match environment {
+        Environment::Simulation => jarvis_copier_protocol::Environment::Simulation,
+        Environment::Production => jarvis_copier_protocol::Environment::Production,
+    }
+}
+
+/// The only place that makes an order. It takes a verified config and a
+/// message from the stream, and refuses with a fixed code. Its message id is
+/// always that of the message itself, also for an edit: the broker opens at
+/// most one trade for it.
+fn open_request(
+    config: &ApprovedConfig,
+    entry: &Entry,
+    environment: Environment,
+    now: OffsetDateTime,
+) -> Result<OpenRequest, &'static str> {
+    if environment != Environment::Simulation {
+        return Err("production_off");
+    }
+    if entry.config_version != config.version() {
+        return Err("config_changed");
+    }
+    if !config.covers(entry.posted_at) {
+        return Err("before_approval");
+    }
+    if now - entry.posted_at > MAX_AGE {
+        return Err("too_old");
+    }
+    if entry.posted_at - now > CLOCK_DIFFERENCE {
+        return Err("from_the_future");
+    }
+    let mut intent = entry.intent.clone();
+    let contracts = &config.config().symbols().simulation;
+    intent.instrument = contracts
+        .get(&intent.instrument)
+        .ok_or("no_contract")?
+        .clone();
+    Ok(OpenRequest {
+        strategy_id: strategy(&entry.channel_id).ok_or("invalid_id")?,
+        environment: wire(environment),
+        message_id: MessageId::try_from(entry.message_id.clone()).map_err(|_| "invalid_id")?,
+        posted_at_ms: ms(entry.posted_at),
+        edited_at_ms: entry.edited_at.map(ms),
+        intent,
+    })
+}
+
+/// Start sending; once per process, before the reader.
+pub fn start(db: Database, copier: Arc<Copier>, broker: Arc<BrokerClient>, notifier: Notifier) {
+    let (queue, mut entries) = mpsc::channel(QUEUE);
+    if copier.entries.set(queue).is_err() {
+        return;
+    }
+    let desk = Desk {
+        db,
+        copier,
+        broker,
+        notifier,
+    };
+    let sender = desk.clone();
+    tokio::spawn(async move {
+        while let Some(entry) = entries.recv().await {
+            let work = async {
+                sender.deliver(&entry).await;
+                Ok(())
+            };
+            if caught(work).await.is_err() {
+                tracing::error!("sending a copied entry failed; the broker is asked about it");
+            }
+        }
+    });
+    tokio::spawn(Keeper::new(desk).run());
+}
+
+/// Queue an entry, unless it is known already. Without a worker nothing
+/// happens.
+pub(super) async fn queue(
+    db: &Database,
+    copier: &Copier,
+    entry: Entry,
+) -> Result<(), CopierStoreError> {
+    let Some(queue) = copier.entries.get() else {
+        return Ok(());
+    };
+    let row = NewDispatch {
+        id: entry.row_id(),
+        message_id: entry.message_id.clone(),
+        channel_id: entry.channel_id.clone(),
+        environment: Environment::Simulation,
+    };
+    if store::add_entry(db, &row).await? && queue.try_send(entry).is_err() {
+        tracing::warn!("a copied entry is not sent: too many are waiting");
+        store::skip(db, &row.id, "queue_full").await?;
+    }
+    Ok(())
+}
+
+/// What the broker says about one message.
+#[derive(Debug, PartialEq)]
+enum Look {
+    /// It can still change.
+    Running,
+    Found(Box<TradeStatus>),
+    /// No trade, and no earlier request opens one any more.
+    NotOpened,
+    /// No trade, but the ledger does not go back to when it was sent, so there
+    /// may be a position.
+    Lost,
+}
+
+fn look(reply: TradeReply, sent_at: OffsetDateTime) -> Look {
+    match reply.trade {
+        _ if reply.running => Look::Running,
+        Some(trade) => Look::Found(Box::new(trade)),
+        None if ms(sent_at) > reply.ledger_since_ms => Look::NotOpened,
+        None => Look::Lost,
+    }
+}
+
+/// Whether the broker may do the same request later.
+fn is_passing(failure: BrokerFailure) -> bool {
+    match failure {
+        BrokerFailure::Refused(error) => matches!(
+            error,
+            BrokerError::Busy | BrokerError::NotReconciled | BrokerError::ExchangeUnavailable
+        ),
+        _ => true,
+    }
+}
+
+/// The fixed code of a broker answer.
+fn code(answer: impl Serialize) -> String {
+    match serde_json::to_value(answer) {
+        Ok(Value::String(code)) => code,
+        Ok(answer) => answer["code"].as_str().unwrap_or("unknown").to_owned(),
+        Err(_) => "unknown".to_owned(),
+    }
+}
+
+fn to_json(trade: &TradeStatus) -> Result<String, ReadError> {
+    serde_json::to_string(trade).map_err(|_| ReadError::Database("trade".into()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Done,
+    Again,
+}
+
+#[derive(Clone)]
+struct Desk {
+    db: Database,
+    copier: Arc<Copier>,
+    broker: Arc<BrokerClient>,
+    notifier: Notifier,
+}
+
+impl Desk {
+    /// Keep trying until the entry has an outcome or is too old.
+    async fn deliver(&self, entry: &Entry) {
+        while OffsetDateTime::now_utc() - entry.posted_at <= MAX_AGE {
+            let next = match self.nothing_runs(&entry.row_id()).await {
+                Ok(true) => self.attempt(entry).await,
+                Ok(false) | Err(_) => Next::Again,
+            };
+            if next == Next::Done {
+                return;
+            }
+            sleep(RETRY).await;
+        }
+        // Does nothing when it was sent: then the keeper finds its outcome.
+        self.skip(entry, "too_old").await;
+    }
+
+    /// Whether the broker is done with every entry sent before, so that there
+    /// is never more than one. `own` can then be sent again if it did not open
+    /// a trade.
+    async fn nothing_runs(&self, own: &str) -> Result<bool, ReadError> {
+        let open = bounded(store::open_dispatches(&self.db, None)).await?;
+        for row in open.iter().filter(|r| r.result == store::OUTCOME_UNKNOWN) {
+            let asked = OffsetDateTime::now_utc();
+            match self.look(row).await {
+                Ok(Look::Running) | Err(_) => return Ok(false),
+                Ok(Look::Found(trade)) => self.found(row, &trade, asked).await?,
+                Ok(Look::NotOpened) if row.id == own => {
+                    bounded(store::mark_unsent(&self.db, own)).await?;
+                }
+                // The keeper's, which also tells the owner.
+                Ok(Look::NotOpened | Look::Lost) => {}
+            }
+        }
+        Ok(true)
+    }
+
+    async fn skip(&self, entry: &Entry, reason: &str) -> Next {
+        // When this fails the keeper gives the row up once it is too old.
+        let _ = timeout(WRITE_LIMIT, store::skip(&self.db, &entry.row_id(), reason)).await;
+        Next::Done
+    }
+
+    /// Send the entry if it may still leave.
+    async fn attempt(&self, entry: &Entry) -> Next {
+        let id = entry.row_id();
+        let Some(gate) = self.copier.gate.enter().await else {
+            return Next::Again;
+        };
+        if self.copier.gate.is_stopped(&entry.channel_id) {
+            return self.skip(entry, "stopped").await;
+        }
+        // An edit or a deletion may be on its way.
+        if !self.copier.is_caught_up() {
+            return Next::Again;
+        }
+        let load = ApprovedConfig::load(&self.db, &entry.channel_id);
+        let config = match timeout(LOAD_LIMIT, load).await {
+            Ok(Ok(Some(config))) => config,
+            Ok(Ok(None)) => return self.skip(entry, "stopped").await,
+            Ok(Err(error)) if !error.is_unavailable() => {
+                return self.skip(entry, "not_approved").await
+            }
+            Ok(Err(_)) | Err(_) => return Next::Again,
+        };
+        let now = OffsetDateTime::now_utc();
+        let request = match open_request(&config, entry, Environment::Simulation, now) {
+            Ok(request) => request,
+            Err(reason) => return self.skip(entry, reason).await,
+        };
+        match timeout(WRITE_LIMIT, store::mark_sent(&self.db, &id, now)).await {
+            Ok(Ok(true)) => {}
+            // An edit or a deletion took its place.
+            Ok(Ok(false)) => return Next::Done,
+            // It may be written. Nothing was sent, which the broker confirms.
+            Ok(Err(_)) | Err(_) => return Next::Again,
+        }
+        let handed_over = self.broker.open(&request).await;
+        drop(gate);
+
+        let reply = match handed_over {
+            Ok(answer) => answer.wait().await,
+            Err(failure) => Err(failure),
+        };
+        let (result, reason, trade) = match reply {
+            Ok(OpenReply::Accepted { trade }) => ("accepted", None, Some(trade)),
+            Ok(OpenReply::Duplicate { trade }) => ("duplicate", None, Some(trade)),
+            Ok(OpenReply::Rejected { reason }) => ("rejected", Some(code(reason)), None),
+            // The broker may be at it. It is asked before the next try.
+            Err(BrokerFailure::TimedOut | BrokerFailure::Unknown) => return Next::Again,
+            Err(failure) if is_passing(failure) => {
+                let _ = bounded(store::mark_unsent(&self.db, &id)).await;
+                return Next::Again;
+            }
+            Err(BrokerFailure::Refused(error)) => ("failed", Some(code(error)), None),
+            Err(BrokerFailure::Unreachable) => return Next::Again,
+        };
+        tracing::info!(result, ?reason, "the broker answered a copied entry");
+        let Ok(trade) = trade.as_deref().map(to_json).transpose() else {
+            return Next::Done;
+        };
+        let settled = Settled {
+            result,
+            reason: reason.as_deref(),
+            trade: trade.as_deref(),
+        };
+        let now = OffsetDateTime::now_utc();
+        // When this fails the keeper finds the outcome.
+        let _ = bounded(store::settle(&self.db, &id, &settled, now)).await;
+        // The channel may have been stopped meanwhile.
+        self.copier.attention.notify_one();
+        Next::Done
+    }
+
+    async fn look(&self, row: &Dispatch) -> Result<Look, BrokerFailure> {
+        let invalid = BrokerFailure::Refused(BrokerError::InvalidRequest);
+        let strategy = strategy(&row.channel_id).ok_or(invalid)?;
+        let message = MessageId::try_from(row.message_id.clone()).map_err(|_| invalid)?;
+        let environment = wire(row.environment);
+        let reply = self.broker.trade(&strategy, environment, &message).await?;
+        Ok(look(reply, row.t_sent))
+    }
+
+    /// Store the trade the broker reports for a row. `asked` is from before
+    /// the question.
+    async fn found(
+        &self,
+        row: &Dispatch,
+        trade: &TradeStatus,
+        asked: OffsetDateTime,
+    ) -> Result<(), ReadError> {
+        let json = to_json(trade)?;
+        if row.result == store::OUTCOME_UNKNOWN {
+            let settled = Settled {
+                result: "accepted",
+                reason: None,
+                trade: Some(&json),
+            };
+            bounded(store::settle(&self.db, &row.id, &settled, asked)).await?;
+        } else if row.trade.as_ref() != Some(&json) {
+            bounded(store::update_trade(&self.db, &row.id, &json, asked)).await?;
+        }
+        Ok(())
+    }
+
+    async fn alert(&self, alert: CopierAlert) {
+        tracing::warn!(?alert, "the copier needs the owner");
+        let event = NotifyEvent::Copier(alert);
+        match timeout(LOAD_LIMIT, jarvis_identity::first_user(&self.db)).await {
+            Ok(Ok(Some(owner))) => self.notifier.notify_user(event, owner.id),
+            _ => self.notifier.notify(event),
+        }
+    }
+}
+
+/// The cancel of what one trade left resting when its channel was stopped.
+struct StopCancel {
+    /// Its own for every stop and every trade: the broker looks for an id in
+    /// all trades of the channel. Only a retry of this cancel uses it again.
+    id: MessageId,
+    since: Instant,
+    /// The broker has it and keeps trying by itself.
+    recorded: bool,
+}
+
+struct Keeper {
+    desk: Desk,
+    /// By dispatch row.
+    stops: HashMap<String, StopCancel>,
+    /// What the owner was told, and about which row.
+    told: HashSet<(CopierAlert, String)>,
+    silent_since: Option<Instant>,
+    compared: Option<Instant>,
+}
+
+impl Keeper {
+    fn new(desk: Desk) -> Self {
+        Self {
+            desk,
+            stops: HashMap::new(),
+            told: HashSet::new(),
+            silent_since: None,
+            compared: None,
+        }
+    }
+
+    async fn run(mut self) {
+        let mut logged = None;
+        loop {
+            match caught(self.round()).await {
+                Ok(()) => logged = None,
+                Err(error) if is_news(&mut logged, &error) => {
+                    tracing::warn!(?error, "the copier cannot follow its trades; trying again");
+                }
+                Err(_) => {}
+            }
+            let pause = if self.stops.is_empty() {
+                ROUND
+            } else {
+                STOP_ROUND
+            };
+            let _ = timeout(pause, self.desk.copier.attention.notified()).await;
+        }
+    }
+
+    async fn tell(&mut self, alert: CopierAlert, about: &str) {
+        if self.told.insert((alert, about.to_owned())) {
+            self.desk.alert(alert).await;
+        }
+    }
+
+    async fn round(&mut self) -> Result<(), ReadError> {
+        let desk = self.desk.clone();
+        let now = OffsetDateTime::now_utc();
+        // Also those whose text is gone after a restart.
+        let old = Waiting::Before(now - ATTEMPT_OVER);
+        bounded(store::skip_waiting(&desk.db, old, "too_old")).await?;
+        let mut open = bounded(store::open_dispatches(&desk.db, None)).await?;
+        open.retain(|row| row.result != store::PENDING);
+        let channels = bounded(store::channels(&desk.db)).await?;
+        let active: BTreeSet<String> = channels
+            .into_iter()
+            .filter(|channel| channel.active_version.is_some())
+            .map(|channel| channel.id)
+            .filter(|id| !desk.copier.gate.is_stopped(id))
+            .collect();
+
+        // Entries of a stopped channel that may still fill.
+        let left: BTreeSet<String> = open
+            .iter()
+            .filter(|row| !active.contains(&row.channel_id) && row.may_rest())
+            .map(|row| row.id.clone())
+            .collect();
+        self.stops.retain(|id, _| left.contains(id));
+        // A later stop of the same trade is told again.
+        self.told
+            .retain(|(alert, row)| *alert != CopierAlert::StopUnconfirmed || left.contains(row));
+        for id in &left {
+            let stop = match self.stops.get(id) {
+                Some(stop) => stop,
+                None => {
+                    let stop = StopCancel::new()?;
+                    self.stops.entry(id.clone()).or_insert(stop)
+                }
+            };
+            if stop.since.elapsed() > STOP_LIMIT {
+                self.tell(CopierAlert::StopUnconfirmed, id).await;
+            }
+        }
+        // They come first, so a slow answer about another trade does not
+        // delay them.
+        open.sort_by_key(|row| !left.contains(&row.id));
+
+        // ponytail: one question at a time. Ask side by side if there are ever
+        // so many open trades that a round takes long.
+        let mut answered = true;
+        for row in &open {
+            answered = self.follow(row, left.contains(&row.id)).await?;
+            if !answered {
+                break;
+            }
+        }
+        if answered {
+            self.silent_since = None;
+            self.told
+                .remove(&(CopierAlert::BrokerSilent, String::new()));
+        } else if self.silent_since.get_or_insert_with(Instant::now).elapsed() > SILENCE_LIMIT {
+            self.tell(CopierAlert::BrokerSilent, "").await;
+        }
+        if self.compared.is_none_or(|at| at.elapsed() > COMPARE) {
+            self.compared = Some(Instant::now());
+            self.compare().await?;
+        }
+        Ok(())
+    }
+
+    /// Bring one row up to date. False when the broker did not answer.
+    async fn follow(&mut self, row: &Dispatch, stopped: bool) -> Result<bool, ReadError> {
+        let desk = self.desk.clone();
+        let asked = OffsetDateTime::now_utc();
+        let Ok(look) = desk.look(row).await else {
+            return Ok(false);
+        };
+        match look {
+            Look::Running => {}
+            Look::Found(trade) => {
+                desk.found(row, &trade, asked).await?;
+                if stopped && trade.phase != TradePhase::Closed && trade.entries_resting {
+                    self.cancel(row).await?;
+                }
+            }
+            Look::NotOpened | Look::Lost if row.trade.is_some() => {
+                if bounded(store::mark_gone(&desk.db, &row.id, asked)).await? {
+                    desk.alert(CopierAlert::TradeGone).await;
+                }
+            }
+            // Until then the sender may send it again.
+            Look::NotOpened if asked - row.t_sent > ATTEMPT_OVER => {
+                let settled = Settled {
+                    result: "not_opened",
+                    reason: None,
+                    trade: None,
+                };
+                bounded(store::settle(&desk.db, &row.id, &settled, asked)).await?;
+            }
+            Look::NotOpened => {}
+            Look::Lost => self.tell(CopierAlert::OutcomeLost, &row.id).await,
+        }
+        Ok(true)
+    }
+
+    /// Cancel the resting entries of a trade whose channel was stopped. Its
+    /// position, stop-loss and take-profits stay. The stop is confirmed only
+    /// when the broker reports that none rests any more.
+    async fn cancel(&mut self, row: &Dispatch) -> Result<(), ReadError> {
+        let Some(stop) = self.stops.get_mut(&row.id).filter(|stop| !stop.recorded) else {
+            return Ok(());
+        };
+        let signal = bounded(store::signal(&self.desk.db, &row.message_id)).await?;
+        // The broker refuses one from before the trade.
+        let now = OffsetDateTime::now_utc();
+        let at = signal.map_or(now, |stored| stored.signal.posted_at.max(now));
+        let target = MessageId::try_from(row.message_id.clone());
+        let (Some(strategy), Ok(target)) = (strategy(&row.channel_id), target) else {
+            return Ok(());
+        };
+        let environment = wire(row.environment);
+        let broker = &self.desk.broker;
+        let sent = broker.cancel_entries(strategy, environment, target, stop.id.clone(), ms(at));
+        match sent.await {
+            Ok(FollowupReply::Applied { .. } | FollowupReply::Duplicate) => stop.recorded = true,
+            // It closed meanwhile; the next round sees that.
+            Ok(FollowupReply::NoOpenTrade | FollowupReply::NotUnique) => {}
+            Err(failure) => {
+                tracing::warn!(?failure, "the cancel after a stop was not taken");
+                if !is_passing(failure) {
+                    self.tell(CopierAlert::StopUnconfirmed, &row.id).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A trade at the broker that Core does not know means that something is
+    /// wrong, whoever opened it.
+    async fn compare(&mut self) -> Result<(), ReadError> {
+        let Ok(status) = self.desk.broker.status().await else {
+            return Ok(());
+        };
+        let environments = [
+            (Environment::Simulation, &status.simulation),
+            (Environment::Production, &status.production),
+        ];
+        for (environment, reported) in environments {
+            let trades = reported.trades.iter();
+            let open = trades.filter(|trade| trade.phase != TradePhase::Closed);
+            let ids: Vec<String> = open.map(|t| t.message_id.as_str().to_owned()).collect();
+            for ids in ids.chunks(store::MAX_LIST) {
+                let rows = bounded(store::dispatches(&self.desk.db, ids)).await?;
+                for id in ids {
+                    let known = rows.iter().any(|row| {
+                        row.message_id == *id && row.environment == environment && row.may_be_open()
+                    });
+                    if !known {
+                        let about = format!("{environment:?} {id}");
+                        self.tell(CopierAlert::UnknownTrade, &about).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StopCancel {
+    fn new() -> Result<Self, ReadError> {
+        let id = format!("stop_{}", Uuid::new_v4().simple());
+        Ok(Self {
+            id: MessageId::try_from(id).map_err(|_| ReadError::Database("stop id".into()))?,
+            since: Instant::now(),
+            recorded: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()
+    }
+
+    fn config() -> ApprovedConfig {
+        let document = json!({
+            "template": {
+                "version": 1, "authors": ["31"],
+                "instruments": {"XAUUSD": ["gold"], "BTCUSD": ["btc"]},
+                "entry_patterns": ["(?P<side>buy) (?P<instrument>gold|btc) sl (?P<sl>[0-9]+) tp (?P<tp1>[0-9]+)"],
+                "side_words": {"buy": ["buy"], "sell": ["sell"]},
+                "followups": [], "decimal_separator": "."
+            },
+            "symbols": {
+                "simulation": {"XAUUSD": "SXAUTUSDT"},
+                "production": {"XAUUSD": "XAUTUSDT", "BTCUSD": "BTCUSDT"},
+            },
+        });
+        ApprovedConfig::fixture(3, &document, at(0))
+    }
+
+    fn entry(instrument: &str) -> Entry {
+        let intent = json!({
+            "instrument": instrument, "side": "buy", "entry": "market",
+            "sl": "2400", "tps": ["2500"],
+        });
+        Entry {
+            message_id: "21".into(),
+            channel_id: "11".into(),
+            posted_at: at(100),
+            edited_at: Some(at(130)),
+            config_version: 3,
+            intent: serde_json::from_value(intent).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_order_takes_an_approved_config_and_a_fresh_message() {
+        let config = config();
+        let gold = || entry("XAUUSD");
+        let made = |entry: &Entry, now| {
+            let made = open_request(&config, entry, Environment::Simulation, at(now));
+            made.map(|request| request.message_id.as_str().to_owned())
+        };
+        let request = open_request(&config, &gold(), Environment::Simulation, at(200)).unwrap();
+        assert_eq!(request.intent.instrument, "SXAUTUSDT");
+        assert_eq!(request.strategy_id.as_str(), "dc-11");
+        // An edit keeps the id and the age of the message.
+        assert_eq!(request.message_id.as_str(), "21");
+        assert_eq!(request.posted_at_ms, ms(at(100)));
+        assert_eq!(request.edited_at_ms, Some(ms(at(130))));
+
+        assert!(made(&gold(), 700).is_ok());
+        assert_eq!(made(&gold(), 701), Err("too_old"));
+        assert!(made(&gold(), 95).is_ok());
+        assert_eq!(made(&gold(), 94), Err("from_the_future"));
+        let early = Entry {
+            posted_at: at(5),
+            ..gold()
+        };
+        assert_eq!(made(&early, 10), Err("before_approval"));
+        let other = Entry {
+            config_version: 2,
+            ..gold()
+        };
+        assert_eq!(made(&other, 200), Err("config_changed"));
+        assert_eq!(made(&entry("BTCUSD"), 200), Err("no_contract"));
+    }
+
+    /// Also with a contract for it in an approved config.
+    #[test]
+    fn no_order_is_made_for_production() {
+        for instrument in ["XAUUSD", "BTCUSD"] {
+            let refused = open_request(
+                &config(),
+                &entry(instrument),
+                Environment::Production,
+                at(200),
+            );
+            assert_eq!(refused.unwrap_err(), "production_off");
+        }
+    }
+
+    #[test]
+    fn no_trade_is_proof_only_when_nothing_runs_and_the_ledger_goes_back_far_enough() {
+        let reply = |running, since| TradeReply {
+            trade: None,
+            running,
+            ledger_since_ms: since,
+            followup_handled: false,
+        };
+        let sent = ms(at(0));
+        assert_eq!(look(reply(true, 0), at(0)), Look::Running);
+        assert_eq!(look(reply(false, sent - 1), at(0)), Look::NotOpened);
+        assert_eq!(look(reply(false, sent), at(0)), Look::Lost);
+        assert_eq!(look(reply(true, sent), at(0)), Look::Running);
+    }
+
+    #[test]
+    fn broker_codes_fit_the_table() {
+        use jarvis_copier_protocol::Reject;
+        assert_eq!(code(Reject::SignalTooOld), "signal_too_old");
+        assert_eq!(code(BrokerError::StrategyDisabled), "strategy_disabled");
+        assert!(is_passing(BrokerFailure::Refused(BrokerError::Busy)));
+        assert!(!is_passing(BrokerFailure::Refused(
+            BrokerError::InvalidRequest
+        )));
+    }
+}
