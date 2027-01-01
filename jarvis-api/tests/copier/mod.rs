@@ -3,7 +3,7 @@
 
 use super::*;
 use jarvis_api::copier::config::{ApprovalError, ApprovedConfig, ExitConfig};
-use jarvis_api::copier::{ingest::IngestClient, store, Copier};
+use jarvis_api::copier::{broker::BrokerClient, ingest::IngestClient, store, Copier};
 use jarvis_client_core::copier::{ConfigOperation, CopierConfigApproval};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -145,7 +145,7 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     let dir = tempfile::tempdir()?;
     let mut on = off.clone();
     on.copier = Some(Arc::new(fake_ingest(dir.path())));
-    let (off, app) = (build_router(off), build_router(on));
+    let (off, app) = (build_router(off), build_router(on.clone()));
     let signing = SigningKey::from_bytes(&rand::random());
     let (token, _) = enroll_login(&app, &signing).await;
     let (other_token, _) = enroll_login(&app, &SigningKey::from_bytes(&rand::random())).await;
@@ -354,6 +354,53 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
         get("/channels").await.1["channels"][0]["approval_valid"],
         false
     );
+
+    // With a broker it starts again only after the broker confirmed that no
+    // entry order of it is left.
+    let mut trading = on;
+    trading.copier_broker = Some(Arc::new(BrokerClient::new("/nowhere", 0)));
+    let trading = build_router(trading);
+    let entry = store::NewDispatch {
+        id: "simulation:21".into(),
+        message_id: "21".into(),
+        channel_id: "11".into(),
+        environment: store::Environment::Simulation,
+    };
+    assert!(store::add_entry(&db, &entry).await?);
+    let sent_at = OffsetDateTime::now_utc();
+    assert!(store::mark_sent(&db, &entry.id, sent_at).await?);
+    let again = sign(&approval(1, &nothing), &signing);
+    let approve = ("POST", "/channels/11/approve");
+    let restart = || call(&trading, &token, approve, Some(again.clone()));
+    let (status, body) = restart().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("last stop"));
+    let (_, stopped) = call(&trading, &token, stop, None).await;
+    assert_eq!(stopped["status"], "inactive");
+    assert_eq!(
+        stopped["simulation"],
+        json!({
+            "entries_in_flight": 1, "resting_entries_cancelled": false, "order_unresolved": false,
+        })
+    );
+    assert_eq!(stopped["production"]["resting_entries_cancelled"], true);
+    let stops =
+        || async { call(&trading, &token, ("GET", "/status"), None).await.1["stops"].clone() };
+    assert_eq!(stops().await[0]["channel_id"], "11");
+    let settled = store::Settled {
+        result: "accepted",
+        reason: None,
+        trade: Some(r#"{"phase":"open","entries_resting":true}"#),
+    };
+    assert!(store::settle(&db, &entry.id, &settled, sent_at).await?);
+    assert_eq!(restart().await.0, StatusCode::CONFLICT);
+    let gone = r#"{"phase":"open","entries_resting":false}"#;
+    let asked = OffsetDateTime::now_utc();
+    assert!(store::update_trade(&db, &entry.id, gone, asked).await?);
+    assert_eq!(stops().await, json!([]));
+    assert_eq!(restart().await.0, StatusCode::OK);
+    assert_eq!(call(&app, &token, stop, None).await.0, StatusCode::OK);
+    db.query("DELETE copier_dispatches").await?.check()?;
     let again = sign(&approval(1, &nothing), &signing);
     assert_eq!(
         post("/channels/11/approve", again.clone()).await.0,

@@ -277,6 +277,58 @@ pub struct Dispatch {
     pub t_reply: Option<OffsetDateTime>,
 }
 
+/// Not sent. The entry may still leave.
+pub const PENDING: &str = "pending";
+/// Sent, or about to be, and the broker has not said what became of it.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
+/// A dispatch to add.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewDispatch {
+    /// See [`Dispatch::id`].
+    pub id: String,
+    pub message_id: String,
+    pub channel_id: String,
+    pub environment: Environment,
+}
+
+/// How far a stop has got in one environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StopState {
+    /// Sent without a known outcome: such an entry may still open a trade.
+    pub entries_in_flight: usize,
+    /// No entry order of the channel rests any more. Only the broker's own
+    /// word counts for a trade that is open.
+    pub resting_entries_cancelled: bool,
+    /// The broker gave up on an order it could not find. Look on the exchange.
+    pub order_unresolved: bool,
+}
+
+impl StopState {
+    /// From [`open_dispatches`] of one channel. What is still pending does not
+    /// count: after a stop it cannot leave.
+    pub fn of(open: &[Dispatch], environment: Environment) -> Self {
+        let mut state = Self {
+            entries_in_flight: 0,
+            resting_entries_cancelled: true,
+            order_unresolved: false,
+        };
+        let sent = |row: &&Dispatch| row.environment == environment && row.result != PENDING;
+        for row in open.iter().filter(sent) {
+            if row.result == OUTCOME_UNKNOWN {
+                state.entries_in_flight += 1;
+                state.resting_entries_cancelled = false;
+                continue;
+            }
+            let trade = row.trade.as_deref().unwrap_or_default();
+            let trade: Value = serde_json::from_str(trade).unwrap_or_default();
+            state.resting_entries_cancelled &= trade["entries_resting"] == false;
+            state.order_unresolved |= trade["issue"] == "order_unresolved";
+        }
+        state
+    }
+}
+
 /// How far the ingest stream has been handled, and the last gap that concerns
 /// every channel. The start of an ingest instance, also the first one, is such
 /// a gap, with `seq` 0. Save a gap before handling what follows it.
@@ -323,6 +375,12 @@ const CHANNEL_FIELDS: &str =
 const SIGNAL_FIELDS: &str = "record::id(id) AS id, channel_id, author_id, seq, instance_id, \
      posted_at, edited_at, received_at, backfilled, kind, signal_like, outcome, \
      edit_outcome, reason, target_message_id, config_version";
+/// A dispatch that has not ended. `trade` is the broker's status as serde_json
+/// writes it, without spaces. Anything else counts as open: that keeps more,
+/// and a stop then waits for more.
+const OPEN: &str = "result IN ['pending', 'outcome_unknown'] \
+     OR (trade != NONE AND result != 'gone_from_ledger' \
+       AND !string::contains(trade, '\"phase\":\"closed\"'))";
 const DISPATCH_FIELDS: &str = "record::id(id) AS id, message_id, channel_id, environment, \
      result, reason, trade, t_sent, t_reply";
 
@@ -686,33 +744,188 @@ pub async fn signals(
     .await
 }
 
-/// Store a dispatch, or its newer state, and mark its signal as dispatched so
-/// both are kept equally long. Record the signal first. As with
-/// [`record_signal`], [`CopierStoreError::Conflict`] means nothing was stored:
-/// call it again.
-pub async fn record_dispatch(db: &Database, dispatch: &Dispatch) -> Result<()> {
-    db.query(
-        "BEGIN TRANSACTION; \
-         UPSERT $rid SET id = $d.id, message_id = $d.message_id, channel_id = $d.channel_id, \
-           environment = $d.environment, result = $d.result, reason = $d.reason, \
-           trade = $d.trade, t_sent = <datetime>$d.t_sent, \
-           t_reply = IF $d.t_reply = NONE THEN NONE ELSE <datetime>$d.t_reply END, \
-           updated_at = time::now() RETURN NONE; \
-         UPDATE $signal SET dispatched = true RETURN NONE; \
-         COMMIT TRANSACTION;",
+/// Add the row of an entry that is about to be queued, as [`PENDING`]. Returns
+/// whether the row is pending, so whether the entry may be queued. Record the
+/// signal first. As with [`record_signal`], [`CopierStoreError::Conflict`]
+/// means nothing was stored: call it again.
+///
+/// A new row replaces what is still pending of an earlier text of the message.
+/// None is added when an earlier text was sent: a message opens at most one
+/// trade.
+pub async fn add_entry(db: &Database, entry: &NewDispatch) -> Result<bool> {
+    let mut response = db
+        .query(
+            "BEGIN TRANSACTION; \
+             LET $known = (SELECT result FROM $rid)[0].result; \
+             IF $known = NONE { \
+               UPDATE copier_dispatches SET result = 'skipped', reason = 'superseded', \
+                 updated_at = time::now() WHERE message_id = $d.message_id \
+                 AND environment = $d.environment AND result = 'pending' RETURN NONE; \
+               IF array::len((SELECT VALUE result FROM copier_dispatches \
+                 WHERE message_id = $d.message_id AND environment = $d.environment \
+                 AND result != 'skipped' LIMIT 1)) = 0 { \
+                 CREATE $rid SET id = $d.id, message_id = $d.message_id, \
+                   channel_id = $d.channel_id, environment = $d.environment, \
+                   result = 'pending', t_sent = time::now(), updated_at = time::now() \
+                   RETURN NONE; \
+                 UPDATE $signal SET dispatched = true RETURN NONE; \
+               }; \
+             }; \
+             SELECT result FROM $rid; \
+             COMMIT TRANSACTION;",
+        )
+        .bind_vars(json!({"d": entry}))
+        .bind_vars(("rid", RecordId::new("copier_dispatches", entry.id.clone())))
+        .bind_vars((
+            "signal",
+            RecordId::new("copier_signals", entry.message_id.clone()),
+        ))
+        .await?
+        .check_cause()?;
+    let last = response
+        .before_commit()
+        .ok_or(CopierStoreError::InvalidData)?;
+    let result: Option<String> = response.take_serde((last, "result"))?;
+    Ok(result.as_deref() == Some(PENDING))
+}
+
+/// Change one dispatch, only while `state` holds. Returns whether it did.
+async fn change(db: &Database, id: &str, set: &str, state: &str, bindings: Value) -> Result<bool> {
+    let changed: Vec<String> = run(
+        db,
+        &format!(
+            "UPDATE $rid SET {set}, updated_at = time::now() WHERE {state} RETURN VALUE message_id"
+        ),
+        RecordId::new("copier_dispatches", id.to_owned()),
+        bindings,
     )
-    .bind_vars(json!({"d": dispatch}))
-    .bind_vars((
-        "rid",
-        RecordId::new("copier_dispatches", dispatch.id.clone()),
-    ))
-    .bind_vars((
-        "signal",
-        RecordId::new("copier_signals", dispatch.message_id.clone()),
-    ))
     .await?
-    .check_cause()?;
+    .take_serde(0)?;
+    Ok(!changed.is_empty())
+}
+
+/// The last step before an entry leaves: from here on its outcome is unknown,
+/// also after a crash. When this returns false nothing may be sent.
+pub async fn mark_sent(db: &Database, id: &str, at: OffsetDateTime) -> Result<bool> {
+    change(
+        db,
+        id,
+        "result = 'outcome_unknown', t_sent = <datetime>$at",
+        "result = 'pending'",
+        json!({"at": rfc3339(at)?}),
+    )
+    .await
+}
+
+/// The attempt is known to have ended without a trade, so the entry may be
+/// sent again.
+pub async fn mark_unsent(db: &Database, id: &str) -> Result<bool> {
+    let unknown = "result = 'outcome_unknown'";
+    change(db, id, "result = 'pending'", unknown, json!({})).await
+}
+
+/// Give up an entry that did not leave.
+pub async fn skip(db: &Database, id: &str, reason: &str) -> Result<bool> {
+    change(
+        db,
+        id,
+        "result = 'skipped', reason = $reason",
+        "result = 'pending'",
+        json!({"reason": reason}),
+    )
+    .await
+}
+
+/// Give up what has not left of a message.
+pub async fn skip_message(db: &Database, message_id: &str, reason: &str) -> Result<()> {
+    rows::<Value>(
+        db,
+        "UPDATE copier_dispatches SET result = 'skipped', reason = $reason, \
+         updated_at = time::now() WHERE message_id = $message AND result = 'pending' RETURN NONE",
+        json!({"message": message_id, "reason": reason}),
+    )
+    .await?;
     Ok(())
+}
+
+/// What became of an entry that left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled<'a> {
+    /// Fixed codes.
+    pub result: &'a str,
+    pub reason: Option<&'a str>,
+    /// The broker's typed trade status as JSON.
+    pub trade: Option<&'a str>,
+}
+
+/// The first outcome counts: a later one never replaces it.
+pub async fn settle(
+    db: &Database,
+    id: &str,
+    settled: &Settled<'_>,
+    at: OffsetDateTime,
+) -> Result<bool> {
+    change(
+        db,
+        id,
+        "result = $result, reason = $reason, trade = $trade, t_reply = <datetime>$at",
+        "result = 'outcome_unknown'",
+        json!({
+            "result": settled.result, "reason": settled.reason, "trade": settled.trade,
+            "at": rfc3339(at)?,
+        }),
+    )
+    .await
+}
+
+/// A dispatch whose trade may be updated with what was asked at `$asked`: not
+/// with an answer older than what it holds.
+const UPDATABLE: &str = "trade != NONE AND result != 'gone_from_ledger' \
+     AND (t_reply = NONE OR t_reply <= <datetime>$asked)";
+
+/// A newer status of a trade for which nothing runs at the broker any more;
+/// one that can still change must not confirm a stop. `asked` is from before
+/// the question.
+pub async fn update_trade(
+    db: &Database,
+    id: &str,
+    trade: &str,
+    asked: OffsetDateTime,
+) -> Result<bool> {
+    change(
+        db,
+        id,
+        "trade = $trade, t_reply = time::now()",
+        UPDATABLE,
+        json!({"trade": trade, "asked": rfc3339(asked)?}),
+    )
+    .await
+}
+
+/// The broker has no such trade any more, and nothing runs for it.
+pub async fn mark_gone(db: &Database, id: &str, asked: OffsetDateTime) -> Result<bool> {
+    change(
+        db,
+        id,
+        "result = 'gone_from_ledger', t_reply = time::now()",
+        UPDATABLE,
+        json!({"asked": rfc3339(asked)?}),
+    )
+    .await
+}
+
+/// The dispatches that have not ended, oldest first: still to be sent, without
+/// a known outcome, or with a trade that is not closed.
+pub async fn open_dispatches(db: &Database, channel_id: Option<&str>) -> Result<Vec<Dispatch>> {
+    rows(
+        db,
+        &format!(
+            "SELECT {DISPATCH_FIELDS} FROM copier_dispatches \
+             WHERE ({OPEN}) AND ($all OR channel_id = $channel) ORDER BY t_sent, id"
+        ),
+        json!({"all": channel_id.is_none(), "channel": channel_id}),
+    )
+    .await
 }
 
 /// The dispatches of these messages, at most [`MAX_LIST`] messages.
@@ -791,10 +1004,6 @@ pub async fn save_gap(db: &Database, channel_id: &str, gap: &Gap) -> Result<()> 
 /// while a dispatch of it has no known outcome or a trade that is not closed.
 /// Channels, configs and approvals are never pruned.
 pub async fn prune(db: &Database) -> Result<usize> {
-    // `trade` is the broker's status as serde_json writes it, without spaces.
-    // Anything else counts as open, which only keeps more.
-    const OPEN: &str = "result IN ['pending', 'outcome_unknown'] \
-         OR (trade != NONE AND !string::contains(trade, '\"phase\":\"closed\"'))";
     let mut total = 0;
     for (table, expired) in [
         (
@@ -932,6 +1141,32 @@ mod tests {
             target_message_id: None,
             config_version: 1,
         }
+    }
+
+    /// A row in any state.
+    async fn record_dispatch(db: &Database, dispatch: &Dispatch) -> Result<()> {
+        db.query(
+            "BEGIN TRANSACTION; \
+             UPSERT $rid SET id = $d.id, message_id = $d.message_id, channel_id = $d.channel_id, \
+               environment = $d.environment, result = $d.result, reason = $d.reason, \
+               trade = $d.trade, t_sent = <datetime>$d.t_sent, \
+               t_reply = IF $d.t_reply = NONE THEN NONE ELSE <datetime>$d.t_reply END, \
+               updated_at = time::now() RETURN NONE; \
+             UPDATE $signal SET dispatched = true RETURN NONE; \
+             COMMIT TRANSACTION;",
+        )
+        .bind_vars(json!({"d": dispatch}))
+        .bind_vars((
+            "rid",
+            RecordId::new("copier_dispatches", dispatch.id.clone()),
+        ))
+        .bind_vars((
+            "signal",
+            RecordId::new("copier_signals", dispatch.message_id.clone()),
+        ))
+        .await?
+        .check_cause()?;
+        Ok(())
     }
 
     fn dispatch_row(id: &str, message_id: &str, t_sent: OffsetDateTime) -> Dispatch {
@@ -1503,6 +1738,133 @@ mod tests {
         let error = record_signal(&db, &bad).await.unwrap_err();
         assert!(matches!(error, CopierStoreError::Database(_)), "{error:?}");
         assert!(!format!("{error} {error:?}").contains("gold"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_is_done_only_when_the_broker_says_so() {
+        let now = OffsetDateTime::now_utc();
+        let row = |result: &str, trade: &str| Dispatch {
+            result: result.into(),
+            trade: (!trade.is_empty()).then(|| trade.into()),
+            ..dispatch_row("simulation:1", "1", now)
+        };
+        let gone = r#"{"phase":"open","entries_resting":false}"#;
+        let rests = r#"{"phase":"open","entries_resting":true}"#;
+        let lost = r#"{"phase":"open","entries_resting":false,"issue":"order_unresolved"}"#;
+        for (rows, expected) in [
+            (vec![], (0, true, false)),
+            (vec![row(PENDING, "")], (0, true, false)),
+            (vec![row(OUTCOME_UNKNOWN, "")], (1, false, false)),
+            (vec![row("accepted", gone)], (0, true, false)),
+            (vec![row("accepted", lost)], (0, true, true)),
+            (
+                vec![row("accepted", gone), row("accepted", rests)],
+                (0, false, false),
+            ),
+            // A broker that does not say, or an unreadable row.
+            (
+                vec![row("accepted", r#"{"phase":"open"}"#)],
+                (0, false, false),
+            ),
+            (vec![row("accepted", "x")], (0, false, false)),
+        ] {
+            let expected = StopState {
+                entries_in_flight: expected.0,
+                resting_entries_cancelled: expected.1,
+                order_unresolved: expected.2,
+            };
+            assert_eq!(
+                StopState::of(&rows, Environment::Simulation),
+                expected,
+                "{rows:?}"
+            );
+            assert!(StopState::of(&rows, Environment::Production).resting_entries_cancelled);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable JARVIS_SURREAL_TEST_* database"]
+    async fn a_dispatch_moves_only_forward() -> TestResult {
+        let db = database().await?;
+        let now = OffsetDateTime::now_utc();
+        let add = |id: &str| NewDispatch {
+            id: format!("simulation:{id}"),
+            message_id: id.split('-').next().unwrap_or(id).into(),
+            channel_id: "11".into(),
+            environment: Environment::Simulation,
+        };
+        let state = |id: &str| {
+            let (db, wanted) = (db.clone(), add(id));
+            async move {
+                let rows = dispatches(&db, &[wanted.message_id]).await.unwrap();
+                let row = rows.into_iter().find(|row| row.id == wanted.id);
+                row.map(|row| (row.result, row.reason.unwrap_or_default()))
+            }
+        };
+        let is = |result: &str, reason: &str| Some((result.to_owned(), reason.to_owned()));
+        record_signal(&db, &signal_row("1", now)).await?;
+
+        // Queued once; again after a restart, as long as it has not left.
+        assert!(add_entry(&db, &add("1")).await?);
+        assert!(add_entry(&db, &add("1")).await?);
+        // An edit takes its place. The old text, read again, changes nothing.
+        assert!(add_entry(&db, &add("1-e5")).await?);
+        assert_eq!(state("1").await, is("skipped", "superseded"));
+        assert!(!add_entry(&db, &add("1")).await?);
+        assert!(!mark_sent(&db, "simulation:1", now).await?);
+        assert_eq!(state("1-e5").await, is(PENDING, ""));
+
+        // Sent: not twice, not skipped, and no newer text beside it.
+        let id = "simulation:1-e5";
+        assert!(mark_sent(&db, id, now).await?);
+        assert!(!mark_sent(&db, id, now).await?);
+        assert!(!skip(&db, id, "too_old").await?);
+        skip_message(&db, "1", "deleted").await?;
+        assert!(!add_entry(&db, &add("1-e6")).await?);
+        assert_eq!(state("1-e6").await, None);
+        assert_eq!(state("1-e5").await, is(OUTCOME_UNKNOWN, ""));
+        // The broker was busy, so it may be sent again.
+        assert!(mark_unsent(&db, id).await?);
+        assert!(mark_sent(&db, id, now).await?);
+
+        // The first outcome stays.
+        let open = r#"{"phase":"open"}"#;
+        let accepted = Settled {
+            result: "accepted",
+            reason: None,
+            trade: Some(open),
+        };
+        let replied = now + Duration::seconds(10);
+        assert!(settle(&db, id, &accepted, replied).await?);
+        let failed = Settled {
+            result: "failed",
+            reason: Some("busy"),
+            trade: None,
+        };
+        assert!(!settle(&db, id, &failed, replied).await?);
+        assert!(!mark_unsent(&db, id).await?);
+        assert!(!mark_sent(&db, id, now).await?);
+        // An answer asked for before the reply came in is old news.
+        let earlier = replied - Duration::seconds(1);
+        assert!(!update_trade(&db, id, "{}", earlier).await?);
+        assert!(!mark_gone(&db, id, earlier).await?);
+        let open_rows = open_dispatches(&db, Some("11")).await?;
+        assert_eq!(open_rows.len(), 1);
+        assert_eq!(open_rows[0].trade.as_deref(), Some(open));
+        assert!(open_dispatches(&db, Some("12")).await?.is_empty());
+        assert!(mark_gone(&db, id, replied).await?);
+        assert!(!update_trade(&db, id, open, replied + Duration::hours(1)).await?);
+        assert!(open_dispatches(&db, None).await?.is_empty());
+
+        // Given up before it left, and then replaced by a newer text.
+        record_signal(&db, &signal_row("2", now)).await?;
+        assert!(add_entry(&db, &add("2")).await?);
+        skip_message(&db, "2", "deleted").await?;
+        assert_eq!(state("2").await, is("skipped", "deleted"));
+        assert!(add_entry(&db, &add("2-e7")).await?);
+        assert!(skip(&db, "simulation:2-e7", "too_old").await?);
+        assert!(!mark_sent(&db, "simulation:2-e7", now).await?);
         Ok(())
     }
 }

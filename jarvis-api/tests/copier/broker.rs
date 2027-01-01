@@ -2,8 +2,6 @@
 
 use std::sync::Mutex;
 
-use jarvis_api::copier::broker::BrokerClient;
-
 use super::*;
 
 const SHA: &str = "abababababababababababababababababababababababababababababababab";
