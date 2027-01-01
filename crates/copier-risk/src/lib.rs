@@ -106,7 +106,8 @@ pub struct Market {
     /// The account's taker fee; the symbol's fee is used when it is higher.
     pub taker_fee: Decimal,
     /// Maintenance margin rate of the symbol for the largest position that is
-    /// possible here, in percent, when known. The mandate's rate applies when it is higher.
+    /// possible here, in percent, when known. The mandate's rate applies when
+    /// it is higher.
     pub maintenance_margin_pct: Option<Decimal>,
 }
 
