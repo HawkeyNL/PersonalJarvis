@@ -440,14 +440,30 @@ impl Both {
     /// was followed.
     async fn is_followed(&self) {
         within(30, "the channel is followed", || async {
-            let gaps = self
-                .rig
-                .db
-                .query("SELECT VALUE id FROM copier_gaps WHERE at < time::now() - 6s");
-            let gaps: Vec<Value> = gaps.await.unwrap().check().unwrap().take_serde(0).unwrap();
-            (!gaps.is_empty()).then_some(())
+            let (gap, now) = (self.gaps().await.pop()?, OffsetDateTime::now_utc());
+            (now > gap.at + time::Duration::seconds(6)).then_some(())
         })
         .await;
+    }
+
+    async fn gaps(&self) -> Vec<store::Gap> {
+        let gaps = self
+            .rig
+            .db
+            .query("SELECT instance_id, seq, at FROM copier_gaps");
+        gaps.await.unwrap().check().unwrap().take_serde(0).unwrap()
+    }
+
+    /// The owner heard exactly this, in this order.
+    fn owner_heard(&self, texts: &[&str]) {
+        let pushes = self.rig.pushes.lock().unwrap().clone();
+        let heard: Vec<&str> = pushes.iter().filter_map(|p| p.lines().last()).collect();
+        let same = heard.len() == texts.len()
+            && heard
+                .iter()
+                .zip(texts)
+                .all(|(push, text)| push.contains(text));
+        assert!(same, "the owner heard {heard:#?}");
     }
 
     async fn explain(&self) {
@@ -459,6 +475,11 @@ impl Both {
         };
         eprintln!("==== failed at: {}", self.step.get());
         list("asked of the broker", self.wire().asked.clone());
+        let cursor = store::cursor(&self.rig.db).await;
+        list(
+            "the reader",
+            vec![format!("{cursor:?}"), format!("{:?}", self.gaps().await)],
+        );
         for (table, fields) in [
             ("copier_dispatches", "result, reason"),
             ("copier_followups", "target_message_id, result, reason"),
@@ -576,7 +597,7 @@ async fn e2e_a_signal_opens_one_trade() -> Result<(), Box<dyn std::error::Error>
         assert_eq!(both.fake().stops()[0].0, d("49200"));
         both.close(453).await;
         assert_eq!(both.entry_orders().len(), 6);
-        assert_eq!(*rig.pushes.lock().unwrap(), [""; 0]);
+        both.owner_heard(&[]);
     })
     .await
 }
@@ -655,8 +676,7 @@ async fn e2e_follow_ups_are_carried_out_once() -> Result<(), Box<dyn std::error:
         rig.ends("514", "applied").await;
         both.is_closed(511).await;
         assert_eq!(both.entry_orders().len(), 2);
-        assert_eq!((rig.told(EDIT), rig.told(UNCONFIRMED)), (1, 1));
-        assert_eq!(rig.pushes.lock().unwrap().len(), 2);
+        both.owner_heard(&[EDIT, UNCONFIRMED]);
     })
     .await
 }
@@ -714,7 +734,7 @@ async fn e2e_a_stopped_channel_leaves_no_entry() -> Result<(), Box<dyn std::erro
         assert_eq!(rig.row("603").await, None);
         assert_eq!(both.entry_orders().len(), orders);
         assert_eq!(rig.approve().await.0, StatusCode::OK);
-        assert_eq!(rig.pushes.lock().unwrap().len(), 1);
+        both.owner_heard(&[STOP]);
     })
     .await
 }
@@ -760,7 +780,7 @@ async fn e2e_a_halt_cancels_what_rests() -> Result<(), Box<dyn std::error::Error
         assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
         both.is_covered(705).await;
         assert_eq!((both.position(), both.fake().stops()), (size, stops));
-        assert_eq!(rig.pushes.lock().unwrap().len(), 1);
+        both.owner_heard(&[HALT]);
     })
     .await
 }
@@ -792,7 +812,7 @@ async fn e2e_a_halt_with_flatten_closes_the_position() -> Result<(), Box<dyn std
         })
         .await;
         assert_eq!(both.account().await["halted"], true);
-        assert_eq!(rig.pushes.lock().unwrap().len(), 1);
+        both.owner_heard(&[HALT]);
     })
     .await
 }
