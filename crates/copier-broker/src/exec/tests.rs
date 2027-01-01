@@ -2965,11 +2965,13 @@ async fn a_refused_key_is_only_shown_and_ends_with_the_same_read() {
 async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
     use crate::Issue::{CredentialsRefused, TradeNeedsAttention};
     let served = Served::new(TIMING.tick).await;
-    for (fail, shown) in [
+    for (fail, shown, unwatched) in [
+        // The trade is still watched.
+        (&["account/balance"][..], true, false),
         // The balance still works.
-        (&SIGNED_READS[1..], true),
-        (&[], false),
-        (&SIGNED_READS[..], true),
+        (&SIGNED_READS[1..], true, true),
+        (&[], false, false),
+        (&SIGNED_READS[..], true, true),
     ] {
         {
             let mut fake = served.fake.lock().unwrap();
@@ -2979,7 +2981,7 @@ async fn an_open_trade_that_a_refused_key_hides_needs_attention() {
             loop {
                 let status = served.broker.status();
                 let has = |issue| status.issues.contains(&issue);
-                if has(CredentialsRefused) == shown && has(TradeNeedsAttention) == shown {
+                if has(CredentialsRefused) == shown && has(TradeNeedsAttention) == unwatched {
                     break;
                 }
                 tokio::time::sleep(TIMING.poll).await;

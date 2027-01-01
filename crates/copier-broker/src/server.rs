@@ -305,7 +305,7 @@ impl Broker {
         {
             issues.push(Issue::CredentialsMissing);
         }
-        let refused = self.clients.key_refused();
+        let refused = self.clients.any(Client::is_key_refused);
         if refused.simulation || refused.production {
             issues.push(Issue::CredentialsRefused);
         }
@@ -360,15 +360,15 @@ impl Broker {
         }
         let available = self.clients.available();
         // Nobody watches an open trade without a client or with a key that WEEX
-        // refuses.
+        // refuses for it.
+        let watched = self.clients.any(|client| !client.is_watch_refused());
         let attention = |ledger: &LedgerStore, watched: bool| {
             let mut trades = ledger.ledger().trades.iter();
             trades.any(|trade| {
                 trade.has_appeared() || trade.is_open() && (trade.issue.is_some() || !watched)
             })
         };
-        if attention(&ledgers[0], available.simulation && !refused.simulation)
-            || attention(&ledgers[1], available.production && !refused.production)
+        if attention(&ledgers[0], watched.simulation) || attention(&ledgers[1], watched.production)
         {
             issues.push(Issue::TradeNeedsAttention);
         }

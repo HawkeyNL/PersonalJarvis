@@ -1097,9 +1097,9 @@ Afterwards:
   for the order or a position on that symbol and side. If one shows up, it
   disables the strategy and the trade needs attention with
   `appeared_after_release`. A position of your own there does the same. The
-  broker leaves it alone: close it on WEEX. You get no message, so check the
-  status. Such a trade stays listed there longer than 8 days: when one of its
-  orders filled, up to 89 days, also after you closed the position.
+  broker leaves it alone: close it on WEEX. You get one alert. Such
+  a trade stays listed in the status longer than 8 days: when one of its orders
+  filled, up to 89 days, also after you closed the position.
 - One exception: a stop-loss order that the broker placed itself and that WEEX
   shows late is cancelled by the broker, 2 minutes or more after the trade closed.
 
