@@ -20,6 +20,7 @@ use jarvis_signal_template::Intent;
 use jarvis_store::Database;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout, Instant};
@@ -433,12 +434,14 @@ impl Desk {
         Ok(())
     }
 
-    /// Whether the alert is on its way.
+    /// Whether the alert is on its way. Not while it is unknown whose phones
+    /// it is for.
     async fn alert(&self, alert: CopierAlert) -> bool {
         let event = NotifyEvent::Copier(alert);
         match timeout(LOAD_LIMIT, jarvis_identity::first_user(&self.db)).await {
             Ok(Ok(Some(owner))) => self.notifier.notify_user(event, owner.id),
-            _ => self.notifier.notify(event),
+            Ok(Ok(None)) => self.notifier.notify(event),
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 }
@@ -465,8 +468,8 @@ struct Keeper {
     /// Alerts that are not on their way yet. One covers every row it is about.
     // ponytail: in memory, so a crash in the minute they can wait loses them.
     due: BTreeSet<CopierAlert>,
-    /// Since when an account is halted with an entry that may still fill.
-    resting_since: [Option<Instant>; 2],
+    /// Since when a halt of an account is not known to be finished.
+    halting_since: [Option<Instant>; 2],
     silent_since: Option<Instant>,
     compared: Option<Instant>,
 }
@@ -479,7 +482,7 @@ impl Keeper {
             stops: HashMap::new(),
             told: BTreeSet::new(),
             due: BTreeSet::new(),
-            resting_since: [None; 2],
+            halting_since: [None; 2],
             silent_since: None,
             compared: None,
         }
@@ -664,10 +667,19 @@ impl Keeper {
 
     /// Look at the broker's own list of trades, of both accounts.
     async fn compare(&mut self) -> Result<(), ReadError> {
-        if self
-            .compared
-            .is_some_and(|at| at.elapsed() <= self.limits.compare)
-        {
+        if self.desk.copier.halt_asked.swap(false, Ordering::AcqRel) {
+            // Until the broker says otherwise, also when it says nothing.
+            for since in &mut self.halting_since {
+                since.get_or_insert_with(Instant::now);
+            }
+            self.compared = None;
+        }
+        // Every round until the halt is finished or the owner knows.
+        let limit = self.limits.unconfirmed + ROUND;
+        let halting = self.halting_since.iter().flatten();
+        let hurry = halting.clone().any(|since| since.elapsed() <= limit);
+        let fresh = |at: Instant| at.elapsed() <= self.limits.compare;
+        if !hurry && self.compared.is_some_and(fresh) {
             return Ok(());
         }
         self.compared = Some(Instant::now());
@@ -693,8 +705,9 @@ impl Keeper {
         Ok(())
     }
 
-    /// After a halt no entry may rest for long. Without an answer from the
-    /// broker that is as unconfirmed as before.
+    /// After a halt no entry may rest for long, nor a position that has to be
+    /// closed. Without an answer from the broker that is as unconfirmed as
+    /// before.
     fn check_halt(
         &mut self,
         index: usize,
@@ -702,9 +715,13 @@ impl Keeper {
         reported: Option<&EnvironmentStatus>,
     ) {
         let about = format!("{environment:?}");
-        let since = &mut self.resting_since[index];
+        let since = &mut self.halting_since[index];
         match reported {
-            Some(account) if account.halted && open_trades(account).any(|t| t.entries_resting) => {
+            Some(account)
+                if account.halted
+                    && (account.flatten_pending
+                        || open_trades(account).any(|t| t.entries_resting)) =>
+            {
                 since.get_or_insert_with(Instant::now);
             }
             Some(_) => {
@@ -766,6 +783,77 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn desk() -> Desk {
+        Desk {
+            db: Database::init(),
+            copier: Arc::new(Copier::new(crate::copier::ingest::IngestClient::new(
+                "/nowhere", 0,
+            ))),
+            broker: Arc::new(BrokerClient::new("/nowhere", 0)),
+            notifier: Notifier::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alert_waits_until_the_owner_is_known() {
+        // The database does not answer.
+        assert!(!desk().alert(CopierAlert::OutcomeLost).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_is_followed_until_nothing_of_it_is_left() {
+        const HALT: CopierAlert = CopierAlert::HaltUnconfirmed;
+        let account = |halted: bool, flatten_pending: bool, resting: bool| -> EnvironmentStatus {
+            serde_json::from_value(json!({
+                "available": true, "credentials": true, "halted": halted,
+                "flatten_pending": flatten_pending, "halt_persisted": true, "reset": false,
+                "halt_sha256": "", "reconciled": true,
+                "account": {
+                    "balance": null, "pnl_24h": "0", "pnl_7d": "0", "daily_used": "0",
+                    "weekly_used": "0",
+                },
+                "strategies": [],
+                "trades": [{
+                    "strategy_id": "dc-11", "message_id": "1", "symbol": "XAUTUSDT",
+                    "side": "LONG", "phase": "open", "reconciling": false,
+                    "entries_resting": resting, "protected": true, "filled": "1",
+                    "remaining": "1", "entry": "2450", "stop_loss": "2400",
+                    "moving_stop_to": null, "take_profits": ["2500"], "leverage": 5,
+                    "opened_at_ms": 1, "closed_at_ms": null, "realized_pnl": null, "issue": null,
+                }],
+            }))
+            .unwrap()
+        };
+        let mut keeper = Keeper::new(desk(), Limits::default());
+        let soon = Duration::from_secs(100);
+        for (status, unfinished) in [
+            (account(true, false, true), true),
+            (account(true, true, false), true),
+            (account(true, false, false), false),
+            (account(false, true, true), false),
+        ] {
+            keeper.check_halt(1, Environment::Production, Some(&status));
+            tokio::time::advance(soon).await;
+            keeper.check_halt(1, Environment::Production, Some(&status));
+            assert!(keeper.due.is_empty());
+            tokio::time::advance(soon).await;
+            // Silence does not end it.
+            keeper.check_halt(1, Environment::Production, None);
+            assert_eq!(keeper.due.remove(&HALT), unfinished, "{status:?}");
+            let done = account(true, false, false);
+            keeper.check_halt(1, Environment::Production, Some(&done));
+        }
+
+        // Asked for, and the broker never answers.
+        assert!(keeper.compare().await.is_ok());
+        keeper.desk.copier.halt_asked();
+        assert!(keeper.compare().await.is_ok());
+        assert!(keeper.due.is_empty());
+        tokio::time::advance(soon * 2).await;
+        assert!(keeper.compare().await.is_ok());
+        assert!(keeper.due.contains(&HALT));
+    }
 
     fn at(seconds: i64) -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).unwrap()

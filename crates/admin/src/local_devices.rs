@@ -1,7 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use jarvis_privileged::{
-    local_devices::{DeviceRequest, RESPONSE_LIMIT, SOCKET_PATH},
+    local_devices::{DeviceRequest, ANSWER_TIME, RESPONSE_LIMIT, SOCKET_PATH},
     trusted_keys::{self, TrustError, TrustedDeviceKeys, TRUSTED_DEVICE_KEYS_PATH},
 };
 use serde::Deserialize;
@@ -445,7 +445,7 @@ pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
     if peer_uid(&stream)? != uid {
         bail!("unexpected local device administration peer");
     }
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(ANSWER_TIME))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
