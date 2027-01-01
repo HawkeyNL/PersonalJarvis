@@ -93,6 +93,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 tokio = { workspace = true, features = ["test-util"] }
 # Core's copy of the ingest's wire types is tested against the real ones.
 jarvis-signal-ingest = { path = "../crates/signal-ingest" }
+# Core and the real copier broker in one test, with a fake exchange. Only for
+# tests: CI proves that Core itself links neither, and `test-util` nowhere.
+jarvis-copier-broker = { path = "../crates/copier-broker" }
+jarvis-weex = { path = "../crates/weex", features = ["test-util"] }
 # Generates a throwaway P-256 key for the APNs tests (already in the tree).
 ring = "0.17"
 async-trait = "0.1"

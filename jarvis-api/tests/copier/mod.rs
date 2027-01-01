@@ -541,15 +541,28 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
 /// Poll until `check` gives a value.
 async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
     what: &str,
+    check: impl FnMut() -> F,
+) -> T {
+    within(30, what, check).await
+}
+
+/// Also ends a check that never answers.
+async fn within<T, F: std::future::Future<Output = Option<T>>>(
+    seconds: u64,
+    what: &str,
     mut check: impl FnMut() -> F,
 ) -> T {
-    for _ in 0..400 {
-        if let Some(value) = check().await {
-            return value;
+    let checks = async {
+        loop {
+            if let Some(value) = check().await {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("never happened: {what}");
+    };
+    let limit = std::time::Duration::from_secs(seconds);
+    let done = tokio::time::timeout(limit, checks).await;
+    done.unwrap_or_else(|_| panic!("never happened: {what}"))
 }
 
 /// The ingest's real server and event ring, without Discord behind it.

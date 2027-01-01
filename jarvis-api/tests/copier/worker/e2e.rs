@@ -1,0 +1,892 @@
+//! Core and the real copier broker together: from a message in the stream to
+//! orders on a fake exchange and back. Nothing here can reach WEEX: the only
+//! client is one for a port on this machine.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::os::unix::fs::DirBuilderExt;
+use std::panic::{resume_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use jarvis_api::copier::broker::BrokerFailure;
+use jarvis_client_core::copier::{CopierEnvironment, MandateOperation, ResumeOperation};
+use jarvis_copier_broker::{
+    creds::Clients,
+    exec::Desk,
+    server::{self, Broker},
+    signed::PinnedKeys,
+    state::{HaltSwitch, Store},
+    PerEnvironment,
+};
+use jarvis_copier_protocol::{
+    BrokerError, Environment, Mandate, OpenRequest, TradePhase, TradeStatus,
+};
+use jarvis_weex::{Client, Credentials};
+use rust_decimal::Decimal;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+use super::*;
+use fake::{d, Fake, Place};
+
+/// The fake exchange of the broker's own tests.
+#[allow(dead_code)]
+#[path = "../../../../crates/copier-broker/src/exec/fake.rs"]
+mod fake;
+
+fn clock_ms() -> u64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64
+}
+
+const ENTRY: &str = "buy gold sl 49000 tp 51000";
+/// Below the price, so its orders wait.
+const RESTING: &str = "buy gold 49800-49900 sl 49000 tp 51000";
+/// Too far from the price for the mandate.
+const REFUSED: &str = "buy gold sl 40000 tp 51000";
+
+/// What was asked of the broker, and what came of it. Never an approval or
+/// its signature.
+#[derive(Default)]
+struct Wire {
+    asked: Vec<String>,
+    /// The environment of every order and follow-up.
+    environments: Vec<Value>,
+    /// The broker carries out the next request of this kind, and its answer
+    /// is lost. Then the wire is down.
+    lose: Option<&'static str>,
+    /// Requests are taken and never reach the broker.
+    down: bool,
+}
+
+/// A short line for the log of a failure.
+fn in_short(request: &Value) -> String {
+    let kind = request["kind"].as_str().unwrap_or("?");
+    let of = match kind {
+        "open" | "followup" => &request["request"],
+        _ => request,
+    };
+    let keys = ["message_id", "target_message_id", "link", "actions"];
+    let about = keys.iter().filter(|key| !of[**key].is_null());
+    let about: String = about.map(|key| format!(" {}", of[*key])).collect();
+    format!("{kind}{about}").replace('"', "")
+}
+
+fn outcome(answer: &str) -> String {
+    let answer: Value = serde_json::from_str(answer).unwrap_or_default();
+    let (ok, error) = (&answer["ok"], &answer["error"]);
+    if !error.is_null() {
+        return format!("error {}", error["code"]);
+    }
+    let mut text = "ok".to_owned();
+    for key in ["result", "reason", "running", "followup_handled", "skipped"] {
+        if !ok[key].is_null() {
+            text += &format!(" {key}={}", ok[key]);
+        }
+    }
+    for key in ["phase", "entries_resting", "issue"] {
+        if !ok["trade"][key].is_null() {
+            text += &format!(" {key}={}", ok["trade"][key]);
+        }
+    }
+    text
+}
+
+/// Pass one request on. `None` when it or its answer was lost.
+async fn pass_on(wire: Arc<Mutex<Wire>>, core: UnixStream, broker: PathBuf) -> Option<()> {
+    let (read, mut write) = core.into_split();
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await.ok()?;
+    let request: Value = serde_json::from_str(&line).ok()?;
+    let note = |outcome: &str| {
+        let line = format!("{} -> {outcome}", in_short(&request));
+        let mut wire = wire.lock().unwrap();
+        // The same question again says nothing new.
+        if matches!(request["kind"].as_str(), Some("open" | "followup"))
+            || wire.asked.last() != Some(&line)
+        {
+            wire.asked.push(line);
+        }
+    };
+    if wire.lock().unwrap().down {
+        note("did not arrive");
+        return None;
+    }
+    if !request["request"].is_null() {
+        let environment = request["request"]["environment"].clone();
+        wire.lock().unwrap().environments.push(environment);
+    }
+    let mut upstream = UnixStream::connect(broker).await.ok()?;
+    upstream.write_all(line.as_bytes()).await.ok()?;
+    let mut answer = String::new();
+    BufReader::new(upstream).read_line(&mut answer).await.ok()?;
+    let lost = {
+        let mut wire = wire.lock().unwrap();
+        let lost = wire.lose.is_some_and(|kind| request["kind"] == kind);
+        if lost {
+            (wire.lose, wire.down) = (None, true);
+        }
+        lost
+    };
+    if lost {
+        note(&format!("{}, answer lost", outcome(&answer)));
+        return None;
+    }
+    note(&outcome(&answer));
+    write.write_all(answer.as_bytes()).await.ok()
+}
+
+/// The real broker on its socket, without credentials for production.
+struct Running {
+    broker: Arc<Broker>,
+    stop: oneshot::Sender<()>,
+    served: JoinHandle<std::io::Result<()>>,
+}
+
+fn start_broker(dir: &Path, port: u16, keys: &str) -> Running {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let state = dir.join("state");
+    // New state refuses what was signed before it, give or take a clock.
+    let now = OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let mut store = Store::open(&state, uid, now).unwrap();
+    let mut desk = |environment| Desk::open(&state, uid, environment, &mut store, now).unwrap();
+    let simulation = desk(Environment::Simulation);
+    let production = desk(Environment::Production);
+    let credentials = Credentials::new("k".into(), "s".into(), "p".into()).unwrap();
+    let environment = jarvis_weex::Environment::Simulation;
+    let limit = Duration::from_secs(5);
+    let client = Client::loopback(environment, credentials, port, limit).unwrap();
+    let broker = Arc::new(Broker {
+        store: Mutex::new(store),
+        keys: PinnedKeys::parse(keys.as_bytes()),
+        clients: Clients {
+            simulation: Some(client),
+            production: None,
+            present: PerEnvironment {
+                simulation: true,
+                production: false,
+            },
+        },
+        live_enabled: false,
+        core_uid: uid,
+        simulation,
+        production,
+        requests: Default::default(),
+    });
+    let listener = server::bind(&dir.join("broker.sock")).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serving = server::serve(listener, broker.clone(), async {
+        let _ = stopped.await;
+    });
+    Running {
+        broker,
+        stop,
+        served: tokio::spawn(serving),
+    }
+}
+
+/// Both sides, with the channel followed, a mandate, and trading resumed.
+struct Both {
+    rig: Rig,
+    fake: Arc<Mutex<Fake>>,
+    wire: Arc<Mutex<Wire>>,
+    running: Mutex<Option<Running>>,
+    port: u16,
+    keys: String,
+    /// Of the last message.
+    posted_at: Cell<i64>,
+    step: Cell<&'static str>,
+}
+
+/// Run a scenario. When it fails, say where, and what both sides did.
+async fn with_both(
+    limits: worker::Limits,
+    scenario: impl AsyncFnOnce(&Both),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let both = Both::new().await?;
+    let steps = async {
+        both.make_ready(limits).await;
+        scenario(&both).await;
+        both.step("nothing for production, and nothing unprotected");
+        let environments = both.wire().environments.clone();
+        assert!(environments.iter().all(|e| e == "simulation"));
+        assert!(!both.fake().unprotected);
+    };
+    if let Err(failure) = AssertUnwindSafe(steps).catch_unwind().await {
+        both.explain().await;
+        resume_unwind(failure);
+    }
+    Ok(())
+}
+
+impl Both {
+    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let fake = Arc::new(Mutex::new(Fake::usual()));
+        let port = fake::serve(fake.clone()).await;
+
+        let dir = tempfile::tempdir()?;
+        let (socket, broker) = (
+            dir.path().join("relay.sock"),
+            dir.path().join("broker.sock"),
+        );
+        let listener = UnixListener::bind(&socket)?;
+        let wire = Arc::new(Mutex::new(Wire::default()));
+        let keep = wire.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(pass_on(keep.clone(), stream, broker.clone()));
+            }
+        });
+        // SAFETY: geteuid has no preconditions.
+        let client = BrokerClient::new(socket, unsafe { libc::geteuid() });
+
+        let mut document = config("BTCUSDT");
+        let patterns = document["template"]["entry_patterns"].as_array_mut();
+        patterns.unwrap().push(
+            "(?P<side>buy|sell) (?P<instrument>gold) (?P<entry_low>[0-9.]+)-(?P<entry_high>[0-9.]+) \
+             sl (?P<sl>[0-9.]+) tp (?P<tp1>[0-9.]+)"
+                .into(),
+        );
+        let rig = Rig::with(dir, client, Shared::default(), document).await?;
+        let state = rig._dir.path().join("state");
+        std::fs::DirBuilder::new().mode(0o700).create(state)?;
+        let keys = format!(
+            "{} {}\n",
+            rig.me["device_id"].as_str().unwrap(),
+            hex::encode(rig.signing.verifying_key().to_bytes())
+        );
+        Ok(Self {
+            running: Mutex::new(Some(start_broker(rig._dir.path(), port, &keys))),
+            rig,
+            fake,
+            wire,
+            port,
+            keys,
+            posted_at: Cell::new(0),
+            step: Cell::new("new"),
+        })
+    }
+
+    async fn make_ready(&self, limits: worker::Limits) {
+        self.step("the owner signs a mandate and lifts the halt");
+        let (status, set) = self.sign_mandate(CopierEnvironment::Simulation).await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        self.resume().await;
+        self.rig.follow_channel().await;
+        self.rig.start(limits);
+        // A reader that starts may have missed something, and the owner hears
+        // that when there is a trade by then.
+        eventually("the reader has started", || async {
+            let cursor = store::cursor(&self.rig.db).await.unwrap()?;
+            let quiet = cursor.last_gap_at + time::Duration::seconds(1);
+            (OffsetDateTime::now_utc() > quiet).then_some(())
+        })
+        .await;
+    }
+
+    /// Sign the default limits. The trades here close at the entry price, a
+    /// small loss each, so several losses in a row are no reason to wait.
+    async fn sign_mandate(&self, environment: CopierEnvironment) -> (StatusCode, Value) {
+        let route = match environment {
+            CopierEnvironment::Simulation => "/mandates/dc-11/simulation",
+            CopierEnvironment::Production => "/mandates/dc-11/production",
+        };
+        let (status, seen) = self.rig.call(("GET", route), None).await;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+        let expires = clock_ms() + 86_400_000;
+        let limits =
+            Mandate::with_defaults(Environment::Simulation, expires, vec!["BTCUSDT".into()]);
+        let mut limits = serde_json::to_value(limits).unwrap();
+        limits["environment"] = json!(environment);
+        limits["cooldown_after_losses"] = json!(50);
+        let signed = self.rig.signed(MandateOperation {
+            strategy_id: "dc-11".into(),
+            mandate: serde_json::from_value(limits).unwrap(),
+            expected_state_sha256: seen["mandate_sha256"].as_str().unwrap().into(),
+        });
+        self.rig.call(("POST", "/mandates"), Some(signed)).await
+    }
+
+    async fn resume(&self) {
+        let seen = self.account().await;
+        let signed = self.rig.signed(ResumeOperation {
+            environment: CopierEnvironment::Simulation,
+            expected_state_sha256: seen["halt_sha256"].as_str().unwrap().into(),
+        });
+        let (status, resumed) = self.rig.call(("POST", "/resume"), Some(signed)).await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["simulation"]["halted"], false, "{resumed}");
+    }
+
+    fn step(&self, step: &'static str) {
+        self.step.set(step);
+    }
+
+    fn fake(&self) -> std::sync::MutexGuard<'_, Fake> {
+        self.fake.lock().unwrap()
+    }
+
+    fn wire(&self) -> std::sync::MutexGuard<'_, Wire> {
+        self.wire.lock().unwrap()
+    }
+
+    async fn restart_broker(&self) {
+        let Running {
+            broker,
+            stop,
+            served,
+        } = self.running.lock().unwrap().take().unwrap();
+        stop.send(()).unwrap();
+        served.await.unwrap().unwrap();
+        drop(broker);
+        let running = start_broker(self.rig._dir.path(), self.port, &self.keys);
+        *self.running.lock().unwrap() = Some(running);
+    }
+
+    /// The simulation account in Core's status.
+    async fn account(&self) -> Value {
+        let (status, all) = self.rig.call(("GET", "/status"), None).await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        all["simulation"].clone()
+    }
+
+    /// The trade of a message, from the broker's ledger.
+    fn trade(&self, id: u64) -> Option<TradeStatus> {
+        let running = self.running.lock().unwrap();
+        let ledger = running.as_ref()?.broker.simulation.ledger();
+        let trades = ledger.ledger().trades.iter();
+        let mut of = trades.filter(|trade| trade.message_id.as_str() == id.to_string());
+        of.next_back().map(|trade| trade.status())
+    }
+
+    /// A message in the channel. The times have whole seconds, and every one
+    /// here is later than the one before.
+    async fn say(&self, id: u64, text: &str, reply_to: Option<u64>) {
+        let now = || OffsetDateTime::now_utc().unix_timestamp();
+        eventually("a later second", || async {
+            (now() > self.posted_at.get()).then_some(())
+        })
+        .await;
+        self.posted_at.set(now());
+        self.rig.say(id, text, reply_to);
+    }
+
+    /// The entry orders that reached the exchange, filled or not.
+    fn entry_orders(&self) -> Vec<Value> {
+        let fake = self.fake();
+        let entries = fake.orders.iter().filter(|o| o["reduceOnly"].is_null());
+        entries.cloned().collect()
+    }
+
+    /// The orders that sold part of the position.
+    fn partial_closes(&self) -> usize {
+        let closes = |call: &&String| *call == "POST order";
+        let all = self.fake().log.iter().filter(closes).count();
+        all - self.entry_orders().len()
+    }
+
+    fn position(&self) -> Decimal {
+        self.fake().positions.iter().map(|p| p.2).sum()
+    }
+
+    /// The trade is open, filled, and its whole position has a stop-loss.
+    async fn is_covered(&self, id: u64) {
+        eventually(&format!("{id} is open and covered"), || async {
+            let trade = self.trade(id)?;
+            let size = self.position();
+            let covered: Decimal = self.fake().stops().iter().map(|(_, size)| size).sum();
+            let complete = trade.phase == TradePhase::Open
+                && trade.protected
+                && trade.remaining == size
+                && size > Decimal::ZERO
+                && covered >= size
+                && !trade.entries_resting;
+            complete.then_some(())
+        })
+        .await;
+    }
+
+    async fn is_closed(&self, id: u64) {
+        within(60, &format!("{id} is closed"), || async {
+            let closed = self.trade(id)?.phase == TradePhase::Closed;
+            // The next trade needs the contract without any order of this one.
+            let fake = self.fake();
+            (closed && fake.positions.is_empty() && fake.algos.is_empty()).then_some(())
+        })
+        .await;
+    }
+
+    /// Close the trade of `entry` with a reply, message `entry + 1`.
+    async fn close(&self, entry: u64) {
+        let id = entry + 1;
+        self.say(id, "close all", Some(entry)).await;
+        self.rig.ends(&id.to_string(), "applied").await;
+        self.is_closed(entry).await;
+    }
+
+    async fn is_lost(&self) {
+        eventually("an answer is lost", || async {
+            self.wire().down.then_some(())
+        })
+        .await
+    }
+
+    /// Until Core's reader has had everything that was said.
+    async fn is_read(&self, said: impl Future<Output = ()>) {
+        let seq = || async { store::cursor(&self.rig.db).await.unwrap().unwrap().seq };
+        let before = seq().await;
+        said.await;
+        eventually("the message is read", || async {
+            (seq().await > before).then_some(())
+        })
+        .await;
+    }
+
+    /// Without a reply nothing is linked to a message from before the channel
+    /// was followed.
+    async fn is_followed(&self) {
+        within(30, "the channel is followed", || async {
+            let (gap, now) = (self.gaps().await.pop()?, OffsetDateTime::now_utc());
+            (now > gap.at + time::Duration::seconds(6)).then_some(())
+        })
+        .await;
+    }
+
+    async fn gaps(&self) -> Vec<store::Gap> {
+        let gaps = self
+            .rig
+            .db
+            .query("SELECT instance_id, seq, at FROM copier_gaps");
+        gaps.await.unwrap().check().unwrap().take_serde(0).unwrap()
+    }
+
+    /// The owner heard each of these once, and nothing else.
+    fn owner_heard(&self, texts: &[&str]) {
+        let pushes = self.rig.pushes.lock().unwrap().clone();
+        let heard: Vec<&str> = pushes.iter().filter_map(|p| p.lines().last()).collect();
+        let same = heard.len() == texts.len()
+            && texts
+                .iter()
+                .all(|text| heard.iter().any(|push| push.contains(text)));
+        assert!(same, "the owner heard {heard:#?}");
+    }
+
+    async fn explain(&self) {
+        let list = |title: &str, lines: Vec<String>| {
+            eprintln!("-- {title}");
+            for line in lines {
+                eprintln!("   {line}");
+            }
+        };
+        eprintln!("==== failed at: {}", self.step.get());
+        list("asked of the broker", self.wire().asked.clone());
+        let cursor = store::cursor(&self.rig.db).await;
+        list(
+            "the reader",
+            vec![format!("{cursor:?}"), format!("{:?}", self.gaps().await)],
+        );
+        for (table, fields) in [
+            ("copier_dispatches", "result, reason"),
+            ("copier_followups", "target_message_id, result, reason"),
+        ] {
+            let query = format!("SELECT record::id(id) AS id, {fields} FROM {table}");
+            let rows = async {
+                let rows = self.rig.db.query(query).await?.check()?.take_serde(0)?;
+                Ok::<Vec<Value>, surrealdb::Error>(rows)
+            };
+            let rows = match rows.await {
+                Ok(rows) => rows.iter().map(Value::to_string).collect(),
+                Err(error) => vec![error.to_string()],
+            };
+            list(table, rows);
+        }
+        if let Some(running) = self.running.lock().unwrap().as_ref() {
+            let ledger = running.broker.simulation.ledger();
+            let trades = ledger.ledger().trades.iter().map(|trade| trade.status());
+            let trades = trades.map(|trade| serde_json::to_string(&trade).unwrap());
+            list("the broker's ledger", trades.collect());
+        }
+        let fake = self.fake();
+        list("calls that change something", fake.log.clone());
+        let lines = |orders: &[Value]| orders.iter().map(Value::to_string).collect();
+        list("orders", lines(&fake.orders));
+        list("conditional orders", lines(&fake.algos));
+        let positions = fake.positions.iter().map(|p| format!("{p:?}"));
+        list("positions", positions.collect());
+        list("pushes", self.rig.pushes.lock().unwrap().clone());
+    }
+}
+
+/// The owner hears soon that something is not confirmed.
+const SOON: worker::Limits = worker::Limits {
+    unconfirmed: Duration::from_secs(3),
+    ..LATER
+};
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_signal_opens_one_trade() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(LATER, async |both: &Both| {
+        let rig = &both.rig;
+        let accepted = async |id: u64, orders: usize| {
+            rig.becomes(&id.to_string(), "accepted", "").await;
+            both.is_covered(id).await;
+            assert_eq!(both.entry_orders().len(), orders);
+        };
+
+        both.step("a signal opens one trade");
+        both.say(401, ENTRY, None).await;
+        accepted(401, 1).await;
+        let trade = both.trade(401).unwrap();
+        assert_eq!((trade.stop_loss, trade.entry), (d("49000"), d("50000")));
+        both.close(401).await;
+
+        both.step("the broker's answer is lost");
+        both.wire().lose = Some("open");
+        both.say(411, ENTRY, None).await;
+        both.is_lost().await;
+        both.wire().down = false;
+        accepted(411, 2).await;
+        both.close(411).await;
+
+        both.step("the request is lost");
+        both.wire().down = true;
+        both.say(421, ENTRY, None).await;
+        rig.becomes("421", "outcome_unknown", "").await;
+        assert_eq!(both.entry_orders().len(), 2);
+        both.wire().down = false;
+        accepted(421, 3).await;
+        both.close(421).await;
+
+        both.step("the exchange's answer is lost");
+        both.fake().place.push_back(Place::LoseReply);
+        both.say(431, ENTRY, None).await;
+        accepted(431, 4).await;
+        both.close(431).await;
+
+        both.step("the broker restarts after its answer is lost");
+        both.wire().lose = Some("open");
+        both.say(441, ENTRY, None).await;
+        both.is_lost().await;
+        both.restart_broker().await;
+        both.wire().down = false;
+        accepted(441, 5).await;
+        both.close(441).await;
+
+        both.step("a signal is edited, and another deleted, before they are sent");
+        both.wire().down = true;
+        both.say(451, REFUSED, None).await;
+        rig.becomes("451", "outcome_unknown", "").await;
+        both.say(453, ENTRY, None).await;
+        rig.becomes("453", "pending", "").await;
+        both.say(455, ENTRY, None).await;
+        rig.becomes("455", "pending", "").await;
+        let edited = rig.edit(453, "buy gold sl 49200 tp 51000", None);
+        rig.becomes("453", "skipped", "superseded").await;
+        rig.delete(455);
+        rig.becomes("455", "skipped", "deleted").await;
+        both.wire().down = false;
+        rig.becomes(&edited, "accepted", "").await;
+        both.is_covered(453).await;
+        assert_eq!(rig.row("451").await.unwrap().0, "rejected");
+        let orders = both.entry_orders();
+        assert_eq!((orders.len(), &orders[5]["sl"]), (6, &json!("49200")));
+
+        both.step("the signal is edited, and then deleted, after it was sent");
+        let edited = rig.edit(453, "buy gold sl 49400 tp 51000", None);
+        rig.ends(&edited, "applied").await;
+        both.is_covered(453).await;
+        let stops = both.fake().stops();
+        assert!(stops.iter().all(|(trigger, _)| *trigger == d("49400")));
+        rig.delete(453);
+        rig.ends("453-d", "applied").await;
+        both.is_covered(453).await;
+        assert_eq!(both.fake().stops(), stops);
+        both.close(453).await;
+        assert_eq!(both.entry_orders().len(), 6);
+
+        both.step("a signal is deleted while its orders wait");
+        both.say(461, RESTING, None).await;
+        rig.becomes("461", "accepted", "").await;
+        assert!(both.trade(461).unwrap().entries_resting);
+        rig.delete(461);
+        rig.ends("461-d", "applied").await;
+        both.is_closed(461).await;
+        let orders = both.entry_orders();
+        assert!(orders[6..].iter().all(|o| o["status"] == "CANCELED"));
+        both.owner_heard(&[]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_follow_ups_are_carried_out_once() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(LATER, async |both: &Both| {
+        const EDIT: &str = "The edit was not followed";
+        const UNCONFIRMED: &str = "It is not confirmed that an instruction";
+        let rig = &both.rig;
+        let opens = async |id: u64| {
+            both.fake().price = d("50000");
+            both.say(id, ENTRY, None).await;
+            rig.becomes(&id.to_string(), "accepted", "").await;
+            both.is_covered(id).await;
+            // Otherwise a stop at the entry would trigger at once.
+            both.fake().price = d("50500");
+            both.position()
+        };
+        let moved = async |id: u64| {
+            eventually("the stop is at the entry", || async {
+                let stops = both.fake().stops();
+                let all = stops.iter().all(|(trigger, _)| *trigger >= d("50000"));
+                (all && both.trade(id)?.moving_stop_to.is_none()).then_some(())
+            })
+            .await;
+            both.is_covered(id).await;
+        };
+        let halved = async |id: u64, size: Decimal| {
+            both.is_covered(id).await;
+            let left = both.position() / size;
+            assert!(left > d("0.49") && left < d("0.51"), "{left} is left");
+        };
+
+        both.step("stop to entry as a reply");
+        both.is_followed().await;
+        let size = opens(501).await;
+        both.say(502, "sl to entry", Some(501)).await;
+        rig.ends("502", "applied").await;
+        moved(501).await;
+
+        both.step("a partial close without a reply");
+        both.say(503, "close 50%", None).await;
+        rig.ends("503", "applied").await;
+        halved(501, size).await;
+        // The outcome is known, so Core does not ask again.
+        let edited = rig.edit(503, "close 50%", None);
+        rig.ends(&edited, "skipped already_sent").await;
+        assert_eq!(both.partial_closes(), 1);
+
+        both.step("close all as a reply");
+        both.say(504, "close all", Some(501)).await;
+        rig.ends("504", "applied").await;
+        both.is_closed(501).await;
+
+        both.step("stop to entry without a reply");
+        let size = opens(511).await;
+        both.say(512, "sl to entry", None).await;
+        rig.ends("512", "applied").await;
+        moved(511).await;
+
+        both.step("a partial close as a reply is edited while its answer is lost");
+        both.wire().lose = Some("followup");
+        both.say(513, "close 50%", Some(511)).await;
+        both.is_lost().await;
+        let edited = rig.edit(513, "close 30%", Some(511));
+        rig.ends(&edited, "pending").await;
+        both.wire().down = false;
+        rig.ends("513", "handled").await;
+        // The broker knows it under the id of the message.
+        rig.ends(&edited, "duplicate").await;
+        rig.is_told(EDIT).await;
+        rig.is_told(UNCONFIRMED).await;
+        halved(511, size).await;
+        assert_eq!(both.partial_closes(), 2);
+
+        both.step("close all without a reply");
+        both.say(514, "close all", None).await;
+        rig.ends("514", "applied").await;
+        both.is_closed(511).await;
+        assert_eq!(both.entry_orders().len(), 2);
+        both.owner_heard(&[EDIT, UNCONFIRMED]);
+    })
+    .await
+}
+
+/// Until the exchange has cancelled every entry order.
+async fn all_cancelled(both: &Both, id: u64) {
+    within(60, "no entry rests", || async {
+        let cancelled = |order: &Value| order["status"] == "CANCELED";
+        let all = both.entry_orders().iter().all(cancelled);
+        (all && !both.trade(id)?.entries_resting).then_some(())
+    })
+    .await;
+}
+
+/// A trade whose orders wait, while the exchange takes no cancel.
+async fn rests(both: &Both, id: u64) {
+    both.say(id, RESTING, None).await;
+    both.rig.becomes(&id.to_string(), "accepted", "").await;
+    let orders = both.entry_orders();
+    assert!(!orders.is_empty() && orders.iter().all(|order| order["status"] == "NEW"));
+    assert!(both.trade(id).unwrap().entries_resting);
+    both.fake().broken_cancels = true;
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_stopped_channel_leaves_no_entry() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(SOON, async |both: &Both| {
+        const STOP: &str = "A channel was stopped, but it is not confirmed";
+        let rig = &both.rig;
+        both.step("a channel is stopped with an entry that rests");
+        rests(both, 601).await;
+        let orders = both.entry_orders().len();
+        let (status, stopped) = rig.stop().await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+        assert_eq!(stopped["simulation"]["resting_entries_cancelled"], false);
+
+        both.step("the exchange takes no cancel");
+        rig.is_told(STOP).await;
+        let stops = async || rig.call(("GET", "/status"), None).await.1["stops"].clone();
+        assert_eq!(stops().await[0]["channel_id"], "11");
+        assert_eq!(rig.approve().await.0, StatusCode::CONFLICT);
+
+        both.step("the exchange takes the cancel");
+        both.fake().broken_cancels = false;
+        all_cancelled(both, 601).await;
+        within(30, "the stop is confirmed", || async {
+            (stops().await == json!([])).then_some(())
+        })
+        .await;
+        both.is_closed(601).await;
+
+        both.step("a signal after the stop");
+        both.is_read(both.say(603, ENTRY, None)).await;
+        assert_eq!(rig.row("603").await, None);
+        assert_eq!(both.entry_orders().len(), orders);
+        assert_eq!(rig.approve().await.0, StatusCode::OK);
+        both.owner_heard(&[STOP]);
+    })
+    .await
+}
+
+const HALT: &str = "The copier was halted, but it is not confirmed";
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_halt_cancels_what_rests() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(SOON, async |both: &Both| {
+        let rig = &both.rig;
+        both.step("a halt while an entry rests");
+        rests(both, 701).await;
+        let orders = both.entry_orders().len();
+        let halt = Some(json!({"flatten": false}));
+        let (status, halted) = rig.call(("POST", "/halt"), halt).await;
+        assert_eq!(status, StatusCode::OK, "{halted}");
+        for environment in ["simulation", "production"] {
+            assert_eq!(halted[environment]["halted"], true);
+        }
+
+        both.step("the exchange takes no cancel");
+        within(40, HALT, || async { (rig.told(HALT) > 0).then_some(()) }).await;
+        both.step("the exchange takes the cancel");
+        both.fake().broken_cancels = false;
+        all_cancelled(both, 701).await;
+        both.is_closed(701).await;
+
+        both.step("a signal during the halt");
+        both.say(703, ENTRY, None).await;
+        rig.becomes("703", "rejected", "halted").await;
+        assert_eq!(both.entry_orders().len(), orders);
+
+        both.step("a signal after the owner lifted the halt");
+        both.resume().await;
+        both.say(705, ENTRY, None).await;
+        rig.becomes("705", "accepted", "").await;
+        both.is_covered(705).await;
+
+        both.step("a halt leaves a position and its stop-loss");
+        let (size, stops) = (both.position(), both.fake().stops());
+        let halt = Some(json!({"flatten": false}));
+        assert_eq!(rig.call(("POST", "/halt"), halt).await.0, StatusCode::OK);
+        // Also after a few passes of the broker, one every 5 seconds.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        both.is_covered(705).await;
+        assert_eq!((both.position(), both.fake().stops()), (size, stops));
+        both.owner_heard(&[HALT]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_a_halt_with_flatten_closes_the_position() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(SOON, async |both: &Both| {
+        let rig = &both.rig;
+        both.step("a halt with flatten, and the exchange does not close");
+        both.say(801, ENTRY, None).await;
+        rig.becomes("801", "accepted", "").await;
+        both.is_covered(801).await;
+        both.fake().ignore_close = true;
+        let halt = Some(json!({"flatten": true}));
+        let (status, halted) = rig.call(("POST", "/halt"), halt).await;
+        assert_eq!(status, StatusCode::OK, "{halted}");
+        assert_eq!(halted["simulation"]["flatten_pending"], true);
+        // Both, before the exchange closes: how many closes fail until then is
+        // otherwise up to the speed of the machine.
+        for notice in [HALT, NOT_CLOSED] {
+            within(60, notice, || async {
+                (rig.told(notice) > 0).then_some(())
+            })
+            .await;
+        }
+        assert!(both.position() > Decimal::ZERO);
+
+        both.step("the exchange closes");
+        both.fake().ignore_close = false;
+        both.is_closed(801).await;
+        within(40, "the flatten is done", || async {
+            let running = both.running.lock().unwrap();
+            let state = running.as_ref()?.broker.store.lock().unwrap().halt_reply();
+            (!state.simulation.flatten_pending).then_some(())
+        })
+        .await;
+        assert_eq!(both.account().await["halted"], true);
+        both.owner_heard(&[HALT, NOT_CLOSED]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn e2e_production_is_refused_on_both_sides() -> Result<(), Box<dyn std::error::Error>> {
+    with_both(LATER, async |both: &Both| {
+        let rig = &both.rig;
+        let request: OpenRequest = serde_json::from_value(json!({
+            "strategy_id": "dc-11", "environment": "production", "message_id": "901",
+            "posted_at_ms": clock_ms(), "edited_at_ms": null,
+            "intent": {
+                "instrument": "BTCUSDT", "side": "buy", "entry": "market", "sl": "49000",
+                "tps": ["51000"],
+            },
+        }))
+        .unwrap();
+
+        both.step("Core sends no production request");
+        let refused = BrokerFailure::Refused(BrokerError::EnvironmentNotEnabled);
+        assert_eq!(rig.broker.open(&request).await.err(), Some(refused));
+
+        both.step("the broker refuses one that comes from elsewhere");
+        let socket = rig._dir.path().join("broker.sock");
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        let line = json!({"kind": "open", "request": request});
+        let sent = stream.write_all(format!("{line}\n").as_bytes()).await;
+        sent.unwrap();
+        let mut answer = String::new();
+        let mut stream = BufReader::new(stream);
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read_line(&mut answer));
+        read.await.expect("the broker answers").unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["error"]["code"], "environment_not_enabled");
+
+        both.step("the broker refuses a production mandate that the owner signed");
+        let (status, refused) = both.sign_mandate(CopierEnvironment::Production).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let off = BrokerError::EnvironmentNotEnabled.to_string();
+        assert!(refused.to_string().contains(&off), "{refused}");
+        assert_eq!(both.fake().log, [""; 0]);
+    })
+    .await
+}

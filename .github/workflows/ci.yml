@@ -65,6 +65,12 @@ jobs:
           # Only the copier broker may: it is the one that holds the keys.
           tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-protocol --all-features --target all -e no-dev --prefix none)
           ! grep -E '^jarvis-(weex|copier-risk|copier-broker) ' <<<"$tree"
+      - name: No release build has the WEEX client for tests
+        run: |
+          # jarvis-api and the broker use it in tests only.
+          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-broker --target all -e no-dev,features --prefix none)
+          grep -q '^jarvis-weex ' <<<"$tree"
+          ! grep '"test-util"' <<<"$tree"
       - name: Tests
         run: cargo test --all
       - name: Root broker policy transaction fixture
