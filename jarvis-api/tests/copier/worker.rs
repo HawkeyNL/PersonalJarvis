@@ -57,6 +57,11 @@ fn trade(id: &str) -> Value {
     })
 }
 
+fn minutes_ago(minutes: i64) -> Value {
+    let at = OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+    json!(at.unix_timestamp_nanos() / 1_000_000)
+}
+
 async fn answer(ledger: Shared, request: Value) -> Value {
     let id = |value: &Value| value["message_id"].as_str().unwrap_or_default().to_owned();
     match request["kind"].as_str().unwrap_or_default() {
@@ -131,8 +136,15 @@ async fn answer(ledger: Shared, request: Value) -> Value {
             let asked = request["followup_id"].as_str().unwrap_or_default();
             let handled = ledger.handled.contains(asked);
             let other = ledger.mixed_up.then(|| trade("99"));
+            let mut trade = other.or(ledger.trades.get(&id).cloned());
+            // Just read, unless the test says something else.
+            for time in ["stop_confirmed_at_ms", "read_at_ms"] {
+                if let Some(trade) = trade.as_mut().filter(|trade| trade.get(time).is_none()) {
+                    trade[time] = minutes_ago(0);
+                }
+            }
             json!({"ok": {
-                "trade": other.as_ref().or(ledger.trades.get(&id)), "ledger_since_ms": ledger.since_ms, "followup_handled": handled,
+                "trade": trade, "ledger_since_ms": ledger.since_ms, "followup_handled": handled,
                 "running": ledger.held.contains(&id) || ledger.running.contains(&id),
             }})
         }
@@ -2188,6 +2200,65 @@ async fn a_position_that_does_not_close_is_told_once() -> Result<(), Box<dyn std
         rounds(4).await;
     }
     assert_eq!(rig.told(NOT_CLOSED), 1);
+    Ok(())
+}
+
+/// An outage of the exchange is one alert, however many trades are open.
+#[tokio::test]
+#[ignore = "requires JARVIS_SURREAL_TEST_* and a disposable SurrealDB server"]
+async fn trades_that_are_not_confirmed_are_told_together() -> Result<(), Box<dyn std::error::Error>>
+{
+    const UNCONFIRMED: &str = "not been able to confirm one or more copied trades";
+    const AGAIN: &str = "are confirmed again";
+    let rig = Rig::new().await?;
+    rig.start(LATER);
+    for id in [730, 731, 732] {
+        rig.post(id);
+        rig.becomes(&id.to_string(), "accepted", "").await;
+    }
+    // Two positions and a waiting entry, all changed at once.
+    let are = |times: [Value; 3]| {
+        let mut ledger = rig.ledger();
+        for ((id, filled), at) in [("730", "1"), ("731", "1"), ("732", "0")]
+            .into_iter()
+            .zip(times)
+        {
+            let trade = ledger.trades.get_mut(id).unwrap();
+            trade["filled"] = filled.into();
+            trade["remaining"] = filled.into();
+            trade["stop_confirmed_at_ms"] = if filled == "0" {
+                Value::Null
+            } else {
+                at.clone()
+            };
+            trade["read_at_ms"] = at;
+        }
+    };
+    let rounds = || async {
+        for _ in 0..4 {
+            rig.copier.channels_changed();
+            pause(1).await;
+        }
+    };
+    // A short gap, a broker that just started, and an entry without a fill.
+    are([minutes_ago(1), Value::Null, minutes_ago(0)]);
+    rounds().await;
+    assert_eq!(rig.told(UNCONFIRMED), 0);
+
+    are([minutes_ago(5), minutes_ago(9), minutes_ago(7)]);
+    rounds().await;
+    rig.is_told(UNCONFIRMED).await;
+    assert_eq!(rig.told("for at least 9 minutes"), 1);
+
+    // Not before the last one is confirmed.
+    are([minutes_ago(0), minutes_ago(0), minutes_ago(7)]);
+    rounds().await;
+    assert_eq!(rig.told(AGAIN), 0);
+    are([0, 0, 0].map(minutes_ago));
+    rounds().await;
+    rig.is_told(AGAIN).await;
+    rounds().await;
+    assert_eq!((rig.told(UNCONFIRMED), rig.told(AGAIN)), (1, 1));
     Ok(())
 }
 

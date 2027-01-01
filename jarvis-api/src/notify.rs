@@ -69,7 +69,8 @@ pub enum NotifyEvent {
     Copier(CopierAlert),
 }
 
-/// Fixed texts without a name, amount or message.
+/// Fixed texts without a name, amount or message. One says for how many
+/// minutes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CopierAlert {
     /// The broker does not confirm that the entry orders of a stopped channel
@@ -95,6 +96,11 @@ pub enum CopierAlert {
     ApprovalInvalid,
     /// A position that the broker has to close is still there.
     CloseFailed,
+    /// The broker has not confirmed the stop-loss of open trades, or not read
+    /// whether their entries were filled, for this many minutes.
+    Unconfirmed(u64),
+    /// It has again, for all of them.
+    ConfirmedAgain,
     /// An instruction about a trade was not carried out, or not surely.
     Followup(FollowupAlert),
 }
@@ -192,6 +198,8 @@ impl NotifyEvent {
             Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
             Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
             Self::Copier(CopierAlert::CloseFailed) => "copier_close",
+            Self::Copier(CopierAlert::Unconfirmed(_)) => "copier_unconfirmed",
+            Self::Copier(CopierAlert::ConfirmedAgain) => "copier_confirmed",
             Self::Copier(CopierAlert::Followup(alert)) => match alert {
                 FollowupAlert::Late => "copier_followup_late",
                 FollowupAlert::NoTrade => "copier_followup_no_trade",
@@ -312,6 +320,14 @@ impl NotifyEvent {
                 "Signal copier needs you",
                 format!("An instruction to close a copied trade was {minutes} minutes late, and the trade is not surely closed. Check it on the exchange and close it there."),
             ),
+            Self::Copier(CopierAlert::Unconfirmed(minutes)) => (
+                "Signal copier needs you",
+                format!("The broker has not been able to confirm one or more copied trades for at least {minutes} minutes. A position may have no stop-loss, or a waiting entry order may have been filled. Check them on the exchange."),
+            ),
+            Self::Copier(CopierAlert::ConfirmedAgain) => (
+                "Signal copier",
+                "The copied trades that the broker still has open are confirmed again, each position with its stop-loss.".into(),
+            ),
             Self::Copier(alert) => (
                 "Signal copier needs you",
                 match alert {
@@ -348,6 +364,8 @@ impl NotifyEvent {
                     CopierAlert::CloseFailed => {
                         "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."
                     }
+                    // Above.
+                    CopierAlert::Unconfirmed(_) | CopierAlert::ConfirmedAgain => "",
                     CopierAlert::Followup(alert) => match alert {
                         FollowupAlert::Late => {
                             "An instruction about a copied trade came in too late and was not carried out. Check the open trades."
