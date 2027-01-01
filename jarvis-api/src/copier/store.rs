@@ -2574,6 +2574,7 @@ mod tests {
         };
         add_followup(&db, &cancel("15-e5", "15"), None).await?;
         assert!(!add_entry(&db, &entry("15-e6")).await?);
+        assert!(skip_followup(&db, "simulation:15-e5", "target_not_traded").await?);
         let unsent = NewFollowup {
             target_message_id: None,
             link: Link::LastSignal,
