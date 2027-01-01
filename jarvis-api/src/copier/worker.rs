@@ -736,7 +736,8 @@ impl Keeper {
     }
 
     /// Whether the approvals of the channels with an open trade still count.
-    /// Without them the messages about those trades are not followed.
+    /// After the revocation of their device only follow-ups go on, and without
+    /// a good approval nothing does.
     async fn check_approvals(&mut self) -> Result<(), ReadError> {
         let fresh = |at: Instant| at.elapsed() <= self.limits.compare;
         if self.approvals_checked.is_some_and(fresh) {
@@ -762,8 +763,11 @@ impl Keeper {
                 let exit = async { ExitConfig::load(&db, &channel, version).await.map(drop) };
                 checks.push(bounded_check(exit).await);
             }
+            // The last one is the worst, and says all of it.
+            let mut worst = ALERTS.into_iter().rev();
+            let worst = worst.find(|alert| checks.contains(&Err(Some(*alert))));
             for alert in ALERTS {
-                if checks.contains(&Err(Some(alert))) {
+                if worst == Some(alert) {
                     self.tell(alert, &channel);
                 } else if !checks.contains(&Err(None)) {
                     // Later it is news again.

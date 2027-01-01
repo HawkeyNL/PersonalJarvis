@@ -311,8 +311,7 @@ impl Sender {
     async fn attempt(&mut self, row: &Followup) -> Result<bool, ReadError> {
         let (db, copier) = (&self.desk.db, &self.desk.copier);
         let id = &row.request.id;
-        // As for an entry: once the revocation of a device is confirmed,
-        // nothing it approved leaves any more.
+        // As for an entry: nothing leaves while an approval changes.
         let Some(gate) = copier.gate.enter().await else {
             return Ok(false);
         };

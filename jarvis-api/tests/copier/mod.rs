@@ -420,7 +420,7 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
 
     // Changed config rows alone do not make a config count: another version,
     // or another document, with or without fitting hashes. Nor does a revoked
-    // device. Replacing the device key itself is not covered: Core trusts the
+    // device, but for open trades. Replacing the device key itself is not covered: Core trusts the
     // key in the database.
     let tamper = |query: String| {
         let db = db.clone();
@@ -489,7 +489,20 @@ async fn copier_config_takes_a_signature_to_activate_and_keep_active(
     jarvis_identity::revoke_device(&db, device_id).await?;
     let listed = call(&app, &other_token, ("GET", "/channels"), None).await.1;
     assert_eq!(listed["channels"][0]["approval_valid"], false);
-    assert!(matches!(exit(1).await, Err(ApprovalError::Revoked)));
+    let active = || ApprovedConfig::load(&db, "11");
+    assert!(matches!(active().await, Err(ApprovalError::Revoked)));
+    // Trades that are open still read their follow-ups with it, unless the
+    // approval came after the revocation, whatever time it says itself.
+    assert_eq!(exit(1).await.unwrap().version(), 1);
+    let stored_at = |shift: &str| {
+        tamper(format!(
+            "UPDATE copier_approvals SET approved_at = approved_at {shift} 1h"
+        ))
+    };
+    stored_at("+").await?;
+    assert!(matches!(exit(1).await, Err(ApprovalError::Denied)));
+    stored_at("-").await?;
+    assert!(exit(1).await.is_ok());
     // A bad signature stays one, also in the name of a revoked device.
     let mut forged = again.clone();
     forged["signature_hex"] = "00".repeat(64).into();

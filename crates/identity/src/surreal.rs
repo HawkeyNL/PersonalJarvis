@@ -1138,33 +1138,43 @@ pub async fn verify_device_signature(
     verify_signature(&public_key, message, signature)
 }
 
-/// Whether the signature is a good one of an approver device that was revoked
-/// since. It gives no permission: it only tells that apart from a signature
-/// that was never good.
-pub async fn is_signed_by_revoked_device(
+/// When the device that made this signature was revoked. `None`: the signature
+/// is not a good one of an approver device of `user_id` that is revoked. What
+/// such a signature may still do is for the caller to decide, and it has to
+/// check that it was made before this time.
+pub async fn revoked_signer(
     db: &Database,
     user_id: Uuid,
     device_id: Uuid,
     message: &[u8],
     signature: &[u8],
-) -> Result<bool, IdentityError> {
+) -> Result<Option<OffsetDateTime>, IdentityError> {
+    #[derive(serde::Deserialize)]
+    struct RevokedKey {
+        #[serde(with = "serde_bytes")]
+        public_key: Vec<u8>,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        revoked_at: Option<OffsetDateTime>,
+    }
     let Some(device) = get_device(db, device_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if device.user_id != user_id
         || device.status != "revoked"
         || !APPROVER_PLATFORMS.contains(&device.platform.as_str())
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let key: Option<KeyRow> = one(
+    let key: Option<RevokedKey> = one(
         db,
-        "SELECT public_key, created_at FROM device_keys WHERE device_id = $device_id \
+        "SELECT public_key, revoked_at, created_at FROM device_keys WHERE device_id = $device_id \
          ORDER BY created_at DESC LIMIT 1",
         json!({ "device_id": device_id.to_string() }),
     )
     .await?;
-    Ok(key.is_some_and(|key| verify_signature(&key.public_key, message, signature).is_ok()))
+    Ok(key
+        .filter(|key| verify_signature(&key.public_key, message, signature).is_ok())
+        .and_then(|key| key.revoked_at))
 }
 
 /// The current signing key of an active device owned by `user_id`: the key
