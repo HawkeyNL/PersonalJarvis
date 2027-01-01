@@ -892,7 +892,14 @@ async fn e2e_a_halt_with_flatten_closes_the_position() -> Result<(), Box<dyn std
         let (status, halted) = rig.call(("POST", "/halt"), halt).await;
         assert_eq!(status, StatusCode::OK, "{halted}");
         assert_eq!(halted["simulation"]["flatten_pending"], true);
-        within(40, HALT, || async { (rig.told(HALT) > 0).then_some(()) }).await;
+        // Both, before the exchange closes: how many closes fail until then is
+        // otherwise up to the speed of the machine.
+        for notice in [HALT, NOT_CLOSED] {
+            within(60, notice, || async {
+                (rig.told(notice) > 0).then_some(())
+            })
+            .await;
+        }
         assert!(both.position() > Decimal::ZERO);
 
         both.step("the exchange closes");
@@ -905,7 +912,7 @@ async fn e2e_a_halt_with_flatten_closes_the_position() -> Result<(), Box<dyn std
         })
         .await;
         assert_eq!(both.account().await["halted"], true);
-        both.owner_heard(&[HALT]);
+        both.owner_heard(&[HALT, NOT_CLOSED]);
     })
     .await
 }
