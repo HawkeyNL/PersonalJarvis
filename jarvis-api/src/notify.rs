@@ -111,6 +111,8 @@ pub enum FollowupAlert {
     EntryEdit,
     /// An entry was edited while it was sent, and opened nothing.
     EntryNotSent,
+    /// An entry was edited into a cancel, which the broker took.
+    EntryCancelled,
     /// Two versions of the channel's settings read it differently.
     Versions,
     /// The settings its trade was opened with do not count any more.
@@ -191,6 +193,7 @@ impl NotifyEvent {
                 FollowupAlert::EditedEntry => "copier_followup_entry",
                 FollowupAlert::EntryEdit => "copier_followup_entry_edit",
                 FollowupAlert::EntryNotSent => "copier_followup_entry_not_sent",
+                FollowupAlert::EntryCancelled => "copier_followup_entry_cancelled",
                 FollowupAlert::Versions => "copier_followup_versions",
                 FollowupAlert::SettingsRefused => "copier_followup_settings",
                 FollowupAlert::NotUnique => "copier_followup_not_unique",
@@ -345,6 +348,9 @@ impl NotifyEvent {
                         }
                         FollowupAlert::EntryNotSent => {
                             "An entry was edited while it was being sent. It opened no trade, and the edited entry was not sent either."
+                        }
+                        FollowupAlert::EntryCancelled => {
+                            "An entry was edited into a cancellation. Its orders that still wait are being cancelled. A position that is already open stays, with its stop-loss."
                         }
                         FollowupAlert::Versions => {
                             "An instruction was not carried out, because the settings of its channel have changed since the trade was opened. Check the open trades."
