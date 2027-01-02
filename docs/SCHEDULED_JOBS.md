@@ -437,6 +437,7 @@ job's scheduled run. Each source has its own bound; all are read at once:
 | `services` | The Health page's units plus `jarvis-updater.service`, `jarvis-backup.timer` and `jarvis-backup.service`, through the same fixed `systemctl show` call (state only, within 2 seconds) |
 | `ibkr` | The problem codes of the IBKR status, collected in Core (what `GET /v1/trading/ibkr/status` shows, within 12 seconds) |
 | `llm_usage` | Failed model calls per backend and failure category |
+| `public_ingress` | Only with `JARVIS_PUBLIC_HOSTNAME` in `core.env`: the certificate Caddy serves on `127.0.0.1:443`, and whether the hostname's own address serves the same one (TLS handshakes only, no request; tried twice, within 26 seconds). Unavailable when the lookup fails |
 | `security_audit` | Counts per event and outcome of a fixed list of events (never `detail` or `device_id`) |
 
 Core also looks at what it holds in memory: whether the Claude worker's
@@ -453,6 +454,8 @@ leaves it) and the month's model spend against the budget.
 | `updater_failed` | high | `jarvis-updater.service` failed |
 | `backup_failed` | critical, urgent | `jarvis-backup.service` failed |
 | `backup_not_enabled` | low | `jarvis-backup.timer` inactive, failed or not installed |
+| `public_certificate` | high, urgent; critical without a valid one | The public certificate has less than 14 days left (Caddy renews well before that), or there is no valid one or no answer |
+| `public_address` | high, urgent | The public hostname leads elsewhere: an old address in DNS, a proxy in front of it (which also stops renewal) or port 443 not forwarded. A router that cannot reach its own public address from inside (no NAT loopback) shows this too |
 | `agent_registry_degraded` | medium | The agent bundle did not load |
 | `github_auth_failed` | high | GitHub refused the roadmap token |
 | `github_poll_error` | low | The GitHub poller fails or is rate limited |
@@ -519,11 +522,13 @@ findings' order, at most 20 operations:
 - then an open item whose finding is gone is set `live`, but only for a
   finding that resolves by itself (`disk_full`, `service_failed`,
   `updater_failed`, `backup_failed`, `backup_not_enabled`,
+  `public_certificate`, `public_address`,
   `agent_registry_degraded`, `github_auth_failed`, `github_poll_error`,
   `job_paused`, `ibkr`, `research_without_worker`, `claude_worker_off`,
   `memecoin_not_running`, `memecoin_tick_failing`, `budget_over`) and only
   when this run read what shows it (the disk, the unit, the jobs, the IBKR
-  status, a GitHub poller past its start): a source that could not be read
+  status, the public address, a GitHub poller past its start): a source that
+  could not be read
   never resolves an item. The owner sets the other items live when they are
   fixed; a run reopens one when its finding comes back.
 

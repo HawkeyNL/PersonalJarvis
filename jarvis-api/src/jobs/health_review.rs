@@ -3,7 +3,8 @@
 //! findings with stable ids. Only fixed codes, allowlisted names, counts and
 //! times are read or kept: never message text, audit detail, device ids,
 //! addresses, model output or anything of the host beyond the Health page's
-//! disks and a fixed list of units. No model is called. With a roadmap, a
+//! disks, a fixed list of units and the state of its public certificate. No
+//! model is called. With a roadmap, a
 //! run proposes the findings to it as items whose notes end with a marker
 //! line, `Jarvis check: <finding id>`, and pushes a count when it newly
 //! proposes something urgent.
@@ -24,6 +25,7 @@ use jarvis_store::Database;
 use jarvis_usage::UsageFailures;
 
 use super::dependency_review::{proposal_error, retire, submit};
+use super::public_ingress::{self, Certificate, Ingress};
 use super::store::{self, Finish, RunOutcome};
 use super::{Cadence, Job, Kind, RunStatus, SummarySource, Trigger, DB_TIMEOUT, MAX_SUMMARY};
 use crate::ibkr::status::Problem;
@@ -115,7 +117,7 @@ const LOGS: &str = "Jarvis never reads logs; these commands are for you to run o
 /// owner's fixed fix steps; `{subject}` is the id after the code (an
 /// allowlisted name). The `ibkr` steps are followed by the IBKR status's own
 /// commands.
-const RULES: [(&str, bool, &[&str]); 31] = [
+const RULES: [(&str, bool, &[&str]); 33] = [
     ("disk_full", true, &[
         "Disk {subject} is nearly full; Core and SurrealDB stop writing when it is full.",
         "See both disks on the Health page in Jarvis, or on the Home Node: df -h / /var/lib/jarvis",
@@ -153,6 +155,19 @@ const RULES: [(&str, bool, &[&str]); 31] = [
     ("backup_not_enabled", true, &[
         "Backups do not run by themselves. Set them up as docs/BACKUP_AND_RESTORE.md describes, then turn on the daily timer:",
         "sudo systemctl enable --now jarvis-backup.timer",
+    ]),
+    ("public_certificate", true, &[
+        "Caddy has no valid certificate for the public hostname, or could not renew it in time. Without one the apps cannot connect.",
+        "Caddy renews by itself, but only when the hostname leads straight to this Home Node on port 443: at the DNS provider, turn a proxy in front of it off (Cloudflare: DNS only).",
+        "To see why: sudo journalctl -u caddy -n 50 --no-pager",
+        "Fix the cause, then try again at once: sudo systemctl restart caddy",
+        LOGS,
+    ]),
+    ("public_address", true, &[
+        "The public hostname does not lead to this Home Node: its DNS record has an old address, a proxy is in front of it, or port 443 is not forwarded.",
+        "At the DNS provider, compare the record with the address your router has on the internet, and turn a proxy off (Cloudflare: DNS only); a proxy also stops the certificate from renewing.",
+        "If a dynamic DNS client keeps the record, check it on the Home Node, such as: systemctl status ddclient",
+        "If the record is right, check that the router forwards port 443 to the Home Node.",
     ]),
     ("agent_registry_degraded", true, &[
         "Core could not load the agent bundle.",
@@ -378,6 +393,8 @@ struct Signals {
     disks: Vec<(&'static str, f64)>,
     /// Unit and state, from a fixed vocabulary.
     units: HashMap<&'static str, &'static str>,
+    /// `None` without a public hostname.
+    ingress: Option<Ingress>,
     agent_registry_degraded: bool,
     ibkr: Vec<Problem>,
     claude_worker: bool,
@@ -420,7 +437,7 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
     let since = OffsetDateTime::now_utc() - time::Duration::hours(hours.into());
     let since_text = since.format(&Rfc3339).unwrap_or_default();
     let db = &state.db;
-    let (jobs, runs, disks, units, ibkr, llm_failures, audit, claude_worker) = tokio::join!(
+    let (jobs, runs, disks, units, ibkr, llm_failures, audit, claude_worker, ingress) = tokio::join!(
         bounded("jobs", store::list(db)),
         bounded("runs", store::runs_since(db, since)),
         crate::routes::services::used_percent(),
@@ -429,11 +446,17 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
         bounded("llm_usage", jarvis_usage::failures_since(db, &since_text)),
         bounded("security_audit", audit_counts(db, since)),
         tokio::fs::try_exists(claude_worker_protocol::SOCKET),
+        async {
+            match state.public_hostname.as_deref() {
+                Some(hostname) => public_ingress::check(hostname).await,
+                None => None,
+            }
+        },
     );
     let ibkr = ibkr
         .ok()
         .map(|collected| crate::ibkr::status::problems(&collected));
-    let sources = BTreeMap::from([
+    let mut sources = BTreeMap::from([
         ("jobs", jobs.is_some()),
         ("runs", runs.is_some()),
         ("disks", !disks.is_empty()),
@@ -442,6 +465,9 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
         ("llm_usage", llm_failures.is_some()),
         ("security_audit", audit.is_some()),
     ]);
+    if let Some(ingress) = &ingress {
+        sources.insert("public_ingress", ingress.read());
+    }
     Signals {
         window_hours: hours,
         sources,
@@ -449,6 +475,7 @@ async fn collect(state: &AppState, hours: u32, scheduled: bool) -> Signals {
         runs: runs.unwrap_or_default(),
         disks,
         units: units.unwrap_or_default(),
+        ingress,
         agent_registry_degraded: state
             .agent_registry
             .as_deref()
@@ -591,6 +618,29 @@ fn findings(s: &Signals) -> Vec<Finding> {
             false,
             "Backups do not run on a timer".into(),
         ));
+    }
+    if let Some(ingress) = s.ingress {
+        let problem = match ingress.certificate {
+            Certificate::Valid => None,
+            Certificate::ExpiresSoon => Some((High, "The public certificate expires soon")),
+            Certificate::Unusable => Some((Critical, "There is no valid public certificate")),
+        };
+        if let Some((severity, title)) = problem {
+            found.push(Finding::new(
+                "public_certificate",
+                severity,
+                true,
+                title.into(),
+            ));
+        }
+        if ingress.reaches_us == Some(false) {
+            found.push(Finding::new(
+                "public_address",
+                High,
+                true,
+                "The public hostname does not lead to this Home Node".into(),
+            ));
+        }
     }
     if s.agent_registry_degraded {
         found.push(Finding::new(
@@ -1024,6 +1074,10 @@ fn seen(s: &Signals, id: &str) -> bool {
         "backup_not_enabled" => unit("jarvis-backup.timer"),
         "job_paused" | "research_without_worker" | "claude_worker_off" => source("jobs"),
         "ibkr" => source("ibkr"),
+        "public_certificate" => s.ingress.is_some(),
+        "public_address" => s
+            .ingress
+            .is_some_and(|ingress| ingress.reaches_us.is_some()),
         "github_auth_failed" | "github_poll_error" => s.github != PollState::Starting,
         "agent_registry_degraded"
         | "memecoin_not_running"
@@ -1283,6 +1337,10 @@ mod tests {
                 .into_iter()
                 .map(|unit| (unit, "active"))
                 .collect(),
+            ingress: Some(Ingress {
+                certificate: Certificate::Valid,
+                reaches_us: Some(true),
+            }),
             agent_registry_degraded: false,
             ibkr: vec![problem("sync_disabled", false)],
             claude_worker: true,
@@ -1447,6 +1505,49 @@ mod tests {
         for state in [PollState::NotConfigured, PollState::Starting] {
             assert!(with(|s| s.github = state).is_empty());
         }
+    }
+
+    #[test]
+    fn public_ingress_rules_and_what_resolves_them() {
+        let with = |certificate, reaches_us| Signals {
+            ingress: Some(Ingress {
+                certificate,
+                reaches_us,
+            }),
+            ..healthy()
+        };
+        let found = |s: &Signals| {
+            findings(s)
+                .into_iter()
+                .map(|f| (f.id, f.severity, f.urgent))
+                .collect::<Vec<_>>()
+        };
+        let certificate = |severity| ("public_certificate".to_owned(), severity, true);
+        let address = ("public_address".to_owned(), Severity::High, true);
+
+        let none = Signals {
+            ingress: None,
+            ..healthy()
+        };
+        assert_eq!(found(&none), []);
+        assert!(!seen(&none, "public_certificate"));
+        assert!(!seen(&none, "public_address"));
+
+        let well = with(Certificate::Valid, Some(true));
+        assert_eq!(found(&well), []);
+        assert!(seen(&well, "public_certificate"));
+        assert!(seen(&well, "public_address"));
+
+        let soon = with(Certificate::ExpiresSoon, Some(false));
+        assert_eq!(found(&soon), [certificate(Severity::High), address.clone()]);
+
+        // Without a certificate or a lookup nothing is known of the address.
+        let gone = with(Certificate::Unusable, None);
+        assert_eq!(found(&gone), [certificate(Severity::Critical)]);
+        assert!(!seen(&gone, "public_address"));
+        let offline = with(Certificate::Valid, None);
+        assert_eq!(found(&offline), []);
+        assert!(!seen(&offline, "public_address"));
     }
 
     #[test]
@@ -2067,6 +2168,8 @@ mod tests {
                 "updater_failed",
                 "backup_failed",
                 "backup_not_enabled",
+                "public_certificate",
+                "public_address",
                 "agent_registry_degraded",
                 "github_auth_failed",
                 "github_poll_error",
@@ -2128,6 +2231,10 @@ mod tests {
                 .collect(),
             agent_registry_degraded: true,
             ibkr: vec![problem("auth_rejected", true)],
+            ingress: Some(Ingress {
+                certificate: Certificate::ExpiresSoon,
+                reaches_us: Some(false),
+            }),
             claude_worker: false,
             research: false,
             llm_failures: vec![

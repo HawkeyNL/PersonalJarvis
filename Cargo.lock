@@ -1867,6 +1867,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rust_decimal",
+ "rustls",
  "semver",
  "serde",
  "serde_bytes",
@@ -1876,6 +1877,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tower",
@@ -1883,6 +1885,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

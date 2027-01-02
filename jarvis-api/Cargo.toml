@@ -84,6 +84,11 @@ jsonwebtoken = "9.3"
 # Chat photo sanitizer: decode JPEG/PNG/WebP and re-encode as JPEG. Owner
 # approved. No default features: only these three formats, no rayon threads.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# The morning check's look at the public certificate (already in the tree
+# through reqwest, with the same provider and roots).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 # Generates a throwaway P-256 key for the APNs tests (already in the tree).
