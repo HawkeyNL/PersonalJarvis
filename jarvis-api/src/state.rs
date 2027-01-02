@@ -243,6 +243,9 @@ pub struct AppState {
     /// Reads the one page a chat turn links to; `None` unless
     /// `JARVIS_WEB_FETCH_ENABLED=true` and the reader's account exists.
     pub page_reader: Option<Arc<crate::page_read::PageReader>>,
+    /// The DNS name Caddy serves, for the morning check. `None` when Core has
+    /// no public hostname.
+    pub public_hostname: Option<Arc<str>>,
     /// The single slot and caps of cross-chat searches; `None` unless
     /// `JARVIS_CHAT_SEARCH_ENABLED=true`.
     pub chat_search: Option<Arc<crate::auto_research::RunCaps>>,

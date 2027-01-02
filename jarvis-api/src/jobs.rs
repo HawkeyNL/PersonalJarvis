@@ -11,6 +11,7 @@
 pub(crate) mod chat;
 mod dependency_review;
 mod health_review;
+mod public_ingress;
 pub mod store;
 
 use std::sync::{Arc, Mutex};

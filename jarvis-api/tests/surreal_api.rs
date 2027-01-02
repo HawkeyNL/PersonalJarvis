@@ -110,6 +110,7 @@ async fn state(db: jarvis_store::Database, sandbox: Option<Sandbox>) -> AppState
         memecoin: Default::default(),
         auto_research: Default::default(),
         page_reader: None,
+        public_hostname: None,
         chat_search: None,
         chat_summary: None,
         memory_enabled: true,

@@ -751,6 +751,9 @@ async fn main() -> anyhow::Result<()> {
         )),
         auto_research: Default::default(),
         page_reader,
+        public_hostname: Some(config.public_hostname.trim())
+            .filter(|host| !host.is_empty())
+            .map(Arc::from),
         // One cross-chat search at a time, 20 an hour, 100 a day.
         chat_search: config
             .chat_search_enabled
