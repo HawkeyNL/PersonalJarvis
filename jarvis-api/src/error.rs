@@ -5,6 +5,7 @@
 
 use axum::{http::StatusCode, Json};
 use serde_json::{json, Value};
+use std::future::Future;
 
 use jarvis_identity as identity;
 use jarvis_portfolio as portfolio;
@@ -31,6 +32,18 @@ pub(crate) fn internal(e: identity::IdentityError) -> (StatusCode, Json<Value>) 
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "error": "internal error" })),
     )
+}
+
+/// Finish `work`, with its audit line, also when the caller is gone.
+pub(crate) async fn finish<T: Send + 'static>(
+    work: impl Future<Output = Result<T, (StatusCode, Json<Value>)>> + Send + 'static,
+) -> Result<T, (StatusCode, Json<Value>)> {
+    tokio::spawn(work).await.unwrap_or_else(|_| {
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "the request failed; it is unknown what was done" })),
+        ))
+    })
 }
 
 pub(crate) fn bad_request(message: &str) -> (StatusCode, Json<Value>) {

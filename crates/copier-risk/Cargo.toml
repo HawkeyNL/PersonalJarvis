@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-copier-risk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+jarvis-copier-protocol = { path = "../copier-protocol" }
+jarvis-signal-template = { path = "../signal-template" }
+jarvis-weex = { path = "../weex" }
+rust_decimal.workspace = true
+
+[dev-dependencies]
+jarvis-weex = { path = "../weex", features = ["test-util"] }
+serde_json.workspace = true

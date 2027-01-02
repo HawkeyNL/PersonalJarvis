@@ -429,6 +429,14 @@ pub struct AppConfig {
     /// The broker's Unix socket (absolute path).
     #[serde(default = "default_ibkr_broker_socket")]
     pub ibkr_broker_socket: String,
+    /// The local Discord ingest's Unix socket (absolute path). Empty (the
+    /// default) turns the signal copier off.
+    #[serde(default)]
+    pub signal_ingest_socket: String,
+    /// The signal copier's broker, by its Unix socket (absolute path). Empty
+    /// (the default) leaves it off.
+    #[serde(default)]
+    pub copier_broker_socket: String,
     /// Read one public web page in chat through the local page reader
     /// (docs/WEB_PAGES.md). Default **false**; the reader unit is never
     /// enabled by an install or update either.
@@ -1043,6 +1051,8 @@ impl fmt::Debug for AppConfig {
                 &self.ibkr_portfolio_sync_enabled,
             )
             .field("ibkr_broker_socket", &self.ibkr_broker_socket)
+            .field("signal_ingest_socket", &self.signal_ingest_socket)
+            .field("copier_broker_socket", &self.copier_broker_socket)
             .field("web_fetch_enabled", &self.web_fetch_enabled)
             .field("chat_search_enabled", &self.chat_search_enabled)
             .field("chat_summary_enabled", &self.chat_summary_enabled)
@@ -1210,6 +1220,8 @@ mod tests {
             market_jupiter_api_key: "jupiter-supersecret".to_string(),
             ibkr_portfolio_sync_enabled: false,
             ibkr_broker_socket: default_ibkr_broker_socket(),
+            signal_ingest_socket: String::new(),
+            copier_broker_socket: String::new(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
             chat_summary_enabled: false,
@@ -1267,6 +1279,8 @@ mod tests {
             assert_eq!(cfg.environment, "development"); // default
             assert!(!cfg.memecoin_paper_enabled); // off unless deliberately enabled
             assert!(!cfg.ibkr_portfolio_sync_enabled);
+            assert!(cfg.signal_ingest_socket.is_empty());
+            assert!(cfg.copier_broker_socket.is_empty());
             assert!(!cfg.web_fetch_enabled);
             assert!(!cfg.chat_search_enabled);
             assert!(!cfg.chat_summary_enabled);
@@ -1391,6 +1405,8 @@ mod tests {
             market_jupiter_api_key: "jupiter-supersecret".to_string(),
             ibkr_portfolio_sync_enabled: false,
             ibkr_broker_socket: default_ibkr_broker_socket(),
+            signal_ingest_socket: String::new(),
+            copier_broker_socket: String::new(),
             web_fetch_enabled: false,
             chat_search_enabled: false,
             chat_summary_enabled: false,

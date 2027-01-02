@@ -1,0 +1,16 @@
+[package]
+name = "jarvis-signal-template"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+regex = "1"
+# The parser `regex` itself uses: the shortest match of a pattern.
+regex-syntax = "0.8"
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-normalization = "0.1"

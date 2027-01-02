@@ -110,6 +110,12 @@ if jq -e '.tooling.page_reader? == 1' "$release_dir/release.json" >/dev/null 2>&
     [[ -x $release_dir/jarvis-page-reader && ! -L $release_dir/jarvis-page-reader ]] ||
         fail "page reader is invalid"
 fi
+if jq -e '.tooling.signal_copier? == 1' "$release_dir/release.json" >/dev/null 2>&1; then
+    for binary in jarvis-copier-broker jarvis-signal-ingest; do
+        [[ -x $release_dir/$binary && ! -L $release_dir/$binary ]] ||
+            fail "signal copier binary is invalid: $binary"
+    done
+fi
 [[ -x $release_dir/jarvis-agent-bundle && ! -L $release_dir/jarvis-agent-bundle ]] || fail "agent-bundle validator is invalid"
 [[ -x $release_dir/jarvis && ! -L $release_dir/jarvis ]] || fail "Jarvis admin binary is invalid"
 [[ -x $release_dir/update-core-release && ! -L $release_dir/update-core-release ]] || \

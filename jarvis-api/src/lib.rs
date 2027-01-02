@@ -33,6 +33,7 @@ pub mod budget_gate;
 #[allow(dead_code)]
 mod chat_search;
 mod chat_summary;
+pub mod copier;
 pub mod crypto;
 mod error;
 mod extract;
@@ -250,6 +251,63 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/trading/meme/copy/signals",
             get(routes::meme::copy_signals),
+        )
+        .route("/v1/trading/copier/guilds", get(routes::copier::guilds))
+        .route(
+            "/v1/trading/copier/guilds/{id}/channels",
+            get(routes::copier::guild_channels),
+        )
+        .route("/v1/trading/copier/channels", get(routes::copier::channels))
+        .route(
+            "/v1/trading/copier/channels/{id}",
+            get(routes::copier::channel).delete(routes::copier::deactivate),
+        )
+        .route(
+            "/v1/trading/copier/channels/{id}/history",
+            get(routes::copier::history),
+        )
+        .route(
+            "/v1/trading/copier/channels/{id}/preview",
+            post(routes::copier::preview)
+                .layer(DefaultBodyLimit::max(routes::copier::CONFIG_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/channels/{id}/versions",
+            post(routes::copier::create_version)
+                .layer(DefaultBodyLimit::max(routes::copier::CONFIG_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/channels/{id}/approve",
+            post(routes::copier::approve)
+                .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/status",
+            get(routes::copier::trading::status),
+        )
+        .route(
+            "/v1/trading/copier/symbols",
+            get(routes::copier::trading::symbols),
+        )
+        .route(
+            "/v1/trading/copier/halt",
+            post(routes::copier::trading::halt)
+                .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/resume",
+            post(routes::copier::trading::resume)
+                .layer(DefaultBodyLimit::max(routes::copier::APPROVE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/trading/copier/mandates",
+            post(routes::copier::trading::set_mandate).layer(DefaultBodyLimit::max(
+                routes::copier::trading::SIGNED_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/v1/trading/copier/mandates/{strategy}/{environment}",
+            get(routes::copier::trading::mandate),
         )
         .route(
             "/v1/roadmaps",

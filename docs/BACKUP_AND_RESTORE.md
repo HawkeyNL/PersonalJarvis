@@ -38,6 +38,10 @@ keys preferred, verify and restore as before.
 Not included, by design:
 - Signing keys (updater, Android, Apple). Keep separate offline copies.
 - Core release binaries. Reinstall verified releases instead of restoring binaries.
+- The files of the signal copier's broker and ingest in `/var/lib`. An old list of
+  open trades would be worse than none. The WEEX key and the Discord token are in
+  the archive, as part of `/etc/jarvis`. See
+  [the signal copier after a restore](#the-signal-copier-after-a-restore).
 - `/var/lib/jarvis/agents` and worker state. Both are reconstructable.
 - Chat photos (`/var/lib/jarvis/photos`). See below.
 - Data of other services on this machine.
@@ -459,10 +463,26 @@ database password in `core.env` pairs with the `core` user inside the export.
    `/etc/jarvis`, the service identities and the listeners before enabling
    public ingress. Delete `/root/restore`.
 
+### The signal copier after a restore
+
+The broker's list of copied trades, its limits and its halt are not in the archive.
+
+- **On a fresh Home Node** the broker starts halted with an empty list. It does
+  not know, watch or close any trade that was open. Look on WEEX first: close those
+  positions and cancel their orders yourself. Then set the services up again from
+  step 3 of
+  [Set up the signal copier](JARVIS_ADMIN_CLI.md#set-up-the-signal-copier-simulation-only);
+  an enabled service is not part of a backup either. Sign the limits of every
+  channel and then the resume.
+- **When you roll the database back on the same Home Node**, the broker keeps its
+  files, but Core goes back in time and may not know newer trades. Before you
+  start, run `sudo jarvis copier halt --flatten`, and wait until no copied trade is
+  open. Sign the resume afterwards.
+
 ### After a suspected compromise
 
 Do not trust restored credentials. Before re-enabling ingress, rotate provider
-API keys, the SurrealDB root and Core passwords, and SSH/deploy keys and
+API keys, the WEEX key, the Discord token (change the Discord password), the SurrealDB root and Core passwords, and SSH/deploy keys and
 private repository tokens, and revoke every device and session. An older
 database can also bring back devices and sessions that were revoked after
 the backup was taken; revoke those again.

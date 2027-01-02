@@ -65,6 +65,92 @@ pub enum NotifyEvent {
     UnlockRequested(DeviceInfo),
     /// A scheduled job has something for the owner.
     JobResult(JobResult),
+    /// Something about a copied trade the owner has to look at.
+    Copier(CopierAlert),
+}
+
+/// Fixed texts without a name, amount or message. One says for how many
+/// minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopierAlert {
+    /// The broker does not confirm that the entry orders of a stopped channel
+    /// are gone.
+    StopUnconfirmed,
+    /// The same after a halt, or a position is still to be closed.
+    HaltUnconfirmed,
+    /// A halt was asked, and the broker has not said that it halted.
+    HaltUnanswered,
+    /// A device was revoked while an entry was leaving.
+    RevokedUnsettled,
+    /// A trade is no longer in the broker's ledger.
+    TradeGone,
+    /// It cannot be found out what became of an entry.
+    OutcomeLost,
+    /// The broker has a trade that Core did not send.
+    UnknownTrade,
+    /// The broker does not answer while trades are open.
+    BrokerSilent,
+    /// A channel has an open trade, and the device that approved it was revoked.
+    ApprovalRevoked,
+    /// The same, and the approval itself does not verify.
+    ApprovalInvalid,
+    /// The limits of a channel or the last resume were signed by a device that
+    /// the broker no longer trusts.
+    SignerNotTrusted,
+    /// The broker has limits signed by the owner and no list of devices to
+    /// check them with.
+    TrustedKeysMissing,
+    /// The broker could not use its state at its start, and is halted.
+    StateReset,
+    /// The exchange shows something of a trade that the owner ended by hand.
+    AppearedAfterRelease,
+    /// A position that the broker has to close is still there.
+    CloseFailed,
+    /// The broker has not confirmed the stop-loss of open trades, or not read
+    /// whether their entries were filled, for this many minutes.
+    Unconfirmed(u64),
+    /// It has again, for all of them.
+    ConfirmedAgain,
+    /// An instruction about a trade was not carried out, or not surely.
+    Followup(FollowupAlert),
+}
+
+/// Why, in fixed texts like those of [`CopierAlert`]. Only a late close also
+/// says how many minutes late it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FollowupAlert {
+    Late,
+    /// It is not known which trade it is about, or that one is not open.
+    NoTrade,
+    /// An entry was edited into something else, or another side or instrument.
+    EditedEntry,
+    /// More than the stop-loss of an entry was edited.
+    EntryEdit,
+    /// An entry was edited while it was sent, and opened nothing.
+    EntryNotSent,
+    /// An entry was edited into a cancel, which the broker took.
+    EntryCancelled,
+    /// The stop-loss of an entry was changed before it filled. The broker
+    /// cancels such an entry.
+    EntryStopChanged,
+    /// The whole trade was closed, this many minutes after the message.
+    LateClose(i64),
+    /// The same, and not or not fully carried out.
+    LateCloseFailed(i64),
+    /// Two versions of the channel's settings read it differently.
+    Versions,
+    /// The settings its trade was opened with do not count any more.
+    SettingsRefused,
+    /// Not a reply, while the channel has more than one open trade.
+    NotUnique,
+    /// The broker left a part out.
+    LeftOut,
+    /// It was edited after the first text was carried out.
+    EditIgnored,
+    Unconfirmed,
+    Failed,
+    /// Not seen at all, perhaps.
+    Missed,
 }
 
 /// What a scheduled job's push says (docs/SCHEDULED_JOBS.md).
@@ -113,6 +199,43 @@ impl NotifyEvent {
             Self::JobResult(JobResult::Disk(_)) => "disk",
             Self::JobResult(JobResult::Created { .. }) => "job_created",
             Self::JobResult(JobResult::HealthUrgent(_)) => "health",
+            // Each on its own, so one never hides another.
+            Self::Copier(CopierAlert::StopUnconfirmed) => "copier_stop",
+            Self::Copier(CopierAlert::HaltUnconfirmed) => "copier_halt",
+            Self::Copier(CopierAlert::HaltUnanswered) => "copier_halt_asked",
+            Self::Copier(CopierAlert::RevokedUnsettled) => "copier_revoked",
+            Self::Copier(CopierAlert::TradeGone) => "copier_gone",
+            Self::Copier(CopierAlert::OutcomeLost) => "copier_lost",
+            Self::Copier(CopierAlert::UnknownTrade) => "copier_unknown",
+            Self::Copier(CopierAlert::BrokerSilent) => "copier_silent",
+            Self::Copier(CopierAlert::ApprovalRevoked) => "copier_approval_revoked",
+            Self::Copier(CopierAlert::ApprovalInvalid) => "copier_approval_invalid",
+            Self::Copier(CopierAlert::SignerNotTrusted) => "copier_signer",
+            Self::Copier(CopierAlert::TrustedKeysMissing) => "copier_keys",
+            Self::Copier(CopierAlert::StateReset) => "copier_reset",
+            Self::Copier(CopierAlert::AppearedAfterRelease) => "copier_appeared",
+            Self::Copier(CopierAlert::CloseFailed) => "copier_close",
+            Self::Copier(CopierAlert::Unconfirmed(_)) => "copier_unconfirmed",
+            Self::Copier(CopierAlert::ConfirmedAgain) => "copier_confirmed",
+            Self::Copier(CopierAlert::Followup(alert)) => match alert {
+                FollowupAlert::Late => "copier_followup_late",
+                FollowupAlert::NoTrade => "copier_followup_no_trade",
+                FollowupAlert::EditedEntry => "copier_followup_entry",
+                FollowupAlert::EntryEdit => "copier_followup_entry_edit",
+                FollowupAlert::EntryNotSent => "copier_followup_entry_not_sent",
+                FollowupAlert::EntryCancelled => "copier_followup_entry_cancelled",
+                FollowupAlert::EntryStopChanged => "copier_followup_entry_stop_changed",
+                FollowupAlert::LateClose(_) => "copier_followup_late_close",
+                FollowupAlert::LateCloseFailed(_) => "copier_followup_late_close_failed",
+                FollowupAlert::Versions => "copier_followup_versions",
+                FollowupAlert::SettingsRefused => "copier_followup_settings",
+                FollowupAlert::NotUnique => "copier_followup_not_unique",
+                FollowupAlert::LeftOut => "copier_followup_left_out",
+                FollowupAlert::EditIgnored => "copier_followup_edit",
+                FollowupAlert::Unconfirmed => "copier_followup_unconfirmed",
+                FollowupAlert::Failed => "copier_followup_failed",
+                FollowupAlert::Missed => "copier_followup_missed",
+            },
         }
     }
 
@@ -207,6 +330,124 @@ impl NotifyEvent {
                     clean(schedule, MAX_REMINDER_CHARS, "")
                 ),
             ),
+            Self::Copier(CopierAlert::Followup(FollowupAlert::LateClose(minutes))) => (
+                "Signal copier needs you",
+                format!("An instruction to close a copied trade was carried out {minutes} minutes late. Check the result on the exchange."),
+            ),
+            Self::Copier(CopierAlert::Followup(FollowupAlert::LateCloseFailed(minutes))) => (
+                "Signal copier needs you",
+                format!("An instruction to close a copied trade was {minutes} minutes late, and the trade is not surely closed. Check it on the exchange and close it there."),
+            ),
+            Self::Copier(CopierAlert::Unconfirmed(minutes)) => (
+                "Signal copier needs you",
+                format!("The broker has not been able to confirm one or more copied trades for at least {minutes} minutes. A position may have no stop-loss, or a waiting entry order may have been filled. Check them on the exchange."),
+            ),
+            Self::Copier(CopierAlert::ConfirmedAgain) => (
+                "Signal copier",
+                "The open copied trades are confirmed again, each position with its stop-loss. Trades that are being closed are not part of this message.".into(),
+            ),
+            Self::Copier(alert) => (
+                "Signal copier needs you",
+                match alert {
+                    CopierAlert::StopUnconfirmed => {
+                        "A channel was stopped, but it is not confirmed that all its waiting entry orders are gone. Check them on the exchange."
+                    }
+                    CopierAlert::HaltUnconfirmed => {
+                        "The copier was halted, but it is not confirmed that all waiting entry orders are gone and all positions to be closed are closed. Check them on the exchange."
+                    }
+                    CopierAlert::HaltUnanswered => {
+                        "A halt was asked, but the copier broker has not confirmed it. Entry orders may still be waiting. Check the exchange, and halt again."
+                    }
+                    CopierAlert::RevokedUnsettled => {
+                        "A device was revoked, but one copied trade that was being sent may still open. Check the copier, or halt it."
+                    }
+                    CopierAlert::TradeGone => {
+                        "The broker no longer knows one or more copied trades. Check on the exchange whether they are still open."
+                    }
+                    CopierAlert::OutcomeLost => {
+                        "It is not known whether one or more entries were opened. Check the exchange for a position."
+                    }
+                    CopierAlert::UnknownTrade => {
+                        "The broker has one or more copied trades that Jarvis does not know. Check them on the exchange."
+                    }
+                    CopierAlert::BrokerSilent => {
+                        "The copier broker has not answered for 5 minutes while copied trades may be open."
+                    }
+                    CopierAlert::ApprovalRevoked => {
+                        "The device that approved a copied channel was revoked. New signals are not copied. Instructions about its open trades still are. To copy it again, approve the channel again."
+                    }
+                    CopierAlert::ApprovalInvalid => {
+                        "A copied channel has an open trade, but its approval does not verify. Its messages are not followed. Check the open trades and the settings of your channels."
+                    }
+                    CopierAlert::SignerNotTrusted => {
+                        "A device that signed trading limits or a resume is no longer trusted. The copier opens nothing new on its signature. Open trades keep their stop-loss and are still followed. To go on, sign the limits again and resume."
+                    }
+                    CopierAlert::TrustedKeysMissing => {
+                        "The copier cannot read which devices are trusted, or none is. It opens nothing new. Open trades keep their stop-loss and are still followed. Trust your device on the Home Node and restart the copier broker."
+                    }
+                    CopierAlert::StateReset => {
+                        "The copier was reset and is halted. A request to close everything may be lost. Check the open trades. To copy again, sign the limits and resume."
+                    }
+                    CopierAlert::AppearedAfterRelease => {
+                        "The exchange shows an order or a position of a copied trade that you ended by hand. The broker leaves it alone. Check it on the exchange and close it there."
+                    }
+                    CopierAlert::CloseFailed => {
+                        "The broker has not been able to close a copied trade. Its position may have no stop-loss. Check it on the exchange and close it there."
+                    }
+                    // Above.
+                    CopierAlert::Unconfirmed(_) | CopierAlert::ConfirmedAgain => "",
+                    CopierAlert::Followup(alert) => match alert {
+                        FollowupAlert::Late => {
+                            "An instruction about a copied trade came in too late and was not carried out. Check the open trades."
+                        }
+                        FollowupAlert::NoTrade => {
+                            "An instruction was not carried out, because it is not clear which open trade it is about. Check the open trades."
+                        }
+                        FollowupAlert::EditedEntry => {
+                            "An entry was edited into something else. That was not followed. Check the open trades."
+                        }
+                        FollowupAlert::EntryEdit => {
+                            "An entry was edited after it was sent. New targets and entry prices are not followed. Check the trade."
+                        }
+                        FollowupAlert::EntryNotSent => {
+                            "An entry was edited while it was being sent. It opened no trade, and the edited entry was not sent either."
+                        }
+                        FollowupAlert::EntryCancelled => {
+                            "An entry was edited into a cancellation. Its orders that still wait are being cancelled. A position that is already open stays, with its stop-loss."
+                        }
+                        FollowupAlert::EntryStopChanged => {
+                            "The stop-loss of an entry was changed before it was filled. Its waiting orders are being cancelled, and no new order was placed. Check the trade."
+                        }
+                        // Above, with the minutes.
+                        FollowupAlert::LateClose(_) | FollowupAlert::LateCloseFailed(_) => "",
+                        FollowupAlert::Versions => {
+                            "An instruction was not carried out, because the settings of its channel have changed since the trade was opened. Check the open trades."
+                        }
+                        FollowupAlert::SettingsRefused => {
+                            "An instruction was not carried out, because the approval its trade was opened with no longer counts. Check the open trades."
+                        }
+                        FollowupAlert::NotUnique => {
+                            "An instruction was not carried out, because its channel has more than one open trade. Check the open trades."
+                        }
+                        FollowupAlert::LeftOut => {
+                            "The broker carried out an instruction about a copied trade only in part, or not at all. Check the trade."
+                        }
+                        FollowupAlert::EditIgnored => {
+                            "An instruction was edited after it was sent. The edit was not followed. Check the trade."
+                        }
+                        FollowupAlert::Unconfirmed => {
+                            "It is not confirmed that an instruction about a copied trade was carried out. Check the trade."
+                        }
+                        FollowupAlert::Failed => {
+                            "An instruction about a copied trade could not be carried out. Check the trade."
+                        }
+                        FollowupAlert::Missed => {
+                            "Messages of a copied channel may have been missed while a copied trade is open. Check the channel and the trade."
+                        }
+                    },
+                }
+                .to_string(),
+            ),
             Self::JobResult(JobResult::HealthUrgent(count)) => (
                 "Jarvis",
                 format!(
@@ -219,8 +460,13 @@ impl NotifyEvent {
 
     fn priority(&self) -> &'static str {
         match self {
-            Self::BudgetNinetyPercent | Self::JobResult(_) => "default",
-            Self::PairingRequested(_) | Self::PairingAgain | Self::UnlockRequested(_) => "high",
+            Self::BudgetNinetyPercent
+            | Self::JobResult(_)
+            | Self::Copier(CopierAlert::ConfirmedAgain) => "default",
+            Self::PairingRequested(_)
+            | Self::PairingAgain
+            | Self::UnlockRequested(_)
+            | Self::Copier(_) => "high",
         }
     }
 
@@ -232,18 +478,21 @@ impl NotifyEvent {
             Self::JobResult(JobResult::Prompt | JobResult::Created { .. }) => "mag",
             Self::JobResult(JobResult::Reminder { .. }) => "bell",
             Self::JobResult(JobResult::Disk(_)) => "floppy_disk",
-            Self::JobResult(JobResult::HealthUrgent(_)) => "warning",
+            Self::JobResult(JobResult::HealthUrgent(_)) | Self::Copier(_) => "warning",
         }
     }
 
-    /// Deep link the app opens when the notification is tapped.
-    fn click(&self) -> &'static str {
-        match self {
+    /// Deep link the app opens when the notification is tapped, if it has a
+    /// page for it.
+    fn click(&self) -> Option<&'static str> {
+        Some(match self {
             Self::BudgetNinetyPercent => "jarvis://health/usage",
             Self::PairingRequested(_) | Self::PairingAgain => "jarvis://approvals/pairing",
             Self::UnlockRequested(_) => "jarvis://approvals/unlock",
             Self::JobResult(_) => "jarvis://jobs",
-        }
+            // ponytail: no page yet. Point it at the copier's once the app has one.
+            Self::Copier(_) => return None,
+        })
     }
 }
 
@@ -400,20 +649,21 @@ impl Notifier {
     }
 
     /// Enqueue without waiting. Repeats within `MIN_INTERVAL` are coalesced;
-    /// a full queue drops the event and counts it.
-    pub fn notify(&self, event: NotifyEvent) {
+    /// a full queue drops the event and counts it. Returns whether it was not
+    /// dropped; when notifications are off there is nothing to drop.
+    pub fn notify(&self, event: NotifyEvent) -> bool {
         self.enqueue(Job {
             event,
             audience: None,
-        });
+        })
     }
 
     /// Like `notify`, and also push to all of `user`'s app push targets.
-    pub fn notify_user(&self, event: NotifyEvent, user: Uuid) {
+    pub fn notify_user(&self, event: NotifyEvent, user: Uuid) -> bool {
         self.enqueue(Job {
             event,
             audience: Some(Audience { user, except: None }),
-        });
+        })
     }
 
     /// Like `notify`, and also push to `user`'s app push targets except the
@@ -428,11 +678,11 @@ impl Notifier {
     /// The first event in a window wins. The first later pairing request in
     /// the window sends one `PairingAgain` (fixed text, same collapse id);
     /// anything after that sends nothing until the window ends.
-    fn enqueue(&self, mut job: Job) {
+    fn enqueue(&self, mut job: Job) -> bool {
         let kind = job.event.kind();
         let key = (kind, job.audience.and_then(|audience| audience.except));
         let Some(inner) = &self.inner else {
-            return;
+            return true;
         };
         let now = Instant::now();
         // A reminder is its job's whole point, and the owner always hears of
@@ -448,7 +698,7 @@ impl Notifier {
             match last.get_mut(&key) {
                 Some((at, again)) if now.duration_since(*at) < MIN_INTERVAL => {
                     if *again || !matches!(job.event, NotifyEvent::PairingRequested(_)) {
-                        return;
+                        return false;
                     }
                     *again = true;
                     job.event = NotifyEvent::PairingAgain;
@@ -458,10 +708,12 @@ impl Notifier {
                 }
             }
         }
-        if inner.queue.try_send(job).is_err() {
+        let queued = inner.queue.try_send(job).is_ok();
+        if !queued {
             let dropped = inner.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(kind, dropped, "owner notification queue full; dropped");
         }
+        queued
     }
 
     /// Call after every refresh of this month's spend.
@@ -583,18 +835,18 @@ async fn publish(
     event: &NotifyEvent,
 ) -> Result<(), bool> {
     let (title, body) = event.alert();
-    let response = client
+    let mut request = client
         .post(url.clone())
         .header(AUTHORIZATION, token.clone())
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header("Title", title)
         .header("Priority", event.priority())
         .header("Tags", event.tags())
-        .header("Click", event.click())
-        .body(body)
-        .send()
-        .await;
-    match response {
+        .body(body);
+    if let Some(link) = event.click() {
+        request = request.header("Click", link);
+    }
+    match request.send().await {
         Ok(response) if response.status().is_success() => Ok(()),
         Ok(response) => {
             let status = response.status();
@@ -702,7 +954,7 @@ mod tests {
         let disk = NotifyEvent::JobResult(JobResult::Disk(vec![("system", 85), ("data", 91)]));
         assert_eq!(disk.alert().1, "Disk system at 85%, Disk data at 91%");
         assert_eq!(disk.collapse_id(), "disk");
-        assert_eq!(disk.click(), "jarvis://jobs");
+        assert_eq!(disk.click(), Some("jarvis://jobs"));
         let created = NotifyEvent::JobResult(JobResult::Created {
             job,
             title: "Rust\u{202E} releases: https://x".into(),
@@ -716,7 +968,7 @@ mod tests {
             )
         );
         assert_eq!(created.collapse_id(), format!("job-created-{job}"));
-        assert_eq!(created.click(), "jarvis://jobs");
+        assert_eq!(created.click(), Some("jarvis://jobs"));
         let health = NotifyEvent::JobResult(JobResult::HealthUrgent(2));
         assert_eq!(
             health.alert(),
@@ -730,7 +982,7 @@ mod tests {
             "Morning check: 1 urgent thing to fix"
         );
         assert_eq!(health.collapse_id(), "health");
-        assert_eq!(health.click(), "jarvis://jobs");
+        assert_eq!(health.click(), Some("jarvis://jobs"));
         for event in [
             reminder,
             disk,
@@ -862,6 +1114,24 @@ mod tests {
         assert!(request.contains("priority: default\r\n"));
         assert!(request.contains("click: jarvis://health/usage\r\n"));
         assert!(request.ends_with("\r\n\r\nBudget reached 90% this month"));
+
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::JobResult(JobResult::Prompt));
+        let request = next(&mut requests).await;
+        assert!(request.contains("click: jarvis://jobs\r\n"));
+
+        // No app has a page for it.
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::Copier(CopierAlert::HaltUnconfirmed));
+        let request = next(&mut requests).await;
+        assert!(request.contains("title: Signal copier needs you\r\n"));
+        assert!(request.contains("priority: high\r\n"));
+        assert!(!request.contains("click:"), "{request}");
+        let (url, mut requests) = mock(Some(200)).await;
+        fast(&url).notify(NotifyEvent::Copier(CopierAlert::ConfirmedAgain));
+        let request = next(&mut requests).await;
+        assert!(request.contains("title: Signal copier\r\n"));
+        assert!(request.contains("priority: default\r\n"));
 
         let (url, mut requests) = mock(Some(200)).await;
         fast(&url).notify(unlock());
@@ -1073,6 +1343,11 @@ mod tests {
         assert_eq!(receiver.try_recv().map(|job| job.event), Ok(created(1)));
         assert_eq!(receiver.try_recv().map(|job| job.event), Ok(created(2)));
         assert!(receiver.try_recv().is_err());
+        // The caller hears that an alert was dropped, and can give it again.
+        let gone = NotifyEvent::Copier(CopierAlert::TradeGone);
+        assert!(notifier.notify(gone.clone()));
+        assert!(!notifier.notify(gone));
+        assert!(notifier.notify(NotifyEvent::Copier(CopierAlert::OutcomeLost)));
     }
 
     #[tokio::test]

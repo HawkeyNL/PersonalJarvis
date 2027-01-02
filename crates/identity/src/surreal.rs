@@ -1138,6 +1138,45 @@ pub async fn verify_device_signature(
     verify_signature(&public_key, message, signature)
 }
 
+/// When the device that made this signature was revoked. `None`: the signature
+/// is not a good one of an approver device of `user_id` that is revoked. What
+/// such a signature may still do is for the caller to decide, and it has to
+/// check that it was made before this time.
+pub async fn revoked_signer(
+    db: &Database,
+    user_id: Uuid,
+    device_id: Uuid,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<Option<OffsetDateTime>, IdentityError> {
+    #[derive(serde::Deserialize)]
+    struct RevokedKey {
+        #[serde(with = "serde_bytes")]
+        public_key: Vec<u8>,
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        revoked_at: Option<OffsetDateTime>,
+    }
+    let Some(device) = get_device(db, device_id).await? else {
+        return Ok(None);
+    };
+    if device.user_id != user_id
+        || device.status != "revoked"
+        || !APPROVER_PLATFORMS.contains(&device.platform.as_str())
+    {
+        return Ok(None);
+    }
+    let key: Option<RevokedKey> = one(
+        db,
+        "SELECT public_key, revoked_at, created_at FROM device_keys WHERE device_id = $device_id \
+         ORDER BY created_at DESC LIMIT 1",
+        json!({ "device_id": device_id.to_string() }),
+    )
+    .await?;
+    Ok(key
+        .filter(|key| verify_signature(&key.public_key, message, signature).is_ok())
+        .and_then(|key| key.revoked_at))
+}
+
 /// The current signing key of an active device owned by `user_id`: the key
 /// [`verify_device_signature`] checks signatures against.
 pub async fn active_device_public_key(

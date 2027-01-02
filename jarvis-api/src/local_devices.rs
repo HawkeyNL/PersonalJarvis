@@ -1,20 +1,29 @@
 //! Host-local device administration. No TCP listener or HTTP route exists.
-use crate::{audit::record_security_event, AppState};
+use crate::{
+    audit::record_security_event, copier::gate::Gate, notify::Notifier, realtime::Hub, AppState,
+};
 use anyhow::{bail, Context};
-use jarvis_identity::surreal::local_devices::{self, LocalRootPeer};
-use jarvis_privileged::local_devices::{DeviceRequest, REQUEST_LIMIT, RESPONSE_LIMIT, SOCKET_PATH};
+use jarvis_identity::{
+    surreal::local_devices::{self, LocalRootPeer},
+    IdentityError, User,
+};
+use jarvis_privileged::local_devices::{
+    DeviceRequest, READ_TIME, REQUEST_LIMIT, RESPONSE_LIMIT, SOCKET_PATH, WORK_TIME,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
+    future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
+    time::timeout,
 };
+use uuid::Uuid;
 
 pub fn start(state: AppState) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let parent = fs::symlink_metadata("/run/jarvis-core-admin")
@@ -47,10 +56,7 @@ pub fn start(state: AppState) -> anyhow::Result<tokio::task::JoinHandle<()>> {
                 let _permit = permit;
                 // Logs deliberately exclude the request, peer PID, names, and
                 // database errors; operation outcomes have a separate audit.
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(10), handle(stream, &state)).await,
-                    Ok(Ok(()))
-                ) {
+                if handle(stream, &state).await.is_err() {
                     tracing::warn!("local device administration connection denied or unavailable");
                 }
             });
@@ -61,9 +67,13 @@ pub fn start(state: AppState) -> anyhow::Result<tokio::task::JoinHandle<()>> {
 async fn handle(mut stream: UnixStream, state: &AppState) -> anyhow::Result<()> {
     // Check kernel identity before allocating/parsing even a bounded request.
     LocalRootPeer::authenticate(&stream).map_err(|_| anyhow::anyhow!("root peer required"))?;
-    let request = read_request(&mut stream).await?;
+    let request = timeout(READ_TIME, read_request(&mut stream)).await??;
     let peer = LocalRootPeer::authenticate(&stream)?;
-    let result = execute(state, &peer, request).await;
+    let result = timeout(WORK_TIME, execute(state, &peer, request)).await?;
+    timeout(READ_TIME, respond(&mut stream, result)).await?
+}
+
+async fn respond(stream: &mut UnixStream, result: anyhow::Result<Value>) -> anyhow::Result<()> {
     let response = match result {
         Ok(value) => json!({"ok":true,"data":value}),
         Err(_) => {
@@ -153,12 +163,19 @@ async fn execute(
         DeviceRequest::Deny { request_id } => local_devices::deny(&state.db, peer, request_id)
             .await
             .map(|()| ("local.device.deny", json!({"status":"denied"}))),
-        DeviceRequest::Revoke { device_id } => local_devices::revoke(&state.db, peer, device_id)
+        DeviceRequest::Revoke { device_id } => {
+            let revocation = local_devices::revoke(&state.db, peer, device_id);
+            let gate = state.copier.as_ref().map(|copier| &copier.gate);
+            revoke(
+                gate,
+                &state.realtime,
+                &state.notifier,
+                device_id,
+                revocation,
+            )
             .await
-            .map(|owner| {
-                state.realtime.disconnect_owner(owner.id, Some(device_id));
-                ("local.device.revoke", json!({"status":"revoked"}))
-            }),
+            .map(|answer| ("local.device.revoke", answer))
+        }
         DeviceRequest::RecoveryStatus {} => {
             return Ok(
                 json!({"requests": local_devices::pending_recoveries(&state.db, peer).await?}),
@@ -193,9 +210,68 @@ async fn execute(
     }
 }
 
+/// The device may have approved a copier config, so an entry that is leaving
+/// goes first, if that does not take too long.
+async fn revoke(
+    gate: Option<&Gate>,
+    realtime: &Hub,
+    notifier: &Notifier,
+    device_id: Uuid,
+    revocation: impl Future<Output = Result<User, IdentityError>>,
+) -> Result<Value, IdentityError> {
+    let (revoked, settled) = match gate {
+        Some(gate) => gate.revoking(revocation).await,
+        None => (revocation.await, true),
+    };
+    let owner = revoked?;
+    realtime.disconnect_owner(owner.id, Some(device_id));
+    let mut answer = json!({"status":"revoked"});
+    if !settled {
+        crate::routes::account::revoked_unsettled(notifier, owner.id, &mut answer);
+    }
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Root's revocation is done, and answered within what the CLI waits, also
+    /// when an entry keeps leaving.
+    #[tokio::test(start_paused = true)]
+    async fn a_revocation_is_not_cut_off_by_an_entry_that_is_leaving() {
+        let (gate, hub, notifier) = (Gate::default(), Hub::default(), Notifier::default());
+        let written = std::cell::Cell::new(false);
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let revoke = |gate| {
+            let revocation = async {
+                written.set(true);
+                Ok(User {
+                    id: Uuid::nil(),
+                    display_name: "owner".into(),
+                    status: "active".into(),
+                    created_at: now,
+                    updated_at: now,
+                })
+            };
+            let work = revoke(gate, &hub, &notifier, Uuid::nil(), revocation);
+            timeout(WORK_TIME, work)
+        };
+        let plain = json!({"status":"revoked"});
+        assert_eq!(revoke(None).await.unwrap().unwrap(), plain);
+        assert_eq!(revoke(Some(&gate)).await.unwrap().unwrap(), plain);
+
+        let _leaving = gate.enter().await;
+        written.set(false);
+        let answer = revoke(Some(&gate)).await.unwrap().unwrap();
+        assert!(written.get());
+        assert_eq!(answer["status"], "revoked");
+        assert!(answer["warning"]
+            .as_str()
+            .unwrap()
+            .contains("is revoked, but"));
+        assert!(jarvis_privileged::local_devices::ANSWER_TIME >= READ_TIME + WORK_TIME + READ_TIME);
+    }
 
     #[tokio::test]
     async fn framing_is_bounded_complete_and_strict() {

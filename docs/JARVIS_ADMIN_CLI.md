@@ -853,6 +853,33 @@ entry, because Core cannot change the file. For a lost or replaced device,
 always also run `sudo jarvis devices revoke <device-uuid>` on the Home Node so
 its key is no longer trusted by the brokers.
 
+The copier broker reads the pinned keys once when it starts. After `revoke`
+or `trust --replace` changes the file, the CLI restarts that broker with
+`systemctl try-restart jarvis-copier-broker.service` if the unit is
+installed, so the old key stops verifying at once. At that start the broker also
+looks at what was signed before: trading limits signed with a key that is no
+longer pinned are disabled, and an account is halted when its last resume was
+signed with one. Waiting entry orders are cancelled. Nothing is closed: open
+trades keep their stop-loss and are still followed. The status shows
+`signer_not_trusted` and you get one alert. Sign the limits again and resume
+with a trusted device to go on. When the list of keys is empty or cannot be read
+(`trusted_keys_missing`), the broker opens nothing and cancels waiting entries,
+but disables nothing. You get one alert when there are signed limits. If only the restart
+fails, the CLI says that the key change itself succeeded and prints
+systemd's reason; run `sudo systemctl restart jarvis-copier-broker.service`.
+Adding a key (`trust`, `approve`) does not restart it; the key is used
+after the broker's next start.
+
+So after you lost your only device, in this order:
+
+1. `sudo jarvis devices revoke <old-device-uuid>`
+2. `sudo jarvis devices trust <new-device-uuid>`, once the new device is paired.
+3. `sudo systemctl restart jarvis-copier-broker.service`. Without this the broker
+   refuses what the new device signs.
+4. In the app, approve every copied channel again: revoking the old device ended
+   those approvals, so no new signal is copied without this. Then sign the
+   trading limits again, and then the resume.
+
 A device paired through the app (approved from another signed-in device) or
 activated with a first-device activation code is not pinned automatically.
 Pin it once with `sudo jarvis devices trust <device-uuid>` before using it for
@@ -919,6 +946,420 @@ can be left in place. Approvals expire within five minutes, so only an
 approval used in the five minutes before the upgrade (or before a rollback to
 an earlier release) could be replayed once. That is not a regression: Core
 could already reset the old directory.
+
+### Set up the signal copier (simulation only)
+
+The release holds both services, but they stay off until you do this. There is no
+command for a live WEEX key, and nothing here turns live trading on. Read the
+risk for your Discord account in [Discord signal ingest](SIGNAL_INGEST.md) first.
+
+You need the Jarvis app on a Mac with Touch ID. Core accepts an approval from an
+iOS, Android or macOS device and refuses one from Windows or Linux, but only the
+desktop app has the screens of the copier.
+
+0. **The release.** The first release with the copier changes the database, and you
+   cannot roll back to the release before it. Make a backup first
+   ([Home Node backup and restore](BACKUP_AND_RESTORE.md)). Then:
+
+   ```bash
+   sudo jarvis update --migrate vX.Y.Z
+   sudo /opt/jarvis/current/verify-home-node
+   ```
+
+   See [Schema-changing releases](#schema-changing-releases). Later releases
+   without a database change use the normal update.
+
+1. **The WEEX key.** Make a key for simulated trading on WEEX, without the right
+   to withdraw. Then:
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+   ```
+
+2. **The Discord token:**
+
+   ```bash
+   sudo /opt/jarvis/current/jarvis-credentials set discord-token
+   ```
+
+   Both ask for the values with hidden input. They take nothing from arguments or
+   standard input, so nothing ends up in your shell history. The files are for root
+   only; Core cannot read them. The commands check the form of a value, not whether
+   WEEX or Discord accepts it.
+
+   They also create the service accounts `jarvis-copier` and `jarvis-ingest` when
+   those are missing. An update does not, so do this before step 5.
+
+   Use the full path. `/usr/local/sbin/jarvis-credentials` is from the day the
+   Home Node was set up, updates do not refresh it, and an older one does not know
+   these names. `sudo jarvis credentials` is for model providers only.
+
+3. **Your device key.** The broker accepts limits and a resume only when a pinned
+   device signed them, and does not start without the key file. Find the UUID of
+   the Mac you sign with, and pin it:
+
+   ```bash
+   sudo jarvis devices list
+   sudo jarvis devices trust <device-uuid>
+   ```
+
+   Check the fingerprint before you confirm, see
+   [Trusted device keys](#trusted-device-keys-for-privileged-changes).
+
+4. **Outgoing traffic.** If your firewall limits it, both accounts need TCP 443.
+   This sends no key; any three-digit code except `000` means that it works:
+
+   ```bash
+   sudo runuser -u jarvis-copier -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://api-sim.weex.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://discord.com/
+   sudo runuser -u jarvis-ingest -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://gateway.discord.gg/
+   ```
+
+   Discord can also send the ingest to another host below `discord.gg`, so a
+   firewall that works with names must allow `*.discord.gg`.
+
+   Nothing needs an incoming port.
+
+5. **Start the services:**
+
+   ```bash
+   sudo systemctl enable --now jarvis-copier-broker.service jarvis-signal-ingest.service
+   ```
+
+6. **Let Core use them.** Set both lines in `/etc/jarvis/core.env` and restart Core with
+   `sudo systemctl restart jarvis-core.service`:
+
+   ```text
+   JARVIS_SIGNAL_INGEST_SOCKET=/run/jarvis-signal-ingest/ingest.sock
+   JARVIS_COPIER_BROKER_SOCKET=/run/jarvis-copier-broker/broker.sock
+   ```
+
+7. **Check:** `sudo /opt/jarvis/current/verify-home-node`. The broker starts
+   halted, with `ledger_reset`: it has no trade record yet. At the first start that
+   is expected. `state_reset` is not: then the broker lost its saved state.
+
+8. **The first channel**, in the app on the Mac, under **Trading**, **Copy trading**:
+
+   1. **Add channel**. Choose the server and the channel, then **Read messages**.
+      Under **Whose messages count**, choose the people to follow.
+   2. **Start from an example**. **Let Jarvis propose a template** does not work yet
+      on this Core.
+   3. On the tab **Template**, the example knows one message format only. Change the
+      names and patterns under **Rules as JSON**, or paste your own rules there, until
+      the test in step 4 reads the messages correctly. Under **Names and WEEX contracts**,
+      fill in only the column **Simulation**. Then **Save as a new draft**.
+   4. Under **Test on past messages**, choose **Test**, and check what the rules read
+      in each message. This places no orders.
+   5. **Approve version N**, and sign with Touch ID.
+   6. On the tab **Settings**, check every limit in the card **Simulation**. Then
+      **Sign simulation limits**.
+   7. Back on **Copy trading**, **Resume simulation** in the card **Simulation**.
+   8. Check the status: the card **Simulation** says **Trading**, and the top of the
+      page says **Reading Discord**. **Live** stays **Off**.
+
+   Only messages posted after the approval can open a trade. The first one appears
+   under **Open trades**; compare it with the simulated account on WEEX.
+
+To see which values are saved, without showing them:
+
+```bash
+sudo /opt/jarvis/current/jarvis-credentials status weex-sim
+sudo /opt/jarvis/current/jarvis-credentials status discord-token
+```
+
+A missing or malformed value does not stop a service: it runs, does nothing and
+reports `credentials_missing` or `no_credentials`. A missing file or directory does
+stop it from starting.
+
+**A new WEEX key** is refused while the broker runs, because it decides whose
+trades the broker manages. Which steps you need depends on the account:
+
+- **A new key of the same account**, for example because the old one expired or was
+  withdrawn. Do not use `--flatten` and do not wait: without a working key the
+  broker cannot close anything, so that never ends.
+
+  ```bash
+  sudo jarvis copier halt
+  sudo systemctl stop jarvis-copier-broker.service
+  sudo /opt/jarvis/current/jarvis-credentials set weex-sim
+  sudo systemctl start jarvis-copier-broker.service
+  ```
+
+  The broker then follows the same open trades again. Until then, open positions
+  have only the orders that are on WEEX. Entry orders that wait there can still
+  fill: cancel them on WEEX if you do not want that.
+- **A key of another account.** Run `sudo jarvis copier halt --flatten` and wait
+  until no copied trade is open. Then stop the broker, set the key and start it, as
+  above. Does the old key no longer work? Then first make a new key of the OLD
+  account and set it, as in the first case, so that the broker can close its
+  trades. Is that not possible either? Then close the positions and cancel the
+  orders on WEEX yourself, do steps 2 to 4 of
+  [Take the WEEX key away](#take-the-weex-key-away-from-the-signal-copier), and
+  [end each trade by hand](#end-a-stuck-trade-by-hand-simulation-only) with
+  `--no-key`. Then stop the broker, set the new key and start it, as above.
+
+**The halt stays in both cases.** Sign the resume in the app afterwards.
+
+A broker that is stopped or failed can also still have open trades. The command
+then only warns, because it cannot see them.
+
+**A new Discord token** restarts a running ingest at once. Messages posted
+during the restart are not copied.
+
+### Emergency halt of the signal copier
+
+Use the app first. When Core or its database is down, halt the copier on the
+Home Node itself:
+
+```bash
+sudo jarvis copier halt                            # both accounts
+sudo jarvis copier halt --environment production   # only this one
+sudo jarvis copier halt --flatten                  # also close the positions
+```
+
+The command sends the halt straight to the copier broker's local socket, so it
+needs neither Core nor the database. From then on the broker sends no new
+entries and cancels the entry orders that still wait. Open positions keep their
+stop-loss. Only `--flatten` closes the copied positions, at the market price;
+positions you opened yourself stay open.
+
+It exits with 0 only when every account you asked for is halted and the halt is
+saved. Otherwise it says that the halt is not confirmed:
+
+- `NOT saved yet`: the broker has stopped trading but could not write the halt.
+  Run the command again, and do not restart the broker before it succeeds: a
+  restart could load the state from before the halt.
+- The broker cannot be reached, is busy or does not answer: run the command
+  again. If that keeps failing, stop the broker with
+  `sudo systemctl stop jarvis-copier-broker.service`. Nothing is copied then,
+  but orders and positions stay on WEEX as they are: check them there.
+- `--flatten` was asked, but the ledger of copied trades was written by a newer
+  broker (`ledger_too_new` in the status). See below.
+
+With `--flatten` the command does not wait until the positions are closed.
+Check the result in the app or on WEEX.
+
+Nothing on the Home Node lifts a halt: an owner device must sign the resume in
+the app.
+
+### Update or roll back with the signal copier
+
+The copier is part of the release but off: an install or update never enables or
+starts it. An update restarts a service of the copier only when it already runs,
+together with Core, so that Core and the broker always have the same version.
+
+**Update only when no copied trade is open.** During the restart nothing watches
+an open trade, and if the update fails you can end up with a broker that does not
+know it. The updater does not check this for you:
+
+1. `sudo jarvis copier halt`, or with `--flatten` to close what is open. A halt
+   also cancels the entry orders that still wait.
+2. Wait until the app or WEEX shows no copied trade and no waiting order of one.
+3. Update.
+4. `sudo /opt/jarvis/current/verify-home-node` warns about a copier service that
+   is enabled but does not run.
+5. Sign the resume in the app.
+
+The updater prints `WARNING jarvis-copier-broker.service ran before and does not
+run now` when a service did not come back. The update itself then stays in place:
+Core works, but nothing is copied or watched. Follow the commands in the message.
+
+**A drop-in of your own that is refused** stops an update before it replaces a
+unit or switches the release. You see
+`conflicting release-owned directive Environment in administrator drop-in <file>`
+and then `managed unit installation failed`. A drop-in that sets
+`JARVIS_COPIER_LIVE_ENABLED` is one of these: live trading is not supported yet.
+The check runs only at an install, repair or update and in `verify-home-node`, not
+when you make the file. Remove the file and run `sudo systemctl daemon-reload`.
+
+The refused release stays on disk. A retry of `sudo jarvis update` with the same
+version then says `release directory already exists` and names the directory: remove
+exactly that one first. After `sudo jarvis update --migrate` you do not remove it:
+run the same command again.
+
+**When an update fails**, the updater prints `activation failed; restoring previous
+release and unit policy` and puts the previous release back, and the broker that
+ran restarts in its old version. Nothing in the broker's own files is put back.
+Check the status in the app, or the broker's log with
+`sudo journalctl -u jarvis-copier-broker.service`:
+
+- No issue about the ledger: the old broker goes on with the same trades.
+- `ledger_too_new`: the new broker already wrote something that the old one does
+  not understand. The old one is halted and **does not watch open trades until the
+  newer version is back**. See below.
+
+**Going back to an older release that also has the copier** can give the same
+`ledger_too_new`. Halting with `--flatten` first, and waiting until no trade is
+open, is the safe way.
+
+**Going back to a release without the copier** is refused while one of its services
+is enabled or runs. **Check first that you can go back at all**, before you close
+trades and turn the services off:
+
+```bash
+sudo /usr/local/libexec/jarvis/update-core-release --rollback-candidates
+```
+
+A release with `"rollback_capable":false` cannot be chosen; `reason` says why. A
+rollback across a database change is always refused. The first release with the
+copier has such a change, so **it cannot go back to v0.0.103 or older**.
+
+`sudo jarvis update --rollback` takes the highest release that is eligible, which
+can be one that also has the copier. Choose another one in the Update Center
+(`sudo jarvis update`). When the release you want is eligible, halt with
+`--flatten`, wait until no trade is open, and then turn the services off:
+
+```bash
+sudo systemctl disable --now jarvis-copier-broker.service jarvis-signal-ingest.service
+```
+
+Then roll back.
+
+The files in `/var/lib/jarvis-copier-broker` stay. After a later update to a
+release with the copier, enable the services again yourself.
+
+### The status says `ledger_too_new`
+
+An older broker was installed while the ledger of copied trades has something
+only the newer one understands. The older broker leaves that file as it is and
+starts halted. It opens, follows and closes nothing, and it does not know which
+trades are open: **open positions have only the orders that are on WEEX.**
+
+- Install the newer version again. It goes on with the same trades, still
+  halted, and carries out a flatten that was asked before or in the meantime.
+  The older version may have set the trading limits aside. Follow-ups on open
+  trades still work then, except a partial close, because the copier is halted.
+  For new trades you sign the limits of every channel again, and then the
+  resume.
+- Or close the positions and cancel the orders on WEEX yourself.
+- Is there no newer version, or does it not help either? Then the file is
+  damaged in a way that looks like a newer one. Close the positions and cancel
+  the orders on WEEX, stop the broker, move `ledger-<environment>.json` out of
+  `/var/lib/jarvis-copier-broker`, and start it again. It starts halted with an
+  empty ledger.
+
+`ledger_newer_fields` is harmless: the newer broker had written extra
+information that this one left out. The original is kept next to the ledger, as
+`ledger-<environment>.json.newer`.
+
+### Take the WEEX key away from the signal copier
+
+Without a usable key the broker sends nothing: every new trade and follow-up is
+refused with `credentials_missing`, and the status shows that. But the broker
+reads the key once, when it starts. **Removing the key files does not stop a
+running broker**, which keeps trading with the key it has. Do it in this order:
+
+1. Halt with `sudo jarvis copier halt --flatten`, and wait until the app or WEEX
+   shows no copied trade. Without a key the broker no longer watches or closes
+   an open trade. Its orders on WEEX stay: the stop-loss, the take-profits and
+   entry orders that still wait. **Such an entry can still fill.**
+2. Remove the files in `/etc/jarvis/secrets/weex-sim` (or `weex-live`), but keep
+   the directory: without it the broker does not start.
+3. `sudo systemctl restart jarvis-copier-broker.service`
+4. Check that the status shows `credentials_missing`.
+
+If you withdraw the key on WEEX instead, new trades stop without a restart:
+they are refused with `credentials_refused`, and the status shows that within
+about a minute. The broker then also loses its access to open trades
+(`trade_needs_attention`), so do step 1 first.
+
+An instruction to close the whole trade that arrives without a working key is
+not lost. Core waits, alerts you once, and sends it when the broker has a key
+again. Until then, close the position on WEEX yourself if it cannot wait. Other
+instructions end as failed.
+
+### A copied trade that does not end
+
+The issue `order_unresolved` on a trade that still has waiting entries
+(`entries_resting`) means that the broker could not establish for more than two
+minutes what became of an order. It has disabled the strategy and keeps
+trying. It does not give the order up, because it could still fill. Look for
+the order on WEEX, in the right account, under open orders and in the order
+history of the symbol, from the time the trade opened:
+
+| On WEEX | What it is | What ends it |
+|---|---|---|
+| The order is there, with a status that is not final, such as `CANCELING` or partly filled, long after the broker cancelled it or it should have ended | WEEX keeps it working | A final status on WEEX; see the steps below |
+| The order is not there at all, and the trade also shows `reconciling` | A lost order: WEEX never confirmed it and the broker cannot find it. While there is a position the broker does not write it off | It ends by itself after the position is closed: the broker then cancels the order by name and writes it off |
+| The order is there and looks normal: open, filled or cancelled | The broker cannot read it, for example during an outage of WEEX | The broker continues once it can read the order. Its log then stops showing `order not readable by id` |
+
+The log is in `sudo journalctl -u jarvis-copier-broker.service`. An order that
+is there under another client order id than the broker's also counts as lost:
+if you find an order that nobody else placed, treat it as the trade's order
+and cancel it on WEEX if it is still open.
+
+Until it ends:
+
+- the trade stays open, and no other trade can open on its symbol in that
+  account;
+- the strategy stays disabled: a newly signed mandate enables it only until the
+  broker next looks at the order. After the trade has ended you must sign a new
+  mandate;
+- a flatten stays pending, so the halt of that account cannot be lifted.
+
+What you can do:
+
+1. If the order is still open on WEEX, cancel it there. Once WEEX reports it as
+   cancelled or filled, the broker finishes the trade by itself.
+2. Check the position on that symbol and side. While there is one, leave its
+   stop-loss alone.
+3. Only when there is no position left: cancel the conditional orders
+   (stop-loss and take-profit) that this trade left behind by hand. The broker
+   removes them only when it finishes the trade, and they could act on a later
+   position.
+
+If WEEX keeps the order working and never reports a final status, restarting the
+broker does not help. In the simulation account you can then end the trade by
+hand, see below. In production there is no command for it yet: keep the strategy
+disabled, manage the position on WEEX yourself and have the broker fixed first.
+Do not edit or delete the files in `/var/lib/jarvis-copier-broker`: the broker
+would lose track of its other trades.
+
+### End a stuck trade by hand (simulation only)
+
+This changes the broker's own books only. It sends WEEX nothing, closes no
+position and cancels no order. Do steps 1 to 3 above first, then:
+
+```bash
+sudo jarvis copier halt --environment simulation
+sudo jarvis copier release-trade --environment simulation <strategy>:<message id>
+# after 30 seconds and within 10 minutes:
+sudo jarvis copier release-trade --environment simulation <strategy>:<message id> --confirm <code>
+```
+
+The first call changes nothing. It shows the trade, its orders, what WEEX has on
+the symbol and the loss that will be booked, and gives a code or the reasons for a
+refusal. The second call reads everything again, asks you to type the symbol, and
+ends the trade only when nothing changed. It is refused while the symbol has any
+position or order, also your own, and as long as no order of the trade has been
+overdue for 10 minutes.
+
+- **The broker has no WEEX key any more:** look on WEEX yourself and add
+  `--no-key` to both calls. The second then asks you to type that you did. The
+  broker cannot check it, and as long as it has no key it does not look afterwards
+  whether the trade shows up after all. Better: set a new key of the same
+  account, see "A new WEEX key" in
+  [Set up the signal copier](#set-up-the-signal-copier-simulation-only).
+- **The broker does not know the trade**, and the app says it is not known whether
+  an entry was opened: add `--symbol <contract> --side long|short` to both calls.
+
+Afterwards:
+
+- The trade is closed and marked as ended by you. The full budgeted risk counts as
+  a loss in the day and week limits, unless a larger loss was found. That amount
+  is assumed. For a trade the broker did not know, nothing is booked.
+- The halt stays until an owner device signs the resume. A disabled strategy needs
+  a new signed mandate.
+- While the closed trade is in its books (8 days), the broker looks once a minute
+  for the order or a position on that symbol and side. If one shows up, it
+  disables the strategy and the trade needs attention with
+  `appeared_after_release`. A position of your own there does the same. The
+  broker leaves it alone: close it on WEEX. You get one alert, and
+  again after each restart of Core while the trade needs attention. Such a trade
+  stays listed in the status longer than 8 days: when one of its orders filled, up
+  to 89 days, also after you closed the position.
+- One exception: a stop-loss order that the broker placed itself and that WEEX
+  shows late is cancelled by the broker, 2 minutes or more after the trade closed.
 
 ## Home Node development without replacing production
 

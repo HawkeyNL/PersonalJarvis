@@ -28,6 +28,7 @@ jarvis-usage.workspace = true
 jarvis-config.workspace = true
 jarvis-onchain.workspace = true
 jarvis-privileged.workspace = true
+jarvis-copier-protocol = { path = "../copier-protocol" }
 uuid.workspace = true
 rand.workspace = true
 sha2.workspace = true

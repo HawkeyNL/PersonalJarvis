@@ -496,7 +496,7 @@ async fn pairing_records_validated_candidate_details_for_the_approver(
     Ok(())
 }
 
-async fn request(
+pub(crate) async fn request(
     app: &axum::Router,
     path: &str,
     token: &str,

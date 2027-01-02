@@ -1,7 +1,7 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use jarvis_privileged::{
-    local_devices::{DeviceRequest, RESPONSE_LIMIT, SOCKET_PATH},
+    local_devices::{DeviceRequest, ANSWER_TIME, RESPONSE_LIMIT, SOCKET_PATH},
     trusted_keys::{self, TrustError, TrustedDeviceKeys, TRUSTED_DEVICE_KEYS_PATH},
 };
 use serde::Deserialize;
@@ -16,6 +16,7 @@ use std::{
         },
     },
     path::Path,
+    process::{Command, Stdio},
     time::Duration,
 };
 use uuid::Uuid;
@@ -74,7 +75,9 @@ pub fn run(command: DeviceCommand, json: bool) -> Result<()> {
         DeviceCommand::Revoke { device_id } => {
             // Independent of Core: a refused or failed revocation must not
             // leave the device trusted for privileged changes.
-            let untrusted = untrust(device_id).context("the trusted key entry was not removed");
+            let untrusted = untrust(device_id)
+                .context("the trusted key entry was not removed")
+                .and_then(|()| restart_copier_broker("removed"));
             let revoked =
                 exchange(&DeviceRequest::Revoke { device_id }).and_then(|data| print(&data));
             if let (Err(_), Err(error)) = (&revoked, &untrusted) {
@@ -311,6 +314,11 @@ fn trust(device_id: Option<Uuid>, replace: bool, yes: bool) -> Result<()> {
         "Trusted {} device key(s) in {TRUSTED_DEVICE_KEYS_PATH}.",
         changes.len()
     );
+    // Only a replaced key needs it: an added key is not urgent, and a
+    // restart reloads the last written state.
+    if replacing {
+        restart_copier_broker("replaced")?;
+    }
     Ok(())
 }
 
@@ -326,6 +334,63 @@ fn untrust(device_id: Uuid) -> Result<()> {
     Ok(())
 }
 
+const COPIER_BROKER_UNIT: &str = "jarvis-copier-broker.service";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// The copier broker reads the pinned keys once at start. After a key was
+/// removed or replaced, restart it if it is running, so the old key stops
+/// verifying at once. `try-restart` fails for a unit that is not installed,
+/// so that case is checked first.
+fn restart_copier_broker(change: &str) -> Result<()> {
+    let restart = || -> Result<()> {
+        crate::ai_accounts::validate_system_executable(SYSTEMCTL)?;
+        let systemctl = |args: &[&str]| {
+            Command::new(SYSTEMCTL)
+                .args(args)
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()
+                .context("start systemctl")
+        };
+        let shown = systemctl(&["show", "-p", "LoadState", "--value", COPIER_BROKER_UNIT])?;
+        ensure!(
+            shown.status.success(),
+            "systemctl show failed: {}",
+            reason(&shown.stderr)
+        );
+        if !unit_installed(&shown.stdout) {
+            return Ok(());
+        }
+        let restarted = systemctl(&["try-restart", COPIER_BROKER_UNIT])?;
+        ensure!(restarted.status.success(), "{}", reason(&restarted.stderr));
+        Ok(())
+    };
+    restart().with_context(|| {
+        format!(
+            "the pinned key was {change}, but restarting the copier broker failed; \
+             run `sudo systemctl restart {COPIER_BROKER_UNIT}`"
+        )
+    })
+}
+
+/// `systemctl show -p LoadState --value` prints `not-found` for a unit that
+/// is not installed.
+fn unit_installed(load_state: &[u8]) -> bool {
+    load_state.trim_ascii() == b"loaded"
+}
+
+/// First line of systemctl's stderr, printable and bounded.
+fn reason(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().next().unwrap_or("").trim();
+    let line: String = line.chars().filter(|c| !c.is_control()).take(200).collect();
+    if line.is_empty() {
+        "no reason given".into()
+    } else {
+        line
+    }
+}
+
 /// The brokers read the file as root or with group `jarvis`.
 fn jarvis_gid() -> Result<u32> {
     let group = unsafe { libc::getgrnam(c"jarvis".as_ptr()) };
@@ -333,6 +398,26 @@ fn jarvis_gid() -> Result<u32> {
         bail!("Jarvis service group unavailable");
     }
     Ok(unsafe { (*group).gr_gid })
+}
+
+/// The uid of the process that serves the socket, from the kernel.
+pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32> {
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let read = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    ensure!(
+        read == 0 && size as usize == std::mem::size_of::<libc::ucred>(),
+        "unknown local socket peer"
+    );
+    Ok(peer.uid)
 }
 
 /// One request over the root-peer local socket; returns the reply's `data`.
@@ -357,23 +442,10 @@ pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
         bail!("unsafe local device administration socket");
     }
     let mut stream = UnixStream::connect(SOCKET_PATH)?;
-    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut peer as *mut libc::ucred).cast(),
-            &mut size,
-        )
-    } != 0
-        || size as usize != std::mem::size_of::<libc::ucred>()
-        || peer.uid != uid
-    {
+    if peer_uid(&stream)? != uid {
         bail!("unexpected local device administration peer");
     }
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(ANSWER_TIME))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
@@ -397,6 +469,25 @@ pub(crate) fn exchange(request: &DeviceRequest) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_installed_copier_broker_is_restarted() {
+        assert!(unit_installed(b"loaded\n"));
+        for state in [
+            &b"not-found\n"[..],
+            b"masked\n",
+            b"error\n",
+            b"",
+            b"loaded-ish\n",
+        ] {
+            assert!(!unit_installed(state), "{state:?}");
+        }
+        assert_eq!(
+            reason(b"Failed to restart: \x1b[1mdenied\nmore"),
+            "Failed to restart: [1mdenied"
+        );
+        assert_eq!(reason(b""), "no reason given");
+    }
 
     #[test]
     fn approval_pins_only_the_key_behind_the_checked_fingerprint() {

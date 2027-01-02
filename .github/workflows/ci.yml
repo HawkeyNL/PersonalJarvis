@@ -60,6 +60,17 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Core does not link the WEEX client
+        run: |
+          # Only the copier broker may: it is the one that holds the keys.
+          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-protocol --all-features --target all -e no-dev --prefix none)
+          ! grep -E '^jarvis-(weex|copier-risk|copier-broker) ' <<<"$tree"
+      - name: No release build has the WEEX client for tests
+        run: |
+          # jarvis-api and the broker use it in tests only.
+          tree=$(cargo tree --locked -p jarvis-api -p jarvis-copier-broker --target all -e no-dev,features --prefix none)
+          grep -q '^jarvis-weex ' <<<"$tree"
+          ! grep '"test-util"' <<<"$tree"
       - name: Tests
         run: cargo test --all
       - name: Test filter guard
@@ -117,6 +128,7 @@ jobs:
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib notify::apns -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib memecoin -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib ibkr::store -- --ignored
+          JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8001 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib copier::store -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib roadmaps -- --ignored
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8000 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs -- --ignored --skip concurrent_creates_conflict_on_the_guard_row
           JARVIS_SURREAL_TEST_ENDPOINT=127.0.0.1:8001 JARVIS_SURREAL_TEST_USER=root JARVIS_SURREAL_TEST_PASS=test-root-password cargo test -p jarvis-api --lib jobs::store::tests::concurrent_creates_conflict_on_the_guard_row -- --ignored --exact
@@ -130,6 +142,16 @@ jobs:
           cargo build --locked -p jarvis-ibkr --bin jarvis-ibkr-broker
           sudo env GITHUB_ACTIONS=true JARVIS_IBKR_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-ibkr-broker" \
             bash deploy/systemd/tests/test-ibkr-broker-systemd.sh
+      - name: Copier broker under real systemd
+        run: |
+          cargo build --locked -p jarvis-copier-broker --bin jarvis-copier-broker
+          sudo env GITHUB_ACTIONS=true JARVIS_COPIER_BROKER_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-copier-broker" \
+            bash deploy/systemd/tests/test-copier-broker-systemd.sh
+      - name: Signal ingest under real systemd
+        run: |
+          cargo build --locked -p jarvis-signal-ingest --bin jarvis-signal-ingest
+          sudo env GITHUB_ACTIONS=true JARVIS_SIGNAL_INGEST_BINARY="$GITHUB_WORKSPACE/target/debug/jarvis-signal-ingest" \
+            bash deploy/systemd/tests/test-signal-ingest-systemd.sh
       - name: Page reader under real systemd
         run: |
           cargo build --locked -p jarvis-page-reader --bin jarvis-page-reader

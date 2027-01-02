@@ -627,6 +627,20 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let copier = match jarvis_api::copier::Copier::configured(&config.signal_ingest_socket) {
+        Ok(copier) => copier.map(Arc::new),
+        Err(refused) => {
+            tracing::error!(%refused, "the signal copier stays off");
+            None
+        }
+    };
+    let copier_broker = match jarvis_api::copier::configured_broker(&config.copier_broker_socket) {
+        Ok(broker) => broker.map(Arc::new),
+        Err(refused) => {
+            tracing::error!(%refused, "the copier broker stays off");
+            None
+        }
+    };
     let (ibkr_broker, ibkr_mode) = if config.ibkr_portfolio_sync_enabled {
         match jarvis_api::ibkr::client(&config.ibkr_broker_socket) {
             Ok(client) => (Some(Arc::new(client)), jarvis_api::ibkr::SyncMode::On),
@@ -750,6 +764,8 @@ async fn main() -> anyhow::Result<()> {
             config.memecoin_paper_enabled,
         )),
         auto_research: Default::default(),
+        copier,
+        copier_broker,
         page_reader,
         public_hostname: Some(config.public_hostname.trim())
             .filter(|host| !host.is_empty())
@@ -807,6 +823,18 @@ async fn main() -> anyhow::Result<()> {
             config.ibkr_broker_socket.clone().into(),
             state.ibkr_status.clone(),
         );
+    }
+    if let (Some(copier), Some(broker)) = (&state.copier, &state.copier_broker) {
+        jarvis_api::copier::worker::start(
+            state.db.clone(),
+            copier.clone(),
+            broker.clone(),
+            state.notifier.clone(),
+            Default::default(),
+        );
+    }
+    if let Some(copier) = &state.copier {
+        jarvis_api::copier::reader::start(state.db.clone(), copier.clone());
     }
     if let Some(sources) = crypto_sources {
         jarvis_api::crypto::start(
